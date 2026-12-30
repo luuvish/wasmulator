@@ -3,12 +3,13 @@
 This document is the authoritative roadmap for **wasmulator**. Every phase follows the mandatory **Spec → Implement → Verify → Web/TUI Integration** cycle under a **Strict Single Phase Gate**: 100% of a phase's v1 scope and performance targets must pass before the next phase begins.
 
 > **한국어 요약**: 각 Phase는 스펙 → 구현 → 검증 → 웹/TUI 통합 순서의 **단일 엄격 게이트(공식 Exit Gate + 기종별 대표 로컬 QA 체크리스트 3~5개 시나리오)**로 진행됩니다.
-> - **v1 로드맵 (Phase 1–5 + Phase 4.5 + Phase 5.5)**: Phase 1(플랫폼 코어 + CLI/TUI + NES 20+ 매퍼) → Phase 2(MSX1/2/2+ 최대 확장) → Phase 3(SNES + 9대 확장칩) → Phase 4(NDS) → **Phase 4.5(128B 4P `InputFrame`/`WMOV` v2 + 럼블/VMU 계약 + CI 매트릭스/경로 필터 + `apps/cli` 시스템별 feature)** → Phase 4 로컬 QA 마감·푸시 → Phase 5(PSP 2단계 CPU/공용 `runtime-jit`·HLE `sce*`·1×~4× GU 3D·UMD/메모리스틱) → **Phase 5.5(이중 로컬 네이티브 브리지 `wasmulator bridge` + `napi-rs` `@wasmulator/bridge`, 호스트 `wgpu` 통합 렌더러, 적응형 Raw/LZ4 + WebCodecs H.264/AV1 전송, Cranelift 네이티브 JIT)**. Phase 5 완료 시점부터 시스템별 `WMLT` v1.0 독립 동결 개시.
-> - **Post-v1 기종 확장 로드맵 (Phase 6–25, 독립 `.wasm` 30종 추가 → 총 35종)**:
->   - **Wave 1 (Phase 6–15, 11종)**: Phase 6(GBA) → Phase 7(GB/GBC) → Phase 8(PS1/PSX + 공용 CD-ROM/CHD) → Phase 9(PC Engine/SuperGrafx/CD-ROM²) → Phase 10(NEC PC-8801 + 공용 OPN/μPD765 + 풀 HLE BIOS/내장 JIS 폰트) → Phase 11(Sega Mega Drive + 독립 `sys-sms` Master System/Game Gear/SG-1000 + 공용 `cpu-m68k`) → Phase 12(Sharp X68000/X68030 MMU·FPU + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 13(NEC PC-9801/PC-9821 Win95급 386·PEGC + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 14(Nintendo 64 풀 LLE RSP/RDP WebGPU Compute + HLE) → Phase 15(Sega Dreamcast SH-4 + PowerVR2 OIT + AICA ARM7).
->   - **Wave 2 (Phase 16–21, 15종 — 독립 `sys-32x`·`sys-mcd` 승격 포함)**: Phase 16(Sega Saturn 듀얼 SH-2 + `SHADER_SATURN_VDP1` + SCSP **및 독립 `sys-32x` Sega 32X**) → Phase 17(Neo Geo AES/MVS + Capcom CPS-1/CPS-2) → Phase 18(WonderSwan/Color + Neo Geo Pocket/Color + Nintendo Virtual Boy) → Phase 19(IBM PC/MS-DOS + Fujitsu FM Towns **및 독립 `sys-mcd` Sega Mega-CD/Sega CD**) → Phase 20(Commodore 64 + Commodore Amiga 500/1200) → Phase 21(ColecoVision + Atari 2600/7800 + Atari Lynx; Sega SG-1000은 Phase 11 `sys-sms`에 포함).
->   - **Wave 3 (Phase 22–25, 4종 — 차세대 3D 확장, `wasm32` + 로컬 네이티브 브리지 이중 빌드)**: Phase 22(Nintendo 3DS Old+New 3DS) → Phase 23(Nintendo GameCube 단독; Wii 범위 외) → Phase 24(PlayStation 2) → Phase 25(PlayStation Vita). **명시적 비목표(Non-Goals)**: PlayStation 3, Nintendo Switch, Nintendo Wii.
-> - **Platform v2 Track (옵션 B, 별도 트랙)**: WebRTC P2P 넷플레이, NDS/PSP/DC 실네트워크 멀티플레이, NDS Slot-2 GBA/DSi 연동, SNES `SPC7110`/`ST010`/`SGB`, 멀티패스/외부 LUT 셰이더 그래프는 Phase 6–25 기종 확장 완주 후 별도 트랙으로 분리 진행합니다(Mega-CD·32X는 Wave 2 독립 모듈로 승격 완료).
+> - **현재 진행 현황: Phase 0~13 및 Phase 4.5 완료 — 35종 중 14종 구현·QA 완료; 다음 예정: Phase 5.5 로컬 네이티브 브리지 및 Phase 14~25 잔여 21종** (`sys-nes`~`sys-pc98`, `SystemId 1..=14` 활성 / `15..=35` 예약).
+> - **v1 로드맵 (Phase 1–5 + Phase 4.5 완료; Phase 5.5 예정)**: Phase 1(플랫폼 코어 + CLI/TUI + NES 20+ 매퍼) → Phase 2(MSX1/2/2+ 최대 확장) → Phase 3(SNES + 9대 확장칩) → Phase 4(NDS) → **Phase 4.5(128B 4P `InputFrame`/`WMOV` v2 + 럼블/VMU 계약 + CI 매트릭스/경로 필터 + `apps/cli` 시스템별 feature)** → Phase 4 로컬 QA 마감·푸시 → Phase 5(PSP 2단계 CPU/공용 `runtime-jit`·HLE `sce*`·1×~4× GU 3D·UMD/메모리스틱) → **Phase 5.5 (예정 — 다음 플랫폼 마일스톤: 이중 로컬 네이티브 브리지 `wasmulator bridge` + `napi-rs` `@wasmulator/bridge`, 호스트 `wgpu` 통합 렌더러, 적응형 Raw/LZ4 + WebCodecs H.264/AV1 전송, Cranelift 네이티브 JIT)**. Phase 5 완료 시점부터 시스템별 `WMLT` v1.0 독립 동결 개시.
+> - **Post-v1 기종 확장 로드맵 (Phase 6–25, 독립 `.wasm` 30종 추가 → 총 35종; 9종 완료, 21종 예정)**:
+>   - **Wave 1 (Phase 6–15, 11종 — Phase 6–13 9종 완료, Phase 14–15 2종 예정)**: Phase 6(GBA) → Phase 7(GB/GBC) → Phase 8(PS1/PSX + 공용 CD-ROM/CHD) → Phase 9(PC Engine/SuperGrafx/CD-ROM²) → Phase 10(NEC PC-8801 + 공용 OPN/μPD765 + 풀 HLE BIOS/내장 JIS 폰트) → Phase 11(Sega Mega Drive + 독립 `sys-sms` Master System/Game Gear/SG-1000 + 공용 `cpu-m68k`) → Phase 12(Sharp X68000/X68030 MMU·FPU + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 13(NEC PC-9801/PC-9821 Win95급 386·PEGC + OPFS CoW HDD + 풀 HLE BIOS/내장 JIS 폰트) → Phase 14(Nintendo 64 풀 LLE RSP/RDP WebGPU Compute + HLE, 예정) → Phase 15(Sega Dreamcast SH-4 + PowerVR2 OIT + AICA ARM7, 예정).
+>   - **Wave 2 (Phase 16–21, 15종 — 예정, 독립 `sys-32x`·`sys-mcd` 승격 포함)**: Phase 16(Sega Saturn 듀얼 SH-2 + `SHADER_SATURN_VDP1` + SCSP **및 독립 `sys-32x` Sega 32X**) → Phase 17(Neo Geo AES/MVS + Capcom CPS-1/CPS-2) → Phase 18(WonderSwan/Color + Neo Geo Pocket/Color + Nintendo Virtual Boy) → Phase 19(IBM PC/MS-DOS + Fujitsu FM Towns **및 독립 `sys-mcd` Sega Mega-CD/Sega CD**) → Phase 20(Commodore 64 + Commodore Amiga 500/1200) → Phase 21(ColecoVision + Atari 2600/7800 + Atari Lynx; Sega SG-1000은 Phase 11 `sys-sms`에 포함).
+>   - **Wave 3 (Phase 22–25, 4종 — 예정, 차세대 3D 확장, `wasm32` + 로컬 네이티브 브리지 이중 빌드)**: Phase 22(Nintendo 3DS Old+New 3DS) → Phase 23(Nintendo GameCube 단독; Wii 범위 외) → Phase 24(PlayStation 2) → Phase 25(PlayStation Vita). **명시적 비목표(Non-Goals)**: PlayStation 3, Nintendo Switch, Nintendo Wii.
+> - **Platform v2 Track (옵션 B, 별도 트랙 — 예정)**: WebRTC P2P 넷플레이, NDS/PSP/DC 실네트워크 멀티플레이, NDS Slot-2 GBA/DSi 연동, SNES `SPC7110`/`ST010`/`SGB`, 멀티패스/외부 LUT 셰이더 그래프는 Phase 6–25 기종 확장 완주 후 별도 트랙으로 분리 진행합니다(Mega-CD·32X는 Wave 2 독립 모듈로 승격 완료).
 
 ---
 
@@ -38,7 +39,20 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ## 2. Phase-by-Phase Roadmap & Strict Single Phase Gates
 
-### Phase 0: Governance, Compliance & Specifications *(Complete Pending Review)*
+### Current Implementation Snapshot
+
+| Dimension | Completed (`Phases 0–13` + `Phase 4.5`) | Remaining Planned (`Phase 5.5` + `Phases 14–25`) |
+| --- | --- | --- |
+| **Target Systems** | **14 / 35** implemented & verified (`sys-nes` .. `sys-pc98`; `SystemId 1..=14` active; `ShaderPipelineId 0..=3` active: `Present2D`, `SHADER_NDS_3D`, `SHADER_PSP_GU`, `SHADER_PSX_3D`) | **21 / 35** remaining (`SystemId 15..=35`, `ShaderPipelineId 4..=10` reserved): Wave 1 remaining **2** (`sys-n64`, `sys-dc`), Wave 2 **15** (`SystemId 17..=31`, incl. `sys-32x` & `sys-mcd`), Wave 3 **4** (`SystemId 32..=35`: `sys-3ds`, `sys-gc`, `sys-ps2`, `sys-vita`) |
+| **Platform Crates & Apps** | **4** platform crates (`core-api`, `runtime-common` incl. `CowBlockStorage` `WCOV` v1, `runtime-jit` Stage 2 WASM-JIT, `wasm-bridge`) + `apps/cli` (per-system Cargo features) + `apps/web` | **Phase 5.5** *(Next Platform Milestone)*: Dual Local Native Bridge (`bridge-core`, `wasmulator bridge`, `napi-bridge` / `@wasmulator/bridge`), unified host `wgpu` renderer, adaptive Raw/LZ4 + `WebCodecs` H.264/AV1 transport, Cranelift `runtime-native-jit` |
+| **Shared Chip Crates** | **25** chip crates in `crates/chips/` (11 CPUs, 9 sound chips, `cdrom-drive`, `fdc-disk`, `jis-font`, `snes-coproc`, `psp-ge`) | New/extended silicon for Phases 14–25 (`cpu-mips-vr4300i`, `cpu-sh4`, `cpu-sh2`, `cpu-tlcs900h`, `cpu-v810`, `cpu-ppc`, `cpu-mips-ee`, `cpu-arm` ARMv6K/ARMv7-A, `sound-okim6295`, `sound-rf5c68`, `sound-sid`) |
+| **Verification Suites** | **14** declarative test suites (`tests/suites/*.toml`, one per implemented system) | Remaining system test suites + Phase 5.5 `BridgeProtocol v1` conformance & Cranelift Stage 1↔2 parity + Platform v2 Track (Section 4) |
+
+*(Note: Wave 1 Phases 6–13 shipped on pure `wasm32` + native CLI ahead of Phase 5.5 Local Native Bridge.)*
+
+---
+
+### Phase 0: Governance, Compliance & Specifications *(Complete)*
 
 - **Scope**: Zero application/emulator code. Clean Git repo, maximum-strictness compliance scripts/hooks/CI, master plan, 6 platform architecture specs, and 5 system specs.
 - **Exit Gate**:
@@ -48,7 +62,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 1: Core Platform Pipeline, CLI/TUI & NES Engine
+### Phase 1: Core Platform Pipeline, CLI/TUI & NES Engine *(Complete)*
 
 - **Goal**: Build the complete shared platform infrastructure (Rust workspace, Web runtime, CLI batch + Full TUI) and ship **100% of NES v1** (20+ mappers including MMC5/VRC6/VRC7/N163) within the ≤ 4.0 ms budget.
 - **Deliverables**:
@@ -64,7 +78,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 2: Retro Computer Resources & MSX Engine (MSX1 / MSX2 / MSX2+ Max v1)
+### Phase 2: Retro Computer Resources & MSX Engine (MSX1 / MSX2 / MSX2+ Max v1) *(Complete)*
 
 - **Goal**: Validate keyboard matrices, mouse, floppy disks, cassettes, multi-BIOS/Kanji/Hangul slots, and full sound expansion across **MSX1, MSX2, and MSX2+**.
 - **Deliverables**:
@@ -78,7 +92,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 3: 16-Bit PPU & 9 Expansion Chips — SNES Engine
+### Phase 3: 16-Bit PPU & 9 Expansion Chips — SNES Engine *(Complete)*
 
 - **Goal**: Deliver high-performance 16-bit 2D rendering, dual-CPU audio, and **all 9 v1 enhancement chips**.
 - **Deliverables**:
@@ -92,7 +106,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 4: Dual-Screen, Hardware 3D (`1×–4×`), OPFS Chunk Streaming — NDS Engine
+### Phase 4: Dual-Screen, Hardware 3D (`1×–4×`), OPFS Chunk Streaming — NDS Engine *(Complete)*
 
 - **Goal**: Stand up the shared hardware 3D `GpuCommandBuffer` renderer (`SHADER_NDS_3D`), GPU→GPU virtual RTT, dual-screen/touch/mic I/O, and large-ROM OPFS chunk streaming.
 - **Deliverables**:
@@ -106,7 +120,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 4.5: Pre-Phase 5 Platform Scaling & ABI Foundation Upgrade *(Inserted Before Phase 5)*
+### Phase 4.5: Pre-Phase 5 Platform Scaling & ABI Foundation Upgrade *(Complete)*
 
 - **Goal**: Upgrade shared platform contracts and CI scalability once before opening high-clock 3D and 16-system expansion, then close Phase 4 NDS local real-game QA and push Phase 4 + 4.5 together to `origin/main`.
 - **Deliverables**:
@@ -122,7 +136,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 5: High-Clock 3D, HLE OS Kernel & Optical Disc Streaming — PSP Engine
+### Phase 5: High-Clock 3D, HLE OS Kernel & Optical Disc Streaming — PSP Engine *(Complete)*
 
 - **Goal**: Achieve playable 60fps desktop Web PSP emulation via 2-stage Allegrex CPU (Stage 1 IR+SIMD first → shared ISA-agnostic `crates/runtime-jit` WASM-JIT if >14.0 ms; CLI stays Stage 1 native), clean-room HLE kernel, `SHADER_PSP_GU`, UMD ISO/CSO streaming, and async WebCodecs media.
 - **Deliverables**:
@@ -137,7 +151,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ---
 
-### Phase 5.5: Local Native Bridge, Host `wgpu` & Cranelift JIT *(Inserted Immediately After Phase 5 PSP)*
+### Phase 5.5: Local Native Bridge, Host `wgpu` & Cranelift JIT *(Planned — Next Platform Milestone; Phases 6–13 shipped on pure wasm32 + native CLI ahead of Bridge)*
 
 - **Goal**: Stand up wasmulator's optional **Dual First-Class Local Native Bridge** (`wasmulator bridge` pure Rust + `@wasmulator/bridge` Node `napi-rs`), unified native **`wgpu`** host rendering with adaptive Raw/LZ4 & `WebCodecs` H.264/AV1 transport, Dual Media Source (0-copy local directories + seamless browser drag-and-drop), and the **Cranelift** 64-bit native JIT backend (`crates/runtime-native-jit`) — empowering full-speed desktop execution across all 35 systems and providing the 64-bit foundation for Wave 3 Next-Gen 3D targets while keeping pure in-browser `wasm32` first-class. Full architecture in [`docs/architecture/06-local-native-bridge.md`](architecture/06-local-native-bridge.md).
 - **Deliverables**:
@@ -159,7 +173,7 @@ This document is the authoritative roadmap for **wasmulator**. Every phase follo
 
 ## 3. Post-v1 Multi-System Expansion Roadmap (Phase 6 – Phase 25)
 
-After the v1 5-system milestone (Phase 5 PSP) and Phase 5.5 Local Native Bridge pass their exit gates, **wasmulator** expands from 5 to **35 independent `wasm32 + simd128` system engines** across **Wave 1 (Phases 6–15, 11 systems)**, **Wave 2 (Phases 16–21, 15 systems — including promoted independent `sys-32x` and `sys-mcd`)**, and **Wave 3 (Phases 22–25, 4 Next-Gen 3D systems building for BOTH `wasm32` and Local Native Bridge)** under the same **Strict Single Phase Gate** (Spec → Implement → Verify → Web/TUI Integration).
+Following the v1 5-system milestone (Phases 1–5 + Phase 4.5), **wasmulator** expands from 5 to **35 independent `wasm32 + simd128` system engines** across **Wave 1 (Phases 6–15, 11 systems — Phases 6–13 [9 systems] complete on pure `wasm32` + native CLI ahead of Phase 5.5; Phases 14–15 [2 systems] planned)**, **Wave 2 (Phases 16–21, 15 systems — planned, including promoted independent `sys-32x` and `sys-mcd`)**, and **Wave 3 (Phases 22–25, 4 Next-Gen 3D systems — planned, building for BOTH `wasm32` and the Phase 5.5 Local Native Bridge)** under the same **Strict Single Phase Gate** (Spec → Implement → Verify → Web/TUI Integration).
 
 ### Locked-In Post-v1 Sequencing & Scope Decisions
 
@@ -175,26 +189,26 @@ After the v1 5-system milestone (Phase 5 PSP) and Phase 5.5 Local Native Bridge 
    - **Large Read-Write HDDs (`>64 MiB`) & Multi-GiB Optical Media**: X68000/X68030, PC-9801/PC-9821, IBM PC/MS-DOS, FM Towns, and Commodore Amiga HDDs use an immutable original image (`FileReaderSync` / OPFS) paired with a **Copy-on-Write OPFS block overlay** persisting only modified sectors. Multi-GiB Wave 3 optical/cartridge images (4.7 GiB PS2 DVDs, 1–4 GiB 3DS/GC/Vita images) open with 0-copy `std::fs::File` I/O on the Local Native Bridge and chunked `FileReaderSync`/LRU streaming in `wasm32`.
    - **WebGPU / WebGL2 / Host `wgpu` 3D Tiering**: Full WebGPU + WebGL2 parity on NDS, PSP, PS1, and **Sega Saturn (`SHADER_SATURN_VDP1`, `1×–4×`)**; **WebGPU first-class + approximate WebGL2 fallback** on N64 (WebGPU Compute LLE RDP; WebGL2 HLE fallback) and Dreamcast (WebGPU OIT; WebGL2 approximate translucency fallback); **Host `wgpu` first-class on Local Native Bridge** (unlocking `framebuffer fetch` / compute / dual-source blending / 64-bit VRAM) + WebGPU/WebGL2 browser best-effort on Wave 3 (3DS, GameCube, PS2, PS Vita).
    - **Zero Proprietary Crypto Keys or BIOS ROMs in Git**: Neo Geo, CPS-1/CPS-2, 3DS, and PS Vita accept strictly unencrypted / user-decrypted ROMs and dumps (**zero Kirk, Blowfish, CPS-2/Kabuki XOR, Neo Geo, 3DS AES/boot9, or Vita F00D/Vita decryption keys in Git or BYO**; **zero proprietary QSound DSP ROMs**, using clean-room HLE QSound). Zero proprietary BIOS ROMs (incl. Saturn, 32X, Mega-CD, Neo Geo, WonderSwan, NGP, DOS, FM Towns, C64, Amiga Kickstart, ColecoVision, Atari 7800, Atari Lynx, GameCube `gc-ipl`, or PS2 `ps2-bios`) are ever committed to Git.
-5. **Forward-Compatible Binary Reservations**: `SystemId` discriminants `6..=35` (`6..=16` Wave 1; `17..=31` Wave 2 incl. `30 = 32x`, `31 = mcd`; `32..=35` Wave 3 in `WMLT`/`WMOV` headers) and `ShaderPipelineId` discriminants `3..=10` (`3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`, `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM` in `WGP1` 3D command streams) are reserved upfront; Rust enum variants activate only when each phase opens to keep exhaustive matching clean.
+5. **Forward-Compatible Binary Reservations**: In `crates/core-api`, `SystemId` discriminants `1..=14` (`1..=5` v1, `6..=14` Wave 1 Phases 6–13) and `ShaderPipelineId` discriminants `0..=3` (`0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`, `3 = SHADER_PSX_3D`) are now **active**. Remaining discriminants `SystemId` `15..=35` (`15..=16` Wave 1 remaining; `17..=31` Wave 2 incl. `30 = 32x`, `31 = mcd`; `32..=35` Wave 3 in `WMLT`/`WMOV` headers) and `ShaderPipelineId` `4..=10` (`4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`, `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM` in `WGP1` 3D command streams) remain reserved upfront; Rust enum variants activate only when each phase opens to keep exhaustive matching clean.
 
-### Reserved Binary Identifiers & Phase Summary
+### Active & Reserved Binary Identifiers & Phase Summary
 
-#### Wave 1 Post-v1 Expansion (Phase 6 – Phase 15 — 11 Independent `.wasm` Systems)
+#### Wave 1 Post-v1 Expansion (Phase 6 – Phase 15 — 11 Independent `.wasm` Systems: 9 Complete, 2 Planned)
 
-| Phase | System | Crate / `.wasm` Artifact | Reserved `SystemId` | Primary Reused Silicon / Infra | New Shared Crates Introduced | Web Budget |
-| :---: | --- | --- | :---: | --- | --- | ---: |
-| **Phase 6** | **GBA** | `sys-gba` / `wasmulator-gba.wasm` | `6` (`gba`) | `cpu-arm` (ARM7TDMI), NDS 2D/DMA/HLE lineage | GBA 2D/DMA/Timer/APU (lays foundation for NDS Slot-2) | ≤ 3.0 ms |
-| **Phase 7** | **GB / GBC** | `sys-gb` / `wasmulator-gb.wasm` | `7` (`gb`) | `cpu-z80` design lineage, 2D scanline/Rewind | `cpu-sm83` (lays foundation for SNES SGB) | ≤ 2.0 ms |
-| **Phase 8** | **PS1 / PSX** | `sys-psx` / `wasmulator-psx.wasm` | `8` (`psx`) | Phase 5 MIPS, `WGP1` 3D (`1×–4×`), Sony ADPCM lineage | `cdrom-drive` (`.cue/.bin`/`.chd`/CD-DA, 100% MIT/Apache-2.0), `cpu-mips-r3000a`+GTE, `SHADER_PSX_3D` (`3`) | ≤ 10.0 ms |
-| **Phase 9** | **PC Engine / SuperGrafx / CD-ROM²** | `sys-pce` / `wasmulator-pce.wasm` | `9` (`pce`) | `cpu-6502` lineage, **Phase 8 `cdrom-drive`** | `cpu-huc6280`, wavetable PSG, HuC6270/HuC6260 | ≤ 4.0 ms |
-| **Phase 10** | **NEC PC-8801** *(mkII SR / MA)* | `sys-pc88` / `wasmulator-pc88.wasm` | `10` (`pc88`) | `cpu-z80` (dual Z80), MSX KB/CAS/BYO-BIOS | **`sound-opn`** (YM2203/YM2608/YM2612), **`fdc-disk` μPD765A** + `.d88`, **`jis-font`** (embedded PD/MIT/CC0 16×16 Kanji) | ≤ 4.0 ms *(≤ 700 KiB)* |
-| **Phase 11** | **Sega Mega Drive** + **SMS / Game Gear / SG-1000** | `sys-md` (`wasmulator-md.wasm`) & `sys-sms` (`wasmulator-sms.wasm`) | `11` (`md`), `12` (`sms`) | `cpu-z80`, `sound-opll`, **Phase 10 `sound-opn`** (YM2612) | **`cpu-m68k`** (68000 core), `sound-sn76489` | ≤ 4.0 ms *(SMS ≤ 2.0 ms)* |
-| **Phase 12** | **Sharp X68000 / X68030** | `sys-x68k` / `wasmulator-x68k.wasm` | `13` (`x68k`) | **Phase 11 `cpu-m68k`**, **Phase 10 `fdc-upd765` & `jis-font`**, KB/Mouse | **`cpu-m68k` MC68030 MMU + 68881/68882 FPU**, `sound-opm` (YM2151), MSM6258, **CoW OPFS HDD overlay** | ≤ 10.0 ms *(≤ 1.2 MiB)* |
-| **Phase 13** | **NEC PC-9801 / PC-9821** | `sys-pc98` / `wasmulator-pc98.wasm` | `14` (`pc98`) | **Phase 10 `sound-opn`, `fdc-upd765`, `jis-font`**, **Phase 12 CoW OPFS HDD**, `runtime-jit` | **`cpu-x86`** (V30/286/Win95-class 386 protected mode + paging + x87), μPD7220 GDC, PEGC, CS4231 | ≤ 14.0 ms *(≤ 1.7 MiB)* |
-| **Phase 14** | **Nintendo 64** | `sys-n64` / `wasmulator-n64.wasm` | `15` (`n64`) | Phase 5 **MIPS + `runtime-jit`**, `WGP1` 3D, 4P Analog/Rumble | `cpu-mips-vr4300i` (MIPS III 64-bit), **Full LLE RSP/RDP (WebGPU Compute) + HLE dual mode**, `SHADER_N64_RDP` (`4`) | ≤ 14.0 ms *(≤ 1.5 MiB)* |
-| **Phase 15** | **Sega Dreamcast** | `sys-dc` / `wasmulator-dc.wasm` | `16` (`dc`) | **Phase 4 `cpu-arm`** (AICA ARM7DI), **Phase 8 `.chd`**, **Phase 5/14 `runtime-jit` & WebGPU 3D** | **`cpu-sh4`** (200 MHz + SIMD FPU), PowerVR2 `SHADER_DC_PVR2` (`5`, WebGPU OIT), AICA DSP, VMU (`display_id = 1`) | ≤ 14.0 ms *(≤ 1.8 MiB)* |
+| Phase | System | Status | Crate / `.wasm` Artifact | `SystemId` | Primary Reused Silicon / Infra | New Shared Crates Introduced | Web Budget |
+| :---: | --- | :---: | --- | :---: | --- | --- | ---: |
+| **Phase 6** | **GBA** | Complete | `sys-gba` / `wasmulator-gba.wasm` | `6` (`gba`) | `cpu-arm` (ARM7TDMI), NDS 2D/DMA/HLE lineage | GBA 2D/DMA/Timer/APU (lays foundation for NDS Slot-2) | ≤ 3.0 ms |
+| **Phase 7** | **GB / GBC** | Complete | `sys-gb` / `wasmulator-gb.wasm` | `7` (`gb`) | `cpu-z80` design lineage, 2D scanline/Rewind | `cpu-sm83` (lays foundation for SNES SGB) | ≤ 2.0 ms |
+| **Phase 8** | **PS1 / PSX** | Complete | `sys-psx` / `wasmulator-psx.wasm` | `8` (`psx`) | Phase 5 MIPS, `WGP1` 3D (`1×–4×`), Sony ADPCM lineage | `cdrom-drive` (`.cue/.bin`/`.chd`/CD-DA, 100% MIT/Apache-2.0), `cpu-mips-r3000a`+GTE, `SHADER_PSX_3D` (`3`) | ≤ 10.0 ms |
+| **Phase 9** | **PC Engine / SuperGrafx / CD-ROM²** | Complete | `sys-pce` / `wasmulator-pce.wasm` | `9` (`pce`) | `cpu-6502` lineage, **Phase 8 `cdrom-drive`** | `cpu-huc6280`, wavetable PSG, HuC6270/HuC6260 | ≤ 4.0 ms |
+| **Phase 10** | **NEC PC-8801** *(mkII SR / MA)* | Complete | `sys-pc88` / `wasmulator-pc88.wasm` | `10` (`pc88`) | `cpu-z80` (dual Z80), MSX KB/CAS/BYO-BIOS | **`sound-opn`** (YM2203/YM2608/YM2612), **`fdc-disk` μPD765A** + `.d88`, **`jis-font`** (embedded PD/MIT/CC0 16×16 Kanji) | ≤ 4.0 ms *(≤ 700 KiB)* |
+| **Phase 11** | **Sega Mega Drive** + **SMS / Game Gear / SG-1000** | Complete | `sys-md` (`wasmulator-md.wasm`) & `sys-sms` (`wasmulator-sms.wasm`) | `11` (`md`), `12` (`sms`) | `cpu-z80`, `sound-opll`, **Phase 10 `sound-opn`** (YM2612) | **`cpu-m68k`** (68000 core), `sound-sn76489` | ≤ 4.0 ms *(SMS ≤ 2.0 ms)* |
+| **Phase 12** | **Sharp X68000 / X68030** | Complete | `sys-x68k` / `wasmulator-x68k.wasm` | `13` (`x68k`) | **Phase 11 `cpu-m68k`**, **Phase 10 `fdc-upd765` & `jis-font`**, KB/Mouse | **`cpu-m68k` MC68030 MMU + 68881/68882 FPU**, `sound-opm` (YM2151), MSM6258, **CoW OPFS HDD overlay** | ≤ 10.0 ms *(≤ 1.2 MiB)* |
+| **Phase 13** | **NEC PC-9801 / PC-9821** | Complete | `sys-pc98` / `wasmulator-pc98.wasm` | `14` (`pc98`) | **Phase 10 `sound-opn`, `fdc-upd765`, `jis-font`**, **Phase 12 CoW OPFS HDD**, `runtime-jit` | **`cpu-x86`** (V30/286/Win95-class 386 protected mode + paging + x87), μPD7220 GDC, PEGC, CS4231 | ≤ 14.0 ms *(≤ 1.7 MiB)* |
+| **Phase 14** | **Nintendo 64** | Planned | `sys-n64` / `wasmulator-n64.wasm` | `15` (`n64`) | Phase 5 **MIPS + `runtime-jit`**, `WGP1` 3D, 4P Analog/Rumble | `cpu-mips-vr4300i` (MIPS III 64-bit), **Full LLE RSP/RDP (WebGPU Compute) + HLE dual mode**, `SHADER_N64_RDP` (`4`) | ≤ 14.0 ms *(≤ 1.5 MiB)* |
+| **Phase 15** | **Sega Dreamcast** | Planned | `sys-dc` / `wasmulator-dc.wasm` | `16` (`dc`) | **Phase 4 `cpu-arm`** (AICA ARM7DI), **Phase 8 `.chd`**, **Phase 5/14 `runtime-jit` & WebGPU 3D** | **`cpu-sh4`** (200 MHz + SIMD FPU), PowerVR2 `SHADER_DC_PVR2` (`5`, WebGPU OIT), AICA DSP, VMU (`display_id = 1`) | ≤ 14.0 ms *(≤ 1.8 MiB)* |
 
-#### Wave 2 Post-v1 Expansion (Phase 16 – Phase 21 — 15 Independent `.wasm` Systems)
+#### Wave 2 Post-v1 Expansion (Phase 16 – Phase 21 — 15 Independent `.wasm` Systems — Planned)
 
 | Phase | System | Crate / `.wasm` Artifact | Reserved `SystemId` | Primary Reused Silicon / Infra | New Shared Crates Introduced | Web Budget |
 | :---: | --- | --- | :---: | --- | --- | ---: |
@@ -214,7 +228,7 @@ After the v1 5-system milestone (Phase 5 PSP) and Phase 5.5 Local Native Bridge 
 | **Phase 21** | **Atari 2600 / 7800** | `sys-atari` / `wasmulator-atari.wasm` | `28` (`atari`) | **Phase 1 `cpu-6502`** (6507 / 6502C SALLY) | — *(100% reused CPU; TIA + MARIA + cart POKEY)* | ≤ 3.0 ms *(≤ 350 KiB)* |
 | **Phase 21** | **Atari Lynx** | `sys-lynx` / `wasmulator-lynx.wasm` | `29` (`lynx`) | **Phase 1 `cpu-6502`** (65SC02 Mikey) | — *(100% reused CPU; Suzy sprite/math + TATE LCD)* | ≤ 3.0 ms *(≤ 350 KiB)* |
 
-#### Wave 3 Next-Gen 3D Expansion (Phase 22 – Phase 25 — 4 Dual `wasm32` + Local Native Bridge Systems)
+#### Wave 3 Next-Gen 3D Expansion (Phase 22 – Phase 25 — 4 Dual `wasm32` + Local Native Bridge Systems — Planned)
 
 All 4 Wave 3 systems compile for **BOTH `wasm32` and the 64-bit Local Native Bridge** (Phase 5.5). Strict 60fps performance (`≤ 14.0 ms`) is enforced on the Local Native Bridge (`bridge-core` + host `wgpu` + Cranelift `runtime-native-jit`), while `wasm32` enforces best-effort performance + deterministic boot.
 
@@ -225,41 +239,41 @@ All 4 Wave 3 systems compile for **BOTH `wasm32` and the 64-bit Local Native Bri
 | **Phase 24** | **PlayStation 2** | `sys-ps2` / `wasmulator-ps2.wasm` | `34` (`ps2`) | `9` (`SHADER_PS2_GS`) | New **`crates/chips/cpu-mips-ee`** (MIPS64 R5900 EE + 128-bit MMI + VU0/VU1) + reused `cpu-mips-r3000a` IOP | **≤ 14.0 ms** (60fps) | Best-effort + deterministic boot (Rewind opt-in) | ≤ 2.4 MiB |
 | **Phase 25** | **PlayStation Vita** | `sys-vita` / `wasmulator-vita.wasm` | `35` (`vita`) | `10` (`SHADER_VITA_GXM`) | Extends `cpu-arm` (**ARMv7-A Cortex-A9 + NEON**) | **≤ 14.0 ms** (60fps) | Best-effort + deterministic boot (**WASM Rewind default Off** to prevent tab OOM) | ≤ 2.6 MiB |
 
-Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems/`](systems/README.md) (Wave 1: `gba.md`, `gb.md`, `psx.md`, `pce.md`, `pc88.md`, `md.md`, `sms.md`, `x68k.md`, `pc98.md`, `n64.md`, `dc.md`; Wave 2: `saturn.md`, `32x.md`, `neogeo.md`, `cps.md`, `ws.md`, `ngp.md`, `vb.md`, `dos.md`, `fmtowns.md`, `mcd.md`, `c64.md`, `amiga.md`, `coleco.md`, `atari.md`, `lynx.md`; Wave 3: `3ds.md`, `gc.md`, `ps2.md`, `vita.md`).
+Detailed specifications for all 30 Post-v1 systems (9 implemented in Phases 6–13; 21 remaining drafted for Phases 14–25) live in [`docs/systems/`](systems/README.md) (Wave 1: `gba.md`, `gb.md`, `psx.md`, `pce.md`, `pc88.md`, `md.md`, `sms.md`, `x68k.md`, `pc98.md`, `n64.md`, `dc.md`; Wave 2: `saturn.md`, `32x.md`, `neogeo.md`, `cps.md`, `ws.md`, `ngp.md`, `vb.md`, `dos.md`, `fmtowns.md`, `mcd.md`, `c64.md`, `amiga.md`, `coleco.md`, `atari.md`, `lynx.md`; Wave 3: `3ds.md`, `gc.md`, `ps2.md`, `vita.md`).
 
 ---
 
-### Phase 6: Game Boy Advance (`sys-gba`, `SystemId = 6`)
+### Phase 6: Game Boy Advance (`sys-gba`, `SystemId = 6`) *(Complete)*
 
 - **Goal**: Reuse the 100%-verified `cpu-arm` (ARM7TDMI ARMv4T) core to ship a high-speed GBA engine and validate `SystemId` extensibility beyond the v1 5-system set.
 - **Scope**: ARM7TDMI @ 16.78 MHz, scanline PPU (Modes 0–5, affine BG/OBJ, windows, color effects, LCD gamma), 4-ch DMG PSG + dual Direct Sound FIFO DMA, 4 DMA channels & timers, SRAM/EEPROM/Flash-64K/128K + RTC save auto-detect, **clean-room HLE BIOS default + optional BYO BIOS (`gba-bios`)**, GameShark/Action Replay cheats.
 - **Exit Gate**: `jsmolka/gba-tests` & open GBA PPU/DMA/timer/APU suites pass; Web Worker **≤ 3.0 ms**, CLI **≥ 15× realtime**, gzipped `.wasm` **≤ 400 KiB**, bit-exact 2D determinism, SaveState/Rewind/Movie/TUI/compliance green.
 
-### Phase 7: Game Boy & Game Boy Color (`sys-gb`, `SystemId = 7`)
+### Phase 7: Game Boy & Game Boy Color (`sys-gb`, `SystemId = 7`) *(Complete)*
 
 - **Goal**: Complete the 8-bit/32-bit portable lineage with a dedicated clean-room Sharp SM83 core.
 - **Scope**: `crates/chips/cpu-sm83` (`no_std`, `forbid(unsafe_code)`), DMG/CGB PPU (scanline + mid-line catch-up, CGB double-speed, LCD color correction & DMG palettes), 4-ch APU (length/envelope/sweep/wave/LFSR), MBC1/2/3(+RTC)/5/HuC1/MMM01, optional BYO boot ROMs (`gb-boot`, `gbc-boot`) with instant clean-room fast-boot default, Game Genie/GameShark cheats.
 - **Exit Gate**: `SingleStepTests/sm83` 100% pass; open Blargg/Mooneye/SameSuite/acid2 test ROMs pass; Web Worker **≤ 2.0 ms**, CLI **≥ 30× realtime**, gzipped `.wasm` **≤ 300 KiB**, all platform/compliance gates green.
 
-### Phase 8: PlayStation 1 / PSX (`sys-psx`, `SystemId = 8`)
+### Phase 8: PlayStation 1 / PSX (`sys-psx`, `SystemId = 8`) *(Complete)*
 
 - **Goal**: Establish the shared optical CD-ROM/CHD streaming layer and extend `WGP1` 3D rendering to classic 32-bit polygon hardware.
 - **Scope**: `crates/chips/cdrom-drive` (`.cue/.bin`, **`.chd`** compressed hunk streaming over `BlockStorage`/OPFS, Mode 2/XA ADPCM & Red Book CD-DA audio streaming), `crates/chips/cpu-mips-r3000a` + `simd128`-accelerated GTE, 24-ch SPU ADPCM + reverb, MDEC, **`SHADER_PSX_3D`** (`1×–4×` scaling, optional PGXP sub-pixel correction, VRAM virtual RTT), dual Memory Cards (OPFS persisted), **clean-room HLE BIOS default + optional BYO BIOS (`psx-bios`)**, Digital/DualShock analog pad.
 - **Exit Gate**: Open PSX CPU/GTE/GPU/SPU/CD-ROM test suites pass; 3D Dual Determinism (`GpuCommandBuffer` bit-exact + WebGPU/WebGL2 PSNR parity at `1×` and `2×/4×`); Web Worker **≤ 10.0 ms**, CLI **≥ 5× realtime**, gzipped `.wasm` **≤ 1.2 MiB**, Dirty-Page Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 9: PC Engine / TurboGrafx-16, SuperGrafx & CD-ROM² (`sys-pce`, `SystemId = 9`)
+### Phase 9: PC Engine / TurboGrafx-16, SuperGrafx & CD-ROM² (`sys-pce`, `SystemId = 9`) *(Complete)*
 
 - **Goal**: Deliver 16-bit HuC6280 2D performance and validate `cdrom-drive` reuse across a second optical platform.
 - **Scope**: `crates/chips/cpu-huc6280` (65C02 superset + MMU + block transfer + timer), HuC6270 VDC (dual VDC + VPC priority mixer for SuperGrafx) + HuC6260 VCE, 6-ch wavetable PSG, HuCard + Populous/SF2 mappers, **CD-ROM² / Super CD-ROM² / Arcade Card** reusing `cdrom-drive` (`.cue/.bin/.chd`, MSM5205 ADPCM + CD-DA), BYO System Card slot (`pce-syscard`) + clean-room HLE boot stub for homebrew, 2P/6-button pad & BRAM OPFS persistence.
 - **Exit Gate**: Open HuC6280 CPU/VDC/PSG/CD-ROM² homebrew suites pass; Web Worker **≤ 4.0 ms**, CLI **≥ 15× realtime**, gzipped `.wasm` **≤ 450 KiB**, bit-exact 2D determinism & all platform/compliance gates green.
 
-### Phase 10: NEC PC-8801 (`sys-pc88`, `SystemId = 10`)
+### Phase 10: NEC PC-8801 (`sys-pc88`, `SystemId = 10`) *(Complete)*
 
 - **Goal**: Open the classic Japanese retro PC wave by reusing `cpu-z80` and MSX computer I/O while introducing shared Yamaha OPN FM, NEC μPD765 FDC, embedded permissive JIS Kanji font, and full clean-room HLE BIOS support.
 - **Scope**: Dual `cpu-z80` (Main 4/8 MHz + FDD Sub-CPU), **`crates/chips/sound-opn`** (unified clean-room Yamaha 4-op FM core covering **YM2203 OPN / YM2608 OPNA / YM2612 OPN2** + SSG reusing `sound-psg` + ADPCM/rhythm), **`fdc-disk` NEC μPD765A** + writable `.d88` floppy persistence, **`crates/chips/jis-font`** (compressed Public-Domain/MIT/CC0 16×16 JIS Kanji bitmap table embedded directly inside `.wasm`), PC-8801mkII SR / MA V1/V2/N88 modes (640×200 / 640×400, hardware ALU), **full clean-room HLE N88-BASIC/Disk-BIOS** (boots substantial commercial software without proprietary ROMs) + optional BYO BIOS/Kanji slots (`pc88-n88`, `pc88-n88-0..3`, `pc88-disk`, `pc88-kanji`), JIS/Intl keyboard + mouse + cassette.
 - **Exit Gate**: `sound-opn` & μPD765A unit/golden tests + open PC-8801/Z80/OPN test suites + functional-category local QA checklist pass; `.d88` R/W OPFS persistence verified; Web Worker **≤ 4.0 ms**, CLI **≥ 15× realtime**, gzipped `.wasm` **≤ 700 KiB** (incl. embedded JIS font), all gates green.
 
-### Phase 11: Sega Mega Drive / Genesis (`sys-md`, `SystemId = 11`) & Independent Master System / Game Gear (`sys-sms`, `SystemId = 12`)
+### Phase 11: Sega Mega Drive / Genesis (`sys-md`, `SystemId = 11`) & Independent Master System / Game Gear (`sys-sms`, `SystemId = 12`) *(Complete)*
 
 - **Goal**: Build and battle-test `crates/chips/cpu-m68k` on a deterministic console target while shipping an independent `sys-sms` module from existing Z80/OPLL/VDP lineage.
 - **Scope**:
@@ -268,31 +282,31 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-sms` (`wasmulator-sms.wasm`, independent)**: `cpu-z80` + SMS VDP (Mode 4 + TMS9918A compat + Game Gear 12-bit RGB & stereo) + `sound-sn76489` + `sound-opll` (FM Sound Unit), Sega/Codemasters/Korean mappers, optional BYO BIOS.
 - **Exit Gate**: `SingleStepTests/m68000` 100% pass; open Mega Drive (68k/VDP/DMA/YM2612/Z80) and SMS/GG open test ROM suites + local QA checklists pass; Web Worker **≤ 4.0 ms** (`sys-md`) / **≤ 2.0 ms** (`sys-sms`), CLI **≥ 15×** (`sys-md`) / **≥ 25×** (`sys-sms`), gzipped `.wasm` **≤ 450 KiB** (`sys-md`) / **≤ 300 KiB** (`sys-sms`), all gates green.
 
-### Phase 12: Sharp X68000 / X68030 (`sys-x68k`, `SystemId = 13`)
+### Phase 12: Sharp X68000 / X68030 (`sys-x68k`, `SystemId = 13`) *(Complete)*
 
 - **Goal**: Extend the battle-tested `cpu-m68k` crate to full MC68030 (MMU + MC68881/68882 FPU), ship a self-contained X68000/X68030 engine with full clean-room HLE IPL/IOCS + embedded JIS font, and establish shared Copy-on-Write OPFS HDD persistence.
 - **Scope**: `cpu-m68k` (68000 @ 10/16 MHz XVI + **full MC68030 32-bit ISA, PMMU, caches & MC68881/68882 FPU**), **`crates/chips/sound-opm`** (YM2151) + MSM6258 ADPCM, X68000 CRTC / Video Controller (text + 4-layer graphics + 128 sprites/BG + priority/blending), MFP (MC68901), HD63450 DMAC, SCC/RTC, `fdc-disk` μPD765A (`.xdf`/`.dim`), **Copy-on-Write OPFS SASI/SCSI HDD overlay (`.hdf`/`.hds`)**, **full clean-room HLE IPL/IOCS + embedded `jis-font`** + optional BYO IPL/CGROM slots (`x68k-ipl`, `x68k-cgrom`), JIS/Intl keyboard + mouse + 2P joystick.
 - **Exit Gate**: MC68000/MC68030/FPU & `sound-opm` & X68000/X68030 hardware suites + local QA checklist pass; `.xdf`/`.dim` and CoW OPFS HDD R/W persistence verified; Web Worker **≤ 10.0 ms**, CLI **≥ 8× realtime**, gzipped `.wasm` **≤ 1.2 MiB** (incl. embedded JIS font), all gates green.
 
-### Phase 13: NEC PC-9801 / PC-9821 (`sys-pc98`, `SystemId = 14`)
+### Phase 13: NEC PC-9801 / PC-9821 (`sys-pc98`, `SystemId = 14`) *(Complete)*
 
 - **Goal**: Complete the Japanese retro PC trilogy with full V30/286/Win95-class 80386 protected mode + paging + x87 FPU, full clean-room HLE BIOS + embedded JIS font, and proven OPN/μPD765/CoW-HDD infrastructure.
 - **Scope**: **`crates/chips/cpu-x86`** (8086/NEC V30 → 80286 → **Win95-class 80386 protected mode, paging/MMU, x87 FPU**, `BlockExecutor` IR cache + Stage 2 **`runtime-jit`** escalation), dual μPD7220 GDC (text + 16-color 640×400 EGC/GRCG + **PC-9821 256-color PEGC**), i8259A PIC / i8253 PIT / i8237 DMA, **`sound-opn`** (PC-9801-26K YM2203 & PC-9801-86 YM2608 + CS4231 PCM), `fdc-disk` μPD765A (`.fdi`/`.d88`/`.hdm`), **CoW OPFS IDE/SASI HDD overlay (`.hdi`/`.nhd`)**, **full clean-room HLE BIOS (`INT 18h/19h/1Bh/1Ch`+) + embedded `jis-font`** + optional BYO BIOS/Font/Sound ROM slots (`pc98-bios`, `pc98-font`, `pc98-sound`), JIS/Intl keyboard + bus mouse.
 - **Exit Gate**: `SingleStepTests/8088`, `8086`, `80286`/`80386` + x87 suites pass; open PC-9801/9821 GDC/PEGC/OPN/FDC/HDD suites + local QA checklist pass; Web Worker **≤ 14.0 ms**, CLI **≥ 5× realtime**, gzipped `.wasm` **≤ 1.7 MiB** (incl. embedded JIS font), Dirty-Page Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 14: Nintendo 64 (`sys-n64`, `SystemId = 15`)
+### Phase 14: Nintendo 64 (`sys-n64`, `SystemId = 15`) *(Planned)*
 
 - **Goal**: Scale MIPS + `runtime-jit` to 64-bit MIPS III and ship **both WebGPU Compute parallel LLE RDP and HLE RSP/RDP** in a single clean-room engine.
 - **Scope**: **`crates/chips/cpu-mips-vr4300i`** (64-bit MIPS III VR4300i @ 93.75 MHz + COP0 TLB + FPU, `BlockExecutor` Stage 1 IR → Stage 2 **`runtime-jit`**), **full LLE RSP** (`simd128` vector unit) + **HLE RSP** fast path, **WebGPU Compute parallel LLE RDP** (pixel-exact RDRAM effects + 1×–4× compute scaling) + **HLE `SHADER_N64_RDP`** (`1×–4×` scaling, also serving as approximate **WebGL2 fallback**), AI/SI/PI/VI/RI, clean-room HLE PIF boot (zero proprietary CIC/PIF ROMs), 4K/16K EEPROM + SRAM + FlashRAM + Controller Pak OPFS persistence, **4P Analog stick + Rumble**, `.z64`/`.n64`/`.v64` auto-byte-swap, GameShark cheats.
 - **Exit Gate**: Open N64 CPU/TLB/FPU/RSP/RDP test ROM suites (`n64-systemtest`, `peterlemon`, `libdragon` suites) + local QA checklist pass; 3D Dual Determinism (`GpuCommandBuffer` / LLE RDP RDRAM parity; WebGPU first-class + WebGL2 approximate fallback verified); Web Worker **≤ 14.0 ms**, CLI **≥ 3× realtime**, gzipped `.wasm` **≤ 1.5 MiB**, Dirty-Page Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 15: Sega Dreamcast (`sys-dc`, `SystemId = 16`)
+### Phase 15: Sega Dreamcast (`sys-dc`, `SystemId = 16`) *(Planned)*
 
 - **Goal**: Deliver the flagship high-clock 3D finale uniting `cpu-arm`, `.chd` optical streaming, `runtime-jit`, and WebGPU tile-based OIT rendering.
 - **Scope**: **`crates/chips/cpu-sh4`** (Hitachi SH-4 @ 200 MHz + `simd128` 4×4 matrix/vector FPU, `BlockExecutor` Stage 1 IR → Stage 2 **`runtime-jit`**), Holly/PowerVR2 CLX2 tile-based 3D emitter targeting **`SHADER_DC_PVR2`** (**WebGPU first-class** `1×–4×` scaling + per-pixel OIT translucent sorting + modifier volumes + VRAM Virtual RTT; **approximate WebGL2 fallback**), AICA sound system reusing **`crates/chips/cpu-arm` (ARM7DI)** + 64-ch ADPCM/PCM DSP, GD-ROM streaming reusing **`cdrom-drive` (`.gdi`/`.chd`)**, Maple Bus (**4P Analog + analog L/R triggers + Rumble + VMU OPFS persistence & `display_id = 1` 48×32 LCD**), **clean-room HLE BIOS default + optional BYO BIOS/Flash (`dc-bios`, `dc-flash`)**.
 - **Exit Gate**: SH-4 CPU/FPU/MMU unit suites & open KallistiOS/Dreamcast homebrew/PVR2/AICA suites + local QA checklist pass; 3D Dual Determinism (WebGPU first-class + WebGL2 approximate fallback verified); Web Worker **≤ 14.0 ms**, CLI **≥ 3× realtime**, gzipped `.wasm` **≤ 1.8 MiB**, Dirty-Page Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 16: Sega Saturn (`sys-saturn`, `SystemId = 17`) & Independent Sega 32X (`sys-32x`, `SystemId = 30`)
+### Phase 16: Sega Saturn (`sys-saturn`, `SystemId = 17`) & Independent Sega 32X (`sys-32x`, `SystemId = 30`) *(Planned)*
 
 - **Goal**: Open Post-v1 Wave 2 by introducing reusable dual Hitachi SH-2 silicon (`cpu-sh2`), extending `WGP1` 3D rendering to quad/distorted-sprite VDP1 hardware paired with multi-layer VDP2 backgrounds for Sega Saturn, and immediately co-delivering **Sega 32X (`sys-32x`)** as an independent `.wasm` module reusing `sys-md` + `cpu-sh2` so base `wasmulator-md.wasm` (≤ 450 KiB) stays lean.
 - **Scope**:
@@ -300,7 +314,7 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-32x` (`wasmulator-32x.wasm`, independent module)**: Reuses Phase 11 **`sys-md` core library** (`cpu-m68k` @ 7.67 MHz + `cpu-z80` + MD VDP + `sound-opn` YM2612 + `sound-sn76489`) + Phase 16 **`crates/chips/cpu-sh2`** (Dual Hitachi SH-2 @ 23.01 MHz, Master/Slave COMM registers & FIFO DMA) + 32X VDP framebuffer overlay (Packed Pixel, Direct Color 15-bit, RLE modes, hardware line table & priority bit mixing with MD VDP) + dual-channel 32X PWM audio → 16-tap+ SIMD Sinc DRC; `.32x`, SRAM/EEPROM OPFS persistence, 2P/4P 3/6-button pads, **clean-room HLE boot + optional local BYO 32X boot ROMs (`32x-g`, `32x-m`, `32x-s`; zero 32X BIOS ROMs in Git)**.
 - **Exit Gate**: SH-2 CPU/cache/SCU DSP unit suites & open Saturn homebrew (libyaul/Jo Engine) VDP1/VDP2/SCSP/CD-ROM suites + open Sega 32X SH-2/VDP/PWM test suites + local QA checklists pass; 3D Dual Determinism on Saturn (`GpuCommandBuffer` bit-exact + WebGPU/WebGL2 PSNR parity at `1×` and `2×/4×`) and 2D bit-exact determinism on `sys-32x`; Web Worker **≤ 14.0 ms** (`sys-saturn`) / **≤ 6.0 ms** (`sys-32x`), CLI **≥ 3×** (`sys-saturn`) / **≥ 10×** (`sys-32x`), gzipped `.wasm` **≤ 1.6 MiB** (`sys-saturn`) / **≤ 600 KiB** (`sys-32x`), Dirty-Page Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 17: SNK Neo Geo (`sys-neogeo`, `SystemId = 18`) & Capcom CPS-1 / CPS-2 (`sys-cps`, `SystemId = 19`)
+### Phase 17: SNK Neo Geo (`sys-neogeo`, `SystemId = 18`) & Capcom CPS-1 / CPS-2 (`sys-cps`, `SystemId = 19`) *(Planned)*
 
 - **Goal**: Deliver flagship 16-bit arcade hardware with maximum reuse of `cpu-m68k`, `cpu-z80`, `sound-opn`, and `sound-opm` while adding shared OKI MSM6295 ADPCM and YM2610 support under strict zero-crypto-key clean-room policy.
 - **Scope**:
@@ -308,7 +322,7 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-cps` (`wasmulator-cps.wasm`)**: Reuses **`cpu-m68k`** (68000 @ 10/12/16 MHz), **`cpu-z80`** (3.58/8 MHz), and **`sound-opm`** (YM2151) + new **`crates/chips/sound-okim6295`** (4-ch ADPCM) + **clean-room HLE QSound** (16-ch PCM + spatial pan/echo DSP; **zero proprietary QSound DSP ROMs**); CPS-A/CPS-B & CPS-2 PPU (384×224, Scroll 1/2/3 with rowscroll, Object sprites, starfield, priority masks, **optional 90°/270° TATE vertical screen rotation**); strictly unencrypted / decrypted ROM sets only (**zero CPS-2/Kabuki XOR keys in Git or BYO**), 2P/4P 6-button arcade controls + Coin/Start/Service (128B `InputFrame`), EEPROM/NVRAM OPFS persistence.
 - **Exit Gate**: YM2610 & `sound-okim6295` unit/golden suites + open Neo Geo (LSPC2/YM2610/Z80) and CPS-1/CPS-2 (PPU/rowscroll/sound) homebrew suites + local QA checklists pass; bit-exact 2D determinism verified; Web Worker **≤ 4.0 ms**, CLI **≥ 15× realtime**, gzipped `.wasm` **≤ 500 KiB** each (`sys-neogeo` and `sys-cps`), Rewind/SaveState/Movie/TUI/compliance green.
 
-### Phase 18: WonderSwan / Color (`sys-ws`, `SystemId = 20`), Neo Geo Pocket / Color (`sys-ngp`, `SystemId = 21`) & Nintendo Virtual Boy (`sys-vb`, `SystemId = 22`)
+### Phase 18: WonderSwan / Color (`sys-ws`, `SystemId = 20`), Neo Geo Pocket / Color (`sys-ngp`, `SystemId = 21`) & Nintendo Virtual Boy (`sys-vb`, `SystemId = 22`) *(Planned)*
 
 - **Goal**: Complete the 16/32-bit portable catalog by reusing `cpu-x86` (V30MZ), `cpu-z80`, and `sound-sn76489`, introducing clean-room `cpu-tlcs900h` and `cpu-v810`, and shipping dynamic TATE rotation and stereoscopic 3D presentation modes.
 - **Scope**:
@@ -317,7 +331,7 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-vb` (`wasmulator-vb.wasm`)**: New Tier 1 **`crates/chips/cpu-v810`** (NEC V810 32-bit RISC @ 20 MHz, `no_std`, `forbid(unsafe_code)`, bitstring & FPU ops); VIP dual-eye `384×224` @ 50.27 Hz (32 worlds: normal/affine/h-bias/OBJ, 4-level brightness + column-table timing, configurable **2D Monochrome Red/Grayscale**, **Red/Cyan Anaglyph 3D**, and **Side-by-Side 3D** display modes); VSU 6-ch wavetable/sweep/modulation/noise stereo audio; dual D-pad (`L-Pad`/`R-Pad` + `A/B/L/R/Start/Select` via 128B `InputFrame`), `.vb`, battery SRAM OPFS persistence (no BIOS required).
 - **Exit Gate**: `cpu-tlcs900h`, `cpu-v810`, and V30MZ instruction test suites + open WonderSwan/NGP/Virtual Boy homebrew suites + local QA checklists pass; bit-exact 2D determinism verified; Web Worker **≤ 2.0 ms** (`sys-ws`) / **≤ 3.0 ms** (`sys-ngp`, `sys-vb`), CLI **≥ 25×** (`sys-ws`) / **≥ 20×** (`sys-ngp`) / **≥ 15×** (`sys-vb`), gzipped `.wasm` **≤ 350 KiB** (`sys-ws`) / **≤ 400 KiB** (`sys-ngp`, `sys-vb`), all gates green.
 
-### Phase 19: IBM PC / MS-DOS (`sys-dos`, `SystemId = 23`), Fujitsu FM Towns (`sys-fmtowns`, `SystemId = 24`) & Independent Sega Mega-CD / Sega CD (`sys-mcd`, `SystemId = 31`)
+### Phase 19: IBM PC / MS-DOS (`sys-dos`, `SystemId = 23`), Fujitsu FM Towns (`sys-fmtowns`, `SystemId = 24`) & Independent Sega Mega-CD / Sega CD (`sys-mcd`, `SystemId = 31`) *(Planned)*
 
 - **Goal**: Maximize reuse of Phase 13 `cpu-x86`, `runtime-jit`, `cdrom-drive`, `fdc-disk`, `jis-font`, and CoW OPFS HDD infrastructure to ship classic x86 PC/DOS and complete the Japanese Big-4 Retro PCs (PC-8801, X68000, PC-9801, FM Towns), while immediately reusing the newly introduced **`sound-rf5c68`** alongside `sys-md` and `cdrom-drive` to co-deliver **Sega Mega-CD / Sega CD (`sys-mcd`)** as an independent `.wasm` module (keeping base `wasmulator-md.wasm` ≤ 450 KiB lean).
 - **Scope**:
@@ -326,7 +340,7 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-mcd` (`wasmulator-mcd.wasm`, independent module)**: Reuses Phase 11 **`sys-md` core library** (`cpu-m68k` + `cpu-z80` + MD VDP + `sound-opn` YM2612 + `sound-sn76489`) + second **`cpu-m68k`** Sub-CPU @ 12.5 MHz + Phase 8 **`crates/chips/cdrom-drive`** (`.cue/.bin/.chd` + CD-DA + CDC/CDD) + Phase 19 **`crates/chips/sound-rf5c68`** (Ricoh 8-ch PCM) + Mega-CD ASIC graphics rotation/scaling stamp engine (Word RAM 1M/2M mode, affine stamp map blitter); Internal Backup RAM (8 KiB) + Backup RAM Cartridge (128 KiB) OPFS persisted, **clean-room HLE CD boot stub + optional local BYO Mega-CD BIOS (`mcd-bios-jp`, `mcd-bios-us`, `mcd-bios-eu`; zero Mega-CD BIOS ROMs in Git)**.
 - **Exit Gate**: `sound-rf5c68` unit/golden tests + `cpu-x86`/`cpu-m68k` regressions + open DOS (VGA/VBE/SB16/HLE `INT 21h`), FM Towns (CRTC/sprite/CD-ROM/RF5C68/YM2612), and Mega-CD (Sub-68k/ASIC/RF5C68/CD-ROM) homebrew suites + local QA checklists pass; CoW OPFS HDD and Mega-CD Backup RAM persistence verified; 2D bit-exact determinism verified; Web Worker **≤ 12.0 ms** (`sys-dos`) / **≤ 14.0 ms** (`sys-fmtowns`) / **≤ 6.0 ms** (`sys-mcd`), CLI **≥ 5×** (`sys-dos`, `sys-fmtowns`) / **≥ 10×** (`sys-mcd`), gzipped `.wasm` **≤ 1.4 MiB** (`sys-dos`) / **≤ 1.7 MiB** (`sys-fmtowns` incl. embedded `jis-font`) / **≤ 650 KiB** (`sys-mcd`), all gates green.
 
-### Phase 20: Commodore 64 (`sys-c64`, `SystemId = 25`) & Commodore Amiga 500 / 1200 (`sys-amiga`, `SystemId = 26`)
+### Phase 20: Commodore 64 (`sys-c64`, `SystemId = 25`) & Commodore Amiga 500 / 1200 (`sys-amiga`, `SystemId = 26`) *(Planned)*
 
 - **Goal**: Bring iconic Western 8-bit and 16/32-bit home computers to wasmulator by reusing `cpu-6502`, `cpu-m68k` (68000 + 68020), and CoW OPFS HDD overlays while introducing clean-room SID analog filter synthesis (`sound-sid`).
 - **Scope**:
@@ -334,7 +348,7 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-amiga` (`wasmulator-amiga.wasm`)**: Reuses **`cpu-m68k`** (MC68000 @ 7.09/7.16 MHz A500 OCS/ECS + **MC68020 @ 14.18 MHz A1200 AGA**); Agnus/Alice (Copper display-list coprocessor + 4-channel Blitter with minterms & line draw), Denise/Lisa (up to 6/8 bitplanes, Dual Playfield, HAM6/HAM8, EHB, 8 sprites, 320×256..640×512 interlaced, 12-bit OCS / 24-bit AGA palette), Paula (4-ch 8-bit DMA stereo audio + volume/period modulation + floppy MFM DMA), dual CIA 8520; writable `.adf` floppies (up to 4 drives, OPFS persisted), `.hdf` IDE/SCSI HDD via **Phase 12 CoW OPFS overlay**; **clean-room HLE Kickstart boot stub + optional local BYO Kickstart ROM (`amiga-kickstart`; zero Amiga ROMs in Git)**; Amiga keyboard + mouse + 2P joystick/CD32 pad.
 - **Exit Gate**: `sound-sid` golden filter tests + `cpu-6502`/`cpu-m68k` regressions + open C64 (Lorenz/VICE VIC-II/CIA/SID) and Amiga (OCS/ECS/AGA Copper/Blitter/Paula/CIA) test suites + local QA checklists pass; `.d64`/`.adf` and CoW OPFS `.hdf` persistence verified; Web Worker **≤ 3.0 ms** (`sys-c64`) / **≤ 6.0 ms** (`sys-amiga` OCS/ECS, **≤ 10.0 ms** AGA), CLI **≥ 20×** (`sys-c64`) / **≥ 10×** (`sys-amiga`), gzipped `.wasm` **≤ 400 KiB** (`sys-c64`) / **≤ 750 KiB** (`sys-amiga`), all gates green.
 
-### Phase 21: ColecoVision (`sys-coleco`, `SystemId = 27`), Atari 2600 / 7800 (`sys-atari`, `SystemId = 28`) & Atari Lynx (`sys-lynx`, `SystemId = 29`)
+### Phase 21: ColecoVision (`sys-coleco`, `SystemId = 27`), Atari 2600 / 7800 (`sys-atari`, `SystemId = 28`) & Atari Lynx (`sys-lynx`, `SystemId = 29`) *(Planned)*
 
 - **Goal**: Close Post-v1 Wave 2 (bringing wasmulator to 31 independent `.wasm` systems ahead of Wave 3 Next-Gen 3D) with 100% reused Tier 1 CPU/sound silicon (`cpu-z80`, `cpu-6502`, `sound-sn76489`, `sound-psg`), covering classic 8-bit consoles and Atari's 16-bit handheld *(Sega SG-1000 is already covered inside Phase 11 `sys-sms` via its `Sg1000` profile — see [`docs/systems/sms.md`](systems/sms.md))*.
 - **Scope**:
@@ -343,25 +357,25 @@ Detailed specifications for all 30 Post-v1 systems are drafted in [`docs/systems
   - **`sys-lynx` (`wasmulator-lynx.wasm`)**: Reuses **`cpu-6502`** (65SC02 Mikey @ 4 MHz); Suzy hardware sprite engine (arbitrary scaling, tilting, stretching, collision buffer, 16×16 hardware multiply/divide math unit) + Mikey `160×102` 12-bit LCD (4096 colors, **dynamic Normal / Left-90° / Right-90° TATE orientation** + LCD color calibration) + 4-ch Mikey LFSR/PCM stereo audio (Lynx II panning); `.lnx`/`.o` loader, cartridge EEPROM save OPFS persistence, **clean-room HLE boot default + optional local BYO Boot ROM (`lynx-boot`; zero Lynx BIOS ROMs in Git)**.
 - **Exit Gate**: `cpu-z80` / `cpu-6502` regressions + open ColecoVision, Atari 2600/7800 (TIA/MARIA/POKEY), and Atari Lynx (Suzy/Mikey) test ROM suites + local QA checklists pass; bit-exact 2D determinism verified; Web Worker **≤ 2.0 ms** (`sys-coleco`) / **≤ 3.0 ms** (`sys-atari`, `sys-lynx`), CLI **≥ 30×** (`sys-coleco`) / **≥ 20×** (`sys-atari`, `sys-lynx`), gzipped `.wasm` **≤ 300 KiB** (`sys-coleco`) / **≤ 350 KiB** (`sys-atari`, `sys-lynx`), all gates green.
 
-### Phase 22: Nintendo 3DS — Old & New 3DS (`sys-3ds`, `SystemId = 32`)
+### Phase 22: Nintendo 3DS — Old & New 3DS (`sys-3ds`, `SystemId = 32`) *(Planned)*
 
 - **Goal**: Open Post-v1 Wave 3 Next-Gen 3D by extending `crates/chips/cpu-arm` to ARMv6K ARM11 MPCore + VFPv2 and bringing Old & New Nintendo 3DS to **BOTH `wasm32` and the 64-bit Local Native Bridge** (`bridge-core` + host `wgpu` + Cranelift `runtime-native-jit`).
 - **Scope**: Extends **`crates/chips/cpu-arm`** with **ARMv6K ARM11 MPCore** (Old 3DS 268 MHz 2-core / **New 3DS 804 MHz 4-core**) + VFPv2 FPU + Stage 2 `runtime-jit` (Web) / **Cranelift `runtime-native-jit`** (Native Bridge); TeakLite II audio DSP (clean-room HLE DSP default + optional LLE) → 16-tap+ SIMD Sinc DRC; **PICA200 GPU** targeting **`SHADER_3DS_PICA200`** (`ShaderPipelineId = 7`, `1×–4×` scaling, 6-stage TEV combiner, dynamic vertex/geometry shader microcode → SPIR-V/WGSL transpilation + persistent pipeline cache on Local Native Bridge, LUT lighting, shadow maps, dual screen `400×240` top + `320×240` bottom touch `display_id = 1`, optional stereoscopic 3D modes); **Clean-Room Horizon OS HLE** (`apt`, `gsp`, `hid`, `fs`, `dsp`, `cfg`, `am`, `ndm`, `ptm`, `y2r`, loopback `soc` stub); Old (`128 MiB` FCRAM) & New 3DS (`256 MiB` FCRAM + **C-Stick `RX/RY` & `ZL/ZR` `LT/RT`** on 128B `InputFrame` + Touch + Mic); virtual SDMC persistence; **strictly decrypted `.3ds`/`.cci`/`.cxi`/`.3dsx` dumps only (zero AES-CTR / boot9 / keyslots in Git or BYO)** + optional local BYO shared system fonts/archives.
 - **Exit Gate (Dual Exit Gate)**: ARMv6K/VFPv2 unit suites (bit-identical Stage 1 IR ↔ Cranelift Stage 2) + open 3DS homebrew (`devkitARM`/`libctru`) PICA200/Horizon HLE/DSP suites + local QA checklist pass; 3D Dual Determinism verified; **Local Native Bridge ≤ 14.0 ms (60fps strict gate)**; **`wasm32` best-effort + deterministic boot (Rewind opt-in)**, gzipped `wasmulator-3ds.wasm` **≤ 2.2 MiB**; SaveState/Movie/TUI/compliance green.
 
-### Phase 23: Nintendo GameCube — Standalone (`sys-gc`, `SystemId = 33`)
+### Phase 23: Nintendo GameCube — Standalone (`sys-gc`, `SystemId = 33`) *(Planned)*
 
 - **Goal**: Introduce clean-room PowerPC 750CXe Gekko (`cpu-ppc`) and Flipper GX 16-stage TEV rendering for **standalone Nintendo GameCube** *(Nintendo Wii is explicitly out of scope — see Section 5)* across **BOTH `wasm32` and the Local Native Bridge**.
 - **Scope**: New Tier 1 **`crates/chips/cpu-ppc`** (`no_std`, `forbid(unsafe_code)`): **PowerPC 750CXe Gekko @ 486 MHz** + Paired Singles SIMD (`simd128` + Stage 2 `runtime-jit` / **Cranelift `runtime-native-jit`**), MMU/BAT, locked L1 cache, write-gather pipe; **Flipper GX GPU** targeting **`SHADER_GC_GX`** (`ShaderPipelineId = 8`, `1×–4×` scaling, 16-stage TEV combiner, EFB/XFB Virtual RTT + async readback, z-textures, bounding box, `640×480` progressive/interlaced); GameCube DSP (clean-room HLE AX/Zelda/Card audio ucode + optional LLE DSP, 16 MiB ARAM, ADPCM) → 48 kHz SIMD Sinc DRC; `.iso`/`.gcm`/`.rvz`/`.ciso`/`.dol` streaming (0-copy `std::fs::File` on Local Native Bridge + `FileReaderSync`/OPFS LRU in `wasm32`); **4P GameCube Controllers** (Main Stick `LX/LY`, C-Stick `RX/RY`, Analog `L/R` triggers `LT/RT`, Rumble via 128B `InputFrame`); dual Memory Cards (`.raw`/GCI persisted); **clean-room HLE IPL default + optional local BYO IPL (`gc-ipl`; zero proprietary IPL in Git)**.
 - **Exit Gate (Dual Exit Gate)**: `cpu-ppc` PowerPC/Paired-Singles unit suites (bit-identical Stage 1 IR ↔ Cranelift Stage 2) + open GameCube (`devkitPPC`/`libogc`) GX/DSP/EXI/DVD homebrew suites + local QA checklist pass; 3D Dual Determinism verified; **Local Native Bridge ≤ 14.0 ms (60fps strict gate)**; **`wasm32` best-effort + deterministic boot (Rewind opt-in)**, gzipped `wasmulator-gc.wasm` **≤ 2.0 MiB**; SaveState/Movie/TUI/compliance green.
 
-### Phase 24: PlayStation 2 (`sys-ps2`, `SystemId = 34`)
+### Phase 24: PlayStation 2 (`sys-ps2`, `SystemId = 34`) *(Planned)*
 
 - **Goal**: Introduce clean-room MIPS64 R5900 Emotion Engine + VU0/VU1 (`cpu-mips-ee`), reuse Phase 8 `cpu-mips-r3000a` as the IOP, and harness host `wgpu` advanced rendering features for the Graphics Synthesizer across **BOTH `wasm32` and the Local Native Bridge**.
 - **Scope**: New Tier 1 **`crates/chips/cpu-mips-ee`** (`no_std`, `forbid(unsafe_code)`): **Emotion Engine MIPS64 R5900 @ 294.912 MHz** + 128-bit MMI SIMD + **VU0 (macro/micro) & VU1** 128-bit vector units + 10-ch DMAC/VIF/GIF/IPU + Stage 2 `runtime-jit` / **Cranelift `runtime-native-jit`**; **IOP (@ 36.864 MHz)** reusing Phase 8 **`crates/chips/cpu-mips-r3000a`** + SIF IPC + **SPU2** (48-ch ADPCM + reverb); **Graphics Synthesizer (`SHADER_PS2_GS`, `ShaderPipelineId = 9`, `1×–4×` scaling)**: 4 MiB eDRAM framebuffer/CLUT reinterpretation, **host `wgpu` first-class** (compute / `framebuffer fetch` / dual-source blending / Virtual RTT) on Local Native Bridge + approximate WebGPU/WebGL2 fallback in browser; multi-GiB `.iso`/`.chd`/`.cso` DVD/CD streaming (0-copy `std::fs::File` for 4.7 GiB DVDs on Local Native Bridge); 2P/4P DualShock 2 (analog + Rumble via 128B `InputFrame`); dual 8 MiB Memory Cards persisted; **clean-room HLE boot stub (homebrew `.elf`) + optional local BYO BIOS (`ps2-bios`, recommended for full retail IOP compatibility; zero proprietary BIOS in Git)**.
 - **Exit Gate (Dual Exit Gate)**: `cpu-mips-ee` R5900/MMI/VU0/VU1 unit suites (bit-identical Stage 1 IR ↔ Cranelift Stage 2) + open PS2 (`ps2sdk`) EE/VU/GS/IOP/SPU2 homebrew suites + local QA checklist pass; 3D Dual Determinism verified; **Local Native Bridge ≤ 14.0 ms (60fps strict gate)**; **`wasm32` best-effort + deterministic boot (Rewind opt-in)**, gzipped `wasmulator-ps2.wasm` **≤ 2.4 MiB**; SaveState/Movie/TUI/compliance green.
 
-### Phase 25: PlayStation Vita (`sys-vita`, `SystemId = 35`)
+### Phase 25: PlayStation Vita (`sys-vita`, `SystemId = 35`) *(Planned)*
 
 - **Goal**: Close the 35-system hardware catalog by extending `crates/chips/cpu-arm` to ARMv7-A Cortex-A9 + NEON, adding clean-room `Sce*` OS HLE and PowerVR SGX543MP4+ GXM shader transpilation across **BOTH `wasm32` and the 64-bit Local Native Bridge**.
 - **Scope**: Extends **`crates/chips/cpu-arm`** with **ARMv7-A Cortex-A9** (333–444 MHz, 3 app cores + NEON SIMD) + Stage 2 `runtime-jit` (Web) / **Cranelift `runtime-native-jit`** + OS multi-threading on 64-bit Native Bridge; **PowerVR SGX543MP4+ (`SHADER_VITA_GXM`, `ShaderPipelineId = 10`, `1×–4×` scaling)**: programmable GXM binary shader → SPIR-V/WGSL transpiler + persistent pipeline disk cache, `960×544` qHD OLED/LCD color calibration, **host `wgpu` first-class** on Local Native Bridge + WebGPU best-effort in browser; **Clean-Room `Sce*` OS HLE**: dynamic PRX/SELF loader, `SceKernelThreadMgr`, `SceSysmem` (`512 MiB` Main RAM + `128 MiB` VRAM), `SceGxm`, `SceDisplay`, `SceCtrl`, `SceTouch` (front/rear), `SceAudioOut`/`SceAtrac`/`SceAvPlayer` (MIT/Apache-2.0 audio + WebCodecs/host video), `SceIofilemgr` (`ux0:` virtual storage), loopback `SceNet` stub; **strictly decrypted `.vpk` / unpacked `.self` / `.elf` homebrew & user-decrypted dumps only (zero Sony F00D / Vita cryptographic keys in Git or BYO)** + optional local BYO user firmware font/shared modules slot.

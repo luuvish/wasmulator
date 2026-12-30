@@ -32,16 +32,17 @@ Because `wasmulator` is distributed under the MIT License, **copyleft dependenci
 - `CC0-1.0`, `Unlicense`
 - `Unicode-3.0`, `Unicode-DFS-2016` (for Rust standard Unicode tables)
 
-### Key Planned Runtime Dependencies (Pre-Vetted)
-- **Rust Core / Storage**: `serde` + `postcard` (MIT/Apache-2.0), `lz4_flex` (MIT), `flate2` / `miniz_oxide` (MIT/Apache-2.0), `wasm-bindgen` (MIT/Apache-2.0).
-- **CLI / Full TUI**: `ratatui` (MIT), `crossterm` (MIT), optional feature-gated `cpal` (Apache-2.0) under `tui-audio` (disabled in headless CI builds).
-- **Web (`apps/web`)**: Vite + pure Vanilla TypeScript (zero UI framework runtime dependencies; tiny auditable npm tree).
-- **PSP Media**: Browser **WebCodecs** API for H.264 (zero GPL FFmpeg dependency) + MIT/BSD-licensed pure-Rust audio decoders only.
+### Key Runtime Dependencies (Implemented & Planned)
+- **Rust Core / Storage / Optical / JIT (Implemented)**: `serde` + `postcard` (`MIT`/`Apache-2.0`), `lz4_flex` (`MIT`), `miniz_oxide` (`MIT`/`Apache-2.0`/`Zlib`), `wasm-bindgen` + `js-sys` (`MIT`/`Apache-2.0`), `crates/chips/cdrom-drive` pure-Rust `.cue/.bin/.chd`/ISO9660/XA-ADPCM codecs (`MIT`, backed by `miniz_oxide` & `lz4_flex`), and `crates/runtime-jit` zero-dependency pure-Rust dynamic WASM-JIT (`MIT`).
+- **CLI / Full TUI (Implemented)**: `clap` (`MIT`/`Apache-2.0`), `toml` (`MIT`/`Apache-2.0`), `png` (`MIT`/`Apache-2.0`), `ratatui` (`MIT`), `crossterm` (`MIT`), optional feature-gated `cpal` (`Apache-2.0`) under `tui-audio` (disabled in headless CI builds).
+- **Local Native Bridge & 64-bit JIT (Planned — Phase 5.5)**: `wgpu` (`MIT`/`Apache-2.0`, pure-Rust unified host Metal/Vulkan/DX12 renderer in `crates/bridge-core`), **Cranelift** (`cranelift-codegen` / `cranelift-jit`, **`Apache-2.0 WITH LLVM-exception`**, pure-Rust ARM64/x86-64 native JIT in `crates/runtime-native-jit` with zero C++/LLVM dependency), and **`napi-rs`** (`MIT`, Node.js bindings in `crates/napi-bridge` / `apps/bridge-node` for `@wasmulator/bridge`).
+- **Web (`apps/web`, Implemented)**: Vite + pure Vanilla TypeScript (zero UI framework runtime dependencies; tiny auditable npm tree).
+- **PSP & Bridge Media**: Browser **WebCodecs** API for H.264/AV1 (zero GPL FFmpeg dependency) + MIT/Apache-2.0/BSD pure-Rust audio decoders (`sound-psp`, `sound-psx-spu`) only.
 
 ### Automated Enforcement
 - **Rust (`crates/`, `apps/cli`)**: Enforced by [`deny.toml`](../../deny.toml) via `cargo deny check licenses advisories bans sources`.
   - Unknown registries, unknown git sources, wildcard versions, and yanked crates are denied.
-- **Web (`apps/web`)**: Enforced in CI via `license-checker-rseidelsohn --production --onlyAllow ...`.
+- **Web & Node Bridge (`apps/web`, planned `apps/bridge-node`)**: Enforced in CI via `license-checker-rseidelsohn --production --onlyAllow ...`.
 
 ## 3. Automated SBOM (Software Bill of Materials)
 

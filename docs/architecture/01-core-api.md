@@ -9,27 +9,36 @@
 Every system crate exports static metadata so both Web UI and CLI/TUI configure viewports, audio, firmware slots, media slots, calibration options, and input controls dynamically without system-specific hardcoding.
 
 ```rust
-// Conceptual specification — implemented in Phase 1 (crates/core-api)
+// Active in crates/core-api/src/system.rs (Phases 1–13); reserved wire discriminants 15..=35 activate per phase
 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SystemId {
-    // v1 Roadmap (Phase 1–5) — active
+    // v1 Roadmap (Phases 1–5) — active
     Nes = 1,
     Msx = 2,
     Snes = 3,
     Nds = 4,
     Psp = 5,
-    // Post-v1 Expansion Roadmap (Phase 6–25) — reserved wire discriminants (6..=35),
+    // Post-v1 Wave 1 (Phases 6–13) — active
+    Gba = 6,
+    Gb = 7,
+    Psx = 8,
+    Pce = 9,
+    Pc88 = 10,
+    Md = 11,
+    Sms = 12,
+    X68k = 13,
+    Pc98 = 14,
+    // Post-v1 Expansion Roadmap (Phases 14–25) — reserved wire discriminants (15..=35),
     // activated per phase under the Strict Single Phase Gate:
-    // Wave 1 (Phase 6–15):
-    // Gba = 6,     Gb = 7,       Psx = 8,    Pce = 9,     Pc88 = 10,
-    // Md = 11,     Sms = 12,     X68k = 13,  Pc98 = 14,   N64 = 15,  Dc = 16,
-    // Wave 2 (Phase 16–21, incl. promoted 32X [P16] & Mega-CD [P19]):
+    // Wave 1 remaining (Phases 14–15):
+    // N64 = 15,    Dc = 16,
+    // Wave 2 (Phases 16–21, incl. promoted 32X [P16] & Mega-CD [P19]):
     // Saturn = 17, Neogeo = 18,  Cps = 19,   Ws = 20,     Ngp = 21,  Vb = 22,
     // Dos = 23,    Fmtowns = 24, C64 = 25,   Amiga = 26,  Coleco = 27,
     // Atari = 28,  Lynx = 29,    S32x = 30 /* "32x" [P16] */, Mcd = 31 /* "mcd" [P19] */,
-    // Wave 3 Next-Gen 3D (Phase 22–25):
+    // Wave 3 Next-Gen 3D (Phases 22–25):
     // N3ds = 32 /* "3ds" [P22] */, Gc = 33 /* "gc" [P23] */,
     // Ps2 = 34  /* "ps2" [P24] */, Vita = 35 /* "vita" [P25] */
 }
@@ -147,9 +156,9 @@ In `apps/web`, all UI components, input mappers, save/rewind/cheat panels, and c
 ### Video Surfaces & 3D Command Stream
 - **2D Surface**: `VideoSurface { display_id, width, height, stride_bytes, format: Rgba8888 | Rgb565, pixels, interlaced_field }`.
 - **3D Command Buffer**: Compact, little-endian binary stream carrying a `ShaderPipelineId`:
-  - **v1 (`0..=2`)**: `0 = Present2D`, `1 = SHADER_NDS_3D`, `2 = SHADER_PSP_GU`.
-  - **Post-v1 Wave 1 & Wave 2 (`3..=6`, reserved)**: `3 = SHADER_PSX_3D`, `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`.
-  - **Post-v1 Wave 3 Next-Gen 3D (`7..=10`, reserved)**: `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM`.
+  - **Active (`0..=3`, implemented in `crates/core-api/src/video.rs`)**: `0 = Present2D`, `1 = SHADER_NDS_3D` (`Nds3d`), `2 = SHADER_PSP_GU` (`PspGu`), `3 = SHADER_PSX_3D` (`Psx3d`, Phase 8).
+  - **Planned Wave 1 remaining & Wave 2 (`4..=6`, reserved)**: `4 = SHADER_N64_RDP`, `5 = SHADER_DC_PVR2`, `6 = SHADER_SATURN_VDP1`.
+  - **Planned Wave 3 Next-Gen 3D (`7..=10`, reserved)**: `7 = SHADER_3DS_PICA200`, `8 = SHADER_GC_GX`, `9 = SHADER_PS2_GS`, `10 = SHADER_VITA_GXM`.
   - Also carries virtual render-target IDs (for GPU→GPU `DISPCAPCNT` / EDRAM / VRAM / VDP1 / EFB / eDRAM reuse), 64-bit texture content hashes, uniform blocks, and indexed/array draw calls.
 
 ### Audio Contract

@@ -1,12 +1,13 @@
 # Target System Specifications
 
-This directory holds the clean-room hardware specifications, **Strict Single Phase Gate** scopes, shared chip mappings, display calibration, and verification criteria for all **35 independent `.wasm` target systems** supported across the **wasmulator** v1 (Phase 1–5) and Post-v1 Expansion (Phase 6–25) roadmaps. Starting in **Phase 5.5**, all 35 engines also run natively via the optional **Local Native Bridge** (`wasmulator bridge` + `@wasmulator/bridge` with unified host `wgpu` rendering and Cranelift JIT — see [`docs/architecture/06-local-native-bridge.md`](../architecture/06-local-native-bridge.md)).
+This directory holds the clean-room hardware specifications, **Strict Single Phase Gate** scopes, shared chip mappings, display calibration, and verification criteria for all **35 independent `.wasm` target systems** across the **wasmulator** v1 (Phases 1–5) and Post-v1 Expansion (Phases 6–25) roadmaps. Currently, **14 systems (Phases 1–13, `SystemId 1..=14`)** are implemented and verified on pure `wasm32` + native CLI, and **21 remaining systems (Phases 14–25, `SystemId 15..=35`)** have drafted specifications ready. Starting in **Phase 5.5** *(Planned)*, all 35 engines will also run natively via the optional **Local Native Bridge** (`wasmulator bridge` + `@wasmulator/bridge` with unified host `wgpu` rendering and Cranelift JIT — see [`docs/architecture/06-local-native-bridge.md`](../architecture/06-local-native-bridge.md)).
 
 ## System Comparison Matrix (Finalized v1 Scope)
 
 | Attribute | [NES](nes.md) | [MSX (1/2/2+)](msx.md) | [SNES](snes.md) | [NDS](nds.md) | [PSP](psp.md) |
 | --- | --- | --- | --- | --- | --- |
 | **Phase** | Phase 1 | Phase 2 | Phase 3 | Phase 4 | Phase 5 |
+| **Status** | Implemented (Phase 1–5 Complete) | Implemented (Phase 1–5 Complete) | Implemented (Phase 1–5 Complete) | Implemented (Phase 1–5 Complete) | Implemented (Phase 1–5 Complete) |
 | **Primary CPU(s)** | Ricoh 2A03 (6502 @ 1.79 MHz, stable illegal ops) | Z80A @ 3.58 MHz (undocumented ops + XY/MEMPTR) | 65C816 @ 3.58 MHz (+ SPC700) | ARM946E-S @ 67 MHz + ARM7TDMI @ 33 MHz | MIPS32 Allegrex @ 333 MHz + VFPU (IR → WASM-JIT) |
 | **Video Engine** | 2D Scanline PPU (256×240, 8:7 PAR, NTSC YIQ + `.pal`) | TMS9918A / V9938 / V9958 (up to 512×424, YJK/YAE) | 2D Scanline PPU Modes 0–7 (Pseudo-HiRes, Bob/Weave) | Dual 2D + **`SHADER_NDS_3D` (`1×–4×`)**, virtual RTT `DISPCAPCNT` | **`SHADER_PSP_GU` (`1×–4×`)** + EDRAM virtual RTT (480×272) |
 | **Audio (all → 16-tap+ SIMD Sinc DRC)** | 5-ch APU + VRC6/VRC7/N163/5B | PSG + SCC/SCC+ + OPLL + **Y8950 (MSX-AUDIO) + OPL4 (MoonSound)** | SPC700 + 8-ch S-DSP (BRR/Echo) | 16-ch PCM/ADPCM/PSG + Capture | `sceAudio` + `sceSas` + MIT/BSD decoders |
@@ -19,32 +20,32 @@ This directory holds the clean-room hardware specifications, **Strict Single Pha
 
 ---
 
-## Post-v1 Expansion Roadmap Matrix (Phase 6 – Phase 25 — Drafted Specs)
+## Post-v1 Expansion Roadmap Matrix (Phase 6 – Phase 25 — 9 Implemented, 21 Spec Drafted)
 
-Every Post-v1 system has an upfront clean-room draft specification below, finalized under the **Strict Single Phase Gate** (see [`docs/PLAN.md`](../PLAN.md)) after Phase 4.5, Phase 5 (PSP), and **Phase 5.5 (Local Native Bridge)**. Wave 1 covers Phases 6–15 (`SystemId` `6..=16`, 11 systems), Wave 2 covers Phases 16–21 (`SystemId` `17..=31`, 15 systems — including promoted independent `sys-32x` and `sys-mcd`), and Wave 3 covers Phases 22–25 (`SystemId` `32..=35`, 4 Next-Gen 3D systems compiling for **BOTH `wasm32` and the Local Native Bridge**).
+Every Post-v1 system has a clean-room specification below governed by the **Strict Single Phase Gate** (see [`docs/PLAN.md`](../PLAN.md)). Following the completion of Phase 4.5 and Phase 5 (PSP), **9 Wave 1 systems (Phases 6–13, `SystemId 6..=14`)** have shipped on pure `wasm32` + native CLI ahead of **Phase 5.5 (Local Native Bridge, Planned)**. The remaining **21 systems** have drafted specifications ready: Wave 1 remaining covers Phases 14–15 (`SystemId` `15..=16`, 2 systems), Wave 2 covers Phases 16–21 (`SystemId` `17..=31`, 15 systems — including promoted independent `sys-32x` and `sys-mcd`), and Wave 3 covers Phases 22–25 (`SystemId` `32..=35`, 4 Next-Gen 3D systems compiling for **BOTH `wasm32` and the Local Native Bridge**).
 
 > **Note on Independent Lean Modules, SG-1000, Clean-Room Policy & Non-Goals**:
 > - Sega SG-1000 is included inside Phase 11 [`sys-sms`](sms.md) (`Sg1000` profile sharing `cpu-z80`, TMS9918A, and `sound-sn76489`), while **Sega 32X** ([`32x.md`](32x.md), Phase 16, `SystemId = 30`) and **Sega Mega-CD / Sega CD** ([`mcd.md`](mcd.md), Phase 19, `SystemId = 31`) reuse `sys-md`'s core library as **independent `.wasm` modules** so base `wasmulator-md.wasm` (≤ 450 KiB) stays lean.
 > - Across all **35 systems**, **zero proprietary BIOS/ROM dumps** and **zero proprietary encryption keys** (including Kirk, Blowfish, CPS-2/Kabuki XOR, Neo Geo, 3DS AES/boot9, and Vita F00D/Vita keys) are ever committed to Git.
 > - **Explicit Non-Goals**: PlayStation 3, Nintendo Switch, and Nintendo Wii are explicitly out of scope (see [`docs/PLAN.md`](../PLAN.md)).
 
-### Wave 1: Phase 6 – Phase 15 (11 Independent `.wasm` Systems)
+### Wave 1: Phase 6 – Phase 15 (11 Independent `.wasm` Systems — 9 Implemented, 2 Spec Drafted)
 
-| Phase | System | Reserved `SystemId` | Primary CPU(s) | Video / 3D Pipeline | Audio & Media Highlights | BIOS / Clean-Room Policy | Web Budget | WASM Module (`simd128`) |
-| :---: | --- | :---: | --- | --- | --- | --- | ---: | --- |
-| **6** | [**GBA**](gba.md) | `6` (`gba`) | `cpu-arm` ARM7TDMI @ 16.78 MHz | 2D Scanline PPU Modes 0–5 (240×160) | 4-ch PSG + Dual Direct Sound FIFO; SRAM/EEPROM/Flash/RTC | HLE BIOS default + optional BYO BIOS | ≤ 3.0 ms | `wasmulator-gba.wasm` *(≤ 400 KiB)* |
-| **7** | [**GB / GBC**](gb.md) | `7` (`gb`) | `cpu-sm83` @ 4.19 / 8.39 MHz | 2D Scanline PPU (160×144, DMG/CGB) | 4-ch APU; MBC1/2/3(+RTC)/5/HuC1/MMM01 | Clean-room fast-boot + optional BYO boot ROM | ≤ 2.0 ms | `wasmulator-gb.wasm` *(≤ 300 KiB)* |
-| **8** | [**PS1 / PSX**](psx.md) | `8` (`psx`) | `cpu-mips-r3000a` @ 33.87 MHz + GTE | `SHADER_PSX_3D` (`1×–4×`, opt. PGXP, WebGPU+WebGL2 parity) | 24-ch SPU ADPCM + CD-DA; `cdrom-drive` (`.cue/.bin/.chd`) | HLE BIOS default + optional BYO BIOS | ≤ 10.0 ms | `wasmulator-psx.wasm` *(≤ 1.2 MiB)* |
-| **9** | [**PC Engine / SuperGrafx / CD-ROM²**](pce.md) | `9` (`pce`) | `cpu-huc6280` @ 7.16 MHz | HuC6270 (dual VDC SGX) + HuC6260 | 6-ch wavetable PSG + ADPCM/CD-DA; HuCard + `cdrom-drive` | HLE homebrew boot + BYO System Card | ≤ 4.0 ms | `wasmulator-pce.wasm` *(≤ 450 KiB)* |
-| **10** | [**NEC PC-8801**](pc88.md) *(mkII SR / MA)* | `10` (`pc88`) | Dual `cpu-z80` (Main 4/8 MHz + FDD Sub) | 640×200 / 640×400 + ALU | `sound-opn` (YM2203/YM2608); μPD765A (`.d88`), `.cas`, KB/Mouse | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 4.0 ms | `wasmulator-pc88.wasm` *(≤ 700 KiB)* |
-| **11** | [**Sega Mega Drive / Genesis**](md.md) | `11` (`md`) | `cpu-m68k` @ 7.67 MHz + `cpu-z80` | Scanline VDP (320×224, S/H, DMA) | `sound-opn` (YM2612) + `sound-sn76489`; 4P 3/6-button | No BIOS required | ≤ 4.0 ms | `wasmulator-md.wasm` *(≤ 450 KiB)* |
-| **11** | [**Master System / Game Gear / SG-1000**](sms.md) | `12` (`sms`) | `cpu-z80` @ 3.58 MHz | Mode 4 + TMS9918A VDP (SMS/SG-1000 256×192 / GG 160×144) | `sound-sn76489` + `sound-opll` (FM Sound Unit) | Direct boot + optional BYO BIOS *(includes `Sg1000` profile)* | ≤ 2.0 ms | `wasmulator-sms.wasm` *(≤ 300 KiB)* |
-| **12** | [**Sharp X68000 / X68030**](x68k.md) | `13` (`x68k`) | `cpu-m68k` (68000 + **MC68030 MMU & 68881/68882 FPU**) | CRTC + Text/4-layer GFX + 128 Sprites | `sound-opm` (YM2151) + MSM6258; μPD765A (`.xdf/.dim`) + CoW OPFS HDD | Full clean-room HLE IPL/IOCS + embedded `jis-font` + opt. BYO | ≤ 10.0 ms | `wasmulator-x68k.wasm` *(≤ 1.2 MiB)* |
-| **13** | [**NEC PC-9801 / PC-9821**](pc98.md) | `14` (`pc98`) | `cpu-x86` (V30/286/**Win95-class 386+x87**, `runtime-jit`) | Dual μPD7220 GDC + EGC/GRCG + PEGC | `sound-opn` (26K/86 + CS4231); μPD765A + CoW OPFS HDD (`.hdi/.nhd`) | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 14.0 ms | `wasmulator-pc98.wasm` *(≤ 1.7 MiB)* |
-| **14** | [**Nintendo 64**](n64.md) | `15` (`n64`) | `cpu-mips-vr4300i` @ 93.75 MHz (`runtime-jit`) | **Full LLE RSP/RDP (WebGPU Compute)** + HLE (`SHADER_N64_RDP`, WebGL2 HLE fallback) | AI/RSP Audio; `.z64/.n64/.v64`, 4P Analog/Rumble, OPFS saves | Clean-room HLE PIF (zero proprietary CIC/PIF) | ≤ 14.0 ms | `wasmulator-n64.wasm` *(≤ 1.5 MiB)* |
-| **15** | [**Sega Dreamcast**](dc.md) | `16` (`dc`) | `cpu-sh4` @ 200 MHz (`runtime-jit`) + `cpu-arm` AICA | PowerVR2 `SHADER_DC_PVR2` (**WebGPU OIT**, WebGL2 approx. fallback) | AICA 64-ch DSP; `cdrom-drive` (`.gdi/.chd`), 4P Analog/Triggers/Rumble + VMU (`display_id=1`) | HLE BIOS default + optional BYO BIOS/Flash | ≤ 14.0 ms | `wasmulator-dc.wasm` *(≤ 1.8 MiB)* |
+| Phase | System | Status | `SystemId` | Primary CPU(s) | Video / 3D Pipeline | Audio & Media Highlights | BIOS / Clean-Room Policy | Web Budget | WASM Module (`simd128`) |
+| :---: | --- | :---: | :---: | --- | --- | --- | --- | ---: | --- |
+| **6** | [**GBA**](gba.md) | Implemented | `6` (`gba`) | `cpu-arm` ARM7TDMI @ 16.78 MHz | 2D Scanline PPU Modes 0–5 (240×160) | 4-ch PSG + Dual Direct Sound FIFO; SRAM/EEPROM/Flash/RTC | HLE BIOS default + optional BYO BIOS | ≤ 3.0 ms | `wasmulator-gba.wasm` *(≤ 400 KiB)* |
+| **7** | [**GB / GBC**](gb.md) | Implemented | `7` (`gb`) | `cpu-sm83` @ 4.19 / 8.39 MHz | 2D Scanline PPU (160×144, DMG/CGB) | 4-ch APU; MBC1/2/3(+RTC)/5/HuC1/MMM01 | Clean-room fast-boot + optional BYO boot ROM | ≤ 2.0 ms | `wasmulator-gb.wasm` *(≤ 300 KiB)* |
+| **8** | [**PS1 / PSX**](psx.md) | Implemented | `8` (`psx`) | `cpu-mips-r3000a` @ 33.87 MHz + GTE | `SHADER_PSX_3D` (`1×–4×`, opt. PGXP, WebGPU+WebGL2 parity) | 24-ch SPU ADPCM + CD-DA; `cdrom-drive` (`.cue/.bin/.chd`) | HLE BIOS default + optional BYO BIOS | ≤ 10.0 ms | `wasmulator-psx.wasm` *(≤ 1.2 MiB)* |
+| **9** | [**PC Engine / SuperGrafx / CD-ROM²**](pce.md) | Implemented | `9` (`pce`) | `cpu-huc6280` @ 7.16 MHz | HuC6270 (dual VDC SGX) + HuC6260 | 6-ch wavetable PSG + ADPCM/CD-DA; HuCard + `cdrom-drive` | HLE homebrew boot + BYO System Card | ≤ 4.0 ms | `wasmulator-pce.wasm` *(≤ 450 KiB)* |
+| **10** | [**NEC PC-8801**](pc88.md) *(mkII SR / MA)* | Implemented | `10` (`pc88`) | Dual `cpu-z80` (Main 4/8 MHz + FDD Sub) | 640×200 / 640×400 + ALU | `sound-opn` (YM2203/YM2608); μPD765A (`.d88`), `.cas`, KB/Mouse | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 4.0 ms | `wasmulator-pc88.wasm` *(≤ 700 KiB)* |
+| **11** | [**Sega Mega Drive / Genesis**](md.md) | Implemented | `11` (`md`) | `cpu-m68k` @ 7.67 MHz + `cpu-z80` | Scanline VDP (320×224, S/H, DMA) | `sound-opn` (YM2612) + `sound-sn76489`; 4P 3/6-button | No BIOS required | ≤ 4.0 ms | `wasmulator-md.wasm` *(≤ 450 KiB)* |
+| **11** | [**Master System / Game Gear / SG-1000**](sms.md) | Implemented | `12` (`sms`) | `cpu-z80` @ 3.58 MHz | Mode 4 + TMS9918A VDP (SMS/SG-1000 256×192 / GG 160×144) | `sound-sn76489` + `sound-opll` (FM Sound Unit) | Direct boot + optional BYO BIOS *(includes `Sg1000` profile)* | ≤ 2.0 ms | `wasmulator-sms.wasm` *(≤ 300 KiB)* |
+| **12** | [**Sharp X68000 / X68030**](x68k.md) | Implemented | `13` (`x68k`) | `cpu-m68k` (68000 + **MC68030 MMU & 68881/68882 FPU**) | CRTC + Text/4-layer GFX + 128 Sprites | `sound-opm` (YM2151) + MSM6258; μPD765A (`.xdf/.dim`) + CoW OPFS HDD | Full clean-room HLE IPL/IOCS + embedded `jis-font` + opt. BYO | ≤ 10.0 ms | `wasmulator-x68k.wasm` *(≤ 1.2 MiB)* |
+| **13** | [**NEC PC-9801 / PC-9821**](pc98.md) | Implemented | `14` (`pc98`) | `cpu-x86` (V30/286/**Win95-class 386+x87**, `runtime-jit`) | Dual μPD7220 GDC + EGC/GRCG + PEGC | `sound-opn` (26K/86 + CS4231); μPD765A + CoW OPFS HDD (`.hdi/.nhd`) | Full clean-room HLE BIOS + embedded `jis-font` + opt. BYO | ≤ 14.0 ms | `wasmulator-pc98.wasm` *(≤ 1.7 MiB)* |
+| **14** | [**Nintendo 64**](n64.md) | Spec Drafted | `15` (`n64`) | `cpu-mips-vr4300i` @ 93.75 MHz (`runtime-jit`) | **Full LLE RSP/RDP (WebGPU Compute)** + HLE (`SHADER_N64_RDP`, WebGL2 HLE fallback) | AI/RSP Audio; `.z64/.n64/.v64`, 4P Analog/Rumble, OPFS saves | Clean-room HLE PIF (zero proprietary CIC/PIF) | ≤ 14.0 ms | `wasmulator-n64.wasm` *(≤ 1.5 MiB)* |
+| **15** | [**Sega Dreamcast**](dc.md) | Spec Drafted | `16` (`dc`) | `cpu-sh4` @ 200 MHz (`runtime-jit`) + `cpu-arm` AICA | PowerVR2 `SHADER_DC_PVR2` (**WebGPU OIT**, WebGL2 approx. fallback) | AICA 64-ch DSP; `cdrom-drive` (`.gdi/.chd`), 4P Analog/Triggers/Rumble + VMU (`display_id=1`) | HLE BIOS default + optional BYO BIOS/Flash | ≤ 14.0 ms | `wasmulator-dc.wasm` *(≤ 1.8 MiB)* |
 
-### Wave 2: Phase 16 – Phase 21 (15 Independent `.wasm` Systems)
+### Wave 2: Phase 16 – Phase 21 (15 Independent `.wasm` Systems — Spec Drafted)
 
 | Phase | System | Reserved `SystemId` | Primary CPU(s) | Video / 3D Pipeline | Audio & Media Highlights | BIOS / Clean-Room Policy | Web Budget | WASM Module (`simd128`) |
 | :---: | --- | :---: | --- | --- | --- | --- | ---: | --- |
@@ -64,7 +65,7 @@ Every Post-v1 system has an upfront clean-room draft specification below, finali
 | **21** | [**Atari 2600 / 7800**](atari.md) | `28` (`atari`) | `cpu-6502` (6507 @ 1.19 MHz / 6502C SALLY @ 1.79 MHz) | 2600 color-clock TIA + 7800 MARIA display-list renderer (160/320 modes) | TIA 2-ch audio + RIOT 6532 + cart POKEY; `.a26/.bin/.a78`, High Score Cart OPFS | No BIOS required + optional BYO `a7800-bios` | ≤ 3.0 ms | `wasmulator-atari.wasm` *(≤ 350 KiB)* |
 | **21** | [**Atari Lynx**](lynx.md) | `29` (`lynx`) | `cpu-6502` 65SC02 Mikey @ 4 MHz | Suzy sprite/math engine + Mikey 160×102 12-bit LCD (**Normal / ±90° TATE**) | 4-ch Mikey LFSR/PCM stereo (Lynx II panning); `.lnx/.o`, EEPROM OPFS saves | Clean-room HLE boot default + optional BYO Boot ROM (`lynx-boot`) | ≤ 3.0 ms | `wasmulator-lynx.wasm` *(≤ 350 KiB)* |
 
-### Wave 3: Phase 22 – Phase 25 (4 Next-Gen 3D Systems — Dual `wasm32` + Local Native Bridge)
+### Wave 3: Phase 22 – Phase 25 (4 Next-Gen 3D Systems — Dual `wasm32` + Local Native Bridge — Spec Drafted)
 
 All 4 Wave 3 systems compile for **BOTH `wasm32` and the 64-bit Local Native Bridge** ([`06-local-native-bridge.md`](../architecture/06-local-native-bridge.md)). Strict 60fps performance (**≤ 14.0 ms**) is gated on the **Local Native Bridge (`bridge-core` + host `wgpu` + Cranelift `runtime-native-jit`)**, while `wasm32` enforces best-effort performance + deterministic boot.
 

@@ -6,12 +6,13 @@
 
 ## 1. Per-System Single-Target WASM Modules (`wasm32 + simd128`)
 
-Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — 5 v1 modules (Phases 1–5) plus 30 independent Post-v1 modules (Phases 6–25) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
+Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **14 implemented** across Phases 1–13 (`nes`..`pc98`) plus **21 planned** across Phases 14–25 (`n64`, `dc`, Wave 2, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
 
-- **v1 (Phases 1–5, 5 modules)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
-- **Post-v1 Wave 1 (Phases 6–15, 11 modules)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`, `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
-- **Post-v1 Wave 2 (Phases 16–21, 15 modules incl. promoted `32x` & `mcd`)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
-- **Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Bridge in Section 7)*
+- **Implemented — v1 (Phases 1–5, 5 modules)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
+- **Implemented — Post-v1 Wave 1 (Phases 6–13, 9 modules)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`
+- **Planned — Post-v1 Wave 1 remaining (Phases 14–15, 2 modules)**: `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
+- **Planned — Post-v1 Wave 2 (Phases 16–21, 15 modules incl. promoted `32x` & `mcd`)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
+- **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Bridge in Section 7)*
 
 ### Dynamic Loading Lifecycle (`CoreInstance`)
 1. Main UI loads the minimal Vanilla TS shell (~25–45 KiB gzipped).
@@ -48,8 +49,9 @@ apps/web/src/renderer/
 ├── post-shaders.ts          # 4 built-in MIT shaders + .wshader.json custom loader
 └── shaders/
     ├── present_2d.*         # Integer / Sharp-Bilinear / CRT / LCD post-processing
-    ├── nds_3d.*             # SHADER_NDS_3D (toon/highlight, W-buffer, edge/fog, alpha)
-    └── psp_gu.*             # SHADER_PSP_GU (bone skinning, lighting, stencil, color key)
+    ├── nds_3d.*             # SHADER_NDS_3D (toon/highlight, W-buffer, edge/fog, alpha) [Phase 4]
+    ├── psp_gu.*             # SHADER_PSP_GU (bone skinning, lighting, stencil, color key) [Phase 5]
+    └── psx_3d.*             # SHADER_PSX_3D (Gouraud/textured quads, dithering, semi-transparency, VRAM texture window) [Phase 8]
 ```
 
 ### A. 2D Presentation, Display Calibration & Post-Processing Shaders
@@ -100,7 +102,7 @@ apps/web/src/renderer/
   - **Rewind**: `1×` or `2×` smooth reverse playback stepping back through the Dirty-Page XOR+`lz4` ring buffer with audio muted (64 MiB cap in `wasm32`, configurable 256–512 MiB on Local Native Bridge; default Off in `wasm32` for high-RAM Wave 3 targets like PS Vita — see [`03-storage-and-savestate.md`](03-storage-and-savestate.md)).
 - **Audio Pipeline (`AudioWorklet` + 16-Tap+ SIMD Sinc DRC)**:
   - Host `AudioContext` targets `48000` Hz stereo (`44100` Hz auto-adapted via actual `sampleRate`).
-  - Ring buffer capacity `4096` stereo frames (~85 ms), target watermark `1024` stereo frames (~21 ms in Mode A, ~32 ms in Mode B).
+  - Ring buffer capacity `4096–8192` stereo frames (~85–171 ms; currently `8192` frames in `apps/web`), target watermark `1024–2048` stereo frames (~21–43 ms; currently `2048` frames in the hardened NDS/3D audio pipeline).
   - Dynamic Rate Control adjusts the 16-tap+ polyphase windowed-Sinc ratio smoothly within `±0.5%` to eliminate buffer underruns/overruns.
   - Automatically resumes `AudioContext` on first user gesture and suspends cleanly on pause/tab-hide.
 
@@ -127,7 +129,7 @@ apps/web/src/renderer/
 
 ---
 
-## 7. Optional Local Native Bridge Transport (Phase 5.5+)
+## 7. Optional Local Native Bridge Transport (Planned — Phase 5.5+)
 
 `apps/web` runs 100% standalone in the browser with zero installation, and optionally pairs with a **Local Native Bridge** (`LocalBridgeCore` implementing `CoreInstance`) to run all 35 systems natively on 64-bit host hardware with **Cranelift JIT** (`crates/runtime-native-jit`) and unified **host `wgpu`** rendering. See [`06-local-native-bridge.md`](06-local-native-bridge.md) for the complete protocol, security, and implementation specification.
 
