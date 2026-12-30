@@ -153,10 +153,10 @@ class GeneratePc98TestsUnitTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<IH", code, 11), (0x00008000 + pm32_off, 0x0008))
         self.assertEqual(code[pm32_off : pm32_off + 8], bytes([0xDB, 0xE3, 0xD9, 0xEB, 0xD9, 0xFB, 0xD9, 0xFA]))
 
-        # Kanji TVRAM & CG port mapping consistency with `jis-font`
+        # Kanji TVRAM & CG port mapping consistency with real PC-98 hardware & `jis-font`
         self.assertEqual(gen.pc98_cg_ports_for_jis(ord("A")), (0x00, 0x41))
-        self.assertEqual(gen.pc98_cg_ports_for_jis(0x467C), (0x26, 0x7C))
-        self.assertEqual(gen.pc98_tvram_kanji_words(0x467C), (0x7C26, 0x7CA6))
+        self.assertEqual(gen.pc98_cg_ports_for_jis(0x467C), (0x7C, 0x26))
+        self.assertEqual(gen.pc98_tvram_kanji_words(0x467C), (0x7C26, 0xFC26))
 
         # Undefined label error handling
         bad = gen.X86Assembler()

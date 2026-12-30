@@ -981,6 +981,7 @@ pub fn resolve_primary_media_slot(system: SystemId, path: &Path) -> u8 {
             SystemId::Pc98
                 if ext.eq_ignore_ascii_case("fdi")
                     || ext.eq_ignore_ascii_case("d88")
+                    || ext.eq_ignore_ascii_case("d98")
                     || ext.eq_ignore_ascii_case("hdm")
                     || ext.eq_ignore_ascii_case("nfd")
                     || ext.eq_ignore_ascii_case("xdf")
@@ -4848,7 +4849,9 @@ mod tests {
         );
 
         // Media slot routing
-        for fdd in ["boot.fdi", "boot.d88", "boot.hdm", "boot.nfd", "boot.xdf"] {
+        for fdd in [
+            "boot.fdi", "boot.d88", "boot.d98", "boot.hdm", "boot.nfd", "boot.xdf",
+        ] {
             assert_eq!(
                 resolve_primary_media_slot(SystemId::Pc98, Path::new(fdd)),
                 pc98_media_slots::FDD0

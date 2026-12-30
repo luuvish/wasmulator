@@ -153,15 +153,26 @@ wasmulator_wasm_bridge::export_wasm_machine!(
 #[wasm_bindgen]
 impl WasmulatorPc98 {
     /// Selects active PC-98 hardware profile (`"pc9801vm"`, `"pc9801vx"`, `"pc9821"`),
-    /// sound board override (`"auto"`, `"26k"`, `"86"`, `"86-cs4231"`), and 24 kHz scanlines,
-    /// clearing native rewind history so stale cross-profile snapshots are never restored.
+    /// sound board override (`"auto"`, `"26k"`, `"86"`, `"86-cs4231"`), and 24 kHz scanlines.
+    ///
+    /// Clears native rewind history only when `profile` or `sound_board` actually changes
+    /// (preserving rewind history across `scanlines_24k`-only toggles) and immediately
+    /// refreshes the presented framebuffer so paused displays update instantaneously.
     pub fn set_pc98_profile(&mut self, profile: &str, sound_board: &str, scanlines_24k: bool) {
         let p = Pc98Profile::from_slug(profile).unwrap_or(Pc98Profile::Pc9821);
         let sb = Pc98SoundBoard::from_slug(sound_board).unwrap_or(Pc98SoundBoard::Auto);
+        let prev = self.bridge().machine().config();
+        let hardware_changed = prev.profile != p || prev.sound_board != sb;
+        let scanlines_changed = prev.scanlines_24k != scanlines_24k;
         self.bridge_mut()
             .machine_mut()
             .set_pc98_profile(p, sb, scanlines_24k);
-        self.bridge_mut().clear_rewind();
+        if hardware_changed {
+            self.bridge_mut().clear_rewind();
+        }
+        if hardware_changed || scanlines_changed {
+            let _ = self.bridge_mut().step_cycles(0);
+        }
     }
 
     /// Unmounts an optional BYO firmware slot (`pc98-bios`, `pc98-font`, `pc98-sound`, `pc98-itf`),

@@ -372,6 +372,10 @@ pub struct Pc98StorageState {
     pub fdc: Upd765Snapshot,
     pub fdd_ctrl_94: u8,
     pub fdd_mode_be: u8,
+    #[serde(default)]
+    pub fdc_irq_prev: bool,
+    #[serde(default)]
+    pub read_id_rot: [u8; 2],
     pub ide: IdeController,
 }
 
@@ -380,6 +384,10 @@ pub struct Pc98Storage {
     pub fdc: Upd765,
     pub fdd_ctrl_94: u8,
     pub fdd_mode_be: u8, // `$BE` bit 0: 1 = 1 MB 2HD mode, 0 = 640 KB 2DD mode
+    /// Edge-detection latch for hardware uPD765A IRQ (`IRQ11` / `IRQ10`).
+    pub fdc_irq_prev: bool,
+    /// Rotational sector index per drive for `INT 1Bh` `Read ID` (`0x0A`).
+    pub read_id_rot: [u8; 2],
     /// Preserved original Anex86 `.fdi` 4096-byte header per FDD slot for lossless export.
     fdi_headers: [Option<Vec<u8>>; 2],
     /// Sparse 4 KiB CoW HDD (`slot 2`: `.hdi`/`.nhd`/`.thd`).
@@ -404,6 +412,8 @@ impl Pc98Storage {
             fdc,
             fdd_ctrl_94: 0x00,
             fdd_mode_be: 0x01,
+            fdc_irq_prev: false,
+            read_id_rot: [0; 2],
             fdi_headers: [None, None],
             hdd0: None,
             hdd0_geom: HddGeometry::default(),
@@ -417,6 +427,8 @@ impl Pc98Storage {
         self.fdc.set_motor_spinup_cycles(0);
         self.fdd_ctrl_94 = 0x00;
         self.fdd_mode_be = 0x01;
+        self.fdc_irq_prev = false;
+        self.read_id_rot = [0; 2];
         self.ide.reset();
         for d in 0..2 {
             if self.fdc.is_disk_mounted(d) {
@@ -550,8 +562,85 @@ impl Pc98Storage {
         }
     }
 
+    /// Returns `true` when mounted FDD `drive` holds 640 KB / 720 KB 2DD or 320 KB 2D media
+    /// (`DA/UA = 0x70/0x71`), and `false` for 1 MB / 1.25 MB / 1.44 MB 2HD media (`0x90/0x91`).
+    pub fn fdd_is_2dd(&self, drive: usize) -> bool {
+        match self.fdc.media_kind(drive) {
+            Some(Upd765MediaKind::D88(D88MediaType::TwoDd | D88MediaType::TwoD)) => true,
+            Some(Upd765MediaKind::Raw(g)) => g.byte_len() <= 737_280,
+            _ => false,
+        }
+    }
+
+    fn fdd_track_max_sector(&self, drive: usize, cyl: u8, head: u8, mfm: bool) -> u8 {
+        if let Some(img) = self.fdc.d88_image(drive) {
+            let tidx = D88Disk::track_index(cyl, head & 1);
+            if let Some(trk) = img.active_disk().track(tidx) {
+                let mut max_r = 0u8;
+                for sec in &trk.sectors {
+                    if sec.is_mfm() == mfm {
+                        max_r = max_r.max(sec.r);
+                    }
+                }
+                if max_r == 0 {
+                    for sec in &trk.sectors {
+                        max_r = max_r.max(sec.r);
+                    }
+                }
+                if max_r > 0 {
+                    return max_r;
+                }
+            }
+        }
+        self.fdd_effective_geometry(drive).sectors_per_track.max(1)
+    }
+
+    /// Reads the next sector ID `(C, H, R, N)` rotating under the head on `(current_track, head)`
+    /// matching `mfm`, advancing the per-drive rotational sector index.
+    pub fn hle_fdd_read_id(
+        &mut self,
+        drive: usize,
+        head: u8,
+        mfm: bool,
+    ) -> Result<(u8, u8, u8, u8), u8> {
+        if drive >= 2 || !self.fdc.is_disk_mounted(drive) {
+            return Err(0x60);
+        }
+        let cyl = self.fdc.physical_track(drive).unwrap_or(0);
+        let h = head & 1;
+        if let Some(img) = self.fdc.d88_image(drive) {
+            let tidx = D88Disk::track_index(cyl, h);
+            let Some(trk) = img.active_disk().track(tidx) else {
+                return Err(0xC0);
+            };
+            let matching: Vec<(u8, u8, u8, u8)> = trk
+                .sectors
+                .iter()
+                .filter(|s| s.is_mfm() == mfm)
+                .map(|s| (s.c, s.h, s.r, s.n))
+                .collect();
+            if matching.is_empty() {
+                return Err(0xC0);
+            }
+            let idx = usize::from(self.read_id_rot[drive]) % matching.len();
+            self.read_id_rot[drive] = ((idx + 1) % matching.len()) as u8;
+            return Ok(matching[idx]);
+        }
+        let geom = self.fdd_effective_geometry(drive);
+        let n_code = match geom.sector_size {
+            128 => 0,
+            256 => 1,
+            512 => 2,
+            _ => 3,
+        };
+        let spt = geom.sectors_per_track.max(1);
+        let idx = self.read_id_rot[drive] % spt;
+        self.read_id_rot[drive] = (idx + 1) % spt;
+        Ok((cyl, h, idx + 1, n_code))
+    }
+
     /// Reads `out.len()` bytes starting at `(cyl, head, rec_1based, n_code)` from FDD `drive`
-    /// using the real `Upd765` controller (preserving sector headers, D88 quirks, and geometry).
+    /// in MFM mode using the real `Upd765` controller.
     pub fn hle_fdd_read(
         &mut self,
         drive: usize,
@@ -561,11 +650,26 @@ impl Pc98Storage {
         n_code: u8,
         out: &mut [u8],
     ) -> Result<usize, u8> {
+        self.hle_fdd_read_with_mfm(drive, cyl, head, rec, n_code, true, out)
+    }
+
+    /// Reads `out.len()` bytes starting at `(cyl, head, rec_1based, n_code)` from FDD `drive`
+    /// with explicit `mfm` (`true` = MFM double-density `0x46`, `false` = FM single-density `0x06`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hle_fdd_read_with_mfm(
+        &mut self,
+        drive: usize,
+        cyl: u8,
+        head: u8,
+        rec: u8,
+        n_code: u8,
+        mfm: bool,
+        out: &mut [u8],
+    ) -> Result<usize, u8> {
         if drive >= 2 || !self.fdc.is_disk_mounted(drive) {
             return Err(0x60); // Not ready
         }
         self.fdc.set_motor(drive, true);
-        let geom = self.fdd_effective_geometry(drive);
         let sec_size = (128usize << u32::from(n_code.min(6))).max(128);
         let mut done = 0usize;
         let mut c = cyl;
@@ -575,12 +679,15 @@ impl Pc98Storage {
         while done < out.len() {
             let chunk = (out.len() - done).min(sec_size);
             let mut sec_buf = vec![0u8; sec_size];
-            self.upd765_xfer_read(drive as u8, c, h, r, n_code, &mut sec_buf)?;
+            let res = self.upd765_xfer_read(drive as u8, c, h, r, n_code, mfm, &mut sec_buf);
+            self.fdc_irq_prev = self.fdc.irq_pending();
+            res?;
             out[done..done + chunk].copy_from_slice(&sec_buf[..chunk]);
             done += chunk;
 
+            let max_r = self.fdd_track_max_sector(drive, c, h, mfm);
             r = r.saturating_add(1);
-            if r > geom.sectors_per_track {
+            if r > max_r {
                 r = 1;
                 h ^= 1;
                 if h == 0 {
@@ -591,7 +698,7 @@ impl Pc98Storage {
         Ok(done)
     }
 
-    /// Writes `data` starting at `(cyl, head, rec_1based, n_code)` to FDD `drive` via `Upd765`.
+    /// Writes `data` starting at `(cyl, head, rec_1based, n_code)` to FDD `drive` in MFM mode.
     pub fn hle_fdd_write(
         &mut self,
         drive: usize,
@@ -601,6 +708,21 @@ impl Pc98Storage {
         n_code: u8,
         data: &[u8],
     ) -> Result<usize, u8> {
+        self.hle_fdd_write_with_mfm(drive, cyl, head, rec, n_code, true, data)
+    }
+
+    /// Writes `data` starting at `(cyl, head, rec_1based, n_code)` to FDD `drive` with explicit `mfm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hle_fdd_write_with_mfm(
+        &mut self,
+        drive: usize,
+        cyl: u8,
+        head: u8,
+        rec: u8,
+        n_code: u8,
+        mfm: bool,
+        data: &[u8],
+    ) -> Result<usize, u8> {
         if drive >= 2 || !self.fdc.is_disk_mounted(drive) {
             return Err(0x60);
         }
@@ -608,7 +730,6 @@ impl Pc98Storage {
             return Err(0x70); // Write protected
         }
         self.fdc.set_motor(drive, true);
-        let geom = self.fdd_effective_geometry(drive);
         let sec_size = (128usize << u32::from(n_code.min(6))).max(128);
         let mut done = 0usize;
         let mut c = cyl;
@@ -619,14 +740,17 @@ impl Pc98Storage {
             let chunk = (data.len() - done).min(sec_size);
             let mut sec_buf = vec![0u8; sec_size];
             if chunk < sec_size {
-                let _ = self.upd765_xfer_read(drive as u8, c, h, r, n_code, &mut sec_buf);
+                let _ = self.upd765_xfer_read(drive as u8, c, h, r, n_code, mfm, &mut sec_buf);
             }
             sec_buf[..chunk].copy_from_slice(&data[done..done + chunk]);
-            self.upd765_xfer_write(drive as u8, c, h, r, n_code, &sec_buf)?;
+            let res = self.upd765_xfer_write(drive as u8, c, h, r, n_code, mfm, &sec_buf);
+            self.fdc_irq_prev = self.fdc.irq_pending();
+            res?;
             done += chunk;
 
+            let max_r = self.fdd_track_max_sector(drive, c, h, mfm);
             r = r.saturating_add(1);
-            if r > geom.sectors_per_track {
+            if r > max_r {
                 r = 1;
                 h ^= 1;
                 if h == 0 {
@@ -650,17 +774,41 @@ impl Pc98Storage {
         }
     }
 
+    /// Seeks FDD `drive` to cylinder `cyl` via HLE BIOS (`INT 1Bh` Recalibrate / Seek / Read ID).
+    pub fn hle_fdd_seek(&mut self, drive: usize, cyl: u8) {
+        if drive < 2 && self.fdc.is_disk_mounted(drive) {
+            self.fdc.set_motor(drive, true);
+            self.upd765_seek(drive as u8, cyl);
+            self.fdc_irq_prev = self.fdc.irq_pending();
+        }
+    }
+
     fn upd765_seek(&mut self, drive: u8, cyl: u8) {
+        let unit = drive & 3;
+        // Issue SPECIFY before Seek so SRT/HUT/HLT and DMA mode (ND=0) are active prior to stepping.
+        self.fdc.write_data(0x03);
+        self.fdc.write_data(0xDF);
+        self.fdc.write_data(0x02);
+
         self.fdc.write_data(0x0F); // Seek
-        self.fdc.write_data(drive & 3);
+        self.fdc.write_data(unit);
         self.fdc.write_data(cyl);
-        self.fdc.step_us(100_000);
+
+        // Step until drive seek-busy bit clears (supports full 80-track 2DD/2HD seeks up to 1s).
+        let busy_bit = 1u8 << unit;
+        for _ in 0..1_000 {
+            self.fdc.step_us(1_000);
+            if (self.fdc.read_msr() & busy_bit) == 0 {
+                break;
+            }
+        }
         // Drain Sense Interrupt Status
         self.fdc.write_data(0x08);
         let _ = self.fdc.read_data();
         let _ = self.fdc.read_data();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upd765_xfer_read(
         &mut self,
         drive: u8,
@@ -668,16 +816,13 @@ impl Pc98Storage {
         h: u8,
         r: u8,
         n: u8,
+        mfm: bool,
         out: &mut [u8],
     ) -> Result<(), u8> {
         self.upd765_seek(drive, c);
-        // Ensure DMA mode (`ND = 0`)
-        self.fdc.write_data(0x03);
-        self.fdc.write_data(0xDF);
-        self.fdc.write_data(0x02);
 
         let hd_us = ((h & 1) << 2) | (drive & 3);
-        self.fdc.write_data(0x46); // MFM Read Data
+        self.fdc.write_data(if mfm { 0x46 } else { 0x06 }); // MFM or FM Read Data
         self.fdc.write_data(hd_us);
         self.fdc.write_data(c);
         self.fdc.write_data(h & 1);
@@ -722,6 +867,7 @@ impl Pc98Storage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upd765_xfer_write(
         &mut self,
         drive: u8,
@@ -729,15 +875,13 @@ impl Pc98Storage {
         h: u8,
         r: u8,
         n: u8,
+        mfm: bool,
         data: &[u8],
     ) -> Result<(), u8> {
         self.upd765_seek(drive, c);
-        self.fdc.write_data(0x03);
-        self.fdc.write_data(0xDF);
-        self.fdc.write_data(0x02);
 
         let hd_us = ((h & 1) << 2) | (drive & 3);
-        self.fdc.write_data(0x45); // MFM Write Data
+        self.fdc.write_data(if mfm { 0x45 } else { 0x05 }); // MFM or FM Write Data
         self.fdc.write_data(hd_us);
         self.fdc.write_data(c);
         self.fdc.write_data(h & 1);
@@ -807,7 +951,8 @@ impl Pc98Storage {
                 for h in 0..geom.sides {
                     for r in 1..=geom.sectors_per_track {
                         sec_buf.fill(0);
-                        let _ = self.upd765_xfer_read(drive as u8, c, h, r, n_code, &mut sec_buf);
+                        let _ =
+                            self.upd765_xfer_read(drive as u8, c, h, r, n_code, true, &mut sec_buf);
                         out.extend_from_slice(&sec_buf);
                     }
                 }
@@ -1104,6 +1249,8 @@ impl Pc98Storage {
             fdc: self.fdc.save_snapshot(),
             fdd_ctrl_94: self.fdd_ctrl_94,
             fdd_mode_be: self.fdd_mode_be,
+            fdc_irq_prev: self.fdc_irq_prev,
+            read_id_rot: self.read_id_rot,
             ide: self.ide.clone(),
         }
     }
@@ -1114,6 +1261,8 @@ impl Pc98Storage {
             .map_err(|e| CoreError::InvalidState(e.to_string()))?;
         self.fdd_ctrl_94 = state.fdd_ctrl_94;
         self.fdd_mode_be = state.fdd_mode_be;
+        self.fdc_irq_prev = state.fdc_irq_prev;
+        self.read_id_rot = state.read_id_rot;
         self.ide = state.ide.clone();
         Ok(())
     }

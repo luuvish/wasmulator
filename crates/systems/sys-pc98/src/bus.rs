@@ -12,7 +12,7 @@ use wasmulator_cpu_x86::{X86Bus, X86State};
 
 use crate::audio::Pc98Audio;
 use crate::chipset::{irq, Pc98Chipset};
-use crate::hle_bios::{build_hle_bios_rom, handle_bios_int};
+use crate::hle_bios::{build_hle_bios_rom, handle_bios_trap};
 use crate::profile::{Pc98Config, PC98_CONV_RAM_BYTES};
 use crate::storage::Pc98Storage;
 use crate::video::{Pc98Video, GVRAM_PLANE_BYTES, PEGC_VRAM_BYTES};
@@ -227,9 +227,29 @@ impl Pc98Bus {
                 irq::FDD_640K
             };
             self.chipset.pic.raise_irq(fdd_irq);
+            self.storage.fdc_irq_prev = self.storage.fdc.irq_pending();
         } else {
             self.chipset.dma.ch[2].cur_count = (remaining - 1) as u16;
         }
+    }
+
+    /// Synchronizes edge-triggered uPD765A FDC interrupt state to PIC IRQ11 (1 MB 2HD)
+    /// or IRQ10 (640 KB 2DD).
+    #[inline]
+    fn sync_fdc_irq(&mut self) {
+        let now = self.storage.fdc.irq_pending();
+        if now && !self.storage.fdc_irq_prev {
+            let fdd_irq = if (self.storage.fdd_mode_be & 1) != 0 {
+                irq::FDD_1M
+            } else {
+                irq::FDD_640K
+            };
+            self.chipset.pic.raise_irq(fdd_irq);
+        } else if !now && self.storage.fdc_irq_prev {
+            self.chipset.pic.lower_irq(irq::FDD_1M);
+            self.chipset.pic.lower_irq(irq::FDD_640K);
+        }
+        self.storage.fdc_irq_prev = now;
     }
 
     /// Steps PIT, Sound (OPN/86/CS4231 + Beeper), and FDC by `cpu_cycles` and syncs PIC IRQ lines.
@@ -256,7 +276,7 @@ impl Pc98Bus {
             self.chipset.pic.lower_irq(irq::SOUND);
         }
 
-        // 3. FDC uPD765A & DMA Ch2
+        // 3. FDC uPD765A & DMA Ch2 + edge-triggered FDC IRQ11/IRQ10
         let fdc_us = (u64::from(cpu_cycles) * 1_000_000 / u64::from(cpu_hz.max(1))) as u32;
         if fdc_us > 0 {
             self.storage.fdc.step_us(fdc_us);
@@ -264,6 +284,7 @@ impl Pc98Bus {
         if self.storage.fdc.drq_pending() {
             self.service_fdc_dma();
         }
+        self.sync_fdc_irq();
 
         // 4. IDE HDD IRQ9
         if self.storage.ide.irq_pending {
@@ -619,7 +640,11 @@ impl X86Bus for Pc98Bus {
             0x73 | 0x3FDB => self.chipset.pit.ch[1].read_data(),
             0x75 | 0x3FDD => self.chipset.pit.ch[2].read_data(),
             // FDD uPD765A (1 MB & 640 KB)
-            0x90 | 0x92 | 0x94 | 0xBE | 0xC8 | 0xCA | 0xCC => self.storage.read_fdd_port(port),
+            0x90 | 0x92 | 0x94 | 0xBE | 0xC8 | 0xCA | 0xCC => {
+                let v = self.storage.read_fdd_port(port);
+                self.sync_fdc_irq();
+                v
+            }
             // Slave uPD7220 Graphics GDC & CG-ROM
             0xA0 => self.video.slave_gdc.read_status(),
             0xA2 => self.video.slave_gdc.read_data(),
@@ -722,12 +747,14 @@ impl X86Bus for Pc98Bus {
                 if self.storage.fdc.drq_pending() {
                     self.service_fdc_dma();
                 }
+                self.sync_fdc_irq();
             }
             // Slave uPD7220 Graphics GDC & CG ports
+            // Authentic PC-98 CG ports: `$A1` = JIS low byte (`0x00` for ANK), `$A3` = JIS high byte - 0x20 (or ANK code).
             0xA0 => self.video.slave_gdc.write_param(val),
-            0xA1 => self.video.cg_code_hi = val,
+            0xA1 => self.video.cg_code_lo = val,
             0xA2 => self.video.slave_gdc.write_cmd(val),
-            0xA3 => self.video.cg_code_lo = val,
+            0xA3 => self.video.cg_code_hi = val,
             0xA4 => self.video.disp_page = val & 1,
             0xA5 => self.video.cg_line = val,
             0xA6 => self.video.draw_page = val & 1,
@@ -817,8 +844,15 @@ impl X86Bus for Pc98Bus {
         self.chipset.soft_reset_requested = true;
     }
 
-    fn on_bios_int(&mut self, vector: u8, cpu: &mut X86State) -> bool {
-        handle_bios_int(self, vector, cpu)
+    fn on_bios_int(&mut self, _vector: u8, _cpu: &mut X86State) -> bool {
+        // Dispatch all `INT n` through the architectural IVT so OS/DOS hooks
+        // (DOS `IO.SYS`, custom disk loaders, etc.) execute and chain cleanly
+        // to the dedicated `0xF800` HLE ROM trap stubs handled by `on_bios_trap`.
+        false
+    }
+
+    fn on_bios_trap(&mut self, cs: u16, ip: u32, cpu: &mut X86State) -> bool {
+        handle_bios_trap(self, cs, ip, cpu)
     }
 
     #[inline]

@@ -119,6 +119,7 @@ impl Pc98Machine {
     ) {
         let profile_changed = self.config.profile != profile;
         let sound_changed = self.config.resolved_sound_board() != sound_board.resolve(profile);
+        let scanlines_changed = self.config.scanlines_24k != scanlines_24k;
 
         self.config = Pc98Config {
             profile,
@@ -136,7 +137,7 @@ impl Pc98Machine {
                 .executor_mut()
                 .set_enabled(profile.default_jit_enabled());
             self.reset(ResetKind::Hard);
-        } else if sound_changed {
+        } else if sound_changed || scanlines_changed {
             self.bus.video.render_frame();
         }
     }
@@ -428,8 +429,19 @@ impl Machine for Pc98Machine {
     fn step_cycles(
         &mut self,
         cycles: u32,
-        _ctx: &mut FrameContext<'_>,
+        ctx: &mut FrameContext<'_>,
     ) -> Result<StepStats, CoreError> {
+        if cycles == 0 {
+            if ctx.present_video {
+                self.present_current_framebuffer(ctx);
+            }
+            return Ok(StepStats {
+                cycles_executed: 0,
+                instructions_executed: 0,
+                frame_completed: false,
+                hit_breakpoint: None,
+            });
+        }
         let executed = self.cpu.step_block(&mut self.bus, cycles);
         self.bus.step_devices(executed);
         self.handle_soft_reset_if_pending();

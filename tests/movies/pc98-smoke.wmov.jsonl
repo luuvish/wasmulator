@@ -1,4 +1,4 @@
-{"type":"header","version":2,"system":"pc98","media_fingerprint":"441001e876cf233af4570966601152385a82ac4f925feac212bd047414aab68b","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"type":"header","version":2,"system":"pc98","media_fingerprint":"4e0cdeaca3a6b9b14ed10e263bdebc725dbbe17104d6391488e4eb66cd561508","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
 {"frame":0,"repeat":12}
 {"frame":12,"repeat":8,"keyboard_matrix":[1,2,4,8,16,32,0,0,0,0,0,0,0,0,0,0],"keyboard_layout":0}
 {"frame":20,"repeat":8,"keyboard_matrix":[0,0,0,0,0,0,224,131,1,2,126,4,0,0,0,0],"keyboard_layout":0}
