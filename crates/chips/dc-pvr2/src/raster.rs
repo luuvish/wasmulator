@@ -790,11 +790,13 @@ fn should_cull(area: f32, cull_mode: u8) -> bool {
     if area.abs() < 1e-6 {
         return true;
     }
+    // `edge_fn(v0, v1, v2) = -((v1 - v0) x (v2 - v0))`:
+    // in Y-down screen space, CW triangles have `area < 0` and CCW triangles have `area > 0`.
     match cull_mode & 3 {
         0 => false,
         1 => area.abs() < 0.25,
-        2 => area < 0.0, // Cull CCW
-        _ => area > 0.0, // Cull CW
+        2 => area > 0.0, // Cull CCW (keep CW)
+        _ => area < 0.0, // Cull CW (keep CCW)
     }
 }
 

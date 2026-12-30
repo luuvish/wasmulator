@@ -1082,3 +1082,48 @@ fn sw_rasterizer_two_volume_material_and_exclude_modifier_and_translucent_mv() {
     // x=28 (outside MV): stays Red
     assert_eq!(px_at(&pvr, 28, 16), [255, 0, 0, 255]);
 }
+
+#[test]
+fn sw_rasterizer_cull_mode_cw_and_ccw_parity() {
+    // Y-down screen-space triangles centered around (16, 20):
+    // - CW:  (16, 4) -> (28, 28) -> (4, 28)
+    // - CCW: (16, 4) -> (4, 28)  -> (28, 28)
+    let render_single = |cull_mode: u32, ccw: bool| -> [u8; 4] {
+        let mut pvr = setup_small_pvr2(32, 32);
+        pvr.mmio_write_u32(reg::TA_LIST_INIT, 0x8000_0000);
+        let isp = ISP_GEQ | ((cull_mode & 3) << 27);
+        pvr.ta_submit_words(&ta_cmd_polygon_global(
+            0,
+            ListType::Opaque,
+            isp,
+            TSP_ALPHA_NOFOG,
+            0,
+        ));
+        pvr.ta_submit_words(&ta_vtx_type0(16.0, 4.0, 0.5, 0xFFFF_0000, false));
+        if ccw {
+            pvr.ta_submit_words(&ta_vtx_type0(4.0, 28.0, 0.5, 0xFFFF_0000, false));
+            pvr.ta_submit_words(&ta_vtx_type0(28.0, 28.0, 0.5, 0xFFFF_0000, true));
+        } else {
+            pvr.ta_submit_words(&ta_vtx_type0(28.0, 28.0, 0.5, 0xFFFF_0000, false));
+            pvr.ta_submit_words(&ta_vtx_type0(4.0, 28.0, 0.5, 0xFFFF_0000, true));
+        }
+        pvr.ta_submit_words(&ta_cmd_end_of_list());
+        pvr.mmio_write_u32(reg::STARTRENDER, 1);
+        px_at(&pvr, 16, 20)
+    };
+
+    let red = [255, 0, 0, 255];
+    let bg = [0, 0, 0, 255];
+
+    // cull_mode = 0 (Disabled): keeps both CW and CCW
+    assert_eq!(render_single(0, false), red);
+    assert_eq!(render_single(0, true), red);
+
+    // cull_mode = 2 (CULL_CCW): keeps CW, culls CCW
+    assert_eq!(render_single(2, false), red);
+    assert_eq!(render_single(2, true), bg);
+
+    // cull_mode = 3 (CULL_CW): culls CW, keeps CCW
+    assert_eq!(render_single(3, false), bg);
+    assert_eq!(render_single(3, true), red);
+}
