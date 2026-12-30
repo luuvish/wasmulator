@@ -49,10 +49,12 @@ import {
   PC98_FPS_24KHZ,
   PC98_FPS_31KHZ,
   PC98_MEDIA_SLOT,
+  PCE_MEDIA_SLOT,
   SYSTEM_SLUGS,
   SystemId,
   systemIdFromSlug,
   systemSlugFromId,
+  X68K_MEDIA_SLOT,
   type Pc98HostMediaReadFn,
   type Pc98RuntimeConfig,
 } from "../src/abi/types.js";
@@ -77,16 +79,27 @@ import {
   deriveVirtualPadLayout,
   renderVirtualPadSvgMarkup,
 } from "../src/input/virtual-pad-svg.js";
+import { FramePacer } from "../src/pacing/frame-pacer.js";
 import {
   computeDisplayViewport,
   createCalibrationForSystem,
 } from "../src/renderer/calibration.js";
 import {
   FileReaderSyncBlockDevice,
+  MemoryBlockDevice,
   OpfsSyncHandleBlockDevice,
   selectMediaBackingStrategy,
   WorkerBlockStorageBridge,
 } from "../src/storage/block-storage.js";
+import {
+  CowBlockDevice,
+  CowOverlayPersistenceStore,
+  decodeWcovOverlay as decodeCanonicalWcovOverlay,
+  encodeWcovOverlay as encodeCanonicalWcovOverlay,
+  isValidWcovOverlay as isCanonicalWcovOverlay,
+  WCOV_ENTRY_HEADER_BYTES,
+  WCOV_HEADER_BYTES,
+} from "../src/storage/cow-overlay.js";
 import { DebouncedFlushController } from "../src/storage/debounced-flush.js";
 import { OpfsLockManager, type OpfsLockChannelLike } from "../src/storage/opfs-lock.js";
 import {
@@ -114,6 +127,7 @@ import {
   PC98_CONFIG_STORAGE_KEY,
   resolveGlobalShortcut,
   resolvePc98RuntimeConfig,
+  shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldResetAfterOpfsFirmwareAutoMount,
@@ -125,12 +139,18 @@ import {
   dispatchPc98ControlMessage,
   flushPc98CowOverlayToOpfs,
   getPc98RuntimeConfig,
+  hasPc98TelemetryChanged,
   normalizePc98RuntimeConfig,
+  PC98_TELEMETRY_POLL_STRIDE,
   queryPc98CowStats,
   queryPc98DiskInfo,
   queryPc98JitStats,
+  readPersistedPinnedFloppyOverride,
   resetPc98CowOverlayInOpfs,
+  resolveActiveMediaBackingAfterEject,
   restorePc98CowOverlayFromOpfs,
+  shouldOpenPinnedBlockDeviceWritable,
+  shouldPollPc98FrameTelemetry,
 } from "../src/worker/pc98-control.js";
 
 function makeBasePc98Bridge(
@@ -316,7 +336,7 @@ test("PC-9801 / PC-9821 SystemId (= 14), Descriptor, Calibration & package.json 
       {
         slotId: PC98_MEDIA_SLOT.FDD0,
         label: "Floppy Drive 1 (FDD0)",
-        extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+        extensions: [".fdi", ".d88", ".d98", ".hdm", ".nfd", ".xdf", ".flp"],
         writable: true,
         required: false,
         hotSwappable: true,
@@ -324,7 +344,7 @@ test("PC-9801 / PC-9821 SystemId (= 14), Descriptor, Calibration & package.json 
       {
         slotId: PC98_MEDIA_SLOT.FDD1,
         label: "Floppy Drive 2 (FDD1)",
-        extensions: [".fdi", ".d88", ".hdm", ".nfd", ".xdf", ".flp"],
+        extensions: [".fdi", ".d88", ".d98", ".hdm", ".nfd", ".xdf", ".flp"],
         writable: true,
         required: false,
         hotSwappable: true,
@@ -684,7 +704,11 @@ test("WasmHybridCore('pc98') enforces all locked PC-98 ABI bindings, rewindBuffe
   const dirtySlotSet = new Set<number>();
   const mountedFw: string[] = [];
   const clearedFw: string[] = [];
-  let cowOverlayBytes = encodeWcovOverlay(new Map([[3, new Uint8Array(PC98_COW_BLOCK_SIZE).fill(0x5a)]]));
+  let cowOverlayBytes = encodeWcovOverlay({
+    blockSizeBytes: PC98_COW_BLOCK_SIZE,
+    baseByteLength: 128 * 1024 * 1024,
+    blocks: new Map([[3, new Uint8Array(PC98_COW_BLOCK_SIZE).fill(0x5a)]]),
+  });
   const importedCowCalls: Array<{ slotId: number; len: number }> = [];
   const hostMountCalls: Array<{ slotId: number; sizeBytes: bigint; readFn: Pc98HostMediaReadFn }> = [];
   const exportedFdd0 = new Uint8Array([0x46, 0x44, 0x49, 0x30]);
@@ -889,19 +913,26 @@ test("WasmHybridCore('pc98') enforces all locked PC-98 ABI bindings, rewindBuffe
 });
 
 test("Sparse CoW OPFS HDD overlay save / load / reset + >64 MiB FileReaderSync + 2s debounce + BroadcastChannel lock guard", async () => {
-  // 1. WCOV binary codec round-trip
+  // 1. Canonical 32-byte WCOV v1 binary codec round-trip (unified with cow-overlay.ts)
+  const testBaseLen = 128 * 1024 * 1024;
   const blocks = new Map<number, Uint8Array>([
     [12, new Uint8Array(PC98_COW_BLOCK_SIZE).fill(0xab)],
     [2, new Uint8Array(PC98_COW_BLOCK_SIZE).fill(0xcd)],
   ]);
-  const encoded = encodeWcovOverlay(blocks);
+  const encoded = encodeWcovOverlay({
+    blockSizeBytes: PC98_COW_BLOCK_SIZE,
+    baseByteLength: testBaseLen,
+    blocks,
+  });
   assert.equal(isValidWcovOverlay(encoded), true);
+  assert.equal(encoded.byteLength, WCOV_HEADER_BYTES + 2 * (WCOV_ENTRY_HEADER_BYTES + PC98_COW_BLOCK_SIZE));
   const decoded = decodeWcovOverlay(encoded);
-  assert.equal(decoded.blockSize, PC98_COW_BLOCK_SIZE);
+  assert.equal(decoded.blockSizeBytes, PC98_COW_BLOCK_SIZE);
+  assert.equal(decoded.baseByteLength, testBaseLen);
   assert.equal(decoded.blocks.size, 2);
   assert.equal(decoded.blocks.get(2)![0], 0xcd);
   assert.equal(decoded.blocks.get(12)![4095], 0xab);
-  assert.equal(decodeWcovOverlay(new Uint8Array(0)).blocks.size, 0);
+  assert.throws(() => decodeWcovOverlay(new Uint8Array(0)), /truncated/i);
 
   // 2. Mount 128 MiB >64 MiB HDD via FileReaderSync on MockCore("pc98"), mutate 2 sectors, flush sparse WCOV to OPFS
   const virtualSize = 128 * 1024 * 1024;
@@ -953,7 +984,8 @@ test("Sparse CoW OPFS HDD overlay save / load / reset + >64 MiB FileReaderSync +
   await new Promise((r) => setTimeout(r, 90));
   flusher.dispose();
 
-  const expectedSparseBytes = 16 + 2 * (4 + PC98_COW_BLOCK_SIZE);
+  const expectedSparseBytes =
+    WCOV_HEADER_BYTES + 2 * (WCOV_ENTRY_HEADER_BYTES + PC98_COW_BLOCK_SIZE);
   assert.equal(flushedBytes, expectedSparseBytes, "OPFS overlay must stay sparse (~8 KiB), NOT 128 MiB");
   const stored = await opfs.readCowOverlay(pc98CowOverlayKey("pc98-big.hdi"));
   assert.equal(stored?.byteLength, expectedSparseBytes);
@@ -1196,7 +1228,497 @@ test("MockCore('pc98') end-to-end (640x400/640x480 PEGC + 24kHz scanlines + Save
   assert.ok(storageSrc.includes("data-pc98-select-disk"));
   assert.ok(storageSrc.includes("pc98-reset-cow-overlay"));
   assert.ok(mapperSrc.includes("getPc98LayoutDisplayName"));
-  assert.ok(appShellSrc.includes(".fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd"));
+  assert.ok(appShellSrc.includes(".d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd"));
   assert.ok(appShellSrc.includes("wmul:pc98-reset-cow-overlay"));
   assert.ok(appShellSrc.includes("writeCowOverlay"));
+});
+
+test("Phase 13 QA P1-1: graceful corrupt/truncated/size-mismatched CoW fallback & canonical 32-byte WCOV interop", async () => {
+  // Single canonical WCOV codec shared between opfs-store.ts & cow-overlay.ts (zero legacy 16B codec)
+  assert.equal(encodeWcovOverlay, encodeCanonicalWcovOverlay);
+  assert.equal(decodeWcovOverlay, decodeCanonicalWcovOverlay);
+  assert.equal(isValidWcovOverlay, isCanonicalWcovOverlay);
+  assert.equal(isValidWcovOverlay(new Uint8Array(16)), false, "Legacy 16-byte header must be rejected");
+
+  const baseSize = 64 * 1024;
+  const baseBytes = new Uint8Array(baseSize).fill(0x22);
+  const core = new MockCore("pc98");
+  core.mountMedia(PC98_MEDIA_SLOT.HDD0, "interop.hdi", baseBytes, baseSize, true);
+
+  // Interop: MockCore('pc98') <-> CowBlockDevice (X68k / cow-overlay.ts) bit-for-bit
+  assert.equal(core.writeMediaSectorByte(PC98_MEDIA_SLOT.HDD0, 0x1005, 0xaa), true);
+  assert.equal(core.writeMediaSectorByte(PC98_MEDIA_SLOT.HDD0, 0x4007, 0x55), true);
+  const pc98Export = core.exportCowOverlay(PC98_MEDIA_SLOT.HDD0);
+  assert.ok(pc98Export && pc98Export.byteLength === WCOV_HEADER_BYTES + 2 * (WCOV_ENTRY_HEADER_BYTES + 4096));
+  assert.equal(core.getPc98CowStats()?.totalOverlayBytes, pc98Export.byteLength);
+
+  const cowDev = new CowBlockDevice("interop.hdi", new MemoryBlockDevice("interop.hdi", baseBytes, false), baseSize, 4096);
+  cowDev.importOverlay(pc98Export);
+  const verifyBuf = new Uint8Array(1);
+  cowDev.readSync(0x1005, verifyBuf);
+  assert.equal(verifyBuf[0], 0xaa);
+  cowDev.readSync(0x4007, verifyBuf);
+  assert.equal(verifyBuf[0], 0x55);
+
+  // Reverse interop: CowBlockDevice export imports cleanly into MockCore('pc98')
+  cowDev.writeSync(0x8002, new Uint8Array([0xfe]));
+  const x68kStyleWcov = cowDev.exportOverlay();
+  const core2 = new MockCore("pc98");
+  core2.mountMedia(PC98_MEDIA_SLOT.HDD0, "interop.hdi", baseBytes, baseSize, true);
+  core2.importCowOverlay(PC98_MEDIA_SLOT.HDD0, x68kStyleWcov);
+  assert.equal(core2.readPc98HddByte(0x1005), 0xaa);
+  assert.equal(core2.readPc98HddByte(0x8002), 0xfe);
+  assert.equal(core2.getPc98CowStats()?.dirtyBlocks, 3);
+
+  // Corrupt CRC32C, truncated legacy 16B, and base-size-mismatched OPFS .wcov must NOT abort mount
+  const opfs = new OpfsStore();
+  await opfs.init();
+  const key = pc98CowOverlayKey("corrupt-test.hdi");
+
+  // 1) Corrupted CRC32C payload
+  const corruptCrc = new Uint8Array(pc98Export);
+  const corruptIdx = corruptCrc.length - 1;
+  corruptCrc[corruptIdx] = (corruptCrc[corruptIdx] ?? 0) ^ 0xff;
+  await opfs.writeCowOverlay(key, corruptCrc);
+  const mountCoreA = new MockCore("pc98");
+  mountCoreA.mountMedia(PC98_MEDIA_SLOT.HDD0, "corrupt-test.hdi", baseBytes, baseSize, true);
+  const resA = await restorePc98CowOverlayFromOpfs(mountCoreA, opfs, "corrupt-test.hdi");
+  assert.equal(resA.restored, false);
+  assert.equal(resA.overlayBytes, 0);
+  assert.ok(resA.warning?.includes("CRC32C"), "Warning must report CRC32C corruption cleanly");
+  assert.equal(resA.stats?.mounted, true);
+  assert.equal(resA.stats?.dirtyBlocks, 0);
+  assert.equal(mountCoreA.readPc98HddByte(0x1005), 0x22);
+
+  // 2) Truncated / legacy 16-byte WCOV header
+  const truncated = new Uint8Array(20);
+  truncated.set([0x57, 0x43, 0x4f, 0x56], 0);
+  await opfs.writeCowOverlay(key, truncated);
+  const resB = await restorePc98CowOverlayFromOpfs(mountCoreA, opfs, "corrupt-test.hdi");
+  assert.equal(resB.restored, false);
+  assert.ok(resB.warning?.includes("truncated"));
+  assert.equal(resB.stats?.dirtyBlocks, 0);
+
+  // 3) Size-mismatched WCOV (overlay built for 128 KiB HDD, mounted HDD is 64 KiB)
+  const wrongSizeWcov = encodeWcovOverlay({
+    blockSizeBytes: 4096,
+    baseByteLength: 128 * 1024,
+    blocks: new Map([[0, new Uint8Array(4096).fill(0x99)]]),
+  });
+  await opfs.writeCowOverlay(key, wrongSizeWcov);
+  const resC = await restorePc98CowOverlayFromOpfs(mountCoreA, opfs, "corrupt-test.hdi");
+  assert.equal(resC.restored, false);
+  assert.ok(resC.warning?.includes("mismatch"));
+  assert.equal(resC.stats?.dirtyBlocks, 0);
+  assert.equal(mountCoreA.readPc98HddByte(0), 0x22);
+
+  // Worker mount paths wrap restorePc98CowOverlayFromOpfs in try/catch helper
+  const workerSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/worker/emulator-worker.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(workerSrc.includes("async function restorePc98HddCowOverlay"));
+  assert.ok(workerSrc.includes('severity: "warn"'));
+});
+
+test("Phase 13 QA P1-2: 0-byte exportCowOverlay returns null and never writes 0-byte .wcov to OPFS", async () => {
+  // WasmHybridCore returns null (not truthy Uint8Array(0)) when bridge exports 0 bytes
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 48 });
+  const bridge = makeBasePc98Bridge({
+    export_cow_overlay: () => new Uint8Array(0),
+    export_media: () => new Uint8Array(0),
+  });
+  const hybrid = new WasmHybridCore("pc98", memory, bridge);
+  assert.equal(hybrid.exportCowOverlay(PC98_MEDIA_SLOT.HDD0), null);
+  assert.equal(hybrid.getMediaBytes(PC98_MEDIA_SLOT.HDD0), null);
+
+  // MockCore('pc98') with clean mounted HDD0 returns null (never writes empty overlay to OPFS)
+  const opfs = new OpfsStore();
+  await opfs.init();
+  const mock = new MockCore("pc98");
+  mock.mountMedia(PC98_MEDIA_SLOT.HDD0, "clean.hdi", new Uint8Array(16384), 16384, true);
+  assert.equal(mock.exportCowOverlay(PC98_MEDIA_SLOT.HDD0), null);
+  const flushRes = await flushPc98CowOverlayToOpfs(mock, opfs, "clean.hdi", false);
+  assert.equal(flushRes.flushed, false);
+  assert.equal(flushRes.bytesWritten, 0);
+  assert.equal(await opfs.readCowOverlay(pc98CowOverlayKey("clean.hdi")), null);
+
+  // Verify worker flush-media-slot & app-shell export/flush guard 0-byte payloads
+  const workerSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/worker/emulator-worker.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  const appShellSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/app-shell.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(workerSrc.includes("if (bytes && bytes.byteLength > 0)"));
+  assert.ok(appShellSrc.includes("if (!bytes || bytes.byteLength === 0)"));
+  assert.ok(appShellSrc.includes("No PC-98 CoW HDD overlay data available to export."));
+});
+
+test("Phase 13 QA P1-3: dedicated PC-98 HDD0 multi-tab lock survives FDD0 mount, Claim Lock & read-only pinned HDD0", async () => {
+  const hub = new InMemoryBroadcastHub();
+  const locksA = new OpfsLockManager(() => hub.createChannel(), "tab-a");
+  const locksB = new OpfsLockManager(() => hub.createChannel(), "tab-b");
+  const opfsA = new OpfsStore();
+  const opfsB = new OpfsStore();
+  await opfsA.init();
+  await opfsB.init();
+
+  const hddOverlayKey = pc98CowOverlayKey("homebrew-hdd.hdi");
+  const sampleOverlay = encodeWcovOverlay({
+    blockSizeBytes: 4096,
+    baseByteLength: 65536,
+    blocks: new Map([[0, new Uint8Array(4096).fill(0x42)]]),
+  });
+
+  const cowA = new CowOverlayPersistenceStore(
+    opfsA,
+    locksA,
+    { exportOverlayBytes: async () => sampleOverlay },
+    50,
+  );
+  const cowB = new CowOverlayPersistenceStore(
+    opfsB,
+    locksB,
+    { exportOverlayBytes: async () => sampleOverlay },
+    50,
+  );
+
+  // Tab A mounts HDD0 -> acquires primary key + dedicated pc98Cow lock
+  assert.equal((await locksA.acquire("pc98-homebrew-hdd.hdi", 30)).status, "owned");
+  const attachA = await cowA.attach(hddOverlayKey, 30);
+  assert.equal(attachA.lockState.status, "owned");
+
+  // Tab A mounts FDD0 afterwards -> releases primary key & acquires floppy key, but HDD0 CoW lock stays held!
+  locksA.release("pc98-homebrew-hdd.hdi");
+  assert.equal((await locksA.acquire("pc98-boot.fdi", 30)).status, "owned");
+
+  // Tab B opens the same HDD0 -> MUST detect multi-tab Read-Only conflict on dedicated CoW lock!
+  assert.equal((await locksB.acquire("pc98-homebrew-hdd.hdi", 30)).status, "owned");
+  const attachB = await cowB.attach(hddOverlayKey, 30);
+  assert.equal(attachB.lockState.status, "read-only-conflict");
+  assert.equal(cowB.isReadOnly(), true);
+  assert.equal(locksB.hasAnyConflict(), true);
+  assert.equal(await cowB.flushNow("manual-save"), false);
+  assert.equal(await cowB.resetPersistedOverlay(), false);
+
+  // Mounting another non-conflicting floppy in Tab B must NOT clear Tab B's HDD0 conflict tracking
+  assert.equal((await locksB.acquire("pc98-other.fdi", 30)).status, "owned");
+  assert.equal(locksB.hasAnyConflict(), true);
+  assert.equal(locksB.getFirstConflict()?.resourceKey, `cow/${hddOverlayKey}`);
+
+  // Simulate floppy SyncAccessHandle conflict (flushSingleFloppySlot marks info.opfsKey) -> re-claimable
+  locksB.markSyncHandleConflict("pc98-dsk-other.fdi");
+  assert.ok(locksB.getConflictingKeys().includes("pc98-dsk-other.fdi"));
+  assert.equal((await locksB.acquire("pc98-dsk-other.fdi", 30)).status, "owned");
+
+  // Once Tab A detaches HDD0, Tab B Claim Lock cleanly recovers exclusive write access
+  await cowA.detach("eject");
+  const claimed = await cowB.claimLock(30);
+  assert.equal(claimed.status, "owned");
+  assert.equal(cowB.isReadOnly(), false);
+  assert.equal(locksB.hasAnyConflict(), false);
+
+  cowA.dispose();
+  cowB.dispose();
+  locksA.dispose();
+  locksB.dispose();
+
+  // Pinned OPFS HDD0 must open read-only for both PC-98 and X68k (while floppies remain writable)
+  assert.equal(shouldOpenPinnedBlockDeviceWritable("pc98", PC98_MEDIA_SLOT.HDD0, true), false);
+  assert.equal(shouldOpenPinnedBlockDeviceWritable("x68k", X68K_MEDIA_SLOT.HDD0, true), false);
+  assert.equal(shouldOpenPinnedBlockDeviceWritable("pc98", PC98_MEDIA_SLOT.FDD0, true), true);
+  assert.equal(shouldOpenPinnedBlockDeviceWritable("pc98", PC98_MEDIA_SLOT.CDROM, false), false);
+
+  let writeAttempted = false;
+  const fakeSyncHandle = {
+    getSize: () => 8192,
+    read: () => 0,
+    write: () => {
+      writeAttempted = true;
+      return 0;
+    },
+    flush: () => {},
+    close: () => {},
+  } as unknown as FileSystemSyncAccessHandle;
+  const pinnedHdd = new OpfsSyncHandleBlockDevice(
+    "pinned.hdi",
+    fakeSyncHandle,
+    shouldOpenPinnedBlockDeviceWritable("pc98", PC98_MEDIA_SLOT.HDD0, true),
+  );
+  assert.equal(pinnedHdd.writable, false);
+  assert.equal(pinnedHdd.writeSync(0, new Uint8Array(16)), 0);
+  assert.equal(writeAttempted, false);
+
+  // Verify app-shell wires dedicated this.pc98Cow + Claim Lock for pc98Cow & floppy keys
+  const appShellSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/app-shell.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes("private readonly pc98Cow: CowOverlayPersistenceStore;"));
+  assert.ok(appShellSrc.includes("this.pc98Cow.claimLock()"));
+  assert.ok(appShellSrc.includes("this.locks.getConflictingKeys()"));
+});
+
+test("Phase 13 QA P1-4: throttled PC-98 telemetry + Storage refresh, eject activeMediaBacking & pinned floppy OPFS restore", async () => {
+  // 1. Throttled worker polling eliminates 60 Hz JSON churn when closed and polls at ~4 Hz (stride 15) when open
+  assert.equal(PC98_TELEMETRY_POLL_STRIDE, 15);
+  for (let f = 1; f <= 30; f++) {
+    assert.deepEqual(shouldPollPc98FrameTelemetry(f, false, false), {
+      pollCow: false,
+      pollJit: false,
+    });
+  }
+  assert.deepEqual(shouldPollPc98FrameTelemetry(3, true, false), {
+    pollCow: true,
+    pollJit: false,
+  });
+  assert.deepEqual(shouldPollPc98FrameTelemetry(14, false, true), {
+    pollCow: false,
+    pollJit: false,
+  });
+  assert.deepEqual(shouldPollPc98FrameTelemetry(15, false, true), {
+    pollCow: true,
+    pollJit: true,
+  });
+
+  // 2. Telemetry diff detection drives Storage Panel refresh cleanly
+  const cow0 = { mounted: true, dirtyBlocks: 0, totalOverlayBytes: 0, baseSizeBytes: 65536 };
+  const cow1 = { mounted: true, dirtyBlocks: 1, totalOverlayBytes: 4140, baseSizeBytes: 65536 };
+  const jit0 = { enabled: true, blocksCompiled: 10, blocksExecuted: 500, smcInvalidations: 0, bailouts: 0 };
+  const jit1 = { enabled: true, blocksCompiled: 11, blocksExecuted: 620, smcInvalidations: 0, bailouts: 0 };
+  assert.equal(hasPc98TelemetryChanged(cow0, cow0, jit0, jit0), false);
+  assert.equal(hasPc98TelemetryChanged(cow0, cow1, jit0, jit0), true);
+  assert.equal(hasPc98TelemetryChanged(cow0, cow0, jit0, jit1), true);
+
+  // 3. Eject clears activeMediaBacking for PC-98 HDD0 (slot 2) and CDROM (slot 3)
+  const blockBridge = new WorkerBlockStorageBridge();
+  const fakeLargeFile = {
+    size: 80 * 1024 * 1024,
+    slice: () => ({ _bytes: new Uint8Array(64) }) as unknown as Blob,
+  };
+  const fakeReader = {
+    readAsArrayBuffer: (b: Blob) => (b as unknown as { _bytes: Uint8Array })._bytes.slice().buffer,
+  };
+  blockBridge.mount(
+    PC98_MEDIA_SLOT.HDD0,
+    new FileReaderSyncBlockDevice("big.hdi", fakeLargeFile, fakeReader),
+  );
+  blockBridge.eject(PC98_MEDIA_SLOT.HDD0);
+  assert.equal(
+    resolveActiveMediaBackingAfterEject("pc98", PC98_MEDIA_SLOT.HDD0, blockBridge, "file-reader-sync"),
+    undefined,
+  );
+
+  // Ejecting PC-98 CDROM clears backing when no other media remains, or falls back to FDD0 backing
+  blockBridge.mount(
+    PC98_MEDIA_SLOT.CDROM,
+    new FileReaderSyncBlockDevice("cd.iso", fakeLargeFile, fakeReader),
+  );
+  blockBridge.eject(PC98_MEDIA_SLOT.CDROM);
+  assert.equal(
+    resolveActiveMediaBackingAfterEject("pc98", PC98_MEDIA_SLOT.CDROM, blockBridge, "file-reader-sync"),
+    undefined,
+  );
+  blockBridge.mount(PC98_MEDIA_SLOT.FDD0, new MemoryBlockDevice("boot.fdi", new Uint8Array(1024), true));
+  blockBridge.mount(
+    PC98_MEDIA_SLOT.CDROM,
+    new FileReaderSyncBlockDevice("cd.iso", fakeLargeFile, fakeReader),
+  );
+  blockBridge.eject(PC98_MEDIA_SLOT.CDROM);
+  assert.equal(
+    resolveActiveMediaBackingAfterEject("pc98", PC98_MEDIA_SLOT.CDROM, blockBridge, "file-reader-sync"),
+    "memory",
+  );
+  blockBridge.dispose();
+
+  // 4. Mounting a pinned writable PC-98 floppy restores persisted OPFS edits (floppies/pc98-dsk-<name>)
+  const opfs = new OpfsStore();
+  await opfs.init();
+  const editedFloppy = new Uint8Array([0x50, 0x43, 0x39, 0x38, 0x99]);
+  await opfs.writeFloppyImage("pc98-dsk-demo.d98", editedFloppy);
+  const restoredFdd = await readPersistedPinnedFloppyOverride(opfs, "pc98-dsk-demo.d98", true, false);
+  assert.deepEqual(restoredFdd, editedFloppy);
+  // CoW HDDs and read-only CD-ROMs must NOT read from floppies/
+  assert.equal(
+    await readPersistedPinnedFloppyOverride(opfs, "pc98-dsk-demo.d98", true, true),
+    null,
+  );
+  assert.equal(
+    await readPersistedPinnedFloppyOverride(opfs, "pc98-dsk-demo.d98", false, false),
+    null,
+  );
+
+  // Verify app-shell wires Storage Panel refresh on PC-98 telemetry change & pinned floppy restore
+  const appShellSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/app-shell.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes("hasPc98TelemetryChanged(prevCow, this.pc98CowStats, prevJit, this.pc98JitStats)"));
+  assert.ok(appShellSrc.includes("readPersistedPinnedFloppyOverride"));
+  assert.ok(appShellSrc.includes("setPc98TelemetryActive"));
+});
+
+test("Phase 13 QA P1-6: scanlines_24k-only toggle preserves WasmHybridCore rewindBufferedFrames", () => {
+  const memory = new WebAssembly.Memory({ initial: 32, maximum: 48 });
+  let curVideoHeight = 400;
+  let rewindMemBytes = 0;
+  let prevProfile = "pc9821";
+  let prevSound = "auto";
+
+  const bridge = makeBasePc98Bridge({
+    video_height: () => curVideoHeight,
+    run_frame: () => {
+      rewindMemBytes += 4096;
+      return 800;
+    },
+    rewind_memory_bytes: () => rewindMemBytes,
+    set_pc98_profile: (profile, soundBoard, scanlines24k) => {
+      const hwChanged = profile !== prevProfile || soundBoard !== prevSound;
+      prevProfile = profile;
+      prevSound = soundBoard;
+      curVideoHeight = profile === "pc9821" && !scanlines24k ? 480 : 400;
+      if (hwChanged) {
+        rewindMemBytes = 0;
+      }
+    },
+  });
+
+  const hybrid = new WasmHybridCore("pc98", memory, bridge);
+  const neutral = new Uint8Array(INPUT_FRAME_BYTES);
+  for (let i = 0; i < 10; i++) hybrid.runFrame(neutral);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 10);
+  assert.equal(hybrid.getRewindStats().usedBytes, 40960);
+
+  // Toggle ONLY scanlines24k (same profile="pc9821", soundBoard="auto"): rewind MUST survive!
+  const scanRes = dispatchPc98ControlMessage(hybrid, {
+    type: "set-pc98-profile",
+    profile: "pc9821",
+    soundBoard: "auto",
+    scanlines24k: false,
+  });
+  assert.equal(scanRes.clearRewind, false);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 10);
+  assert.equal(hybrid.getRewindStats().usedBytes, 40960);
+  assert.equal(hybrid.descriptor.nativeFpsNum, 60000);
+
+  // Toggle scanlines24k back ON: rewind STILL survives!
+  const scanBackRes = dispatchPc98ControlMessage(hybrid, {
+    type: "set-pc98-profile",
+    profile: "pc9821",
+    soundBoard: "auto",
+    scanlines24k: true,
+  });
+  assert.equal(scanBackRes.clearRewind, false);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 10);
+  assert.equal(hybrid.descriptor.nativeFpsNum, 56420);
+
+  // Change soundBoard or profile -> rewind MUST clear cleanly
+  const hwRes = dispatchPc98ControlMessage(hybrid, {
+    type: "set-pc98-profile",
+    profile: "pc9821",
+    soundBoard: "86-cs4231",
+    scanlines24k: true,
+  });
+  assert.equal(hwRes.clearRewind, true);
+  assert.equal(hybrid.getRewindStats().bufferedFrames, 0);
+});
+
+test("Phase 13 QA P2-1..P2-5: .d98 routing, HDD0+FDD0 no-reset, CD-ROM pin, PEGC pacer.resetClock(), cheats & Numpad passthrough", () => {
+  // P2-1: .d98 auto-detection, slot routing, descriptor extensions & multi-disk MockCore support
+  assert.equal(detectSystemFromFilename("demo.D98"), "pc98");
+  assert.equal(detectSystemFromMedia("demo-sys.d98"), "pc98");
+  assert.equal(detectMediaSlotForFilename("pc98", "demo.D98"), PC98_MEDIA_SLOT.FDD0);
+  assert.equal(
+    detectMediaSlotForFilename("pc98", "demo-data.d98", new Set([PC98_MEDIA_SLOT.FDD0])),
+    PC98_MEDIA_SLOT.FDD1,
+  );
+  const desc = createSystemDescriptor("pc98");
+  assert.ok(desc.mediaSlots[0]!.extensions.includes(".d98"));
+  assert.ok(desc.mediaSlots[1]!.extensions.includes(".d98"));
+  const d98Mock = new MockCore("pc98");
+  const multiD98 = makeSyntheticMultiDiskD88(["DEMO DISK 1", "DEMO DISK 2"]);
+  d98Mock.mountMedia(PC98_MEDIA_SLOT.FDD0, "demo.D98", multiD98, multiD98.byteLength, true);
+  assert.equal(queryPc98DiskInfo(d98Mock, PC98_MEDIA_SLOT.FDD0)?.diskCount, 2);
+
+  // P2-2: Co-mounted HDD0 + empty FDD0 must NOT hard-reset PC-98 (matching X68k)
+  assert.equal(
+    shouldHardResetOnMediaMount("pc98", PC98_MEDIA_SLOT.FDD0, new Set([PC98_MEDIA_SLOT.HDD0])),
+    false,
+  );
+  assert.equal(shouldHardResetOnMediaMount("pc98", PC98_MEDIA_SLOT.FDD0, new Set()), true);
+  assert.equal(
+    shouldHardResetOnMediaMount("pc98", PC98_MEDIA_SLOT.HDD0, new Set([PC98_MEDIA_SLOT.FDD0])),
+    true,
+  );
+
+  // P2-3: PC-98 CD-ROM (slot 3) is pinnable to OPFS Library (matching PCE CD-ROM)
+  assert.equal(shouldAllowPinningMediaFile("pc98", PC98_MEDIA_SLOT.CDROM, true), true);
+  assert.equal(shouldAllowPinningMediaFile("pce", PCE_MEDIA_SLOT.CDROM_DISC, true), true);
+  assert.equal(shouldAllowPinningMediaFile("pc98", PC98_MEDIA_SLOT.FDD1, true), false);
+  assert.equal(shouldAllowPinningMediaFile("pc98", PC98_MEDIA_SLOT.HDD0, false), true);
+
+  // P2-4: PEGC 400<->480 FPS transition calls pacer.resetClock() cleanly
+  const pacer = new FramePacer({ nativeFpsNum: PC98_FPS_24KHZ.num, nativeFpsDen: PC98_FPS_24KHZ.den });
+  pacer.tick(1000);
+  // Accumulate 17 ms (< 17.724 ms @ 56.42 Hz -> 0 steps, 17 ms leftover accumulator)
+  assert.equal(pacer.tick(1017).steps, 0);
+  pacer.updateConfig({ nativeFpsNum: PC98_FPS_31KHZ.num, nativeFpsDen: PC98_FPS_31KHZ.den });
+  pacer.resetClock();
+  // First tick re-anchors baseline (1 primed frame, NOT a 2-frame catch-up burst from stale 56.42 Hz accumulator)
+  assert.equal(pacer.tick(1034).steps, 1);
+  assert.equal(pacer.tick(1051).steps, 1);
+
+  const appShellSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/app-shell.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes("shouldAllowPinningMediaFile(this.systemSlug, slotId, isHotSwappable)"));
+  assert.ok(
+    /ev\.videoHeight >= PC98_DISPLAY_HEIGHT_31K[\s\S]{0,650}this\.pacer\.resetClock\(\)/.test(appShellSrc),
+    "PEGC 400<->480 FPS transition in app-shell.ts must call this.pacer.resetClock()",
+  );
+
+  // P2-5: Explicit PC-98 cheat error (no NES Game Genie / PAR fall-through), 20-bit panel hint & Numpad passthrough
+  assert.throws(
+    () => parseCheatCode("SXIOPO", "Invalid GG", "pc98"),
+    /Unrecognized PC-9801\/PC-9821 cheat/,
+  );
+  assert.throws(
+    () => parseCheatCode("001000FF", "Invalid PAR", "pc98"),
+    /Unrecognized PC-9801\/PC-9821 cheat/,
+  );
+  const validPc98 = parseCheatCode("00100:FF", "Gold", "pc98");
+  assert.equal(validPc98.kind, "ram-write");
+  assert.equal(validPc98.addr, 0x00100);
+  assert.equal(validPc98.value, 0xff);
+
+  const cheatPanelSrc = readFileSync(
+    decodeURIComponent(new URL("../../src/ui/components/wmul-cheat-panel.ts", import.meta.url).pathname),
+    "utf8",
+  );
+  assert.ok(cheatPanelSrc.includes('this.systemSlug === "pc98"'));
+  assert.ok(cheatPanelSrc.includes("20-bit Conventional RAM ($00000–$9FFFF)"));
+
+  const numpadOps: ReadonlyArray<readonly [string, number]> = [
+    ["NumpadAdd", PC98_SCAN_CODE.KP_ADD],
+    ["NumpadSubtract", PC98_SCAN_CODE.KP_MINUS],
+    ["NumpadMultiply", PC98_SCAN_CODE.KP_MUL],
+    ["NumpadDivide", PC98_SCAN_CODE.KP_DIV],
+    ["NumpadDecimal", PC98_SCAN_CODE.KP_DOT],
+  ];
+  const mgr = new InputManager(desc);
+  for (const [code, scanCode] of numpadOps) {
+    assert.equal(PC98_GAMEPLAY_PASSTHROUGH_CODES.has(code), true, `${code} must be in PC98_GAMEPLAY_PASSTHROUGH_CODES`);
+    mgr.setKeyState(code, true);
+    const frame = unpackInputFrame(mgr.samplePacked([]));
+    assert.equal(
+      isMatrixKeyPressedInFrame(frame, scanCode >> 3, scanCode & 7),
+      true,
+      `${code} must pass through to PC-98 scan code 0x${scanCode.toString(16)} with Capture OFF`,
+    );
+    mgr.setKeyState(code, false);
+  }
 });

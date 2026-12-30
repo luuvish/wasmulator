@@ -119,6 +119,7 @@ export type MainToWorkerMessage =
   | { type: "pc98-select-disk"; slotId: number; diskIndex: number }
   | { type: "pc98-import-cow-overlay"; slotId: number; bytes: Uint8Array }
   | { type: "pc98-reset-cow-overlay"; slotId: number; imageName?: string }
+  | { type: "set-pc98-telemetry-active"; active: boolean }
   | { type: "set-x68k-profile"; profile: X68kMachineProfile; ramMb?: number }
   | { type: "set-x68k-ram-mb"; ramMb: number }
   | { type: "set-x68k-video-options"; options: X68kVideoOptions }
@@ -327,6 +328,10 @@ export type WorkerToMainMessage =
   | {
       type: "pc98-cow-stats";
       stats: Pc98CowStats;
+    }
+  | {
+      type: "pc98-jit-stats";
+      stats: Pc98JitStats;
     }
   | {
       type: "x68k-profile-updated";

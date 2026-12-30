@@ -5,6 +5,8 @@
 import {
   DEFAULT_PC98_RUNTIME_CONFIG,
   PC98_MEDIA_SLOT,
+  PCE_MEDIA_SLOT,
+  X68K_MEDIA_SLOT,
   type CoreInstance,
   type Pc98CowStats,
   type Pc98DiskSlotInfo,
@@ -12,7 +14,9 @@ import {
   type Pc98MachineProfile,
   type Pc98RuntimeConfig,
   type Pc98SoundBoard,
+  type SystemSlug,
 } from "../abi/types.js";
+import type { BlockBackingKind, WorkerBlockStorageBridge } from "../storage/block-storage.js";
 import { pc98CowOverlayKey, type OpfsStore } from "../storage/opfs-store.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
@@ -34,6 +38,125 @@ export interface Pc98CowRestoreResult {
   readonly key: string;
   readonly overlayBytes: number;
   readonly stats: Pc98CowStats | null;
+  readonly warning?: string;
+}
+
+/** Frame polling stride (~4 Hz at 56.42/60 Hz) for PC-98 CoW & Stage 2 JIT telemetry. */
+export const PC98_TELEMETRY_POLL_STRIDE = 15;
+
+/**
+ * Gates per-frame PC-98 JSON telemetry queries (`pc98_cow_stats_json` / `pc98_jit_stats_json`)
+ * to eliminate 60 Hz JSON allocation churn while still surfacing HDD writes immediately and
+ * updating the Storage Panel at ~4 Hz when open.
+ */
+export function shouldPollPc98FrameTelemetry(
+  stepCounter: number,
+  hddDirty: boolean,
+  storagePanelOpen: boolean,
+): { readonly pollCow: boolean; readonly pollJit: boolean } {
+  const onCadence = stepCounter % PC98_TELEMETRY_POLL_STRIDE === 0;
+  return {
+    pollCow: hddDirty || (storagePanelOpen && onCadence),
+    pollJit: storagePanelOpen && onCadence,
+  };
+}
+
+/**
+ * Returns whether either PC-98 CoW overlay or Stage 2 JIT telemetry changed meaningfully
+ * so `app-shell.ts` refreshes an open Storage Panel without redundant DOM redraws.
+ */
+export function hasPc98TelemetryChanged(
+  prevCow: Pc98CowStats | null,
+  nextCow: Pc98CowStats | null,
+  prevJit: Pc98JitStats | null,
+  nextJit: Pc98JitStats | null,
+): boolean {
+  const cowChanged =
+    prevCow?.mounted !== nextCow?.mounted ||
+    prevCow?.dirtyBlocks !== nextCow?.dirtyBlocks ||
+    prevCow?.totalOverlayBytes !== nextCow?.totalOverlayBytes ||
+    prevCow?.baseSizeBytes !== nextCow?.baseSizeBytes;
+  if (cowChanged) return true;
+  return (
+    prevJit?.enabled !== nextJit?.enabled ||
+    prevJit?.blocksCompiled !== nextJit?.blocksCompiled ||
+    prevJit?.blocksExecuted !== nextJit?.blocksExecuted ||
+    prevJit?.smcInvalidations !== nextJit?.smcInvalidations ||
+    prevJit?.bailouts !== nextJit?.bailouts
+  );
+}
+
+/**
+ * Determines whether a pinned OPFS `OpfsSyncHandleBlockDevice` should be opened writable.
+ * CoW-backed HDD slots (X68000 HDD0 & PC-9801/PC-9821 HDD0) ALWAYS keep the pinned base
+ * read-only so all guest writes stay strictly inside the sparse `WCOV` overlay.
+ */
+export function shouldOpenPinnedBlockDeviceWritable(
+  systemSlug: SystemSlug,
+  slotId: number,
+  slotWritable: boolean,
+): boolean {
+  if (
+    (systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0)
+  ) {
+    return false;
+  }
+  return slotWritable;
+}
+
+/**
+ * Resolves the updated `activeMediaBacking` label after ejecting `ejectedSlotId`, including
+ * PC-98 HDD0 (slot 2) and CD-ROM (slot 3) alongside PCE CD-ROM² and X68k HDD0.
+ */
+export function resolveActiveMediaBackingAfterEject(
+  systemSlug: SystemSlug | undefined,
+  ejectedSlotId: number,
+  blockStorage: Pick<WorkerBlockStorageBridge, "get">,
+  currentBacking: BlockBackingKind | undefined,
+): BlockBackingKind | undefined {
+  const affectsPrimaryBacking =
+    ejectedSlotId === 0 ||
+    (systemSlug === "pce" && ejectedSlotId === PCE_MEDIA_SLOT.CDROM_DISC) ||
+    (systemSlug === "x68k" && ejectedSlotId === X68K_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "pc98" &&
+      (ejectedSlotId === PC98_MEDIA_SLOT.HDD0 || ejectedSlotId === PC98_MEDIA_SLOT.CDROM));
+  if (!affectsPrimaryBacking) {
+    return currentBacking;
+  }
+  const slot0Kind = blockStorage.get(0)?.kind;
+  if (slot0Kind) return slot0Kind;
+  if (systemSlug === "pce") {
+    return blockStorage.get(PCE_MEDIA_SLOT.CDROM_DISC)?.kind;
+  }
+  if (systemSlug === "x68k") {
+    return blockStorage.get(X68K_MEDIA_SLOT.HDD0)?.kind;
+  }
+  if (systemSlug === "pc98") {
+    return (
+      blockStorage.get(PC98_MEDIA_SLOT.HDD0)?.kind ??
+      blockStorage.get(PC98_MEDIA_SLOT.CDROM)?.kind ??
+      blockStorage.get(PC98_MEDIA_SLOT.FDD1)?.kind
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Checks OPFS `floppies/` for persisted writable edits before falling back to an immutable
+ * pinned library entry (used when mounting pinned writable PC-98 `.fdi`/`.d88`/`.d98`/etc.
+ * floppies so saved floppy writes are never ignored).
+ */
+export async function readPersistedPinnedFloppyOverride(
+  opfs: OpfsStore,
+  opfsKey: string,
+  slotWritable: boolean,
+  isCowHdd: boolean,
+): Promise<Uint8Array | null> {
+  if (!slotWritable || isCowHdd) {
+    return null;
+  }
+  return opfs.readFloppyImage(opfsKey);
 }
 
 export interface Pc98CowFlushResult {
@@ -188,13 +311,29 @@ export async function restorePc98CowOverlayFromOpfs(
   const key = pc98CowOverlayKey(imageName);
   const saved = await opfs.readCowOverlay(key);
   if (saved && saved.byteLength > 0) {
-    core.importCowOverlay?.(slotId, saved);
-    return {
-      restored: true,
-      key,
-      overlayBytes: saved.byteLength,
-      stats: queryPc98CowStats(core),
-    };
+    try {
+      core.importCowOverlay?.(slotId, saved);
+      return {
+        restored: true,
+        key,
+        overlayBytes: saved.byteLength,
+        stats: queryPc98CowStats(core),
+      };
+    } catch (err) {
+      try {
+        core.importCowOverlay?.(slotId, new Uint8Array(0));
+      } catch {
+        // Ignore secondary reset failure; mounted base image remains intact
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        restored: false,
+        key,
+        overlayBytes: 0,
+        stats: queryPc98CowStats(core),
+        warning: `Ignored incompatible or corrupted PC-98 CoW overlay '${key}' (${detail}); falling back to a fresh overlay.`,
+      };
+    }
   }
   return {
     restored: false,
