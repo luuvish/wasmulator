@@ -25,9 +25,11 @@ import {
   type ServerLibraryEntry,
   type ServerVideoMode,
 } from "./core-instance.js";
+import type { CalibrationConfig } from "../renderer/calibration.js";
 import {
   probeServerWebCodecsCapabilities,
   ServerVideoPresenter,
+  type ServerCanvasDisplayRect,
   type ServerCanvasLike,
   type ServerWebCodecsCapabilities,
   type ServerWebCodecsEnv,
@@ -417,6 +419,20 @@ export class LocalServerCore implements CoreInstance {
     secondaryCanvas: ServerCanvasLike | null = null,
   ): void {
     this.videoPresenter.attachCanvases(primaryCanvas, secondaryCanvas);
+  }
+
+  setDisplayCalibration(
+    calibration: CalibrationConfig,
+    viewportCssWidth: number,
+    viewportCssHeight: number,
+    dpr = 1,
+  ): ServerCanvasDisplayRect | null {
+    return this.videoPresenter.setDisplayCalibration(
+      calibration,
+      viewportCssWidth,
+      viewportCssHeight,
+      dpr,
+    );
   }
 
   /**
@@ -855,6 +871,14 @@ export class LocalServerCore implements CoreInstance {
       slotId: slotKey,
       slotKey,
       dataBase64: encodeBase64(bytes),
+    });
+  }
+
+  async clearFirmware(slotKey: string): Promise<void> {
+    await this.sendControl("mount_firmware", {
+      slotId: slotKey,
+      slotKey,
+      clear: true,
     });
   }
 

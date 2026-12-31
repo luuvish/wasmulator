@@ -1015,7 +1015,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                                               : isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.MEMCARD
                                                 ? `Auto OPFS 2 KiB AES Memory Card (neogeo-memcard.mem)`
                                                 : isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.NVRAM
-                                                  ? `Auto OPFS 64 KiB MVS Backup NVRAM (neogeo-mvs-nvram.sav)`
+                                                  ? `Auto OPFS 64 KiB MVS Backup NVRAM (neogeo-mvs-nvram.nv)`
                                                   : isCps &&
                                                       slot.slotId === CPS_MEDIA_SLOT.EEPROM &&
                                                       this.state.mediaName

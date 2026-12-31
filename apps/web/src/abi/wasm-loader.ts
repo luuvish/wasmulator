@@ -1122,13 +1122,21 @@ export class WasmHybridCore implements CoreInstance {
         moonsound: true,
       };
     }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(true);
   }
 
   clearFirmware(slotKey: string): void {
     this.bridge.clear_firmware?.(slotKey);
     this.loadedFirmwareKeys.delete(slotKey);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(true);
+  }
+
+  private syncRewindFramesAfterReset(): void {
+    if ((this.bridge.rewind_memory_bytes() >>> 0) === 0) {
+      this.rewindBufferedFrames = 0;
+    }
   }
 
   setMsxProfile(profile: MsxMachineProfile, region: MsxRegion): void {
@@ -2453,6 +2461,7 @@ export class WasmHybridCore implements CoreInstance {
         nativeFpsDen: fps.den,
       };
     }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2464,6 +2473,7 @@ export class WasmHybridCore implements CoreInstance {
     } else {
       this.bridge.set_region?.(norm);
     }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2476,6 +2486,7 @@ export class WasmHybridCore implements CoreInstance {
     } else {
       this.bridge.set_video_options?.(crop, limit);
     }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2484,6 +2495,7 @@ export class WasmHybridCore implements CoreInstance {
       biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
     this.neogeoConfig = { ...this.neogeoConfig, biosMode: norm };
     this.bridge.set_neogeo_bios_mode?.(norm);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2491,23 +2503,60 @@ export class WasmHybridCore implements CoreInstance {
     const norm = Math.max(0, Math.min(255, Math.trunc(Number(dipSwitches) || 0)));
     this.neogeoConfig = { ...this.neogeoConfig, dipSwitches: norm };
     this.bridge.set_neogeo_dip_switches?.(norm);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
   setNeoGeoConfig(config: NeoGeoRuntimeConfig): void {
-    this.setNeoGeoMachineMode(config.machineMode);
-    this.setNeoGeoRegion(config.region);
-    this.setNeoGeoVideoOptions(config.cropOverscan, config.spriteLimit);
-    this.setNeoGeoBiosMode(config.biosMode);
-    this.setNeoGeoDipSwitches(config.dipSwitches);
-    this.bridge.set_neogeo_config?.(
-      this.neogeoConfig.machineMode,
-      this.neogeoConfig.region,
-      this.neogeoConfig.cropOverscan,
-      this.neogeoConfig.spriteLimit,
-      this.neogeoConfig.biosMode,
-      this.neogeoConfig.dipSwitches,
-    );
+    const machineMode: NeoGeoMachineMode = config.machineMode === "mvs" ? "mvs" : "aes";
+    const region: NeoGeoRegion =
+      config.region === "jp" || config.region === "eu" ? config.region : "us";
+    const cropOverscan = Boolean(config.cropOverscan);
+    const spriteLimit = Boolean(config.spriteLimit);
+    const biosMode: NeoGeoBiosMode =
+      config.biosMode === "hle" || config.biosMode === "bios" ? config.biosMode : "auto";
+    const dipSwitches = Math.max(0, Math.min(255, Math.trunc(Number(config.dipSwitches) || 0)));
+    this.neogeoConfig = {
+      machineMode,
+      region,
+      cropOverscan,
+      spriteLimit,
+      biosMode,
+      dipSwitches,
+    };
+    if (this.descriptor.slug === "neogeo") {
+      const fps = resolveNeoGeoNativeFps(machineMode);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    if (typeof this.bridge.set_neogeo_config === "function") {
+      this.bridge.set_neogeo_config(
+        machineMode,
+        region,
+        cropOverscan,
+        spriteLimit,
+        biosMode,
+        dipSwitches,
+      );
+    } else {
+      this.bridge.set_neogeo_machine_mode?.(machineMode);
+      if (typeof this.bridge.set_neogeo_region === "function") {
+        this.bridge.set_neogeo_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      if (typeof this.bridge.set_neogeo_video_options === "function") {
+        this.bridge.set_neogeo_video_options(cropOverscan, spriteLimit);
+      } else {
+        this.bridge.set_video_options?.(cropOverscan, spriteLimit);
+      }
+      this.bridge.set_neogeo_bios_mode?.(biosMode);
+      this.bridge.set_neogeo_dip_switches?.(dipSwitches);
+    }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2520,6 +2569,7 @@ export class WasmHybridCore implements CoreInstance {
       board === "cps1" || board === "cps1-qsound" || board === "cps2" ? board : "auto";
     this.cpsConfig = { ...this.cpsConfig, board: norm };
     this.bridge.set_cps_board?.(norm);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2536,6 +2586,7 @@ export class WasmHybridCore implements CoreInstance {
       tateRotateControls: normCtrl,
     };
     this.bridge.set_cps_rotation?.(normRot, normCtrl);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2543,6 +2594,7 @@ export class WasmHybridCore implements CoreInstance {
     const norm: CpsPlayers = Number(players) === 4 ? 4 : 2;
     this.cpsConfig = { ...this.cpsConfig, players: norm };
     this.bridge.set_cps_players?.(norm);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2554,6 +2606,7 @@ export class WasmHybridCore implements CoreInstance {
     } else {
       this.bridge.set_region?.(norm);
     }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2561,6 +2614,7 @@ export class WasmHybridCore implements CoreInstance {
     const norm = Boolean(enabled);
     this.cpsConfig = { ...this.cpsConfig, qsoundEcho: norm };
     this.bridge.set_cps_qsound_echo?.(norm);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
@@ -2570,27 +2624,63 @@ export class WasmHybridCore implements CoreInstance {
     const c = Math.max(0, Math.min(255, Math.trunc(Number(dipC) || 0)));
     this.cpsConfig = { ...this.cpsConfig, dipA: a, dipB: b, dipC: c };
     this.bridge.set_cps_dips?.(a, b, c);
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 
   setCpsConfig(config: CpsRuntimeConfig): void {
-    this.setCpsBoard(config.board);
-    this.setCpsRotation(config.rotation, config.tateRotateControls);
-    this.setCpsPlayers(config.players);
-    this.setCpsRegion(config.region);
-    this.setCpsQsoundEcho(config.qsoundEcho);
-    this.setCpsDips(config.dipA, config.dipB, config.dipC);
-    this.bridge.set_cps_config?.(
-      this.cpsConfig.board,
-      this.cpsConfig.rotation,
-      this.cpsConfig.tateRotateControls,
-      this.cpsConfig.players,
-      this.cpsConfig.region,
-      this.cpsConfig.qsoundEcho,
-      this.cpsConfig.dipA,
-      this.cpsConfig.dipB,
-      this.cpsConfig.dipC,
-    );
+    const board: CpsBoardProfile =
+      config.board === "cps1" || config.board === "cps1-qsound" || config.board === "cps2"
+        ? config.board
+        : "auto";
+    const rotation: CpsRotation =
+      config.rotation === "tate-cw" || config.rotation === "tate-ccw"
+        ? config.rotation
+        : "normal";
+    const tateRotateControls = Boolean(config.tateRotateControls);
+    const players: CpsPlayers = Number(config.players) === 4 ? 4 : 2;
+    const region: CpsRegion =
+      config.region === "jp" || config.region === "eu" ? config.region : "us";
+    const qsoundEcho = Boolean(config.qsoundEcho);
+    const dipA = Math.max(0, Math.min(255, Math.trunc(Number(config.dipA) || 0)));
+    const dipB = Math.max(0, Math.min(255, Math.trunc(Number(config.dipB) || 0)));
+    const dipC = Math.max(0, Math.min(255, Math.trunc(Number(config.dipC) || 0)));
+    this.cpsConfig = {
+      board,
+      rotation,
+      tateRotateControls,
+      players,
+      region,
+      qsoundEcho,
+      dipA,
+      dipB,
+      dipC,
+    };
+    if (typeof this.bridge.set_cps_config === "function") {
+      this.bridge.set_cps_config(
+        board,
+        rotation,
+        tateRotateControls,
+        players,
+        region,
+        qsoundEcho,
+        dipA,
+        dipB,
+        dipC,
+      );
+    } else {
+      this.bridge.set_cps_board?.(board);
+      this.bridge.set_cps_rotation?.(rotation, tateRotateControls);
+      this.bridge.set_cps_players?.(players);
+      if (typeof this.bridge.set_cps_region === "function") {
+        this.bridge.set_cps_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      this.bridge.set_cps_qsound_echo?.(qsoundEcho);
+      this.bridge.set_cps_dips?.(dipA, dipB, dipC);
+    }
+    this.syncRewindFramesAfterReset();
     this.refreshLinearMemoryViews(false);
   }
 

@@ -1240,9 +1240,9 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
     case "32x":
       return "Supports Sega 32X / Mega Drive Pro Action Replay (AAAAAA:VVVV / AAAAAA:VV), Game Genie (XXXX-XXXX), and Raw 68k/SH-2 RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "neogeo":
-      return "Supports Neo Geo Raw 68k Work RAM cheats (ADDR:VAL / ADDR:SIZE:VAL, e.g. 100100:99, 0100:2:03E7) over 64 KiB Work RAM ($100000–$10FFFF).";
+      return "Supports Neo Geo 68k WRAM ($100000–$10FFFF / $0000–$FFFF) & Z80 RAM ($F800–$FFFF) cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], Z80:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, 8-hex AAAAAAVV, and ROM:ADDR:VAL[=CMP].";
     case "cps":
-      return "Supports CPS-1 / CPS-2 Raw 68k Work RAM cheats (ADDR:VAL / ADDR:SIZE:VAL, e.g. FF0100:99, 0100:2:03E7) over 64 KiB Work RAM ($FF0000–$FFFFFF).";
+      return "Supports CPS-1 / CPS-2 68k WRAM ($FF0000–$FFFFFF / $0000–$FFFF) & Z80 RAM ($D000–$D7FF / $C000–$CFFF / $F000–$FFFF) cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], Z80:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, 8-hex AAAAAAVV, and ROM:ADDR:VAL[=CMP].";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1284,9 +1284,9 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
     case "32x":
       return "Code (e.g. FF1234:0099, REBT-A6XJ, 0010:99)";
     case "neogeo":
-      return "Code (e.g. 100100:99, 100100:2:03E7, 0010:FF)";
+      return "Code (e.g. 100100:99, 100100=99, 100100:99:01, Z80:F810:55, 10010099)";
     case "cps":
-      return "Code (e.g. FF0100:99, FF0100:2:03E7, 0010:FF)";
+      return "Code (e.g. FF0100:99, FF0100=99, FF0100:03E7:0001, Z80:D010:55, FF010099)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1312,6 +1312,14 @@ export function parseCheatCode(
   const trimmedUpper = rawCode.trim().toUpperCase();
   if (!trimmedUpper) {
     throw new Error("Cheat code cannot be empty");
+  }
+
+  // SNK Neo Geo & Capcom CPS-1 / CPS-2 explicit mode (1:1 parity with Rust NeoGeoCheatDecoder & CpsCheatDecoder)
+  if (systemSlug === "neogeo") {
+    return NeoGeoCheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "cps") {
+    return CpsCheatDecoder.decode(rawCode, name);
   }
 
   // PSP CWCheat format: `_L 0x0AAAAAAA 0x000000VV` (type 0=8-bit, 1=16-bit, 2=32-bit RAM write)
@@ -2617,5 +2625,403 @@ export class SaturnActionReplayDecoder {
       writes++;
     }
     return writes;
+  }
+}
+
+function parseM68kZ80Hex(raw: string): { readonly value: number; readonly len: number } {
+  const trimmed = raw.trim();
+  const hex = trimmed.replace(/^(?:\$|0x|0X)/, "");
+  if (hex.length === 0) {
+    throw new Error(`Empty hex value '${raw}'`);
+  }
+  if (!/^[0-9A-Fa-f]+$/.test(hex)) {
+    throw new Error(`Invalid hex value '${raw}'`);
+  }
+  if (hex.length > 8) {
+    throw new Error(`Hex value '${raw}' exceeds 8 hex digits`);
+  }
+  return {
+    value: Number.parseInt(hex, 16) >>> 0,
+    len: hex.length,
+  };
+}
+
+function parseExplicitM68kWidth(raw: string): 1 | 2 | 4 | null {
+  const tok = raw.trim().toUpperCase();
+  if (tok === "1" || tok === "8" || tok === "U8") return 1;
+  if (tok === "2" || tok === "16" || tok === "U16") return 2;
+  if (tok === "4" || tok === "32" || tok === "U32") return 4;
+  return null;
+}
+
+function inferM68kWidthFromHexLen(len: number): 1 | 2 | 4 {
+  if (len >= 1 && len <= 2) return 1;
+  if (len >= 3 && len <= 4) return 2;
+  if (len >= 5 && len <= 8) return 4;
+  throw new Error(`Hex value length ${len} out of range (expected 1..8 hex digits)`);
+}
+
+function validateM68kValueForWidth(val: number, width: 1 | 2 | 4, label: string): void {
+  if (width === 1 && val > 0xff) {
+    throw new Error(`${label} 0x${val.toString(16).toUpperCase()} exceeds 8-bit width (0x00..=0xFF)`);
+  }
+  if (width === 2 && val > 0xffff) {
+    throw new Error(
+      `${label} 0x${val.toString(16).toUpperCase()} exceeds 16-bit width (0x0000..=0xFFFF)`,
+    );
+  }
+}
+
+function decodeM68kZ80RawCheat(
+  rawCode: string,
+  name: string | undefined,
+  systemName: string,
+  m68kRangeDesc: string,
+  z80RangeDesc: string,
+  resolveM68k: (rawAddr: number) => { readonly regionId: number; readonly addr: number } | null,
+  resolveZ80: (rawAddr: number) => number | null,
+): CheatEntry {
+  const trimmed = rawCode.trim();
+  if (!trimmed) {
+    throw new Error("Cheat code cannot be empty");
+  }
+  const canonicalCode = trimmed.toUpperCase();
+
+  const makeRamEntry = (
+    regionId: number,
+    addr: number,
+    size: 1 | 2 | 4,
+    value: number,
+    compare?: number,
+  ): CheatEntry => ({
+    id: makeCheatId(),
+    name:
+      name?.trim() ||
+      (regionId === 1
+        ? `${systemName} Z80 $${addr.toString(16).toUpperCase().padStart(4, "0")}`
+        : `${systemName} WRAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`),
+    code: canonicalCode,
+    kind: "ram-write",
+    enabled: true,
+    addr: addr >>> 0,
+    size,
+    value: value >>> 0,
+    bank: regionId,
+    ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+  });
+
+  if (!trimmed.includes(":")) {
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      const lhs = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=")) {
+        throw new Error(`Invalid ${systemName} cheat '${rawCode}': unexpected multiple '=' separators`);
+      }
+      const { value: rawAddr } = parseM68kZ80Hex(lhs);
+      const { value, len: vLen } = parseM68kZ80Hex(rhs);
+      const size = inferM68kWidthFromHexLen(vLen);
+      const resolved = resolveM68k(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+        );
+      }
+      return makeRamEntry(resolved.regionId, resolved.addr, size, value);
+    }
+
+    const dashIdx = trimmed.indexOf("-");
+    if (dashIdx >= 0) {
+      const lhs = trimmed.slice(0, dashIdx);
+      const rhs = trimmed.slice(dashIdx + 1);
+      if (rhs.includes("-")) {
+        throw new Error(`Unrecognized ${systemName} cheat format '${rawCode}'`);
+      }
+      const { value: rawAddr } = parseM68kZ80Hex(lhs);
+      const { value, len: vLen } = parseM68kZ80Hex(rhs);
+      const size = inferM68kWidthFromHexLen(vLen);
+      const resolved = resolveM68k(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+        );
+      }
+      return makeRamEntry(resolved.regionId, resolved.addr, size, value);
+    }
+
+    // Contiguous 8-hex `AAAAAAVV` shorthand (e.g. `10010099` / `FF010099`)
+    if (/^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+      const raw = Number.parseInt(trimmed, 16) >>> 0;
+      const rawAddr = (raw >>> 8) & 0x00ffffff;
+      const value = raw & 0xff;
+      const resolved = resolveM68k(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+        );
+      }
+      return makeRamEntry(resolved.regionId, resolved.addr, 1, value);
+    }
+
+    throw new Error(
+      `Unrecognized ${systemName} cheat '${rawCode}'. Expected ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, Z80:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, or 8-hex AAAAAAVV.`,
+    );
+  }
+
+  let mainPart = trimmed;
+  let eqCompare: { readonly value: number; readonly len: number } | undefined;
+  const eqIdx = trimmed.indexOf("=");
+  if (eqIdx >= 0) {
+    const rhs = trimmed.slice(eqIdx + 1);
+    if (rhs.includes("=") || rhs.includes(":")) {
+      throw new Error(`Invalid compare suffix in ${systemName} cheat '${rawCode}'`);
+    }
+    mainPart = trimmed.slice(0, eqIdx);
+    eqCompare = parseM68kZ80Hex(rhs);
+  }
+
+  const parts = mainPart.split(":").map((p) => p.trim());
+  const headUpper = (parts[0] ?? "").toUpperCase();
+
+  // ROM:ADDR:VAL[=CMP] or ROM:ADDR:SIZE(1|8|U8):VAL[=CMP]
+  if (headUpper === "ROM" && (parts.length === 3 || parts.length === 4)) {
+    const addr = parseM68kZ80Hex(parts[1]!).value;
+    let valTok: string;
+    if (parts.length === 4) {
+      if (parseExplicitM68kWidth(parts[2]!) !== 1) {
+        throw new Error("ROM compare-and-replace cheat width must be 8-bit (1/8/u8)");
+      }
+      valTok = parts[3]!;
+    } else {
+      valTok = parts[2]!;
+    }
+    const value = parseM68kZ80Hex(valTok).value;
+    if (value > 0xff) {
+      throw new Error("ROM cheat replacement value must fit in u8 (00..=FF)");
+    }
+    let compare: number | undefined;
+    if (eqCompare !== undefined) {
+      if (eqCompare.value > 0xff) {
+        throw new Error("ROM cheat compare value must fit in u8 (00..=FF)");
+      }
+      compare = eqCompare.value & 0xff;
+    }
+    return {
+      id: makeCheatId(),
+      name: name?.trim() || `${systemName} ROM $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+      code: canonicalCode,
+      kind: "rom-compare-replace",
+      enabled: true,
+      addr: addr >>> 0,
+      size: 1,
+      value: value & 0xff,
+      ...(compare !== undefined ? { compare } : {}),
+    };
+  }
+
+  const decodeMidLast = (
+    regionId: number,
+    addr: number,
+    mid: string,
+    last: string,
+  ): CheatEntry => {
+    const explicitWidth = parseExplicitM68kWidth(mid);
+    if (explicitWidth !== null) {
+      const { value } = parseM68kZ80Hex(last);
+      validateM68kValueForWidth(value, explicitWidth, "value");
+      let compare: number | undefined;
+      if (eqCompare !== undefined) {
+        validateM68kValueForWidth(eqCompare.value, explicitWidth, "compare");
+        compare = eqCompare.value;
+      }
+      return makeRamEntry(regionId, addr, explicitWidth, value, compare);
+    }
+    if (eqCompare === undefined) {
+      const { value, len: vLen } = parseM68kZ80Hex(mid);
+      const { value: cmp, len: cLen } = parseM68kZ80Hex(last);
+      const size = inferM68kWidthFromHexLen(Math.max(vLen, cLen));
+      return makeRamEntry(regionId, addr, size, value, cmp);
+    }
+    throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+  };
+
+  // Z80:ADDR=VAL, Z80:ADDR:VAL[=CMP], Z80:ADDR:SIZE:VAL[=CMP], Z80:ADDR:VAL:CMP
+  if (headUpper === "Z80" && (parts.length === 2 || parts.length === 3 || parts.length === 4)) {
+    const { value: rawAddr } = parseM68kZ80Hex(parts[1]!);
+    const addr = resolveZ80(rawAddr);
+    if (addr === null) {
+      throw new Error(
+        `${systemName} Z80 RAM address 0x${rawAddr.toString(16).toUpperCase().padStart(4, "0")} out of range (${z80RangeDesc})`,
+      );
+    }
+    if (parts.length === 2) {
+      if (eqCompare === undefined) {
+        throw new Error(`Missing value in ${systemName} Z80 cheat '${rawCode}'`);
+      }
+      const size = inferM68kWidthFromHexLen(eqCompare.len);
+      return makeRamEntry(1, addr, size, eqCompare.value);
+    }
+    if (parts.length === 3) {
+      const { value, len: vLen } = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== undefined) {
+        const size = inferM68kWidthFromHexLen(Math.max(vLen, eqCompare.len));
+        return makeRamEntry(1, addr, size, value, eqCompare.value);
+      }
+      const size = inferM68kWidthFromHexLen(vLen);
+      return makeRamEntry(1, addr, size, value);
+    }
+    return decodeMidLast(1, addr, parts[2]!, parts[3]!);
+  }
+
+  // ADDR:VAL[=CMP]
+  if (parts.length === 2) {
+    const { value: rawAddr } = parseM68kZ80Hex(parts[0]!);
+    const resolved = resolveM68k(rawAddr);
+    if (!resolved) {
+      throw new Error(
+        `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+      );
+    }
+    const { value, len: vLen } = parseM68kZ80Hex(parts[1]!);
+    if (eqCompare !== undefined) {
+      const size = inferM68kWidthFromHexLen(Math.max(vLen, eqCompare.len));
+      return makeRamEntry(resolved.regionId, resolved.addr, size, value, eqCompare.value);
+    }
+    const size = inferM68kWidthFromHexLen(vLen);
+    return makeRamEntry(resolved.regionId, resolved.addr, size, value);
+  }
+
+  // ADDR:SIZE:VAL[=CMP] or ADDR:VAL:CMP
+  if (parts.length === 3) {
+    const { value: rawAddr } = parseM68kZ80Hex(parts[0]!);
+    const resolved = resolveM68k(rawAddr);
+    if (!resolved) {
+      throw new Error(
+        `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+      );
+    }
+    return decodeMidLast(resolved.regionId, resolved.addr, parts[1]!, parts[2]!);
+  }
+
+  // REGION:ADDR:SIZE:VAL[=CMP] or REGION:ADDR:VAL:CMP
+  if (parts.length === 4) {
+    const regVal = parseM68kZ80Hex(parts[0]!).value;
+    if (regVal > 0xff) {
+      throw new Error("region_id must fit in u8");
+    }
+    const regionId = regVal & 0xff;
+    const { value: rawAddr } = parseM68kZ80Hex(parts[1]!);
+    let addr: number;
+    if (regionId === 0) {
+      const resolved = resolveM68k(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `${systemName} 68k WRAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range (${m68kRangeDesc})`,
+        );
+      }
+      addr = resolved.addr;
+    } else if (regionId === 1) {
+      const resolvedZ80 = resolveZ80(rawAddr);
+      if (resolvedZ80 === null) {
+        throw new Error(
+          `${systemName} Z80 RAM address 0x${rawAddr.toString(16).toUpperCase().padStart(4, "0")} out of range (${z80RangeDesc})`,
+        );
+      }
+      addr = resolvedZ80;
+    } else {
+      throw new Error(
+        `Unsupported ${systemName} cheat region ${regionId} (expected 0 = 68k WRAM or 1 = Z80 RAM)`,
+      );
+    }
+    return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+  }
+
+  throw new Error(
+    `Invalid ${systemName} cheat syntax '${rawCode}' (expected ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], Z80:ADDR:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], or ROM:ADDR:VAL[=CMP])`,
+  );
+}
+
+/**
+ * Clean-room SNK Neo Geo cheat decoder matching Rust `wasmulator_runtime::NeoGeoCheatDecoder` 1:1.
+ * Normalizes 68k WRAM `$100000..=$10FFFF` / `$0000..=$FFFF` -> region 0 (`$0000..=$FFFF`)
+ * and Z80 Sound RAM `$F800..=$FFFF` / `$0000..=$07FF` -> region 1 (`$0000..=$07FF`).
+ */
+export class NeoGeoCheatDecoder {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0x100000 && a <= 0x10ffff) {
+      return { regionId: 0, addr: a & 0xffff };
+    }
+    if (a <= 0xffff) {
+      return { regionId: 0, addr: a };
+    }
+    return null;
+  }
+
+  static resolveZ80RamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0xf800 && a <= 0xffff) {
+      return a & 0x07ff;
+    }
+    if (a <= 0x07ff) {
+      return a;
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    return decodeM68kZ80RawCheat(
+      rawCode,
+      name,
+      "Neo Geo",
+      "0x100000..=0x10FFFF or 0x0000..=0xFFFF",
+      "0xF800..=0xFFFF or 0x0000..=0x07FF",
+      NeoGeoCheatDecoder.resolveRamAddress,
+      NeoGeoCheatDecoder.resolveZ80RamAddress,
+    );
+  }
+}
+
+/**
+ * Clean-room Capcom CPS-1 / CPS-2 cheat decoder matching Rust `wasmulator_runtime::CpsCheatDecoder` 1:1.
+ * Normalizes 68k WRAM `$FF0000..=$FFFFFF` / `$0000..=$FFFF` -> region 0 (`$0000..=$FFFF`)
+ * and Z80 Sound RAM `$D000..=$D7FF` / `$C000..=$CFFF` / `$F000..=$FFFF` / `$0000..=$0FFF` -> region 1.
+ */
+export class CpsCheatDecoder {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0xff0000 && a <= 0xffffff) {
+      return { regionId: 0, addr: a & 0xffff };
+    }
+    if (a <= 0xffff) {
+      return { regionId: 0, addr: a };
+    }
+    return null;
+  }
+
+  static resolveZ80RamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0xd000 && a <= 0xd7ff) {
+      return a & 0x07ff;
+    }
+    if ((a >= 0xc000 && a <= 0xcfff) || (a >= 0xf000 && a <= 0xffff)) {
+      return a & 0x0fff;
+    }
+    if (a <= 0x0fff) {
+      return a;
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    return decodeM68kZ80RawCheat(
+      rawCode,
+      name,
+      "CPS",
+      "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF",
+      "0xD000..=0xD7FF, 0xC000..=0xCFFF, 0xF000..=0xFFFF, or 0x0000..=0x0FFF",
+      CpsCheatDecoder.resolveRamAddress,
+      CpsCheatDecoder.resolveZ80RamAddress,
+    );
   }
 }

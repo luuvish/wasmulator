@@ -26,7 +26,8 @@ import {
   type WorkerBlockStorageBridge,
 } from "../storage/block-storage.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
-import { classifyNeoGeoBundleFiles } from "./neogeo-control.js";
+import { classifyCpsBundleFiles } from "./cps-control.js";
+import { classifyNeoGeoBundleFiles, sortRomFilesNatural } from "./neogeo-control.js";
 
 export type DcControlMessage = Extract<
   MainToWorkerMessage,
@@ -332,9 +333,21 @@ export interface DcGdiMatchResult<T extends { readonly name: string }> {
 export type DroppedMediaSelection<T extends { readonly name: string }> =
   | { readonly kind: "dc-gdi-bundle"; readonly gdiFile: T; readonly companionFiles: T[] }
   | { readonly kind: "saturn-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
-  | { readonly kind: "neogeo-rom-bundle"; readonly files: T[] }
-  | { readonly kind: "cps-rom-bundle"; readonly files: T[] }
-  | { readonly kind: "single"; readonly file: T };
+  | {
+      readonly kind: "neogeo-rom-bundle";
+      readonly files: T[];
+      readonly companionSaveFiles?: T[];
+    }
+  | {
+      readonly kind: "cps-rom-bundle";
+      readonly files: T[];
+      readonly companionSaveFiles?: T[];
+    }
+  | {
+      readonly kind: "single";
+      readonly file: T;
+      readonly companionSaveFiles?: T[];
+    };
 
 export interface DcGdiTrackSource {
   readonly name: string;
@@ -422,6 +435,17 @@ export function matchGdiTrackFiles<T extends { readonly name: string }>(
   return { referencedTracks, matched, missing };
 }
 
+const STANDALONE_ARCADE_CONTAINER_RE = /\.(?:neo|cps|cps1|cps2|zip)$/i;
+const ARCADE_SAVE_FILE_RE = /\.(?:mem|mcr|nv|nvram|eep|sav|srm)$/i;
+
+function isStandaloneArcadeContainer(name: string): boolean {
+  return STANDALONE_ARCADE_CONTAINER_RE.test(name.trim());
+}
+
+function isArcadeSaveFile(name: string): boolean {
+  return ARCADE_SAVE_FILE_RE.test(name.trim());
+}
+
 /**
  * Classifies a 1-or-more file selection/drop:
  * - If any `.gdi` file is present, groups it with all companion track files into a Dreamcast
@@ -429,6 +453,12 @@ export function matchGdiTrackFiles<T extends { readonly name: string }>(
  * - When `activeSystem === "saturn"` and any `.cue` file is present, groups it with all
  *   companion track files (`.bin`/`.iso`/`.wav`/`.raw`) into a Sega Saturn multi-track `.cue`
  *   bundle (and catches lone `.cue` drops so raw ASCII text is never passed to `mount_media`).
+ * - Excludes standalone arcade containers (`.neo`, `.cps`, `.cps1`, `.cps2`, `.zip`) and save
+ *   files (`.mem`, `.mcr`, `.nv`, `.nvram`, `.eep`, `.sav`, `.srm`) from multi-file ZIP bundle
+ *   packing.
+ * - Prioritizes `activeSystem === "cps"` before `ngClass.looksLikeNeoGeoBundle` so CPS multi-file
+ *   sets with shared `p`/`c`/`m`/`v` names are never hijacked to Neo Geo, and detects CPS bundles
+ *   cross-system when CPS-specific `g`/`z`/`o`/`q` tags are present.
  */
 export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
   files: readonly T[],
@@ -454,17 +484,60 @@ export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
     }
   }
   if (files.length > 1) {
-    const ngClass = classifyNeoGeoBundleFiles(files);
-    if (activeSystem === "neogeo" || ngClass.looksLikeNeoGeoBundle) {
+    const standaloneContainer = files.find((f) => isStandaloneArcadeContainer(f.name));
+    const saveFiles = files.filter((f) => isArcadeSaveFile(f.name));
+    const bundleCandidates = files.filter(
+      (f) => !isStandaloneArcadeContainer(f.name) && !isArcadeSaveFile(f.name),
+    );
+    const extraSaves = saveFiles.length > 0 ? { companionSaveFiles: saveFiles } : {};
+
+    if (!standaloneContainer && bundleCandidates.length > 1) {
+      if (activeSystem === "cps") {
+        return {
+          kind: "cps-rom-bundle",
+          files: sortRomFilesNatural(bundleCandidates),
+          ...extraSaves,
+        };
+      }
+      if (activeSystem === "neogeo") {
+        return {
+          kind: "neogeo-rom-bundle",
+          files: sortRomFilesNatural(bundleCandidates),
+          ...extraSaves,
+        };
+      }
+      const cpsClass = classifyCpsBundleFiles(bundleCandidates);
+      if (cpsClass.looksLikeCpsBundle) {
+        return {
+          kind: "cps-rom-bundle",
+          files: sortRomFilesNatural(bundleCandidates),
+          ...extraSaves,
+        };
+      }
+      const ngClass = classifyNeoGeoBundleFiles(bundleCandidates);
+      if (ngClass.looksLikeNeoGeoBundle) {
+        return {
+          kind: "neogeo-rom-bundle",
+          files: sortRomFilesNatural(bundleCandidates),
+          ...extraSaves,
+        };
+      }
+    }
+
+    if (standaloneContainer) {
       return {
-        kind: "neogeo-rom-bundle",
-        files: [...files],
+        kind: "single",
+        file: standaloneContainer,
+        ...extraSaves,
       };
     }
-    if (activeSystem === "cps") {
+    if (saveFiles.length > 0) {
+      const primary = bundleCandidates[0] ?? files[0]!;
+      const remainingSaves = saveFiles.filter((f) => f !== primary);
       return {
-        kind: "cps-rom-bundle",
-        files: [...files],
+        kind: "single",
+        file: primary,
+        ...(remainingSaves.length > 0 ? { companionSaveFiles: remainingSaves } : {}),
       };
     }
   }

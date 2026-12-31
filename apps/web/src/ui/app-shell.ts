@@ -173,7 +173,7 @@ import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
 } from "../worker/dc-control.js";
-import { packUncompressedRomBundleZip } from "../worker/neogeo-control.js";
+import { createStreamingRomBundleZipFile } from "../worker/neogeo-control.js";
 import { matchCueTrackFiles } from "../worker/saturn-control.js";
 import {
   hasPc98TelemetryChanged,
@@ -260,10 +260,12 @@ import {
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  LEGACY_NEOGEO_NVRAM_FILENAME,
   NEOGEO_CONFIG_STORAGE_KEY,
   NEOGEO_HLE_BIOS_BADGE,
   neogeoMemcardFilename,
   neogeoNvramFilename,
+  readPersistedNeoGeoNvram,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
   PC98_CONFIG_STORAGE_KEY,
@@ -404,10 +406,12 @@ export {
   ndsBatterySaveFilename,
   NDS_CONFIG_STORAGE_KEY,
   NDS_HLE_DEFAULT_BADGE,
+  LEGACY_NEOGEO_NVRAM_FILENAME,
   NEOGEO_CONFIG_STORAGE_KEY,
   NEOGEO_HLE_BIOS_BADGE,
   neogeoMemcardFilename,
   neogeoNvramFilename,
+  readPersistedNeoGeoNvram,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
   PC98_CONFIG_STORAGE_KEY,
@@ -597,6 +601,9 @@ export class WasmulatorApp {
   private unbindPointerLock: (() => void) | null = null;
   private unbindAbsoluteTouch: (() => void) | null = null;
   private lastHudUpdate = 0;
+  private viewportCssWidth = 640;
+  private viewportCssHeight = 480;
+  private viewportDpr = 1;
 
   // DOM Elements
   private toolbarEl!: WmulToolbarElement;
@@ -1922,6 +1929,7 @@ export class WasmulatorApp {
           this.serverSystemLoaded = false;
           this.activeCore = this.serverCore;
           this.syncServerCanvases();
+          this.syncServerDisplayCalibration();
           this.canvasEl.hidden = true;
           this.serverCanvasEl.hidden = false;
           this.emptyOverlayEl.hidden = true;
@@ -1963,6 +1971,9 @@ export class WasmulatorApp {
           this.handleServerFrameMeta(meta);
         },
         onVideoFrame: (pkt) => {
+          if (pkt.displayId === 0) {
+            this.syncServerDisplayCalibration();
+          }
           if (shouldUpdateServerHudRuntimeModeForDisplay(pkt.displayId)) {
             this.hudEl.update({
               runtimeModeLabel: formatServerVideoTier(pkt.codec),
@@ -2535,6 +2546,7 @@ export class WasmulatorApp {
       const prevScale3d = this.calibration.scale3d;
       this.calibration = (ev as CustomEvent<{ calibration: CalibrationConfig }>).detail.calibration;
       this.workerClient?.setCalibration(this.calibration);
+      this.syncServerDisplayCalibration();
       void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
       if (this.systemSlug === "nds") {
         this.ndsConfig = {
@@ -3382,6 +3394,7 @@ export class WasmulatorApp {
         neogeoCropOverscan: this.neogeoConfig.cropOverscan,
         neogeoSpriteLimit: this.neogeoConfig.spriteLimit,
       });
+      this.syncServerDisplayCalibration();
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         neogeoConfig: this.neogeoConfig,
@@ -3446,6 +3459,7 @@ export class WasmulatorApp {
       void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
       this.workerClient?.setCpsRotation(rotation, nextRotateControls);
       this.workerClient?.setCalibration(this.calibration);
+      this.syncServerDisplayCalibration();
       this.forwardServerConfig({
         cpsRotation: rotation,
         cpsTateRotateControls: nextRotateControls,
@@ -3733,7 +3747,12 @@ export class WasmulatorApp {
         slotId === NEOGEO_MEDIA_SLOT.CART &&
         selection?.kind === "neogeo-rom-bundle"
       ) {
-        void this.handleArcadeRomBundle("neogeo", selection.files);
+        void (async () => {
+          await this.handleArcadeRomBundle("neogeo", selection.files);
+          for (const saveFile of selection.companionSaveFiles ?? []) {
+            await this.handleDroppedOrSelectedFile(saveFile);
+          }
+        })();
         return;
       }
       if (
@@ -3741,10 +3760,26 @@ export class WasmulatorApp {
         slotId === CPS_MEDIA_SLOT.ROMSET &&
         selection?.kind === "cps-rom-bundle"
       ) {
-        void this.handleArcadeRomBundle("cps", selection.files);
+        void (async () => {
+          await this.handleArcadeRomBundle("cps", selection.files);
+          for (const saveFile of selection.companionSaveFiles ?? []) {
+            await this.handleDroppedOrSelectedFile(saveFile);
+          }
+        })();
         return;
       }
-      void this.mountFileIntoSlot(slotId, file);
+      const primaryFile = selection?.kind === "single" ? selection.file : file;
+      const extraSaves = selection?.kind === "single" ? selection.companionSaveFiles : undefined;
+      if (extraSaves && extraSaves.length > 0) {
+        void (async () => {
+          await this.mountFileIntoSlot(slotId, primaryFile);
+          for (const saveFile of extraSaves) {
+            await this.handleDroppedOrSelectedFile(saveFile);
+          }
+        })();
+        return;
+      }
+      void this.mountFileIntoSlot(slotId, primaryFile);
     });
     this.root.addEventListener("wmul:slot-eject", (ev) => {
       const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
@@ -3879,6 +3914,19 @@ export class WasmulatorApp {
       this.workerClient?.clearFirmware(key);
       if (key === "opl4_wavebank") {
         this.opl4WavebankLoaded = false;
+      }
+      if (this.serverConnected && this.serverCore) {
+        try {
+          await this.serverCore.clearFirmware(key);
+          this.toast.show(`Cleared firmware slot '${key}' on Local Native Server.`, "info");
+        } catch (err) {
+          this.toast.show(
+            `Server clear firmware '${key}' failed: ${err instanceof Error ? err.message : String(err)}`,
+            "warn",
+          );
+        }
+        await this.refreshStoragePanel();
+        return;
       }
       if (!this.hasMountedMedia) {
         this.pendingBiosHardReset = false;
@@ -4453,10 +4501,12 @@ export class WasmulatorApp {
         } else if (slug === "32x") {
           this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
         } else if (slug === "neogeo") {
+          await this.syncServerOpfsFirmware("neogeo");
           this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
         } else if (slug === "cps") {
           this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
         }
+        this.syncServerDisplayCalibration();
         this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, serverConnected: true });
       } catch (err) {
@@ -5179,10 +5229,16 @@ export class WasmulatorApp {
     }
     if (selection.kind === "neogeo-rom-bundle") {
       await this.handleArcadeRomBundle("neogeo", selection.files);
+      for (const saveFile of selection.companionSaveFiles ?? []) {
+        await this.handleDroppedOrSelectedFile(saveFile);
+      }
       return;
     }
     if (selection.kind === "cps-rom-bundle") {
       await this.handleArcadeRomBundle("cps", selection.files);
+      for (const saveFile of selection.companionSaveFiles ?? []) {
+        await this.handleDroppedOrSelectedFile(saveFile);
+      }
       return;
     }
     // Also detect multi-file Saturn .cue + companion .bin/.iso drops when another system is active.
@@ -5213,6 +5269,9 @@ export class WasmulatorApp {
       }
     }
     await this.handleDroppedOrSelectedFile(selection.file);
+    for (const saveFile of selection.companionSaveFiles ?? []) {
+      await this.handleDroppedOrSelectedFile(saveFile);
+    }
   }
 
   private async handleSaturnCueBundle(
@@ -5391,23 +5450,11 @@ export class WasmulatorApp {
       await this.systemInitBarrier.promise;
     }
 
-    const entries: Array<{ readonly name: string; readonly bytes: Uint8Array }> = [];
-    for (const f of files) {
-      entries.push({
-        name: f.name,
-        bytes: new Uint8Array(await f.arrayBuffer()),
-      });
-    }
-    const zipBytes = packUncompressedRomBundleZip(entries);
     const firstStem = (files[0]?.name ?? `${targetSlug}-bundle`)
       .replace(/\.[^.]+$/, "")
       .replace(/[^a-zA-Z0-9._-]+/g, "_");
     const bundleName = `${firstStem || `${targetSlug}-bundle`}.zip`;
-    const copy = new Uint8Array(zipBytes.byteLength);
-    copy.set(zipBytes);
-    const bundledFile = new File([copy.buffer], bundleName, {
-      type: "application/zip",
-    });
+    const bundledFile = await createStreamingRomBundleZipFile(files, bundleName);
 
     if (this.serverConnected && this.serverCore) {
       try {
@@ -5417,11 +5464,15 @@ export class WasmulatorApp {
         this.hasMountedMedia = true;
         this.currentMediaName = bundleName;
         this.pacer.resetClock();
+        if (targetSlug === "neogeo") {
+          await this.syncServerOpfsFirmware("neogeo");
+        }
         this.forwardServerConfig(
           targetSlug === "neogeo"
             ? buildNeoGeoServerConfigPayload(this.neogeoConfig)
             : buildCpsServerConfigPayload(this.cpsConfig),
         );
+        this.syncServerDisplayCalibration();
         this.toolbarEl.update({ mediaName: bundleName, serverConnected: true });
         this.toast.show(
           `Packed ${files.length} unencrypted ${targetSlug === "neogeo" ? "Neo Geo" : "CPS"} ROM file(s) into '${bundleName}' (${mode}).`,
@@ -5438,7 +5489,7 @@ export class WasmulatorApp {
     }
 
     this.toast.show(
-      `Packed ${files.length} unencrypted ${targetSlug === "neogeo" ? "Neo Geo" : "CPS"} ROM file(s) into '${bundleName}' (uncompressed STORE ZIP).`,
+      `Packed ${files.length} unencrypted ${targetSlug === "neogeo" ? "Neo Geo" : "CPS"} ROM file(s) into '${bundleName}' (streaming STORE ZIP).`,
       "info",
       3200,
     );
@@ -5553,10 +5604,14 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "32x") {
           this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
         } else if (this.systemSlug === "neogeo") {
+          if (targetSlot === NEOGEO_MEDIA_SLOT.CART) {
+            await this.syncServerOpfsFirmware("neogeo");
+          }
           this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
         } else if (this.systemSlug === "cps") {
           this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
         }
+        this.syncServerDisplayCalibration();
         this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
         this.toast.show(
           mode === "remote-chunks"
@@ -5971,6 +6026,7 @@ export class WasmulatorApp {
     }
     this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
+    this.syncServerDisplayCalibration();
     this.displayPanelEl.update({
       systemSlug: descriptor.slug,
       displays: descriptor.displays,
@@ -6251,7 +6307,7 @@ export class WasmulatorApp {
         );
         persistedSizes.set(NEOGEO_MEDIA_SLOT.MEMCARD, savedMemcard.byteLength);
       }
-      const savedNvram = await this.opfs.readBytes("saves", neogeoNvramFilename());
+      const savedNvram = await readPersistedNeoGeoNvram(this.opfs);
       if (savedNvram) {
         this.workerClient?.mountMediaBytes(
           NEOGEO_MEDIA_SLOT.NVRAM,
@@ -6557,6 +6613,34 @@ export class WasmulatorApp {
       this.serverCanvasEl,
       shouldRouteServerDisplay1ToVmuCanvas(slug) ? this.vmuCanvasEl : null,
     );
+    this.syncServerDisplayCalibration();
+  }
+
+  private syncServerDisplayCalibration(): void {
+    if (!this.serverCore) return;
+    this.serverCore.setDisplayCalibration(
+      this.calibration,
+      this.viewportCssWidth,
+      this.viewportCssHeight,
+      this.viewportDpr,
+    );
+  }
+
+  private async syncServerOpfsFirmware(slug: SystemSlug): Promise<void> {
+    if (!this.serverConnected || !this.serverCore) return;
+    if (slug !== "neogeo") return;
+    const bytes =
+      (await this.opfs.readFirmware("neogeo", "neogeo-bios")) ??
+      (await this.opfs.readBytes("bios", "neogeo-bios"));
+    if (!bytes) return;
+    try {
+      await this.serverCore.mountFirmware("neogeo-bios", bytes);
+    } catch (err) {
+      this.toast.show(
+        `Server Neo Geo BIOS auto-mount failed: ${err instanceof Error ? err.message : String(err)}`,
+        "warn",
+      );
+    }
   }
 
   private syncVmuBezelVisibility(): void {
@@ -6967,10 +7051,12 @@ export class WasmulatorApp {
       } else if (desc.slug === "32x") {
         this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
       } else if (desc.slug === "neogeo") {
+        await this.syncServerOpfsFirmware("neogeo");
         this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
       } else if (desc.slug === "cps") {
         this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
       }
+      this.syncServerDisplayCalibration();
       this.toolbarEl.update({
         systemSlug: desc.slug,
         mediaName: this.currentMediaName,
@@ -7096,11 +7182,15 @@ export class WasmulatorApp {
     const syncSize = (): void => {
       const rect = this.viewportEl.getBoundingClientRect();
       const dpr = Math.min(2, window.devicePixelRatio || 1);
+      this.viewportCssWidth = Math.max(256, Math.floor(rect.width));
+      this.viewportCssHeight = Math.max(240, Math.floor(rect.height));
+      this.viewportDpr = dpr;
       const w = Math.max(256, Math.floor(rect.width * dpr));
       const h = Math.max(240, Math.floor(rect.height * dpr));
       this.canvasPixelWidth = w;
       this.canvasPixelHeight = h;
       this.workerClient?.resize(w, h);
+      this.syncServerDisplayCalibration();
     };
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => syncSize());

@@ -1967,18 +1967,24 @@ export function detectSystemFromMedia(
         return "sms";
       }
     }
-    // SNK Neo Geo unencrypted .neo container magic ("NEO\x01") or 68k P-ROM header ("NEO-GEO" at $100)
+    // SNK Neo Geo unencrypted .neo container magic ("NEO\x01" / "NEO\x00") or 68k P-ROM header
+    // ("NEO-GEO" or 16-bit byte-swapped "EN-OEG" at $100)
     if (
       (headerBytes[0] === 0x4e &&
         headerBytes[1] === 0x45 &&
         headerBytes[2] === 0x4f &&
-        headerBytes[3] === 0x01) ||
-      asciiMatchAt(headerBytes, 0x100, "NEO-GEO")
+        (headerBytes[3] === 0x01 || headerBytes[3] === 0x00)) ||
+      asciiMatchAt(headerBytes, 0x100, "NEO-GEO") ||
+      asciiMatchAt(headerBytes, 0x100, "EN-OEG")
     ) {
       return "neogeo";
     }
-    // Capcom CPS-1 / CPS-2 unencrypted container magic ("CPS1" / "CPS2")
-    if (asciiMatchAt(headerBytes, 0, "CPS1") || asciiMatchAt(headerBytes, 0, "CPS2")) {
+    // Capcom CPS-1 / CPS-1 QSound / CPS-2 unencrypted container magic ("CPS1" / "CPSQ" / "CPS2")
+    if (
+      asciiMatchAt(headerBytes, 0, "CPS1") ||
+      asciiMatchAt(headerBytes, 0, "CPSQ") ||
+      asciiMatchAt(headerBytes, 0, "CPS2")
+    ) {
       return "cps";
     }
   }
@@ -2317,10 +2323,15 @@ export function detectMediaSlotForFilename(
     return SEGA32X_MEDIA_SLOT.CARTRIDGE;
   }
   if (slug === "neogeo") {
-    if (lower.endsWith(".nv") || lower.endsWith(".nvram") || lower.includes("nvram")) {
+    if (
+      lower.endsWith(".nv") ||
+      lower.endsWith(".nvram") ||
+      lower.endsWith(".srm") ||
+      lower.includes("nvram")
+    ) {
       return NEOGEO_MEDIA_SLOT.NVRAM;
     }
-    if (lower.endsWith(".mem") || lower.endsWith(".mcr") || lower.endsWith(".sav") || lower.endsWith(".srm")) {
+    if (lower.endsWith(".mem") || lower.endsWith(".mcr") || lower.endsWith(".sav")) {
       return NEOGEO_MEDIA_SLOT.MEMCARD;
     }
     return NEOGEO_MEDIA_SLOT.CART;

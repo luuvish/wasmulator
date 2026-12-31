@@ -110,6 +110,7 @@ export function dispatchSnesControlMessage(
       try {
         core.clearFirmware?.(msg.slotKey);
         return {
+          clearRewind: true,
           response: {
             type: "firmware-cleared",
             slotKey: msg.slotKey,

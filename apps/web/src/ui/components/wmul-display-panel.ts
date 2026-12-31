@@ -103,7 +103,11 @@ import {
 } from "../../renderer/calibration.js";
 import { BUILT_IN_SHADERS, getBuiltInShaderMeta } from "../../renderer/post-shaders.js";
 import type { BuiltInShaderId } from "../../renderer/types.js";
-import { resolveSecondaryDisplayUiPolicy } from "../shell-policy.js";
+import {
+  formatDipSwitchHex,
+  parseDipSwitchByte,
+  resolveSecondaryDisplayUiPolicy,
+} from "../shell-policy.js";
 
 export interface DisplayPanelState {
   systemSlug: SystemSlug;
@@ -908,8 +912,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>Hardware 96 Sprites / Scanline Limit</span>
           </label>
           <div class="wmul-field wmul-mt">
-            <label for="wmul-neogeo-dip-switches">MVS Hardware DIP Switches (0–255 / 0x00–0xFF)</label>
-            <input id="wmul-neogeo-dip-switches" type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="neogeo-dip-switches" />
+            <label for="wmul-neogeo-dip-switches">MVS Hardware DIP Switches (<code>0x00</code>–<code>0xFF</code> or 0–255) · <code data-el="neogeo-dip-hex">0x00</code></label>
+            <input id="wmul-neogeo-dip-switches" type="text" inputmode="text" spellcheck="false" autocomplete="off" placeholder="0x00" class="wmul-input wmul-input--sm" data-el="neogeo-dip-switches" />
           </div>
           <p class="wmul-hint">LSPC2 380-sprite vertical-strip renderer with shrink tables, Fix layer, YM2610 OPNB audio &amp; zero proprietary decryption keys.</p>
         </div>
@@ -958,16 +962,16 @@ export class WmulDisplayPanelElement extends HTMLElement {
           </label>
           <div class="wmul-row wmul-mt">
             <label class="wmul-field">
-              <span>DIP A</span>
-              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-a" />
+              <span>DIP A (<code data-el="cps-dip-a-hex">0xFF</code>)</span>
+              <input type="text" inputmode="text" spellcheck="false" autocomplete="off" placeholder="0xFF" class="wmul-input wmul-input--sm" data-el="cps-dip-a" />
             </label>
             <label class="wmul-field">
-              <span>DIP B</span>
-              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-b" />
+              <span>DIP B (<code data-el="cps-dip-b-hex">0xFF</code>)</span>
+              <input type="text" inputmode="text" spellcheck="false" autocomplete="off" placeholder="0xFF" class="wmul-input wmul-input--sm" data-el="cps-dip-b" />
             </label>
             <label class="wmul-field">
-              <span>DIP C</span>
-              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-c" />
+              <span>DIP C (<code data-el="cps-dip-c-hex">0xFF</code>)</span>
+              <input type="text" inputmode="text" spellcheck="false" autocomplete="off" placeholder="0xFF" class="wmul-input wmul-input--sm" data-el="cps-dip-c" />
             </label>
           </div>
           <p class="wmul-hint">Scroll 1/2/3 + Rowscroll + Objects + Starfield with crisp 224×384 (3:4 DAR) TATE vertical mode. Zero Kabuki/CPS-2 XOR keys or QSound DSP ROMs.</p>
@@ -1682,8 +1686,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
     });
 
     this.querySelector<HTMLInputElement>('[data-el="neogeo-dip-switches"]')?.addEventListener("change", (ev) => {
-      const raw = Number((ev.target as HTMLInputElement).value);
-      const dipSwitches = Number.isFinite(raw) ? Math.max(0, Math.min(255, Math.trunc(raw))) : 0;
+      const input = ev.target as HTMLInputElement;
+      const dipSwitches = parseDipSwitchByte(input.value, this.state.neogeoConfig.dipSwitches);
+      const formatted = formatDipSwitchHex(dipSwitches);
+      input.value = formatted;
+      const hexBadge = this.querySelector<HTMLElement>('[data-el="neogeo-dip-hex"]');
+      if (hexBadge) hexBadge.textContent = formatted;
       this.state.neogeoConfig = { ...this.state.neogeoConfig, dipSwitches };
       this.emit("wmul:neogeo-dip-switches-change", { dipSwitches });
     });
@@ -1739,13 +1747,18 @@ export class WmulDisplayPanelElement extends HTMLElement {
     });
 
     const emitCpsDips = (): void => {
-      const parseDip = (sel: string, fb: number): number => {
-        const raw = Number(this.querySelector<HTMLInputElement>(sel)?.value);
-        return Number.isFinite(raw) ? Math.max(0, Math.min(255, Math.trunc(raw))) : fb;
+      const parseDip = (sel: string, hexSel: string, fb: number): number => {
+        const input = this.querySelector<HTMLInputElement>(sel);
+        const val = parseDipSwitchByte(input?.value ?? "", fb);
+        const formatted = formatDipSwitchHex(val);
+        if (input) input.value = formatted;
+        const badge = this.querySelector<HTMLElement>(hexSel);
+        if (badge) badge.textContent = formatted;
+        return val;
       };
-      const dipA = parseDip('[data-el="cps-dip-a"]', this.state.cpsConfig.dipA);
-      const dipB = parseDip('[data-el="cps-dip-b"]', this.state.cpsConfig.dipB);
-      const dipC = parseDip('[data-el="cps-dip-c"]', this.state.cpsConfig.dipC);
+      const dipA = parseDip('[data-el="cps-dip-a"]', '[data-el="cps-dip-a-hex"]', this.state.cpsConfig.dipA);
+      const dipB = parseDip('[data-el="cps-dip-b"]', '[data-el="cps-dip-b-hex"]', this.state.cpsConfig.dipB);
+      const dipC = parseDip('[data-el="cps-dip-c"]', '[data-el="cps-dip-c-hex"]', this.state.cpsConfig.dipC);
       this.state.cpsConfig = { ...this.state.cpsConfig, dipA, dipB, dipC };
       this.emit("wmul:cps-dips-change", { dipA, dipB, dipC });
     };
@@ -2129,8 +2142,11 @@ export class WmulDisplayPanelElement extends HTMLElement {
       const ngSpr = this.querySelector<HTMLInputElement>('[data-el="neogeo-sprite-limit"]');
       if (ngSpr) ngSpr.checked = this.state.neogeoConfig.spriteLimit;
 
+      const ngDipHex = formatDipSwitchHex(this.state.neogeoConfig.dipSwitches);
       const ngDip = this.querySelector<HTMLInputElement>('[data-el="neogeo-dip-switches"]');
-      if (ngDip) ngDip.value = String(this.state.neogeoConfig.dipSwitches);
+      if (ngDip) ngDip.value = ngDipHex;
+      const ngDipBadge = this.querySelector<HTMLElement>('[data-el="neogeo-dip-hex"]');
+      if (ngDipBadge) ngDipBadge.textContent = ngDipHex;
     }
 
     const cpsCard = this.querySelector<HTMLElement>('[data-el="cps-video-card"]');
@@ -2155,14 +2171,23 @@ export class WmulDisplayPanelElement extends HTMLElement {
       const cpsEcho = this.querySelector<HTMLInputElement>('[data-el="cps-qsound-echo"]');
       if (cpsEcho) cpsEcho.checked = this.state.cpsConfig.qsoundEcho;
 
+      const dipAHex = formatDipSwitchHex(this.state.cpsConfig.dipA);
       const dipA = this.querySelector<HTMLInputElement>('[data-el="cps-dip-a"]');
-      if (dipA) dipA.value = String(this.state.cpsConfig.dipA);
+      if (dipA) dipA.value = dipAHex;
+      const dipABadge = this.querySelector<HTMLElement>('[data-el="cps-dip-a-hex"]');
+      if (dipABadge) dipABadge.textContent = dipAHex;
 
+      const dipBHex = formatDipSwitchHex(this.state.cpsConfig.dipB);
       const dipB = this.querySelector<HTMLInputElement>('[data-el="cps-dip-b"]');
-      if (dipB) dipB.value = String(this.state.cpsConfig.dipB);
+      if (dipB) dipB.value = dipBHex;
+      const dipBBadge = this.querySelector<HTMLElement>('[data-el="cps-dip-b-hex"]');
+      if (dipBBadge) dipBBadge.textContent = dipBHex;
 
+      const dipCHex = formatDipSwitchHex(this.state.cpsConfig.dipC);
       const dipC = this.querySelector<HTMLInputElement>('[data-el="cps-dip-c"]');
-      if (dipC) dipC.value = String(this.state.cpsConfig.dipC);
+      if (dipC) dipC.value = dipCHex;
+      const dipCBadge = this.querySelector<HTMLElement>('[data-el="cps-dip-c-hex"]');
+      if (dipCBadge) dipCBadge.textContent = dipCHex;
     }
 
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');

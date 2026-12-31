@@ -23,8 +23,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import {
+  CpsCheatDecoder,
   getCheatFormatHint,
   getCheatPlaceholder,
+  NeoGeoCheatDecoder,
   parseCheatCode,
 } from "../src/abi/cheats.js";
 import {
@@ -88,10 +90,17 @@ import {
   type ServerWebSocketLike,
 } from "../src/server/local-server-core.js";
 import {
+  computeServerDisplayRect,
+  ServerVideoPresenter,
+  type ServerCanvas2DLike,
+  type ServerCanvasLike,
+} from "../src/server/lz4-tile-decoder.js";
+import {
   decodeServerMessage,
   encodeAuthOk,
   encodeControlResp,
   ServerMsgType,
+  ServerVideoCodec,
 } from "../src/server/protocol.js";
 import { DebouncedFlushController } from "../src/storage/debounced-flush.js";
 import { OpfsLockManager } from "../src/storage/opfs-lock.js";
@@ -119,9 +128,13 @@ import {
   cpsEepromFilename,
   createInitialCpsEepromSlotEntry,
   createInitialNeoGeoSaveSlotEntries,
+  formatDipSwitchHex,
+  LEGACY_NEOGEO_NVRAM_FILENAME,
   NEOGEO_CONFIG_STORAGE_KEY,
   neogeoMemcardFilename,
   neogeoNvramFilename,
+  parseDipSwitchByte,
+  readPersistedNeoGeoNvram,
   resolveBatteryFlushFilename,
   resolveCpsRuntimeConfig,
   resolveNeoGeoRuntimeConfig,
@@ -129,22 +142,30 @@ import {
   shouldLoadPerGameBatteryFileOnMediaMount,
 } from "../src/ui/shell-policy.js";
 import {
+  classifyCpsBundleFiles,
+  classifyCpsRomPartName,
   dispatchCpsControlMessage,
   getCpsRuntimeConfig,
+  hasCpsSpecificPartTag,
   normalizeCpsRuntimeConfig,
   recommendedCpsRewindStride,
   rotateCpsDpadBits,
 } from "../src/worker/cps-control.js";
 import { partitionDroppedMediaFiles } from "../src/worker/dc-control.js";
 import {
+  buildUncompressedRomBundleZipParts,
   classifyNeoGeoBundleFiles,
   classifyNeoGeoRomPartName,
+  compareNaturalRomNames,
+  computeBlobCrc32Streaming,
+  createStreamingRomBundleZipFile,
   dispatchNeoGeoControlMessage,
   getNeoGeoRuntimeConfig,
   normalizeNeoGeoRuntimeConfig,
   packUncompressedRomBundleZip,
   recommendedNeoGeoRewindStride,
 } from "../src/worker/neogeo-control.js";
+import { dispatchSnesControlMessage } from "../src/worker/snes-control.js";
 
 function makeBaseBridge(
   displayName: string,
@@ -930,9 +951,10 @@ test("MockCore('neogeo') & MockCore('cps') full lifecycle: frames, overscan, TAT
   ng.setNeoGeoMachineMode("mvs");
   assert.equal(ng.descriptor.nativeFpsNum, NEOGEO_MVS_FPS.num);
 
-  // Raw 68k WRAM cheat ($100000..$10FFFF)
+  // Raw 68k WRAM cheat ($100000..$10FFFF normalized to 64 KiB offset $0000..$FFFF)
   const ngCheat = parseCheatCode("100010:77", "NG Lives", "neogeo");
-  assert.equal(ngCheat.addr, 0x100010);
+  assert.equal(ngCheat.addr, 0x0010);
+  assert.equal(ngCheat.bank, 0);
   assert.equal(ngCheat.value, 0x77);
   ng.syncCheats([ngCheat]);
   assert.ok(getCheatFormatHint("neogeo").includes("$100000"));
@@ -1023,9 +1045,10 @@ test("MockCore('neogeo') & MockCore('cps') full lifecycle: frames, overscan, TAT
   }
   assert.ok(pixelDiffs > 0, "tate-cw and tate-ccw must produce distinct rendered frames");
 
-  // Raw 68k WRAM cheat ($FF0000..$FFFFFF)
+  // Raw 68k WRAM cheat ($FF0000..$FFFFFF normalized to 64 KiB offset $0000..$FFFF)
   const cpsCheat = parseCheatCode("FF0020:42", "CPS Score", "cps");
-  assert.equal(cpsCheat.addr, 0xff0020);
+  assert.equal(cpsCheat.addr, 0x0020);
+  assert.equal(cpsCheat.bank, 0);
   cps.syncCheats([cpsCheat]);
   assert.ok(getCheatFormatHint("cps").includes("$FF0000"));
   assert.ok(getCheatPlaceholder("cps").includes("FF0100"));
@@ -1180,4 +1203,687 @@ test("LocalServerCore forwards ALL Neo Geo & CPS config keys & UI/Worker wiring 
   assert.ok(appShellSrc.includes("wmul:cps-rotation-change"));
   assert.ok(workerSrc.includes("dispatchNeoGeoControlMessage"));
   assert.ok(workerSrc.includes("dispatchCpsControlMessage"));
+});
+
+test("Phase 17 QA Fix 1: CPS/Neo Geo multi-file classification, natural numeric sort, MAME .sp*/.ep*, Darksoft names & container/save exclusion", () => {
+  // 1. Natural numeric sort puts c2 before c10 and crom2 before crom10
+  assert.ok(compareNaturalRomNames("200-c2.c2", "200-c10.c10") < 0);
+  assert.ok(compareNaturalRomNames("crom2", "crom10") < 0);
+  assert.ok(compareNaturalRomNames("vroma0", "vromb0") < 0);
+
+  // 2. Neo Geo MAME .sp*/.ep* & Darksoft names + natural sorting + distinct vAFiles/vBFiles
+  assert.equal(classifyNeoGeoRomPartName("201-p1.sp2"), "p");
+  assert.equal(classifyNeoGeoRomPartName("001-p1.ep1"), "p");
+  assert.equal(classifyNeoGeoRomPartName("001-p2.ep4"), "p");
+  assert.equal(classifyNeoGeoRomPartName("prom"), "p");
+  assert.equal(classifyNeoGeoRomPartName("crom0"), "c");
+  assert.equal(classifyNeoGeoRomPartName("crom10"), "c");
+  assert.equal(classifyNeoGeoRomPartName("srom"), "s");
+  assert.equal(classifyNeoGeoRomPartName("m1rom"), "m");
+  assert.equal(classifyNeoGeoRomPartName("vroma0"), "v");
+  assert.equal(classifyNeoGeoRomPartName("vromb0"), "v");
+
+  const darksoft = classifyNeoGeoBundleFiles([
+    { name: "crom10" },
+    { name: "vromb0" },
+    { name: "crom2" },
+    { name: "prom" },
+    { name: "srom" },
+    { name: "m1rom" },
+    { name: "vroma1" },
+    { name: "vroma0" },
+    { name: "crom1" },
+  ]);
+  assert.equal(darksoft.looksLikeNeoGeoBundle, true);
+  assert.deepEqual(
+    darksoft.cFiles.map((f) => f.name),
+    ["crom1", "crom2", "crom10"],
+  );
+  assert.deepEqual(
+    darksoft.vAFiles.map((f) => f.name),
+    ["vroma0", "vroma1"],
+  );
+  assert.deepEqual(
+    darksoft.vBFiles.map((f) => f.name),
+    ["vromb0"],
+  );
+
+  // 3. CPS classifier: P/G/Z/O/Q, MAME/ccps conventions, ordering edge cases
+  assert.equal(classifyCpsRomPartName("prog.p1"), "p");
+  assert.equal(classifyCpsRomPartName("gfx.g1"), "g");
+  assert.equal(classifyCpsRomPartName("sound.z1"), "z");
+  assert.equal(classifyCpsRomPartName("oki.o1"), "o");
+  assert.equal(classifyCpsRomPartName("qsnd.q1"), "q");
+  assert.equal(classifyCpsRomPartName("snd_oki.bin"), "o");
+  assert.equal(classifyCpsRomPartName("cps2_qsound_prog.bin"), "z");
+  assert.equal(classifyCpsRomPartName("game.01"), "z");
+  assert.equal(classifyCpsRomPartName("game.03a"), "p");
+  assert.equal(classifyCpsRomPartName("game.11m"), "q");
+  assert.equal(classifyCpsRomPartName("game.13m"), "g");
+  assert.equal(classifyCpsRomPartName("game.cps2"), "other");
+  assert.equal(classifyCpsRomPartName("board.eep"), "other");
+  assert.equal(hasCpsSpecificPartTag("gfx.g1"), true);
+  assert.equal(hasCpsSpecificPartTag("sound.z1"), true);
+  assert.equal(hasCpsSpecificPartTag("oki.o1"), true);
+  assert.equal(hasCpsSpecificPartTag("qsnd.q1"), true);
+  assert.equal(hasCpsSpecificPartTag("demo-p1.p1"), false);
+  assert.equal(hasCpsSpecificPartTag("demo-c1.c1"), false);
+
+  const cpsClass = classifyCpsBundleFiles([
+    { name: "gfx-g10.g10" },
+    { name: "prog.p1" },
+    { name: "gfx-g2.g2" },
+    { name: "sound.z1" },
+    { name: "oki.o1" },
+    { name: "qsnd.q1" },
+  ]);
+  assert.equal(cpsClass.looksLikeCpsBundle, true);
+  assert.equal(cpsClass.hasCpsSpecificTag, true);
+  assert.deepEqual(
+    cpsClass.gFiles.map((f) => f.name),
+    ["gfx-g2.g2", "gfx-g10.g10"],
+  );
+
+  // 4. CPS active drop with p1/c1/m1 is NEVER hijacked to neogeo
+  const cpsActiveShared = partitionDroppedMediaFiles(
+    [{ name: "prog.p1" }, { name: "gfx.c1" }, { name: "sound.m1" }],
+    "cps",
+  );
+  assert.equal(cpsActiveShared?.kind, "cps-rom-bundle");
+
+  // 5. Cross-system CPS drop when g/z/o/q tags are present routes to cps-rom-bundle
+  for (const files of [
+    [{ name: "prog.p1" }, { name: "gfx.g1" }],
+    [{ name: "prog.p1" }, { name: "sound.z1" }],
+    [{ name: "prog.p1" }, { name: "oki.o1" }],
+    [{ name: "prog.p1" }, { name: "qsnd.q1" }],
+    [{ name: "prog.p1" }, { name: "gfx.c1" }, { name: "qsnd.q1" }],
+    [{ name: "game.03" }, { name: "game.13m" }, { name: "game.11m" }],
+  ]) {
+    const res = partitionDroppedMediaFiles(files, "nes");
+    assert.equal(
+      res?.kind,
+      "cps-rom-bundle",
+      `Expected cps-rom-bundle for ${files.map((f) => f.name).join(", ")}`,
+    );
+  }
+
+  // 6. Cross-system Neo Geo drop with .sp2/.ep1 & c10/c2 sorts naturally
+  const ngNatural = partitionDroppedMediaFiles(
+    [
+      { name: "201-c10.c10" },
+      { name: "201-p1.sp2" },
+      { name: "201-c2.c2" },
+      { name: "201-c1.c1" },
+    ],
+    "nes",
+  );
+  assert.equal(ngNatural?.kind, "neogeo-rom-bundle");
+  if (ngNatural?.kind === "neogeo-rom-bundle") {
+    assert.deepEqual(
+      ngNatural.files.map((f) => f.name),
+      ["201-c1.c1", "201-c2.c2", "201-c10.c10", "201-p1.sp2"],
+    );
+  }
+
+  // 7. Standalone containers & saves are NEVER packed into a ZIP bundle
+  const neoWithMem = partitionDroppedMediaFiles(
+    [{ name: "card.mem" }, { name: "game.neo" }],
+    "neogeo",
+  );
+  assert.equal(neoWithMem?.kind, "single");
+  if (neoWithMem?.kind === "single") {
+    assert.equal(neoWithMem.file.name, "game.neo");
+    assert.deepEqual(
+      neoWithMem.companionSaveFiles?.map((f) => f.name),
+      ["card.mem"],
+    );
+  }
+
+  for (const container of ["game.cps", "game.cps1", "game.cps2"]) {
+    const cpsWithSave = partitionDroppedMediaFiles(
+      [{ name: container }, { name: "board.eep" }, { name: "backup.sav" }],
+      "cps",
+    );
+    assert.equal(cpsWithSave?.kind, "single");
+    if (cpsWithSave?.kind === "single") {
+      assert.equal(cpsWithSave.file.name, container);
+      assert.deepEqual(
+        cpsWithSave.companionSaveFiles?.map((f) => f.name),
+        ["board.eep", "backup.sav"],
+      );
+    }
+  }
+
+  // Saves dropped alongside a real multi-file bundle are split into companionSaveFiles
+  const bundlePlusSave = partitionDroppedMediaFiles(
+    [{ name: "prog.p1" }, { name: "gfx.g1" }, { name: "board.eep" }, { name: "extra.srm" }],
+    "cps",
+  );
+  assert.equal(bundlePlusSave?.kind, "cps-rom-bundle");
+  if (bundlePlusSave?.kind === "cps-rom-bundle") {
+    assert.deepEqual(
+      bundlePlusSave.files.map((f) => f.name),
+      ["gfx.g1", "prog.p1"],
+    );
+    assert.deepEqual(
+      bundlePlusSave.companionSaveFiles?.map((f) => f.name),
+      ["board.eep", "extra.srm"],
+    );
+  }
+
+  // Save-only drops never pack into a ZIP
+  const savesOnly = partitionDroppedMediaFiles(
+    [{ name: "neogeo-memcard.mem" }, { name: "neogeo-mvs-nvram.nv" }],
+    "neogeo",
+  );
+  assert.equal(savesOnly?.kind, "single");
+});
+
+test("Phase 17 QA Fix 2: Local Server calibrated aspect ratio on CPS 384x224 (4:3), CPS TATE 224x384 (3:4), Neo Geo 320/304x224 & integerScale", () => {
+  // 1. Pure computeServerDisplayRect math
+  const cpsCal = createCalibrationForSystem("cps");
+  const cpsNorm = computeServerDisplayRect(1920, 1080, 384, 224, cpsCal, 1);
+  assert.equal(cpsNorm.widthPx, 1440);
+  assert.equal(cpsNorm.heightPx, 1080);
+
+  const cpsTateCal = { ...cpsCal, parMode: "3:4" as const, tateRotation: "tate-cw" as const };
+  const cpsTate = computeServerDisplayRect(1920, 1080, 224, 384, cpsTateCal, 1);
+  assert.equal(cpsTate.widthPx, 810);
+  assert.equal(cpsTate.heightPx, 1080);
+
+  const cpsTateInt = computeServerDisplayRect(
+    1920,
+    1080,
+    224,
+    384,
+    { ...cpsTateCal, integerScale: true },
+    1,
+  );
+  assert.equal(cpsTateInt.widthPx, 576);
+  assert.equal(cpsTateInt.heightPx, 768);
+
+  const ngCal = createCalibrationForSystem("neogeo");
+  const ngFull = computeServerDisplayRect(1920, 1080, 320, 224, ngCal, 1);
+  const ngCrop = computeServerDisplayRect(1920, 1080, 304, 224, ngCal, 1);
+  assert.equal(ngFull.widthPx, 1440);
+  assert.equal(ngFull.heightPx, 1080);
+  assert.equal(ngCrop.widthPx, 1440);
+  assert.equal(ngCrop.heightPx, 1080);
+
+  // 2. ServerVideoPresenter applies calibrated CSS rect & objectFit="fill" on VideoPacket presentation
+  const style = { width: "", height: "", objectFit: "" };
+  const mockCtx: ServerCanvas2DLike = {
+    imageSmoothingEnabled: true,
+    putImageData() {},
+    createImageData(w: number, h: number) {
+      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) } as ImageData;
+    },
+  };
+  const mockCanvas: ServerCanvasLike = {
+    width: 640,
+    height: 480,
+    style,
+    getContext: () => mockCtx,
+  };
+  const presenter = new ServerVideoPresenter({ primaryCanvas: mockCanvas });
+  presenter.setDisplayCalibration(cpsCal, 1920, 1080, 1);
+  presenter.presentPacket({
+    displayId: 0,
+    frameSeq: 1,
+    codec: ServerVideoCodec.RawRgba,
+    keyframe: true,
+    width: 384,
+    height: 224,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 384 * 224 * 4,
+    payload: new Uint8Array(384 * 224 * 4),
+  });
+  assert.equal(mockCanvas.width, 384);
+  assert.equal(mockCanvas.height, 224);
+  assert.equal(style.width, "1440px");
+  assert.equal(style.height, "1080px");
+  assert.equal(style.objectFit, "fill");
+
+  // Switch to CPS TATE 224x384 -> style updates to 810x1080 (3:4 DAR)
+  presenter.setDisplayCalibration(cpsTateCal, 1920, 1080, 1);
+  presenter.presentPacket({
+    displayId: 0,
+    frameSeq: 2,
+    codec: ServerVideoCodec.RawRgba,
+    keyframe: true,
+    width: 224,
+    height: 384,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 224 * 384 * 4,
+    payload: new Uint8Array(224 * 384 * 4),
+  });
+  assert.equal(mockCanvas.width, 224);
+  assert.equal(mockCanvas.height, 384);
+  assert.equal(style.width, "810px");
+  assert.equal(style.height, "1080px");
+
+  // Switch to Neo Geo 304x224 cropped -> stays 1440x1080 (4:3 DAR)
+  presenter.setDisplayCalibration(ngCal, 1920, 1080, 1);
+  presenter.presentPacket({
+    displayId: 0,
+    frameSeq: 3,
+    codec: ServerVideoCodec.RawRgba,
+    keyframe: true,
+    width: 304,
+    height: 224,
+    tileSize: 32,
+    tileCount: 0,
+    uncompressedLen: 304 * 224 * 4,
+    payload: new Uint8Array(304 * 224 * 4),
+  });
+  assert.equal(style.width, "1440px");
+  assert.equal(style.height, "1080px");
+  presenter.dispose();
+
+  // 3. CSS removes object-fit: contain lock on .wmul-server-canvas
+  const cssSrc = readFileSync(resolve(process.cwd(), "src/styles/main.css"), "utf8");
+  const serverCanvasCssMatch = /\.wmul-server-canvas\s*\{[^}]*\}/.exec(cssSrc);
+  assert.ok(serverCanvasCssMatch !== null);
+  assert.equal(serverCanvasCssMatch[0].includes("object-fit: contain"), false);
+  assert.ok(serverCanvasCssMatch[0].includes("object-fit: fill"));
+});
+
+test("Phase 17 QA Fix 3: LocalServerCore.clearFirmware & AppShell OPFS neogeo-bios auto-mount wiring", async () => {
+  const sentControlOps: Array<{ readonly op: string; readonly params: Record<string, unknown> }> = [];
+  const factory = (): ServerWebSocketLike => {
+    const sock: ServerWebSocketLike = {
+      binaryType: "arraybuffer",
+      readyState: 1,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(data: Uint8Array | ArrayBuffer) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const decoded = decodeServerMessage(bytes);
+        if (decoded.type === ServerMsgType.Hello) {
+          sock.onmessage?.({
+            data: encodeAuthOk({
+              protocolVersion: 1,
+              sessionToken: "sess-fw",
+              hostKind: "rust-cli",
+              gpuBackend: "wgpu-metal",
+              jitBackend: "cranelift",
+              availableSystems: ["neogeo", "cps"],
+              rewindCapMb: 256,
+              hasLocalLibrary: false,
+            }),
+          });
+        } else if (decoded.type === ServerMsgType.ControlReq) {
+          sentControlOps.push({
+            op: decoded.payload.op,
+            params: (decoded.payload.params as Record<string, unknown>) ?? {},
+          });
+          sock.onmessage?.({
+            data: encodeControlResp({
+              reqId: decoded.payload.reqId,
+              ok: true,
+              result: { mounted: false },
+            }),
+          });
+        }
+      },
+      close() {},
+    };
+    queueMicrotask(() => sock.onopen?.({}));
+    return sock;
+  };
+
+  const server = new LocalServerCore({ webSocketFactory: factory });
+  await server.connect({ hostPort: "127.0.0.1:19877", token: "fw-tok" });
+  await server.clearFirmware("neogeo-bios");
+  assert.equal(sentControlOps.length, 1);
+  assert.equal(sentControlOps[0]?.op, "mount_firmware");
+  assert.deepEqual(sentControlOps[0]?.params, {
+    slotId: "neogeo-bios",
+    slotKey: "neogeo-bios",
+    clear: true,
+  });
+  server.dispose();
+
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("this.serverCore.clearFirmware(key)"));
+  assert.ok(appShellSrc.includes('await this.syncServerOpfsFirmware("neogeo")'));
+});
+
+test("Phase 17 QA Fix 4: Neo Geo save slot routing parity (.srm -> NVRAM, .nv preferred, legacy .sav fallback)", async () => {
+  assert.equal(neogeoNvramFilename(), "neogeo-mvs-nvram.nv");
+  assert.equal(LEGACY_NEOGEO_NVRAM_FILENAME, "neogeo-mvs-nvram.sav");
+  assert.equal(detectMediaSlotForFilename("neogeo", "cabinet.srm"), NEOGEO_MEDIA_SLOT.NVRAM);
+  assert.equal(detectMediaSlotForFilename("neogeo", "neogeo-mvs-nvram.nv"), NEOGEO_MEDIA_SLOT.NVRAM);
+  assert.equal(detectMediaSlotForFilename("neogeo", "neogeo-mvs-nvram.sav"), NEOGEO_MEDIA_SLOT.NVRAM);
+  assert.equal(detectMediaSlotForFilename("neogeo", "card.mem"), NEOGEO_MEDIA_SLOT.MEMCARD);
+  assert.equal(detectMediaSlotForFilename("neogeo", "card.sav"), NEOGEO_MEDIA_SLOT.MEMCARD);
+
+  // Legacy OPFS read fallback: reads neogeo-mvs-nvram.sav if .nv does not exist yet
+  const opfs = new OpfsStore();
+  await opfs.init();
+  const legacyBytes = createFormattedNeoGeoNvram();
+  legacyBytes[7] = 0x3c;
+  await opfs.writeBytes("saves", LEGACY_NEOGEO_NVRAM_FILENAME, legacyBytes);
+  const fallbackRead = await readPersistedNeoGeoNvram(opfs);
+  assert.equal(fallbackRead?.[7], 0x3c);
+
+  // Once .nv exists, it takes priority over legacy .sav
+  const modernBytes = createFormattedNeoGeoNvram();
+  modernBytes[7] = 0x99;
+  await opfs.writeBytes("saves", neogeoNvramFilename(), modernBytes);
+  const preferredRead = await readPersistedNeoGeoNvram(opfs);
+  assert.equal(preferredRead?.[7], 0x99);
+});
+
+test("Phase 17 QA Fix 5: Zero-copy streaming multi-file STORE ZIP matches packUncompressedRomBundleZip & streams >64 MiB in bounded chunks", async () => {
+  const payloadC1 = new Uint8Array(10000);
+  const payloadC2 = new Uint8Array(9000);
+  const payloadC10 = new Uint8Array(7500);
+  for (let i = 0; i < payloadC1.length; i++) payloadC1[i] = (i * 13) & 0xff;
+  for (let i = 0; i < payloadC2.length; i++) payloadC2[i] = (i * 29 + 7) & 0xff;
+  for (let i = 0; i < payloadC10.length; i++) payloadC10[i] = (i * 53 + 11) & 0xff;
+
+  const fileC10 = new File([payloadC10], "200-c10.c10");
+  const fileC2 = new File([payloadC2], "200-c2.c2");
+  const fileC1 = new File([payloadC1], "200-c1.c1");
+
+  // Streaming CRC across 4 KiB slices equals full-buffer CRC
+  const streamFile = await createStreamingRomBundleZipFile([fileC10, fileC2, fileC1], "200.zip", {
+    chunkSize: 4096,
+  });
+  const streamBytes = new Uint8Array(await streamFile.arrayBuffer());
+  const expectedBytes = packUncompressedRomBundleZip([
+    { name: "200-c1.c1", bytes: payloadC1 },
+    { name: "200-c2.c2", bytes: payloadC2 },
+    { name: "200-c10.c10", bytes: payloadC10 },
+  ]);
+  assert.deepEqual(streamBytes, expectedBytes);
+
+  // Verify buildUncompressedRomBundleZipParts never reads > chunkSize at once even on a virtual >64 MiB file
+  const virtualLargeSize = 72 * 1024 * 1024; // 72 MiB (> 64 MiB streaming threshold)
+  let maxSliceRead = 0;
+  let sliceCalls = 0;
+  const virtualFile = {
+    name: "big-c1.c1",
+    size: virtualLargeSize,
+    slice(start = 0, end = virtualLargeSize) {
+      const len = Math.max(0, end - start);
+      maxSliceRead = Math.max(maxSliceRead, len);
+      sliceCalls++;
+      return {
+        async arrayBuffer() {
+          return new ArrayBuffer(len);
+        },
+      };
+    },
+  };
+  const built = await buildUncompressedRomBundleZipParts([virtualFile], {
+    chunkSize: 4 * 1024 * 1024,
+  });
+  assert.equal(built.entryCount, 1);
+  assert.equal(built.parts.length, 3); // [lfh, virtualFile, cdAndEocd]
+  assert.equal(built.parts[1], virtualFile); // Raw file reference retained zero-copy!
+  assert.equal(maxSliceRead, 4 * 1024 * 1024);
+  assert.equal(sliceCalls, 18); // 72 MiB / 4 MiB = 18 bounded slices
+  assert.equal(built.totalBytes, 30 + 9 + virtualLargeSize + 46 + 9 + 22);
+  // Check streaming CRC helper directly on a known buffer
+  const crcFromStream = await computeBlobCrc32Streaming(fileC1, 4096);
+  const dvExpected = new DataView(expectedBytes.buffer, expectedBytes.byteOffset, expectedBytes.byteLength);
+  assert.equal(crcFromStream, dvExpected.getUint32(14, true));
+});
+
+test("Phase 17 QA Fix 6: NeoGeoCheatDecoder & CpsCheatDecoder achieve 1:1 parity with Rust runtime decoders", () => {
+  // Neo Geo formats
+  const ngColon = parseCheatCode("100100:99", "Lives", "neogeo");
+  assert.equal(ngColon.addr, 0x0100);
+  assert.equal(ngColon.bank, 0);
+  assert.equal(ngColon.size, 1);
+  assert.equal(ngColon.value, 0x99);
+
+  const ngEq = parseCheatCode("100100=99", undefined, "neogeo");
+  assert.equal(ngEq.addr, 0x0100);
+  assert.equal(ngEq.size, 1);
+  assert.equal(ngEq.value, 0x99);
+
+  const ngDash = parseCheatCode("100100-03E7", undefined, "neogeo");
+  assert.equal(ngDash.addr, 0x0100);
+  assert.equal(ngDash.size, 2);
+  assert.equal(ngDash.value, 0x03e7);
+
+  const ngCmp = parseCheatCode("100100:99:01", undefined, "neogeo");
+  assert.equal(ngCmp.addr, 0x0100);
+  assert.equal(ngCmp.size, 1);
+  assert.equal(ngCmp.value, 0x99);
+  assert.equal(ngCmp.compare, 0x01);
+
+  const ngWidthInferred16 = parseCheatCode("100100:0001", undefined, "neogeo");
+  assert.equal(ngWidthInferred16.size, 2);
+
+  const ngZ80 = parseCheatCode("Z80:F810:55=01", undefined, "neogeo");
+  assert.equal(ngZ80.bank, 1);
+  assert.equal(ngZ80.addr, 0x0010);
+  assert.equal(ngZ80.size, 1);
+  assert.equal(ngZ80.value, 0x55);
+  assert.equal(ngZ80.compare, 0x01);
+
+  const ngZ80Eq = parseCheatCode("Z80:F820=AA", undefined, "neogeo");
+  assert.equal(ngZ80Eq.bank, 1);
+  assert.equal(ngZ80Eq.addr, 0x0020);
+  assert.equal(ngZ80Eq.value, 0xaa);
+
+  const ngReg = parseCheatCode("1:F830:1:42", undefined, "neogeo");
+  assert.equal(ngReg.bank, 1);
+  assert.equal(ngReg.addr, 0x0030);
+  assert.equal(ngReg.size, 1);
+  assert.equal(ngReg.value, 0x42);
+
+  const ng8Hex = parseCheatCode("10010099", undefined, "neogeo");
+  assert.equal(ng8Hex.bank, 0);
+  assert.equal(ng8Hex.addr, 0x0100);
+  assert.equal(ng8Hex.size, 1);
+  assert.equal(ng8Hex.value, 0x99);
+
+  const ngRom = parseCheatCode("ROM:001234:4E=71", undefined, "neogeo");
+  assert.equal(ngRom.kind, "rom-compare-replace");
+  assert.equal(ngRom.addr, 0x001234);
+  assert.equal(ngRom.value, 0x4e);
+  assert.equal(ngRom.compare, 0x71);
+
+  // CPS formats
+  const cpsCmp16 = parseCheatCode("FF0100:03E7:0001", undefined, "cps");
+  assert.equal(cpsCmp16.bank, 0);
+  assert.equal(cpsCmp16.addr, 0x0100);
+  assert.equal(cpsCmp16.size, 2);
+  assert.equal(cpsCmp16.value, 0x03e7);
+  assert.equal(cpsCmp16.compare, 0x0001);
+
+  const cpsEq = parseCheatCode("FF0200=55", undefined, "cps");
+  assert.equal(cpsEq.addr, 0x0200);
+  assert.equal(cpsEq.value, 0x55);
+
+  const cpsDash = parseCheatCode("FF0200-12345678", undefined, "cps");
+  assert.equal(cpsDash.addr, 0x0200);
+  assert.equal(cpsDash.size, 4);
+  assert.equal(cpsDash.value, 0x12345678);
+
+  const cpsZ80Cps1 = parseCheatCode("Z80:D010:55", undefined, "cps");
+  assert.equal(cpsZ80Cps1.bank, 1);
+  assert.equal(cpsZ80Cps1.addr, 0x0010);
+
+  const cpsZ80Cps2C = parseCheatCode("Z80:C123:AA=BB", undefined, "cps");
+  assert.equal(cpsZ80Cps2C.bank, 1);
+  assert.equal(cpsZ80Cps2C.addr, 0x0123);
+  assert.equal(cpsZ80Cps2C.compare, 0xbb);
+
+  const cpsZ80Cps2F = parseCheatCode("1:F234:1:77", undefined, "cps");
+  assert.equal(cpsZ80Cps2F.bank, 1);
+  assert.equal(cpsZ80Cps2F.addr, 0x0234);
+
+  const cps8Hex = parseCheatCode("FF010099", undefined, "cps");
+  assert.equal(cps8Hex.bank, 0);
+  assert.equal(cps8Hex.addr, 0x0100);
+  assert.equal(cps8Hex.value, 0x99);
+
+  // Out-of-range & non-cheat codes MUST throw instead of falling through to NES GG / GB GS
+  assert.throws(() => NeoGeoCheatDecoder.decode("200000:99"), /out of range/i);
+  assert.throws(() => NeoGeoCheatDecoder.decode("Z80:E000:55"), /out of range/i);
+  assert.throws(() => CpsCheatDecoder.decode("100000:99"), /out of range/i);
+  assert.throws(() => parseCheatCode("SXIOPO", undefined, "neogeo"));
+  assert.throws(() => parseCheatCode("SXIOPO", undefined, "cps"));
+
+  // Updated hints mention full syntax
+  assert.ok(getCheatFormatHint("neogeo").includes("ADDR=VAL"));
+  assert.ok(getCheatFormatHint("neogeo").includes("Z80:ADDR:VAL"));
+  assert.ok(getCheatFormatHint("cps").includes("ADDR=VAL"));
+  assert.ok(getCheatFormatHint("cps").includes("Z80:ADDR:VAL"));
+});
+
+test("Phase 17 QA Fix 7: Atomic set_neogeo_config/set_cps_config & rewindBufferedFrames sync + clear-firmware clearRewind", () => {
+  const mem = new WebAssembly.Memory({ initial: 16 });
+
+  // 1. Neo Geo atomic config call (zero redundant individual setter calls) + rewind sync
+  let ngRewindBytes = 4096;
+  const ngAtomicCalls: string[] = [];
+  const ngAtomicBridge = makeBaseBridge("SNK Neo Geo", NEOGEO_DISPLAY_WIDTH, NEOGEO_DISPLAY_HEIGHT, {
+    set_neogeo_config: () => {
+      ngAtomicCalls.push("set_neogeo_config");
+      ngRewindBytes = 0;
+    },
+    set_neogeo_machine_mode: () => {
+      ngAtomicCalls.push("set_neogeo_machine_mode");
+      ngRewindBytes = 0;
+    },
+    set_neogeo_region: () => ngAtomicCalls.push("set_neogeo_region"),
+    set_neogeo_video_options: () => ngAtomicCalls.push("set_neogeo_video_options"),
+    set_neogeo_bios_mode: () => ngAtomicCalls.push("set_neogeo_bios_mode"),
+    set_neogeo_dip_switches: () => ngAtomicCalls.push("set_neogeo_dip_switches"),
+    clear_firmware: () => {
+      ngAtomicCalls.push("clear_firmware");
+      ngRewindBytes = 0;
+    },
+    rewind_memory_bytes: () => ngRewindBytes,
+  });
+  const ngCore = new WasmHybridCore("neogeo", mem, ngAtomicBridge);
+  ngCore.setRewindConfig(true, 16, 1);
+  const input = new Uint8Array(INPUT_FRAME_BYTES);
+  ngCore.runFrame(input);
+  ngCore.runFrame(input);
+  assert.equal(ngCore.getRewindStats().bufferedFrames, 2);
+
+  ngCore.setNeoGeoConfig({
+    machineMode: "mvs",
+    region: "jp",
+    cropOverscan: true,
+    spriteLimit: false,
+    biosMode: "hle",
+    dipSwitches: 0x44,
+  });
+  assert.deepEqual(ngAtomicCalls, ["set_neogeo_config"]);
+  // Even if rewind_memory_bytes() becomes non-zero on next frame, prior count was synced to 0!
+  ngRewindBytes = 2048;
+  assert.equal(ngCore.getRewindStats().bufferedFrames, 0);
+
+  // Verify clearFirmware also syncs rewindBufferedFrames to 0 and snes-control returns clearRewind: true
+  ngCore.runFrame(input);
+  assert.equal(ngCore.getRewindStats().bufferedFrames, 1);
+  const clearRes = dispatchSnesControlMessage(ngCore, {
+    type: "clear-firmware",
+    slotKey: "neogeo-bios",
+  });
+  assert.equal(clearRes.clearRewind, true);
+  assert.equal(clearRes.response?.type, "firmware-cleared");
+  ngRewindBytes = 2048;
+  assert.equal(ngCore.getRewindStats().bufferedFrames, 0);
+  ngCore.dispose();
+
+  // 2. CPS atomic config call (zero redundant individual setter calls) + rewind sync
+  let cpsRewindBytes = 4096;
+  const cpsAtomicCalls: string[] = [];
+  const cpsAtomicBridge = makeBaseBridge("Capcom CPS-1 / CPS-2", CPS_DISPLAY_WIDTH, CPS_DISPLAY_HEIGHT, {
+    set_cps_config: () => {
+      cpsAtomicCalls.push("set_cps_config");
+      cpsRewindBytes = 0;
+    },
+    set_cps_board: () => cpsAtomicCalls.push("set_cps_board"),
+    set_cps_rotation: () => cpsAtomicCalls.push("set_cps_rotation"),
+    set_cps_players: () => cpsAtomicCalls.push("set_cps_players"),
+    set_cps_region: () => cpsAtomicCalls.push("set_cps_region"),
+    set_cps_qsound_echo: () => cpsAtomicCalls.push("set_cps_qsound_echo"),
+    set_cps_dips: () => cpsAtomicCalls.push("set_cps_dips"),
+    rewind_memory_bytes: () => cpsRewindBytes,
+  });
+  const cpsCore = new WasmHybridCore("cps", mem, cpsAtomicBridge);
+  cpsCore.setRewindConfig(true, 16, 1);
+  cpsCore.runFrame(input);
+  cpsCore.runFrame(input);
+  assert.equal(cpsCore.getRewindStats().bufferedFrames, 2);
+
+  cpsCore.setCpsConfig({
+    board: "cps2",
+    rotation: "tate-cw",
+    tateRotateControls: true,
+    players: 4,
+    region: "eu",
+    qsoundEcho: false,
+    dipA: 0x11,
+    dipB: 0x22,
+    dipC: 0x33,
+  });
+  assert.deepEqual(cpsAtomicCalls, ["set_cps_config"]);
+  cpsRewindBytes = 2048;
+  assert.equal(cpsCore.getRewindStats().bufferedFrames, 0);
+  cpsCore.dispose();
+});
+
+test("Phase 17 QA Fix 8: NEO\\x00 / EN-OEG / CPSQ header sniffing & Hex DIP switch formatting/parsing", () => {
+  // 1. NEO\x00 container header
+  const neo0 = new Uint8Array(4096);
+  neo0[0] = 0x4e;
+  neo0[1] = 0x45;
+  neo0[2] = 0x4f;
+  neo0[3] = 0x00;
+  assert.equal(detectSystemFromMedia("rom.bin", neo0), "neogeo");
+  assert.equal(inspectNeoGeoMediaHeader("rom.bin", neo0).format, "neo");
+  assert.equal(inspectNeoGeoMediaHeader("rom.bin", neo0).hasNeoContainerMagic, true);
+
+  // 2. Byte-swapped 68k P-ROM ("EN-OEG" at 0x100)
+  const neoSwapped = new Uint8Array(512);
+  neoSwapped.set(new TextEncoder().encode("EN-OEG"), 0x100);
+  assert.equal(detectSystemFromMedia("p1.bin", neoSwapped), "neogeo");
+  assert.equal(inspectNeoGeoMediaHeader("p1.bin", neoSwapped).hasNeoGeoPromMagic, true);
+
+  // 3. CPSQ (CPS-1 QSound) header
+  const cpsq = new Uint8Array(256);
+  cpsq.set(new TextEncoder().encode("CPSQ"), 0);
+  assert.equal(detectSystemFromMedia("qsound.bin", cpsq), "cps");
+  assert.equal(inspectCpsMediaHeader("qsound.cps", cpsq).suggestedBoard, "cps1-qsound");
+
+  // 4. Hex DIP switch formatting & parsing helpers + DisplayPanel hex UI markup
+  assert.equal(formatDipSwitchHex(0), "0x00");
+  assert.equal(formatDipSwitchHex(0x0a), "0x0A");
+  assert.equal(formatDipSwitchHex(255), "0xFF");
+  assert.equal(parseDipSwitchByte("0x00", 0xff), 0x00);
+  assert.equal(parseDipSwitchByte("0xFF", 0x00), 0xff);
+  assert.equal(parseDipSwitchByte("0x5a", 0x00), 0x5a);
+  assert.equal(parseDipSwitchByte("$3A", 0x00), 0x3a);
+  assert.equal(parseDipSwitchByte("FE", 0x00), 0xfe);
+  assert.equal(parseDipSwitchByte("128", 0x00), 128);
+  assert.equal(parseDipSwitchByte("999", 0x00), 255);
+  assert.equal(parseDipSwitchByte("not-a-byte", 0x42), 0x42);
+
+  const displaySrc = readFileSync(
+    resolve(process.cwd(), "src/ui/components/wmul-display-panel.ts"),
+    "utf8",
+  );
+  assert.ok(displaySrc.includes('data-el="neogeo-dip-hex"'));
+  assert.ok(displaySrc.includes('data-el="cps-dip-a-hex"'));
+  assert.ok(displaySrc.includes('data-el="cps-dip-b-hex"'));
+  assert.ok(displaySrc.includes('data-el="cps-dip-c-hex"'));
+  assert.ok(displaySrc.includes("formatDipSwitchHex"));
+  assert.ok(displaySrc.includes("parseDipSwitchByte"));
 });

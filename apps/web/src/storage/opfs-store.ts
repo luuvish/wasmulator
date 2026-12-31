@@ -2115,8 +2115,9 @@ export interface NeoGeoMediaHeaderInspection {
 }
 
 /**
- * Clean-room header inspector for unencrypted SNK Neo Geo `.neo` containers (`NEO\x01`),
- * `.zip` ROM archives, and raw unencrypted 68k P-ROM images (`"NEO-GEO"` at `$100`).
+ * Clean-room header inspector for unencrypted SNK Neo Geo `.neo` containers (`NEO\x01` / `NEO\x00`),
+ * `.zip` ROM archives, and raw unencrypted 68k P-ROM images (`"NEO-GEO"` or byte-swapped
+ * `"EN-OEG"` at `$100`).
  * Strictly zero proprietary decryption keys or commercial ROM hashes.
  */
 export function inspectNeoGeoMediaHeader(
@@ -2129,19 +2130,19 @@ export function inspectNeoGeoMediaHeader(
     bytes[0] === 0x4e &&
     bytes[1] === 0x45 &&
     bytes[2] === 0x4f &&
-    bytes[3] === 0x01;
+    (bytes[3] === 0x01 || bytes[3] === 0x00);
 
-  let hasNeoGeoPromMagic = false;
-  if (bytes.byteLength >= 0x107) {
-    const magic = "NEO-GEO";
-    hasNeoGeoPromMagic = true;
-    for (let i = 0; i < magic.length; i++) {
-      if (bytes[0x100 + i] !== magic.charCodeAt(i)) {
-        hasNeoGeoPromMagic = false;
-        break;
+  const matchAsciiAt = (offset: number, ascii: string): boolean => {
+    if (offset + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[offset + i] !== ascii.charCodeAt(i)) {
+        return false;
       }
     }
-  }
+    return true;
+  };
+  const hasNeoGeoPromMagic =
+    matchAsciiAt(0x100, "NEO-GEO") || matchAsciiAt(0x100, "EN-OEG");
 
   let pSizeBytes = 0;
   let sSizeBytes = 0;
@@ -2209,6 +2210,9 @@ export function inspectCpsMediaHeader(
     }
     return true;
   };
+  if (matchAscii(0, "CPSQ")) {
+    return { format: "cps1", suggestedBoard: "cps1-qsound" };
+  }
   if (lower.endsWith(".cps2") || matchAscii(0, "CPS2")) {
     return { format: "cps2", suggestedBoard: "cps2" };
   }

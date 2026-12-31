@@ -59,6 +59,7 @@ export interface CoreInstance {
   ): void | Promise<void>;
   ejectMedia(slotId: number): void | Promise<void>;
   mountFirmware(slotKey: string, bytes: Uint8Array): void | Promise<void>;
+  clearFirmware?(slotKey: string): void | Promise<void>;
   saveState(): Promise<Uint8Array>;
   loadState(bytes: Uint8Array): Promise<void>;
   syncCheats(cheats: CheatEntry[]): void | Promise<void>;
@@ -86,6 +87,7 @@ export interface EmulatorWorkerClientLike {
   mountMediaBytes(slotId: number, name: string, bytes: Uint8Array, writable?: boolean): void;
   ejectMedia(slotId: number): void;
   mountFirmware(slotKey: string, bytes: Uint8Array): void;
+  clearFirmware?(slotKey: string): void;
   saveState(): Promise<Uint8Array>;
   loadState(bytes: Uint8Array): Promise<void>;
   syncCheats(cheats: CheatEntry[]): void;
@@ -155,6 +157,10 @@ export class WasmHybridCore implements CoreInstance {
 
   mountFirmware(slotKey: string, bytes: Uint8Array): void {
     this.workerClient.mountFirmware(slotKey, bytes);
+  }
+
+  clearFirmware(slotKey: string): void {
+    this.workerClient.clearFirmware?.(slotKey);
   }
 
   saveState(): Promise<Uint8Array> {

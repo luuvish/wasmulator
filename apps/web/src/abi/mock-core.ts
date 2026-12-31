@@ -2917,7 +2917,7 @@ export class MockCore implements CoreInstance {
         dirty: false,
       });
       this.mediaSlots.set(NEOGEO_MEDIA_SLOT.NVRAM, {
-        name: "neogeo-mvs-nvram.sav",
+        name: "neogeo-mvs-nvram.nv",
         bytes: createFormattedNeoGeoNvram(NEOGEO_MVS_NVRAM_SIZE_BYTES),
         writable: true,
         dirty: false,
@@ -5126,6 +5126,12 @@ export class MockCore implements CoreInstance {
     const applyRamCheats = (): void => {
       for (const cheat of this.activeCheats) {
         if (!cheat.enabled || cheat.kind !== "ram-write") continue;
+        if (
+          (this.descriptor.slug === "neogeo" || this.descriptor.slug === "cps") &&
+          cheat.bank === 1
+        ) {
+          continue;
+        }
         if (this.descriptor.slug === "psx" && !cheat.code.includes(":")) {
           try {
             const prog = PsxGameSharkDecoder.decodeProgram(cheat.code);

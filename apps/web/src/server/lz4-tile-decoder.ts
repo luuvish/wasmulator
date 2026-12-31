@@ -4,6 +4,10 @@
 // (WebCodecs VideoDecoder) ServerVideoPresenter with graceful Tier A fallback.
 
 import {
+  computeDisplayViewport,
+  type CalibrationConfig,
+} from "../renderer/calibration.js";
+import {
   SERVER_DIRTY_TILE_HEADER_BYTES,
   ServerProtocolError,
   ServerVideoCodec,
@@ -37,10 +41,56 @@ export interface ServerCanvas2DLike {
   clearRect?(x: number, y: number, w: number, h: number): void;
 }
 
+export interface ServerCanvasStyleLike {
+  width: string;
+  height: string;
+  objectFit?: string;
+}
+
 export interface ServerCanvasLike {
   width: number;
   height: number;
+  style?: ServerCanvasStyleLike;
   getContext(contextId: "2d", options?: unknown): ServerCanvas2DLike | null;
+}
+
+export interface ServerCanvasDisplayRect {
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
+}
+
+/**
+ * Computes the calibrated CSS display rect (`widthPx` × `heightPx`) for the Local Native Server
+ * canvas using `computeDisplayViewport()` so non-square pixel arcade modes (CPS `384×224` 4:3,
+ * CPS TATE `224×384` 3:4, Neo Geo `320×224` / `304×224` 4:3) and `integerScale` render at exact
+ * calibrated display aspect ratios matching pure WASM mode.
+ */
+export function computeServerDisplayRect(
+  viewportCssWidth: number,
+  viewportCssHeight: number,
+  sourceWidth: number,
+  sourceHeight: number,
+  calibration: CalibrationConfig,
+  dpr = 1,
+): ServerCanvasDisplayRect {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(4, dpr) : 1;
+  const cssW = Math.max(1, Math.floor(viewportCssWidth));
+  const cssH = Math.max(1, Math.floor(viewportCssHeight));
+  const sw = Math.max(1, Math.floor(sourceWidth));
+  const sh = Math.max(1, Math.floor(sourceHeight));
+  const physW = Math.max(1, Math.floor(cssW * safeDpr));
+  const physH = Math.max(1, Math.floor(cssH * safeDpr));
+  const vp = computeDisplayViewport(physW, physH, sw, sh, calibration);
+  const widthPx = Math.max(1, Math.min(cssW, Math.round(vp.width / safeDpr)));
+  const heightPx = Math.max(1, Math.min(cssH, Math.round(vp.height / safeDpr)));
+  return {
+    widthPx,
+    heightPx,
+    sourceWidth: sw,
+    sourceHeight: sh,
+  };
 }
 
 export interface DirtyTileRecord {
@@ -422,6 +472,11 @@ export class ServerVideoPresenter {
   private activeCodec: ServerVideoCodec = ServerVideoCodec.RawRgba;
   private webCodecsDisabled = false;
   private disposed = false;
+  private calibration: CalibrationConfig | null = null;
+  private viewportCssWidth = 0;
+  private viewportCssHeight = 0;
+  private viewportDpr = 1;
+  private lastPrimaryRect: ServerCanvasDisplayRect | null = null;
 
   constructor(options: ServerVideoPresenterOptions = {}) {
     this.env = resolveWebCodecsEnv(options.env);
@@ -437,6 +492,79 @@ export class ServerVideoPresenter {
     this.primaryCtx = primaryCanvas ? primaryCanvas.getContext("2d", { alpha: false }) : null;
     this.secondaryCanvas = secondaryCanvas;
     this.secondaryCtx = secondaryCanvas ? secondaryCanvas.getContext("2d", { alpha: false }) : null;
+    this.applyPrimaryCanvasCalibration();
+  }
+
+  /**
+   * Configures the active `CalibrationConfig` (`parMode`, `integerScale`, `tateRotation`, etc.)
+   * and CSS viewport dimensions, immediately updating the primary server canvas CSS rect.
+   */
+  setDisplayCalibration(
+    calibration: CalibrationConfig,
+    viewportCssWidth: number,
+    viewportCssHeight: number,
+    dpr = 1,
+  ): ServerCanvasDisplayRect | null {
+    this.calibration = { ...calibration };
+    this.viewportCssWidth = Math.max(0, viewportCssWidth);
+    this.viewportCssHeight = Math.max(0, viewportCssHeight);
+    this.viewportDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    return this.applyPrimaryCanvasCalibration();
+  }
+
+  /** Returns the latest presented source dimensions `(width, height)` on the primary canvas. */
+  getPrimarySourceSize(): { readonly width: number; readonly height: number } | null {
+    const d0 = this.displays.get(0);
+    const d1 = this.displays.get(1);
+    if (d0 && d1 && !this.secondaryCanvas) {
+      return {
+        width: Math.max(d0.width, d1.width),
+        height: d0.height + d1.height,
+      };
+    }
+    if (d0) {
+      return { width: d0.width, height: d0.height };
+    }
+    const dec0 = this.decoders.get(0);
+    if (dec0) {
+      return { width: dec0.width, height: dec0.height };
+    }
+    if (this.primaryCanvas && this.primaryCanvas.width > 0 && this.primaryCanvas.height > 0) {
+      return { width: this.primaryCanvas.width, height: this.primaryCanvas.height };
+    }
+    return null;
+  }
+
+  getLastPrimaryDisplayRect(): ServerCanvasDisplayRect | null {
+    return this.lastPrimaryRect;
+  }
+
+  applyPrimaryCanvasCalibration(
+    fallbackWidth?: number,
+    fallbackHeight?: number,
+  ): ServerCanvasDisplayRect | null {
+    if (!this.calibration || this.viewportCssWidth <= 0 || this.viewportCssHeight <= 0) {
+      return null;
+    }
+    const src = this.getPrimarySourceSize();
+    const sw = src?.width ?? fallbackWidth ?? 0;
+    const sh = src?.height ?? fallbackHeight ?? 0;
+    if (sw <= 0 || sh <= 0) return null;
+    const rect = computeServerDisplayRect(
+      this.viewportCssWidth,
+      this.viewportCssHeight,
+      sw,
+      sh,
+      this.calibration,
+      this.viewportDpr,
+    );
+    this.lastPrimaryRect = rect;
+    if (this.primaryCanvas?.style) {
+      this.primaryCanvas.style.width = `${rect.widthPx}px`;
+      this.primaryCanvas.style.height = `${rect.heightPx}px`;
+      this.primaryCanvas.style.objectFit = "fill";
+    }
+    return rect;
   }
 
   /** Presents a decoded `ServerVideoPacket` for `packet.displayId`. Returns true if presented/queued. */
@@ -613,6 +741,7 @@ export class ServerVideoPresenter {
         if (img1) {
           this.primaryCtx.putImageData(img1, Math.floor((compW - state.width) / 2), d0.height);
         }
+        this.applyPrimaryCanvasCalibration(compW, compH);
       }
       return;
     }
@@ -631,6 +760,7 @@ export class ServerVideoPresenter {
       const img1 = this.syncImageData(d1, 1);
       if (img0) target.ctx.putImageData(img0, Math.floor((compW - state.width) / 2), 0);
       if (img1) target.ctx.putImageData(img1, Math.floor((compW - d1.width) / 2), state.height);
+      this.applyPrimaryCanvasCalibration(compW, compH);
       return;
     }
 
@@ -642,6 +772,9 @@ export class ServerVideoPresenter {
     const img = this.syncImageData(state, displayId);
     if (img) {
       target.ctx.putImageData(img, 0, 0);
+    }
+    if (displayId === 0) {
+      this.applyPrimaryCanvasCalibration(state.width, state.height);
     }
   }
 
@@ -786,6 +919,9 @@ export class ServerVideoPresenter {
           target.canvas.height = h;
         }
         target.ctx.drawImage(vf, 0, 0, w, h);
+      }
+      if (displayId === 0) {
+        this.applyPrimaryCanvasCalibration(w, h);
       }
       this.tierBFrames++;
     } finally {

@@ -13,10 +13,30 @@ import {
   type CpsRotation,
   type CpsRuntimeConfig,
 } from "../abi/types.js";
-import { packUncompressedRomBundleZip, type RomBundleEntry } from "./neogeo-control.js";
+import {
+  buildUncompressedRomBundleZipParts,
+  compareNaturalRomNames,
+  computeBlobCrc32Streaming,
+  createStreamingRomBundleZipFile,
+  packUncompressedRomBundleZip,
+  sortRomFilesNatural,
+  type RomBundleEntry,
+  type StreamableRomFileLike,
+  type StreamingRomBundleZipParts,
+} from "./neogeo-control.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
-export { packUncompressedRomBundleZip, type RomBundleEntry };
+export {
+  buildUncompressedRomBundleZipParts,
+  compareNaturalRomNames,
+  computeBlobCrc32Streaming,
+  createStreamingRomBundleZipFile,
+  packUncompressedRomBundleZip,
+  sortRomFilesNatural,
+  type RomBundleEntry,
+  type StreamableRomFileLike,
+  type StreamingRomBundleZipParts,
+};
 
 export type CpsControlMessage = Extract<
   MainToWorkerMessage,
@@ -264,4 +284,193 @@ export function dispatchCpsControlMessage(
       };
     }
   }
+}
+
+export type CpsRomPartKind = "p" | "g" | "z" | "o" | "q" | "other";
+
+export interface CpsBundleClassification<T extends { readonly name: string }> {
+  readonly pFiles: T[];
+  readonly gFiles: T[];
+  readonly zFiles: T[];
+  readonly oFiles: T[];
+  readonly qFiles: T[];
+  readonly otherFiles: T[];
+  readonly hasCpsSpecificTag: boolean;
+  readonly looksLikeCpsBundle: boolean;
+}
+
+const CPS_EXCLUDED_CONTAINER_OR_SAVE_RE =
+  /\.(?:cps|cps1|cps2|neo|zip|mem|mcr|nv|nvram|eep|sav|srm|key|xor|enc)$/i;
+
+function hasCpsPartTag(lowerBase: string, letter: string): boolean {
+  const extRe = new RegExp(`\\.(?:${letter}\\d+|${letter}rom\\d*)$`, "i");
+  if (extRe.test(lowerBase)) return true;
+  const stemTagRe = new RegExp(`(?:^|[-_.])${letter}\\d+(?:[-_.]|\\.(?:bin|rom)$)`, "i");
+  if (stemTagRe.test(lowerBase)) return true;
+  const stemWordRe = new RegExp(`^${letter}rom\\d*(?:\\.(?:bin|rom))?$`, "i");
+  return stemWordRe.test(lowerBase);
+}
+
+/**
+ * Returns `true` when `filename` carries an unambiguous CPS-specific part tag (`g`/`z`/`o`/`q`),
+ * CPS/ccps keyword (`gfx`, `tile`, `chr`, `z80`, `audiocpu`, `soundcpu`, `oki`, `adpcm`,
+ * `qsound`, `qsnd`, `ccps`), or MAME CPS-2 bank suffix (`*.11m`..`*.20m`) that distinguishes
+ * CPS bundles from Neo Geo `p`/`c`/`s`/`m`/`v` sets during cross-system drops.
+ */
+export function hasCpsSpecificPartTag(filename: string): boolean {
+  const base = filename.trim().split(/[/\\]/).pop()?.toLowerCase() ?? "";
+  if (!base || CPS_EXCLUDED_CONTAINER_OR_SAVE_RE.test(base)) return false;
+  if (
+    hasCpsPartTag(base, "g") ||
+    hasCpsPartTag(base, "z") ||
+    hasCpsPartTag(base, "o") ||
+    hasCpsPartTag(base, "q")
+  ) {
+    return true;
+  }
+  if (
+    base.includes("gfx") ||
+    base.includes("tile") ||
+    base.includes("chr") ||
+    base.includes("z80") ||
+    base.includes("audiocpu") ||
+    base.includes("soundcpu") ||
+    base.includes("oki") ||
+    base.includes("adpcm") ||
+    base.includes("qsound") ||
+    base.includes("qsnd") ||
+    base.includes("ccps")
+  ) {
+    return true;
+  }
+  // MAME CPS-2 QSound sample (`*.11m`..`*.12m`) & GFX (`*.13m`..`*.20m`) suffixes
+  if (/\.(?:1[1-9]|20)m$/i.test(base)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Classifies a filename inside a dropped unencrypted Capcom CPS-1 / CPS-1.5 / CPS-2 ROM set
+ * recognizing `P`/`G`/`Z`/`O`/`Q` parts, shared `C`/`M`/`V` aliases, and MAME/`ccps` conventions.
+ */
+export function classifyCpsRomPartName(filename: string): CpsRomPartKind {
+  const base = filename.trim().split(/[/\\]/).pop()?.toLowerCase() ?? "";
+  if (!base || CPS_EXCLUDED_CONTAINER_OR_SAVE_RE.test(base)) return "other";
+
+  const hasQsoundWord = base.includes("qsound") || base.includes("qsnd");
+  const isCpuProgHint =
+    base.includes("z80") ||
+    base.includes("audiocpu") ||
+    base.includes("soundcpu") ||
+    (hasQsoundWord && (base.includes("prog") || base.includes("cpu")));
+
+  // 1. Explicit Z80 / audio CPU program (including `cps2_qsound_prog.bin` & MAME `.01`/`.02`)
+  if (
+    isCpuProgHint ||
+    hasCpsPartTag(base, "z") ||
+    /\.(?:01|02)[a-z]?$/i.test(base)
+  ) {
+    return "z";
+  }
+
+  // 2. OKI MSM6295 ADPCM samples (checked before generic `snd` so `snd_oki.bin` maps to `o`)
+  if (
+    base.includes("oki") ||
+    base.includes("adpcm") ||
+    hasCpsPartTag(base, "o")
+  ) {
+    return "o";
+  }
+
+  // 3. QSound PCM samples (including MAME CPS-2 `*.11m` / `*.12m`)
+  if (
+    hasQsoundWord ||
+    hasCpsPartTag(base, "q") ||
+    /\.(?:11|12)m$/i.test(base)
+  ) {
+    return "q";
+  }
+
+  // 4. Generic sample / PCM / V-tag aliases -> OKI/sample
+  if (base.includes("sample") || base.includes("pcm") || hasCpsPartTag(base, "v")) {
+    return "o";
+  }
+
+  // 5. Generic `snd` / M-tag aliases -> Z80 sound program
+  if (base.includes("snd") || hasCpsPartTag(base, "m")) {
+    return "z";
+  }
+
+  // 6. GFX tile ROMs (`g`/`c` tags, `gfx`/`tile`/`chr`/`obj`/`spr`, MAME `*.13m`..`*.20m`)
+  if (
+    base.includes("gfx") ||
+    base.includes("tile") ||
+    base.includes("chr") ||
+    base.includes("obj") ||
+    base.includes("spr") ||
+    hasCpsPartTag(base, "g") ||
+    hasCpsPartTag(base, "c") ||
+    /\.(?:1[3-9]|20)m$/i.test(base)
+  ) {
+    return "g";
+  }
+
+  // 7. 68000 Main Program ROMs (`p` tag, `prog`/`main`/`68k`/`m68k`, MAME CPS-2 `.03`..`.10`)
+  if (
+    base.includes("prog") ||
+    base.includes("main") ||
+    base.includes("68k") ||
+    base.includes("m68k") ||
+    hasCpsPartTag(base, "p") ||
+    /\.(?:0[3-9]|10)[a-z]?$/i.test(base)
+  ) {
+    return "p";
+  }
+
+  return "other";
+}
+
+export function classifyCpsBundleFiles<T extends { readonly name: string }>(
+  files: readonly T[],
+): CpsBundleClassification<T> {
+  const pFiles: T[] = [];
+  const gFiles: T[] = [];
+  const zFiles: T[] = [];
+  const oFiles: T[] = [];
+  const qFiles: T[] = [];
+  const otherFiles: T[] = [];
+  let hasCpsSpecificTag = false;
+
+  for (const file of sortRomFilesNatural(files)) {
+    if (hasCpsSpecificPartTag(file.name)) {
+      hasCpsSpecificTag = true;
+    }
+    const kind = classifyCpsRomPartName(file.name);
+    if (kind === "p") pFiles.push(file);
+    else if (kind === "g") gFiles.push(file);
+    else if (kind === "z") zFiles.push(file);
+    else if (kind === "o") oFiles.push(file);
+    else if (kind === "q") qFiles.push(file);
+    else otherFiles.push(file);
+  }
+
+  const recognizedCount =
+    pFiles.length + gFiles.length + zFiles.length + oFiles.length + qFiles.length;
+  const looksLikeCpsBundle =
+    files.length > 1 &&
+    recognizedCount >= 2 &&
+    hasCpsSpecificTag &&
+    (pFiles.length > 0 || gFiles.length > 0 || oFiles.length > 0 || qFiles.length > 0);
+
+  return {
+    pFiles,
+    gFiles,
+    zFiles,
+    oFiles,
+    qFiles,
+    otherFiles,
+    hasCpsSpecificTag,
+    looksLikeCpsBundle,
+  };
 }

@@ -635,7 +635,7 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
  * Returns whether mounting a primary ROM/disc should load a per-game `${mediaKey}.sav` via
  * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`), Saturn uses
  * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`), and Neo Geo uses
- * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.sav`) loaded at boot.
+ * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.nv`) loaded at boot.
  */
 export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
   return systemSlug !== "dc" && systemSlug !== "saturn" && systemSlug !== "neogeo";
@@ -907,12 +907,61 @@ export const CPS_CONFIG_STORAGE_KEY = "wasmulator.cps.config.v1";
 export const CPS_DIRECT_BOOT_BADGE =
   "Direct Arcade ROM Execution Active (Zero BIOS, Zero XOR Keys, Clean-Room HLE QSound)";
 
+export const LEGACY_NEOGEO_NVRAM_FILENAME = "neogeo-mvs-nvram.sav";
+
 export function neogeoMemcardFilename(): string {
   return "neogeo-memcard.mem";
 }
 
 export function neogeoNvramFilename(): string {
-  return "neogeo-mvs-nvram.sav";
+  return "neogeo-mvs-nvram.nv";
+}
+
+/**
+ * Reads persisted 64 KiB Neo Geo MVS Backup NVRAM from OPFS `"saves"`, preferring the
+ * host-aligned `.nv` key (`neogeo-mvs-nvram.nv`) with seamless fallback to the legacy
+ * `neogeo-mvs-nvram.sav` filename so existing OPFS saves never break.
+ */
+export async function readPersistedNeoGeoNvram(
+  store: { readBytes(bucket: "saves", key: string): Promise<Uint8Array | null> },
+): Promise<Uint8Array | null> {
+  return (
+    (await store.readBytes("saves", neogeoNvramFilename())) ??
+    (await store.readBytes("saves", LEGACY_NEOGEO_NVRAM_FILENAME))
+  );
+}
+
+/** Formats an 8-bit hardware DIP switch value as uppercase hex (`0x00`..`0xFF`). */
+export function formatDipSwitchHex(value: number): string {
+  const byte = Math.max(0, Math.min(255, Math.trunc(Number(value) || 0))) & 0xff;
+  return `0x${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+}
+
+/**
+ * Parses an 8-bit DIP switch user input accepting hex (`0x55`, `$55`, `FF`), decimal (`0`..`255`),
+ * or numeric values, clamping cleanly to `0..255` and returning `fallback & 0xFF` on invalid text.
+ */
+export function parseDipSwitchByte(raw: string | number, fallback: number): number {
+  const fb = Math.max(0, Math.min(255, Math.trunc(Number(fallback) || 0))) & 0xff;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? Math.max(0, Math.min(255, Math.trunc(raw))) : fb;
+  }
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return fb;
+  let parsed: number;
+  if (/^0[xX][0-9a-fA-F]+$/.test(trimmed)) {
+    parsed = Number.parseInt(trimmed.slice(2), 16);
+  } else if (/^\$[0-9a-fA-F]+$/.test(trimmed)) {
+    parsed = Number.parseInt(trimmed.slice(1), 16);
+  } else if (/^[0-9a-fA-F]{1,2}$/.test(trimmed) && /[a-fA-F]/.test(trimmed)) {
+    parsed = Number.parseInt(trimmed, 16);
+  } else if (/^[+-]?\d+$/.test(trimmed)) {
+    parsed = Number.parseInt(trimmed, 10);
+  } else {
+    return fb;
+  }
+  if (!Number.isFinite(parsed)) return fb;
+  return Math.max(0, Math.min(255, Math.trunc(parsed)));
 }
 
 export function cpsEepromFilename(mediaKey: string): string {
