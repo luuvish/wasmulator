@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 17-25 requires adding only one entry here.
+          # Adding Phases 18-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -809,6 +809,87 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "neogeo",
+                  "label": "Neo Geo",
+                  "crate": "wasmulator-neogeo",
+                  "crate_path": "crates/systems/sys-neogeo",
+                  "feature": "sys-neogeo",
+                  "wasm_name": "wasmulator-neogeo.wasm",
+                  "wasm_artifact": "wasmulator-neogeo-wasm",
+                  "max_gzip_bytes": 512000,
+                  "suite_manifest": "tests/suites/neogeo.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.5995,
+                  "min_realtime_x": 15,
+                  # External permissive Neo Geo suites (`neogeosdk` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/neogeo.toml run offline via clean-room HLE BIOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-opn",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-neogeo",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "cps",
+                  "label": "CPS-1 / CPS-2",
+                  "crate": "wasmulator-cps",
+                  "crate_path": "crates/systems/sys-cps",
+                  "feature": "sys-cps",
+                  "wasm_name": "wasmulator-cps.wasm",
+                  "wasm_artifact": "wasmulator-cps-wasm",
+                  "max_gzip_bytes": 512000,
+                  "suite_manifest": "tests/suites/cps.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.6374,
+                  "min_realtime_x": 15,
+                  # External permissive CPS-1 / CPS-2 suites (`ccps` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/cps.toml run offline via built-in synthetic ROM workloads.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opm",
+                      "wasmulator-sound-okim6295",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-opm",
+                      "crates/chips/sound-okim6295",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opm",
+                      "wasmulator-sound-okim6295",
+                      "wasmulator-cps",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -829,6 +910,12 @@ jobs:
               "32x": (
                   "crates/systems/sys-md/*",
                   "apps/web/src/worker/sega32x-control.ts",
+              ),
+              "neogeo": (
+                  "apps/web/src/worker/neogeo-control.ts",
+              ),
+              "cps": (
+                  "apps/web/src/worker/cps-control.ts",
               ),
           }
 

@@ -9,7 +9,7 @@
 Every system crate exports static metadata so both Web UI and CLI/TUI configure viewports, audio, firmware slots, media slots, calibration options, and input controls dynamically without system-specific hardcoding.
 
 ```rust
-// Active in crates/core/api/src/system.rs (Phases 1–16 — Wave 1 Complete, Wave 2 2/15); reserved wire discriminants 18..=29, 31..=35 activate per phase
+// Active in crates/core/api/src/system.rs (Phases 1–17 — Wave 1 Complete, Wave 2 4/15); reserved wire discriminants 20..=29, 31..=35 activate per phase
 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,15 +32,17 @@ pub enum SystemId {
     Pc98 = 14,
     N64 = 15,
     Dc = 16,
-    // Post-v1 Wave 2 (Phase 16) — active
+    // Post-v1 Wave 2 (Phases 16–17) — active
     Saturn = 17,
+    NeoGeo = 18,
+    Cps = 19,
     Sega32x = 30,
-    // Post-v1 Expansion Roadmap (Phases 17–25) — reserved wire discriminants (18..=29, 31..=35),
+    // Post-v1 Expansion Roadmap (Phases 18–25) — reserved wire discriminants (20..=29, 31..=35),
     // activated per phase under the Strict Single Phase Gate:
-    // Wave 2 remaining (Phases 17–21, incl. promoted Mega-CD [P19]):
-    // Neogeo = 18, Cps = 19,    Ws = 20,    Ngp = 21,   Vb = 22,
-    // Dos = 23,    Fmtowns = 24, C64 = 25,  Amiga = 26, Coleco = 27,
-    // Atari = 28,  Lynx = 29,   Mcd = 31 /* "mcd" [P19] */,
+    // Wave 2 remaining (Phases 18–21, incl. promoted Mega-CD [P19]):
+    // Ws = 20,     Ngp = 21,    Vb = 22,   Dos = 23,   Fmtowns = 24,
+    // C64 = 25,    Amiga = 26,  Coleco = 27, Atari = 28, Lynx = 29,
+    // Mcd = 31 /* "mcd" [P19] */,
     // Wave 3 Next-Gen 3D (Phases 22–25):
     // N3ds = 32 /* "3ds" [P22] */, Gc = 33 /* "gc" [P23] */,
     // Ps2 = 34  /* "ps2" [P24] */, Vita = 35 /* "vita" [P25] */
