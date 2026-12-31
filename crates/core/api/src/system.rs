@@ -16,9 +16,10 @@ use crate::storage::StorageError;
 /// (`sys-pc88`), `11 = Md` & `12 = Sms` activate Phase 11 (`sys-md` and independent `sys-sms`),
 /// `13 = X68k` activates Phase 12 (`sys-x68k`), `14 = Pc98` activates Phase 13 (`sys-pc98`),
 /// `15 = N64` activates Phase 14 (`sys-n64`), `16 = Dc` activates Phase 15 (`sys-dc`),
-/// `17 = Saturn` & `30 = Sega32x` activate Phase 16 (`sys-saturn` and independent `sys-32x`), and
-/// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`).
-/// Discriminants `20..=29` and `31..=35` remain permanently reserved in `docs/PLAN.md` to
+/// `17 = Saturn` & `30 = Sega32x` activate Phase 16 (`sys-saturn` and independent `sys-32x`),
+/// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`), and
+/// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`).
+/// Discriminants `23..=29` and `31..=35` remain permanently reserved in `docs/PLAN.md` to
 /// preserve `.wstate` / `.wmov` wire compatibility and are activated as future phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -42,6 +43,9 @@ pub enum SystemId {
     Saturn = 17,
     NeoGeo = 18,
     Cps = 19,
+    Ws = 20,
+    Ngp = 21,
+    Vb = 22,
     Sega32x = 30,
 }
 
@@ -69,6 +73,9 @@ impl SystemId {
             17 => Some(Self::Saturn),
             18 => Some(Self::NeoGeo),
             19 => Some(Self::Cps),
+            20 => Some(Self::Ws),
+            21 => Some(Self::Ngp),
+            22 => Some(Self::Vb),
             30 => Some(Self::Sega32x),
             _ => None,
         }
@@ -97,11 +104,14 @@ impl SystemId {
             Self::Saturn => "saturn",
             Self::NeoGeo => "neogeo",
             Self::Cps => "cps",
+            Self::Ws => "ws",
+            Self::Ngp => "ngp",
+            Self::Vb => "vb",
             Self::Sega32x => "32x",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"32x"` / `"sega32x"` / `"sega-32x"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"32x"` / `"sega32x"` / `"sega-32x"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -146,6 +156,24 @@ impl SystemId {
             || slug.eq_ignore_ascii_case("cps-2")
         {
             Some(Self::Cps)
+        } else if slug.eq_ignore_ascii_case("ws")
+            || slug.eq_ignore_ascii_case("wsc")
+            || slug.eq_ignore_ascii_case("wonderswan")
+            || slug.eq_ignore_ascii_case("wonder-swan")
+        {
+            Some(Self::Ws)
+        } else if slug.eq_ignore_ascii_case("ngp")
+            || slug.eq_ignore_ascii_case("ngpc")
+            || slug.eq_ignore_ascii_case("neogeopocket")
+            || slug.eq_ignore_ascii_case("neo-geo-pocket")
+        {
+            Some(Self::Ngp)
+        } else if slug.eq_ignore_ascii_case("vb")
+            || slug.eq_ignore_ascii_case("vboy")
+            || slug.eq_ignore_ascii_case("virtualboy")
+            || slug.eq_ignore_ascii_case("virtual-boy")
+        {
+            Some(Self::Vb)
         } else if slug.eq_ignore_ascii_case("32x")
             || slug.eq_ignore_ascii_case("sega32x")
             || slug.eq_ignore_ascii_case("sega-32x")
@@ -472,6 +500,15 @@ mod tests {
             (19, "cps", SystemId::Cps),
             (19, "CPS", SystemId::Cps),
             (19, "Cps", SystemId::Cps),
+            (20, "ws", SystemId::Ws),
+            (20, "WS", SystemId::Ws),
+            (20, "Ws", SystemId::Ws),
+            (21, "ngp", SystemId::Ngp),
+            (21, "NGP", SystemId::Ngp),
+            (21, "Ngp", SystemId::Ngp),
+            (22, "vb", SystemId::Vb),
+            (22, "VB", SystemId::Vb),
+            (22, "Vb", SystemId::Vb),
             (30, "32x", SystemId::Sega32x),
             (30, "32X", SystemId::Sega32x),
         ] {
@@ -493,14 +530,50 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Cps));
         }
         assert_eq!(SystemId::Cps.as_str(), "cps");
+        // WonderSwan / Color slug aliases resolve cleanly to canonical `"ws"`.
+        for alias in [
+            "wsc",
+            "WSC",
+            "wonderswan",
+            "WonderSwan",
+            "wonder-swan",
+            "WONDER-SWAN",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Ws));
+        }
+        assert_eq!(SystemId::Ws.as_str(), "ws");
+        // Neo Geo Pocket / Color slug aliases resolve cleanly to canonical `"ngp"`.
+        for alias in [
+            "ngpc",
+            "NGPC",
+            "neogeopocket",
+            "NeoGeoPocket",
+            "neo-geo-pocket",
+            "NEO-GEO-POCKET",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Ngp));
+        }
+        assert_eq!(SystemId::Ngp.as_str(), "ngp");
+        // Virtual Boy slug aliases resolve cleanly to canonical `"vb"`.
+        for alias in [
+            "vboy",
+            "VBOY",
+            "virtualboy",
+            "VirtualBoy",
+            "virtual-boy",
+            "VIRTUAL-BOY",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Vb));
+        }
+        assert_eq!(SystemId::Vb.as_str(), "vb");
         // Sega 32X slug aliases resolve cleanly to canonical `"32x"`.
         for alias in ["sega32x", "SEGA32X", "Sega32x", "sega-32x", "SEGA-32X"] {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Sega32x));
         }
         assert_eq!(SystemId::Sega32x.as_str(), "32x");
-        // Reserved wire discriminants (`0`, `20..=29`, `31..=35`) stay inactive until future phases open.
+        // Reserved wire discriminants (`0`, `23..=29`, `31..=35`) stay inactive until future phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in (20..=29).chain(31..=35) {
+        for reserved in (23..=29).chain(31..=35) {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
@@ -698,6 +771,90 @@ mod tests {
         assert!((cps_desc.native_fps() - 59.6374).abs() < 0.0005);
         assert_eq!(cps_desc.displays[0].max_width, 384);
         assert_eq!(cps_desc.displays[0].max_height, 224);
+
+        const WS_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "WonderSwan LCD",
+            max_width: 224,
+            max_height: 224,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 14,
+            aspect_den: 9,
+            touch_capable: false,
+        }];
+        let ws_desc = SystemDescriptor {
+            id: SystemId::Ws,
+            display_name: "Bandai WonderSwan / Color",
+            native_fps_num: 3_072_000,
+            native_fps_den: 40_704,
+            displays: WS_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((ws_desc.native_fps() - 75.4717).abs() < 0.0005);
+        assert_eq!(ws_desc.displays[0].max_width, 224);
+        assert_eq!(ws_desc.displays[0].max_height, 224);
+
+        const NGP_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "K1GE / K2GE LCD",
+            max_width: 160,
+            max_height: 152,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 20,
+            aspect_den: 19,
+            touch_capable: false,
+        }];
+        let ngp_desc = SystemDescriptor {
+            id: SystemId::Ngp,
+            display_name: "SNK Neo Geo Pocket / Color",
+            native_fps_num: 6_144_000,
+            native_fps_den: 102_485,
+            displays: NGP_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((ngp_desc.native_fps() - 59.9502).abs() < 0.0005);
+        assert_eq!(ngp_desc.displays[0].max_width, 160);
+        assert_eq!(ngp_desc.displays[0].max_height, 152);
+
+        const VB_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "VIP Stereo LED",
+            max_width: 768,
+            max_height: 224,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 12,
+            aspect_den: 7,
+            touch_capable: false,
+        }];
+        let vb_desc = SystemDescriptor {
+            id: SystemId::Vb,
+            display_name: "Nintendo Virtual Boy",
+            native_fps_num: 20_000_000,
+            native_fps_den: 397_840,
+            displays: VB_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((vb_desc.native_fps() - 50.2715).abs() < 0.0005);
+        assert_eq!(vb_desc.displays[0].max_width, 768);
+        assert_eq!(vb_desc.displays[0].max_height, 224);
     }
 
     #[test]
