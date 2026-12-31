@@ -95,8 +95,8 @@ pub mod ws_button_bits {
 /// `apps/web/src/worker/ws-control.ts::rotateWsInputBits` bit-for-bit.
 ///
 /// When `effective_vertical && auto_rotate_controls`:
-/// - `X1(Up) -> Y4`, `X2(Right) -> Y1`, `X3(Down) -> Y2`, `X4(Left) -> Y3`
-/// - `Y1 -> X4`, `Y2 -> X1`, `Y3 -> X2`, `Y4 -> X3`
+/// - `X1(Up) -> Y2`, `X2(Right) -> Y3`, `X3(Down) -> Y4`, `X4(Left) -> Y1`
+/// - `Y1 -> X2`, `Y2 -> X3`, `Y3 -> X4`, `Y4 -> X1`
 /// - Preserves `A(8)`, `B(9)`, `START(10)` and any higher bits verbatim.
 #[inline]
 pub const fn rotate_ws_input_bits(
@@ -110,28 +110,28 @@ pub const fn rotate_ws_input_bits(
     let preserved = buttons & !ws_button_bits::DPAD_MASK;
     let mut rotated = 0u32;
     if (buttons & ws_button_bits::X1) != 0 {
-        rotated |= ws_button_bits::Y4;
-    }
-    if (buttons & ws_button_bits::X2) != 0 {
-        rotated |= ws_button_bits::Y1;
-    }
-    if (buttons & ws_button_bits::X3) != 0 {
         rotated |= ws_button_bits::Y2;
     }
-    if (buttons & ws_button_bits::X4) != 0 {
+    if (buttons & ws_button_bits::X2) != 0 {
         rotated |= ws_button_bits::Y3;
     }
+    if (buttons & ws_button_bits::X3) != 0 {
+        rotated |= ws_button_bits::Y4;
+    }
+    if (buttons & ws_button_bits::X4) != 0 {
+        rotated |= ws_button_bits::Y1;
+    }
     if (buttons & ws_button_bits::Y1) != 0 {
-        rotated |= ws_button_bits::X4;
-    }
-    if (buttons & ws_button_bits::Y2) != 0 {
-        rotated |= ws_button_bits::X1;
-    }
-    if (buttons & ws_button_bits::Y3) != 0 {
         rotated |= ws_button_bits::X2;
     }
-    if (buttons & ws_button_bits::Y4) != 0 {
+    if (buttons & ws_button_bits::Y2) != 0 {
         rotated |= ws_button_bits::X3;
+    }
+    if (buttons & ws_button_bits::Y3) != 0 {
+        rotated |= ws_button_bits::X4;
+    }
+    if (buttons & ws_button_bits::Y4) != 0 {
+        rotated |= ws_button_bits::X1;
     }
     preserved | rotated
 }

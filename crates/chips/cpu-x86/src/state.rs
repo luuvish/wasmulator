@@ -134,6 +134,8 @@ pub enum CpuModel {
     I80286 = 3,
     /// Intel 80386DX + 80387 x87 FPU (32-bit PM, 4 KiB paging, V86, TSS, FPU).
     I80386 = 4,
+    /// NEC V30MZ (WonderSwan SoC: 80186 + `SALC`, 1-byte NOPs `0x63..=0x67`, no legacy V30 `0x0F`/`0x64`/`0x65`).
+    NecV30Mz = 5,
 }
 
 impl CpuModel {
@@ -151,10 +153,25 @@ impl CpuModel {
         !self.is_8086_class()
     }
 
-    /// True for NEC V30 (`0x0F` BCD string & bitfield extensions).
+    /// True for legacy NEC V30 (`0x0F` BCD string & bitfield extensions, `0x64`/`0x65` `REPNC`/`REPC`).
     #[inline(always)]
     pub const fn is_v30(self) -> bool {
         matches!(self, Self::NecV30)
+    }
+
+    /// True for NEC V30MZ (WonderSwan SoC: 80186 + `SALC`, 1-byte NOPs `0x63..=0x67`, no legacy V30 `0x0F`).
+    #[inline(always)]
+    pub const fn is_v30mz(self) -> bool {
+        matches!(self, Self::NecV30Mz)
+    }
+
+    /// True for 20-bit real-mode-only models (`8086`/`8088`/`NecV30`/`NecV30Mz`) with 16-bit segment wraparound.
+    #[inline(always)]
+    pub const fn is_real_mode_only(self) -> bool {
+        matches!(
+            self,
+            Self::I8086 | Self::I8088 | Self::NecV30 | Self::NecV30Mz
+        )
     }
 
     /// True if protected mode (`80286` or `80386`) is supported.
@@ -179,7 +196,7 @@ impl CpuModel {
     #[inline(always)]
     pub const fn phys_addr_mask(self, a20_enabled: bool) -> u32 {
         match self {
-            Self::I8086 | Self::I8088 | Self::NecV30 => 0x000F_FFFF,
+            Self::I8086 | Self::I8088 | Self::NecV30 | Self::NecV30Mz => 0x000F_FFFF,
             Self::I80286 => {
                 if a20_enabled {
                     0x00FF_FFFF
@@ -614,7 +631,7 @@ impl X86State {
         self.exception_depth = 0;
 
         match self.model {
-            CpuModel::I8086 | CpuModel::I8088 | CpuModel::NecV30 => {
+            CpuModel::I8086 | CpuModel::I8088 | CpuModel::NecV30 | CpuModel::NecV30Mz => {
                 self.segs[seg::CS] = SegmentReg::new_real_code(0xFFFF);
                 self.eip = 0x0000;
                 self.eflags = 0xF002;
@@ -774,7 +791,7 @@ impl X86State {
     pub const fn normalize_eflags(&self, val: u32) -> u32 {
         match self.model {
             CpuModel::I8086 | CpuModel::I8088 => (val & 0x0FD5) | 0xF002,
-            CpuModel::NecV30 => (val & 0x0FD5) | 0xF002,
+            CpuModel::NecV30 | CpuModel::NecV30Mz => (val & 0x0FD5) | 0xF002,
             CpuModel::I80286 => {
                 if self.is_pm() {
                     (val & 0x7FD5) | 0x0002

@@ -24,7 +24,7 @@ use wasmulator_core_api::{
 };
 use wasmulator_cpu_x86::{reg, seg, CpuModel, X86Bus, X86Cpu, X86Snapshot};
 
-use crate::apu::WsApuSaveState;
+use crate::apu::{WsApuSaveState, WS_APU_CYCLES_PER_SAMPLE};
 use crate::bus::{irq_bit, WsBus, WsSocSaveState};
 use crate::cartridge::{WsCartSaveState, WsCartridge};
 use crate::ppu::WsPpuSaveState;
@@ -92,7 +92,7 @@ impl WsMachine {
         let bus = WsBus::new(effective, cart);
         let mut machine = Self {
             config,
-            cpu: X86Cpu::new(CpuModel::NecV30),
+            cpu: X86Cpu::new(CpuModel::NecV30Mz),
             bus,
             frame_number: 0,
             cpu_cycle_debt: 0,
@@ -259,9 +259,7 @@ impl WsMachine {
 
     #[inline]
     fn total_scanlines(&self) -> u16 {
-        u16::from(self.bus.ppu.lcd_vtotal)
-            .saturating_add(1)
-            .clamp(145, 255)
+        u16::from(self.bus.ppu.lcd_vtotal) + 1
     }
 
     #[inline]
@@ -303,6 +301,12 @@ impl WsMachine {
         if self.bus.ppu.line_cur == self.bus.ppu.line_cmp {
             self.bus.raise_irq(irq_bit::LINE_CMP);
         }
+        // Real WonderSwan hardware latches the Sprite Attribute Table (OAM) internally at scanline 142.
+        if line == 142 {
+            self.bus
+                .ppu
+                .latch_oam(&self.bus.iram, self.bus.sys_ctrl2, self.bus.model);
+        }
         if line == WS_ACTIVE_LINES {
             self.bus.raise_irq(irq_bit::VBLANK);
             self.bus.tick_vblank_timer();
@@ -318,25 +322,30 @@ impl WsMachine {
 
         self.line_cycle_accum = self.line_cycle_accum.saturating_add(cycles);
 
-        if !self.line_rendered && self.line_cycle_accum >= WS_ACTIVE_CYCLES_PER_LINE {
-            if self.current_scanline < WS_ACTIVE_LINES
-                && (ctx.present_video || self.config.lcd_persistence)
-            {
-                self.bus.ppu.render_scanline(
-                    self.current_scanline,
-                    &self.bus.iram,
-                    self.bus.sys_ctrl2,
-                    self.bus.model,
-                    self.config,
-                );
+        loop {
+            if !self.line_rendered && self.line_cycle_accum >= WS_ACTIVE_CYCLES_PER_LINE {
+                if self.current_scanline < WS_ACTIVE_LINES
+                    && (ctx.present_video || self.config.lcd_persistence)
+                {
+                    self.bus.ppu.render_scanline(
+                        self.current_scanline,
+                        &self.bus.iram,
+                        self.bus.sys_ctrl2,
+                        self.bus.model,
+                        self.config,
+                    );
+                }
+                // HBlank Timer ticks at HBlank start (cycle 192) while `LINE_CUR == line`.
+                self.bus.tick_hblank_timer();
+                self.line_rendered = true;
             }
-            self.line_rendered = true;
-        }
 
-        while self.line_cycle_accum >= WS_CYCLES_PER_LINE {
+            if self.line_cycle_accum < WS_CYCLES_PER_LINE {
+                break;
+            }
+
             self.line_cycle_accum -= WS_CYCLES_PER_LINE;
             self.line_rendered = false;
-            self.bus.tick_hblank_timer();
             self.current_scanline = self.current_scanline.wrapping_add(1);
             if self.current_scanline >= self.total_scanlines() {
                 self.current_scanline = 0;
@@ -434,18 +443,22 @@ impl Machine for WsMachine {
         self.bus.latch_input(ctx.input, eff_vert, self.config);
         self.apply_active_ram_cheats();
 
-        let total_lines = self.total_scanlines();
         let mut total_cycles = 0u64;
         let mut total_blocks = 0u64;
 
-        for line in 0..total_lines {
+        let mut line = 0u16;
+        while line < self.total_scanlines() {
             self.current_scanline = line;
             self.begin_scanline(line);
 
-            // Phase 1: Active display portion of scanline (192 cycles)
-            let (c1, i1) = self.run_cpu_slice(WS_ACTIVE_CYCLES_PER_LINE);
-            total_cycles += c1;
-            total_blocks += i1;
+            // Phase 1: Active display portion of scanline (`192` cycles = `3 × 64`-cycle APU/SDMA slices)
+            // Ticking audio/LFSR/SDMA every 64 master cycles keeps `$92/$93` and `$4A..$52` live for CPU polling.
+            for _ in 0..(WS_ACTIVE_CYCLES_PER_LINE / WS_APU_CYCLES_PER_SAMPLE) {
+                let (c, i) = self.run_cpu_slice(WS_APU_CYCLES_PER_SAMPLE);
+                total_cycles += c;
+                total_blocks += i;
+                self.bus.tick_audio_and_rtc(WS_APU_CYCLES_PER_SAMPLE);
+            }
 
             // Render visible scanlines (`0..144`) right at end of active scanline
             if line < WS_ACTIVE_LINES && (ctx.present_video || self.config.lcd_persistence) {
@@ -458,14 +471,17 @@ impl Machine for WsMachine {
                 );
             }
 
-            // Phase 2: HBlank portion of scanline (64 cycles)
+            // HBlank Timer ticks at HBlank start (cycle 192) so ISRs execute during line `y` HBlank
+            // and observe `LINE_CUR == y`.
+            self.bus.tick_hblank_timer();
+
+            // Phase 2: HBlank portion of scanline (`64` cycles = `1` APU/SDMA sample)
             let (c2, i2) = self.run_cpu_slice(WS_HBLANK_CYCLES_PER_LINE);
             total_cycles += c2;
             total_blocks += i2;
+            self.bus.tick_audio_and_rtc(WS_HBLANK_CYCLES_PER_LINE);
 
-            // End-of-scanline HBlank Timer + deterministic 256-cycle Audio/SDMA/RTC tick
-            self.bus.tick_hblank_timer();
-            self.bus.tick_audio_and_rtc(WS_CYCLES_PER_LINE);
+            line += 1;
         }
 
         self.current_scanline = 0;
@@ -511,7 +527,8 @@ impl Machine for WsMachine {
 
         while cycles < max_cycles {
             self.bus.step_mem_accesses.clear();
-            let res = self.cpu.step(&mut self.bus);
+            let rem = max_cycles.saturating_sub(cycles).max(1);
+            let res = self.cpu.step_budgeted(&mut self.bus, rem);
             let gdma = self.flush_bus_side_effects();
             let c = res.cycles.saturating_add(gdma).max(1);
             cycles = cycles.saturating_add(c);
@@ -743,6 +760,7 @@ impl Machine for WsMachine {
         self.active_cheats = cheats.clone();
         self.bus.cart.sync_rom_cheats(self.active_cheats.entries());
         self.apply_active_ram_cheats();
+        self.cpu.invalidate_all();
     }
 
     fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {

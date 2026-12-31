@@ -1351,3 +1351,146 @@ fn test_moo_v12_gzip_binary_reader_8088_and_80386() {
     let raw32 = gunzip(&gz32).expect("gunzip MOO32");
     assert_eq!(run_moo_bytes(&raw32, None), 1);
 }
+
+#[test]
+fn v30mz_nops_no_legacy_v30_ext_and_salc() {
+    // 1. NEC V30MZ executes 0x63..=0x67 as 1-byte, 1-cycle NOPs (does NOT eat 0x64/0x65 as
+    //    prefixes and does NOT fault #UD on 0x63/0x66/0x67), and supports 80186 + SALC (`0xD6`).
+    let mut bus = FlatBus::new(0x10_0000);
+    let mut cpu = setup_real(CpuModel::NecV30Mz, 0x0000, 0x1000);
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x63,       // V30MZ 1-byte NOP
+        0x64,       // V30MZ 1-byte NOP (NOT REPNC prefix!)
+        0x65,       // V30MZ 1-byte NOP (NOT REPC prefix!)
+        0x66,       // V30MZ 1-byte NOP
+        0x67,       // V30MZ 1-byte NOP
+        0xF9,       // STC (CF=1)
+        0xD6,       // SALC -> AL = 0xFF
+        0x6A, 0x42, // PUSH 0x0042 (80186 extension)
+        0x5B,       // POP BX
+    ];
+    bus.load(0x1000, code);
+    for (idx, &op) in [0x63u8, 0x64, 0x65, 0x66, 0x67].iter().enumerate() {
+        let res = cpu.step(&mut bus);
+        assert_eq!(res.cycles, 1, "V30MZ opcode 0x{op:02X} must be 1 cycle");
+        assert_eq!(
+            cpu.state.eip,
+            0x1001 + idx as u32,
+            "V30MZ opcode 0x{op:02X} must advance IP by 1 byte"
+        );
+    }
+    cpu.step(&mut bus); // STC
+    cpu.step(&mut bus); // SALC
+    assert_eq!(cpu.state.reg8(0), 0xFF, "V30MZ must support SALC (0xD6)");
+    cpu.step(&mut bus); // PUSH 0x42
+    cpu.step(&mut bus); // POP BX
+    assert_eq!(cpu.state.reg16(reg::BX), 0x0042);
+
+    // 2. Legacy V30 `0x0F` extensions (e.g. `0x0F 0x20` ADD4S) MUST raise `#UD` (vector 6) on V30MZ!
+    let mut bus_ud = FlatBus::new(0x10_0000);
+    // Install vector 6 (#UD) handler at 0000:2000 (IVT entry at 0x0018)
+    bus_ud.write16(0x0018, 0x2000);
+    bus_ud.write16(0x001A, 0x0000);
+    bus_ud.load(0x1000, &[0x0F, 0x20]);
+    let mut cpu_mz = setup_real(CpuModel::NecV30Mz, 0x0000, 0x1000);
+    cpu_mz.step(&mut bus_ud);
+    assert_eq!(
+        cpu_mz.state.eip, 0x2000,
+        "NecV30Mz must reject legacy V30 0x0F opcode with #UD (vector 6)"
+    );
+
+    // 3. Disassembler formats 0x63..=0x67 as `nop` on V30MZ
+    for op in 0x63u8..=0x67 {
+        let ins = disassemble_bytes(&[op], 0, CpuModel::NecV30Mz, false).unwrap();
+        assert_eq!(ins.len, 1);
+        assert_eq!(ins.format_text(), "nop");
+    }
+}
+
+#[test]
+fn rep_string_preempted_by_irq_between_slices_with_block_parity() {
+    #[derive(Clone)]
+    struct IrqBus {
+        ram: Vec<u8>,
+        pending_irq: Option<u8>,
+        irq_delivered: u32,
+    }
+    impl X86Bus for IrqBus {
+        fn read8(&mut self, phys_addr: u32) -> u8 {
+            self.ram[(phys_addr as usize) & 0xF_FFFF]
+        }
+        fn write8(&mut self, phys_addr: u32, val: u8) {
+            self.ram[(phys_addr as usize) & 0xF_FFFF] = val;
+        }
+        fn peek8(&self, phys_addr: u32) -> u8 {
+            self.ram[(phys_addr as usize) & 0xF_FFFF]
+        }
+        fn irq_ack(&mut self) -> Option<u8> {
+            let v = self.pending_irq.take();
+            if v.is_some() {
+                self.irq_delivered += 1;
+            }
+            v
+        }
+    }
+
+    let mut bus0 = IrqBus {
+        ram: vec![0u8; 0x10_0000],
+        pending_irq: None,
+        irq_delivered: 0,
+    };
+    // Vector 0x20 ISR at 0000:2000: `inc word [0x0100]; iret`
+    bus0.ram[0x0080..0x0084].copy_from_slice(&[0x00, 0x20, 0x00, 0x00]);
+    bus0.ram[0x2000..0x2005].copy_from_slice(&[0xFF, 0x06, 0x00, 0x01, 0xCF]);
+    // Main at 0000:1000: `sti; cld; mov ax, 0xBEEF; mov di, 0x3000; mov cx, 200; rep stosw; hlt`
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xFB, 0xFC,             // sti; cld
+        0xB8, 0xEF, 0xBE,       // mov ax, 0xBEEF
+        0xBF, 0x00, 0x30,       // mov di, 0x3000
+        0xB9, 0xC8, 0x00,       // mov cx, 200
+        0xF3, 0xAB,             // rep stosw (at IP = 0x100B)
+        0xF4,                   // hlt
+    ];
+    bus0.ram[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    let mut bus1 = bus0.clone();
+
+    let mut interp = setup_real(CpuModel::NecV30Mz, 0x0000, 0x1000);
+    let mut block = X86Cpu::new(CpuModel::NecV30Mz);
+    block.state = interp.state.clone();
+
+    // Slice 1 (64 cycles): enters `REP STOSW`, executes partial chunk, yields with CX > 0 and IP == 0x100B!
+    let c0 = interp.step_block(&mut bus0, 64);
+    let c1 = block.step_block(&mut bus1, 64);
+    assert_eq!(c0, c1);
+    assert_eq!(interp.state.eip, 0x100B);
+    assert_eq!(block.state.eip, 0x100B);
+    let mid_cx = interp.state.reg16(reg::CX);
+    assert!(
+        mid_cx > 0 && mid_cx < 200,
+        "REP STOSW must yield mid-transfer (cx={mid_cx})"
+    );
+    assert_eq!(interp.snapshot(), block.snapshot());
+
+    // Raise hardware IRQ 0x20 BEFORE Slice 2 -> MUST preempt REP STOSW, run ISR, IRET to 0x100B, and finish!
+    bus0.pending_irq = Some(0x20);
+    bus1.pending_irq = Some(0x20);
+    for _ in 0..20 {
+        let a = interp.step_block(&mut bus0, 64);
+        let b = block.step_block(&mut bus1, 64);
+        assert_eq!(a, b);
+    }
+
+    assert_eq!(bus0.irq_delivered, 1);
+    assert_eq!(bus1.irq_delivered, 1);
+    assert_eq!(u16::from_le_bytes([bus0.ram[0x0100], bus0.ram[0x0101]]), 1);
+    assert_eq!(interp.state.reg16(reg::CX), 0);
+    assert!(interp.state.halted);
+    assert_eq!(interp.snapshot(), block.snapshot());
+    assert_eq!(bus0.ram, bus1.ram);
+    for w in 0..200usize {
+        let v = u16::from_le_bytes([bus0.ram[0x3000 + w * 2], bus0.ram[0x3000 + w * 2 + 1]]);
+        assert_eq!(v, 0xBEEF, "word {w} mismatch after IRQ preemption");
+    }
+}

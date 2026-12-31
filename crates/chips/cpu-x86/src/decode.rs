@@ -280,8 +280,9 @@ pub fn decode_insn<F: FnMut(u32) -> CpuResult<u8>>(
         imm2: 0,
     };
 
-    // 2. Two-byte `0x0F` prefix (V30, 286, 386 — on 8086/8088, `0x0F` is 1-byte `POP CS`!).
-    if first_op == 0x0F && !model.is_8086_class() {
+    // 2. Two-byte `0x0F` prefix (legacy V30, 286, 386 — on 8086/8088, `0x0F` is 1-byte `POP CS`;
+    // on NEC V30MZ, legacy V30 `0x0F` extensions do not exist and `0x0F` faults `#UD`).
+    if first_op == 0x0F && (model.is_v30() || model.has_pm()) {
         insn.flags |= insn_flag::EXT_0F;
         let op2 = r.next_u8()?;
         insn.opcode = op2;
@@ -467,6 +468,9 @@ fn decode_primary<F: FnMut(u32) -> CpuResult<u8>>(
             decode_modrm(r, insn)?;
             insn.flags |= insn_flag::TERMINATOR;
         }
+        0x63..=0x67 if model.is_v30mz() => {
+            // NEC V30MZ executes 0x63..=0x67 as 1-byte, 1-cycle NOPs.
+        }
         0x63 => {
             // ARPL r/m16, r16 (286/386; on V30 0x63 is undefined/NOP)
             if model.has_pm() {
@@ -477,7 +481,7 @@ fn decode_primary<F: FnMut(u32) -> CpuResult<u8>>(
             }
         }
         0x64..=0x67 => {
-            // Invalid on 286 (handled as #UD in exec).
+            // Invalid on 286/V30 (handled as #UD in exec).
             insn.flags |= insn_flag::TERMINATOR;
         }
         0x68 => {

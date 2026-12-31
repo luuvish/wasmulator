@@ -46,13 +46,12 @@ pub struct WsApuSaveState {
     pub snd_ctrl: u8,
     pub snd_out_ctrl: u8,
     pub voice_ctrl: u8,
+    pub snd_test: u8,
     pub hyper_ctrl_lo: u8,
     pub hyper_ctrl_hi: u8,
     pub hyper_out_l: i16,
     pub hyper_out_r: i16,
     pub hyper_channel_toggle: bool,
-    pub hyper_byte_latch: u8,
-    pub hyper_half_pending: bool,
     pub resampler: DrcResamplerSnapshot,
 }
 
@@ -76,20 +75,19 @@ pub struct WsApu {
     pub noise_ctrl: u8,
     pub noise_lfsr: u16,
 
-    // Global audio control (`$8F..$94`)
+    // Global audio control (`$8F..$95`)
     pub wave_base: u8,
     pub snd_ctrl: u8,
     pub snd_out_ctrl: u8,
     pub voice_ctrl: u8,
+    pub snd_test: u8,
 
-    // Color Hyper Voice Stereo DMA (`$64..$6B`, `$95`)
+    // Color Hyper Voice Stereo DMA (`$64..$6B`)
     pub hyper_ctrl_lo: u8,
     pub hyper_ctrl_hi: u8,
     pub hyper_out_l: i16,
     pub hyper_out_r: i16,
     pub hyper_channel_toggle: bool,
-    pub hyper_byte_latch: u8,
-    pub hyper_half_pending: bool,
 
     // Reusable per-frame stereo sample queue (`[L0, R0, ...]`) + SIMD 48 kHz DRC resampler
     pending_pcm: Vec<f32>,
@@ -118,13 +116,12 @@ impl WsApu {
             snd_ctrl: 0,
             snd_out_ctrl: 0x89,
             voice_ctrl: 0,
+            snd_test: 0,
             hyper_ctrl_lo: 0,
             hyper_ctrl_hi: 0,
             hyper_out_l: 0,
             hyper_out_r: 0,
             hyper_channel_toggle: false,
-            hyper_byte_latch: 0,
-            hyper_half_pending: false,
             pending_pcm: Vec::with_capacity(2048),
             resampler: DrcResampler::new(DrcConfig::new(
                 f64::from(WS_APU_SAMPLE_RATE_HZ),
@@ -150,13 +147,12 @@ impl WsApu {
         // Headphones connected (bit 7) + headphones enabled (bit 3) + speaker enabled (bit 0).
         self.snd_out_ctrl = 0x89;
         self.voice_ctrl = 0;
+        self.snd_test = 0;
         self.hyper_ctrl_lo = 0;
         self.hyper_ctrl_hi = 0;
         self.hyper_out_l = 0;
         self.hyper_out_r = 0;
         self.hyper_channel_toggle = false;
-        self.hyper_byte_latch = 0;
-        self.hyper_half_pending = false;
         self.pending_pcm.clear();
         self.resampler.reset();
     }
@@ -169,12 +165,7 @@ impl WsApu {
             0x65 if is_color => (self.hyper_out_l >> 8) as u8,
             0x66 if is_color => self.hyper_out_r as u8,
             0x67 if is_color => (self.hyper_out_r >> 8) as u8,
-            0x68 if is_color => {
-                ((i32::from(self.hyper_out_l) + i32::from(self.hyper_out_r)) >> 1) as u8
-            }
-            0x69 if is_color => {
-                (((i32::from(self.hyper_out_l) + i32::from(self.hyper_out_r)) >> 1) >> 8) as u8
-            }
+            0x68 | 0x69 if is_color => 0x00,
             0x6A if is_color => self.hyper_ctrl_lo,
             0x6B if is_color => self.hyper_ctrl_hi,
             0x80 => self.freq[0] as u8,
@@ -198,13 +189,28 @@ impl WsApu {
             0x92 => self.noise_lfsr as u8,
             0x93 => ((self.noise_lfsr >> 8) & 0x7F) as u8,
             0x94 => self.voice_ctrl,
-            0x95 => 0x00,
+            0x95 => self.snd_test,
             _ => 0x00,
         }
     }
 
     pub fn io_write8(&mut self, port: u8, val: u8, is_color: bool) {
         match port {
+            0x64 if is_color => {
+                self.hyper_out_l = ((self.hyper_out_l as u16 & 0xFF00) | u16::from(val)) as i16;
+            }
+            0x65 if is_color => {
+                self.hyper_out_l =
+                    ((self.hyper_out_l as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            0x66 if is_color => {
+                self.hyper_out_r = ((self.hyper_out_r as u16 & 0xFF00) | u16::from(val)) as i16;
+            }
+            0x67 if is_color => {
+                self.hyper_out_r =
+                    ((self.hyper_out_r as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            0x68 | 0x69 if is_color => self.push_hyper_voice_byte(val),
             0x6A if is_color => {
                 self.hyper_ctrl_lo = val;
                 if (val & 0x80) == 0 {
@@ -213,12 +219,12 @@ impl WsApu {
                 }
             }
             0x6B if is_color => {
-                self.hyper_ctrl_hi = val & 0x6F;
-                if (val & 0x10) != 0 {
+                // Real WSC `$6B`: bit 0 = reset strobe, bits 2..1 = channel mode (0=stereo, 1=L, 2=R, 3=both).
+                self.hyper_ctrl_hi = val & 0x06;
+                if (val & 0x01) != 0 {
                     self.hyper_out_l = 0;
                     self.hyper_out_r = 0;
                     self.hyper_channel_toggle = false;
-                    self.hyper_half_pending = false;
                 }
             }
             0x80 => self.freq[0] = (self.freq[0] & 0x0700) | u16::from(val),
@@ -248,7 +254,7 @@ impl WsApu {
             0x90 => self.snd_ctrl = val,
             0x91 => self.snd_out_ctrl = (val & 0x0F) | 0x80,
             0x94 => self.voice_ctrl = val & 0x0F,
-            0x95 if is_color => self.push_hyper_voice_byte(val),
+            0x95 => self.snd_test = val,
             _ => {}
         }
     }
@@ -259,7 +265,19 @@ impl WsApu {
         self.vol[1] = sample;
     }
 
-    /// Feeds one byte from SDMA (`$52 bit 4 = 1`) or port `$95` into Color Hyper Voice Stereo DMA.
+    /// Mutes Color Hyper Voice outputs cleanly to `0` silence (used by SDMA Hold mode without
+    /// introducing an unsigned-mode `-32768` DC spike).
+    #[inline]
+    pub fn mute_hyper_voice(&mut self) {
+        self.hyper_out_l = 0;
+        self.hyper_out_r = 0;
+    }
+
+    /// Feeds one 8-bit sample from SDMA (`$52 bit 4 = 1`) or ports `$68/$69` into Color Hyper Voice.
+    ///
+    /// Real WSC `$6A`: bits `1..0` = volume shift (`0..3`), bits `3..2` = 8-bit scaling mode
+    /// (`0` = unsigned centered, `1` = unsigned negated, `2` = signed, `3` = signed with no shift),
+    /// bit `7` = enable. Real WSC `$6B`: bits `2..1` = channel mode (`0` = stereo, `1` = L, `2` = R, `3` = both).
     pub fn push_hyper_voice_byte(&mut self, byte: u8) {
         if (self.hyper_ctrl_lo & 0x80) == 0 {
             return;
@@ -267,26 +285,30 @@ impl WsApu {
         let scale_mode = (self.hyper_ctrl_lo >> 2) & 0x03;
         let vol_shift = self.hyper_ctrl_lo & 0x03;
 
-        let raw_i16: i16 = if scale_mode == 3 {
-            // 16-bit signed LE mode (2 bytes per channel sample)
-            if !self.hyper_half_pending {
-                self.hyper_byte_latch = byte;
-                self.hyper_half_pending = true;
-                return;
+        let scaled: i16 = match scale_mode {
+            0 => {
+                // Unsigned 8-bit centered + volume right-shift
+                let s = ((i32::from(byte) - 128) << 8)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                s >> vol_shift
             }
-            self.hyper_half_pending = false;
-            i16::from_le_bytes([self.hyper_byte_latch, byte])
-        } else {
-            let s32 = match scale_mode {
-                0 => (i32::from(byte) - 128) << 8,    // unsigned 8-bit centered
-                1 => -((i32::from(byte) - 128) << 8), // unsigned 8-bit negated
-                _ => i32::from(byte as i8) << 8,      // signed 8-bit
-            };
-            s32.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+            1 => {
+                // Unsigned 8-bit negated + volume right-shift
+                let s = (-((i32::from(byte) - 128) << 8))
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                s >> vol_shift
+            }
+            2 => {
+                // Signed 8-bit + volume right-shift
+                (i16::from(byte as i8) << 8) >> vol_shift
+            }
+            _ => {
+                // Mode 3: Signed 8-bit full scale (no volume shift applied)
+                i16::from(byte as i8) << 8
+            }
         };
 
-        let scaled = raw_i16 >> vol_shift;
-        let chan_mode = (self.hyper_ctrl_hi >> 5) & 0x03;
+        let chan_mode = (self.hyper_ctrl_hi >> 1) & 0x03;
         match chan_mode {
             0 => {
                 // Stereo alternating Left / Right
@@ -337,11 +359,11 @@ impl WsApu {
 
     /// Advances all 4 wavetable channels, Ch3 sweep, and Ch4 LFSR noise by exactly `64` master
     /// cycles (`1` native `48,000 Hz` sample) and pushes `(left, right)` into `pending_pcm`.
-    pub fn step_64_cycles(&mut self, iram: &[u8; 65536], color_mode: bool) {
+    pub fn step_64_cycles(&mut self, iram: &[u8; 65536], color_mode: bool, is_color_hw: bool) {
         let iram_mask = if color_mode { 0xFFFF } else { 0x3FFF };
 
-        // 1. Channel 3 Hardware Frequency Sweep
-        if (self.snd_ctrl & 0x44) == 0x44 {
+        // 1. Channel 3 Hardware Frequency Sweep (`$90 bit 6`, independent of Ch3 output enable)
+        if (self.snd_ctrl & 0x40) != 0 {
             if self.sweep_cnt <= WS_APU_CYCLES_PER_SAMPLE {
                 let period = (u32::from(self.sweep_time) + 1) * 8192;
                 self.sweep_cnt = period.saturating_sub(WS_APU_CYCLES_PER_SAMPLE - self.sweep_cnt);
@@ -354,7 +376,8 @@ impl WsApu {
 
         // 2. Advance each enabled channel's phase counter by 64 master cycles in O(1)
         let ch2_voice = (self.snd_ctrl & 0x20) != 0;
-        let ch4_noise = (self.snd_ctrl & 0x80) != 0 && (self.noise_ctrl & 0x10) != 0;
+        let ch4_lfsr_en = (self.noise_ctrl & 0x10) != 0;
+        let ch4_noise_out = (self.snd_ctrl & 0x80) != 0;
 
         for ch in 0..4usize {
             if (self.snd_ctrl & (1 << ch)) == 0 {
@@ -372,13 +395,13 @@ impl WsApu {
                 let ticks = 1 + rem / period;
                 let leftover = period - (rem % period);
                 self.phase_cnt[ch] = leftover as u16;
-                if ch == 3 && ch4_noise {
-                    // Advance LFSR for every tick (capped gracefully at 64 ticks per 64 cycles).
+                // Always advance wavetable sample position; Ch4 LFSR clocks independently whenever
+                // `$8E bit 4 == 1` even when `$90 bit 7 == 0` (hardware PRNG mode).
+                self.sample_pos[ch] = (self.sample_pos[ch].wrapping_add(ticks as u8)) & 31;
+                if ch == 3 && ch4_lfsr_en {
                     for _ in 0..ticks {
                         self.clock_noise_lfsr();
                     }
-                } else {
-                    self.sample_pos[ch] = (self.sample_pos[ch].wrapping_add(ticks as u8)) & 31;
                 }
             }
         }
@@ -394,23 +417,29 @@ impl WsApu {
                     continue;
                 }
                 if ch == 1 && ch2_voice {
-                    // Channel 2 Direct PCM Voice (`$89` unsigned 8-bit centered, scaled by `$94`)
+                    // Channel 2 Direct PCM Voice (`$89` unsigned 8-bit centered, scaled by `$94`).
+                    // Real HW `$94`: bit 0 = Right FULL, bit 1 = Right HALF, bit 2 = Left FULL, bit 3 = Left HALF.
                     let pcm = i32::from(self.vol[1]) - 128; // -128..=127
-                    let vl = match (self.voice_ctrl >> 2) & 0x03 {
-                        0 => 0,
-                        1 => 1,
-                        _ => 2,
+                    let vc = self.voice_ctrl;
+                    let vl = if (vc & 0x04) != 0 {
+                        2
+                    } else if (vc & 0x08) != 0 {
+                        1
+                    } else {
+                        0
                     };
-                    let vr = match self.voice_ctrl & 0x03 {
-                        0 => 0,
-                        1 => 1,
-                        _ => 2,
+                    let vr = if (vc & 0x01) != 0 {
+                        2
+                    } else if (vc & 0x02) != 0 {
+                        1
+                    } else {
+                        0
                     };
-                    // Scale to match wavetable headroom (max ±255 * 2 -> ±510; wavetable max ±8 * 15 = ±120)
-                    mix_l += (pcm * vl) >> 1;
-                    mix_r += (pcm * vr) >> 1;
+                    // Full = ±256, Half = ±128 (matches wavetable centered ±15 * 15 = ±225 scale)
+                    mix_l += pcm * vl;
+                    mix_r += pcm * vr;
                 } else {
-                    let s4: i32 = if ch == 3 && ch4_noise {
+                    let s4: i32 = if ch == 3 && ch4_noise_out {
                         if (self.noise_lfsr & 1) != 0 {
                             15
                         } else {
@@ -437,11 +466,13 @@ impl WsApu {
             }
         }
 
-        // Convert wavetable mix (nominal range `±900`) to `f32` and add Hyper Voice Stereo (`±32768`)
+        // Convert wavetable mix (nominal range `±900`) to `f32` and add Hyper Voice Stereo (`±32768`).
+        // Real WSC Hyper Voice works on Color/SwanCrystal hardware (even in mono-compat display mode)
+        // and outputs through headphones only (`$91 bit 3 == 1`).
         let mut fl = (mix_l as f32) * (1.0 / 1280.0);
         let mut fr = (mix_r as f32) * (1.0 / 1280.0);
 
-        if color_mode && (self.hyper_ctrl_lo & 0x80) != 0 && output_enabled {
+        if is_color_hw && (self.hyper_ctrl_lo & 0x80) != 0 && (self.snd_out_ctrl & 0x08) != 0 {
             fl += (f32::from(self.hyper_out_l)) * (0.45 / 32768.0);
             fr += (f32::from(self.hyper_out_r)) * (0.45 / 32768.0);
         }
@@ -505,13 +536,12 @@ impl WsApu {
             snd_ctrl: self.snd_ctrl,
             snd_out_ctrl: self.snd_out_ctrl,
             voice_ctrl: self.voice_ctrl,
+            snd_test: self.snd_test,
             hyper_ctrl_lo: self.hyper_ctrl_lo,
             hyper_ctrl_hi: self.hyper_ctrl_hi,
             hyper_out_l: self.hyper_out_l,
             hyper_out_r: self.hyper_out_r,
             hyper_channel_toggle: self.hyper_channel_toggle,
-            hyper_byte_latch: self.hyper_byte_latch,
-            hyper_half_pending: self.hyper_half_pending,
             resampler: self.resampler.snapshot(),
         }
     }
@@ -530,13 +560,12 @@ impl WsApu {
         self.snd_ctrl = st.snd_ctrl;
         self.snd_out_ctrl = st.snd_out_ctrl;
         self.voice_ctrl = st.voice_ctrl;
+        self.snd_test = st.snd_test;
         self.hyper_ctrl_lo = st.hyper_ctrl_lo;
         self.hyper_ctrl_hi = st.hyper_ctrl_hi;
         self.hyper_out_l = st.hyper_out_l;
         self.hyper_out_r = st.hyper_out_r;
         self.hyper_channel_toggle = st.hyper_channel_toggle;
-        self.hyper_byte_latch = st.hyper_byte_latch;
-        self.hyper_half_pending = st.hyper_half_pending;
         self.pending_pcm.clear();
         self.resampler.restore(&st.resampler);
     }

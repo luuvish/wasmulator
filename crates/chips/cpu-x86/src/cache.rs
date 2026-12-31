@@ -80,7 +80,8 @@ impl BlockExecutor for InterpreterExecutor {
                 elapsed = elapsed.saturating_add(rem);
                 break;
             }
-            let res = state.step_one(bus);
+            let rem = max_cycles.saturating_sub(elapsed).max(1);
+            let res = state.step_one_budgeted(bus, rem);
             elapsed = elapsed.saturating_add(res.cycles);
             if bus.should_yield() {
                 break;
@@ -113,12 +114,11 @@ fn decode_block_into<B: X86Bus>(
     let page_end_off = 4096u32 - (key.phys_pc & 0xFFF);
     let default_32 = state.cs_is_32();
     let model = state.model;
-    let cs_limit =
-        if (!state.is_pm() && (model.is_8086_class() || model.is_v30())) || state.is_v86() {
-            0xFFFF
-        } else {
-            state.segs[seg::CS].limit
-        };
+    let cs_limit = if (!state.is_pm() && model.is_real_mode_only()) || state.is_v86() {
+        0xFFFF
+    } else {
+        state.segs[seg::CS].limit
+    };
 
     let mut cur_eip = start_eip;
     let mut cur_delta = 0u32;
@@ -432,7 +432,8 @@ impl BlockExecutor for DecodedBlockCache {
 
             // Instruction straddles 4 KiB physical page or CS.limit -> exact single-step fallback!
             if block_len == 0 {
-                let res = state.step_one(bus);
+                let rem = max_cycles.saturating_sub(elapsed).max(1);
+                let res = state.step_one_budgeted(bus, rem);
                 let _ = self.process_dirty_pages(state, u32::MAX);
                 elapsed = elapsed.saturating_add(res.cycles);
                 if bus.should_yield() {
@@ -493,7 +494,8 @@ impl BlockExecutor for DecodedBlockCache {
                 }
 
                 let insn = self.entries[idx].insns[op_i];
-                let res = state.exec_decoded(bus, insn);
+                let rem = max_cycles.saturating_sub(elapsed).max(1);
+                let res = state.exec_decoded_budgeted(bus, insn, rem);
                 elapsed = elapsed.saturating_add(res.cycles);
 
                 let self_mod = self.process_dirty_pages(state, block_page);

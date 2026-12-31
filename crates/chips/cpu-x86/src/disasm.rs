@@ -273,7 +273,9 @@ fn fmt_insn(
             )
         }
         0x06 | 0x0E | 0x16 | 0x1E => write!(f, "push {}", SEGS[((op >> 3) & 3) as usize]),
-        0x07 | 0x0F | 0x17 | 0x1F => write!(f, "pop {}", SEGS[((op >> 3) & 3) as usize]),
+        0x07 | 0x17 | 0x1F => write!(f, "pop {}", SEGS[((op >> 3) & 3) as usize]),
+        0x0F if model.is_8086_class() => write!(f, "pop cs"),
+        0x0F => write!(f, "db 0x0f"),
         0x27 => write!(f, "daa"),
         0x2F => write!(f, "das"),
         0x37 => write!(f, "aaa"),
@@ -292,6 +294,7 @@ fn fmt_insn(
             write!(f, "bound {}, ", reg_name(r, insn.op32))?;
             fmt_rm(f, insn, sz, false)
         }
+        0x63..=0x67 if model.is_v30mz() => write!(f, "nop"),
         0x63 => {
             write!(f, "arpl ")?;
             fmt_rm(f, insn, 2, false)?;

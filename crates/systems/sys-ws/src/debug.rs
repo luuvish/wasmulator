@@ -216,7 +216,7 @@ impl DebugInspector for WsMachine {
                 for (i, dst) in out.iter_mut().take(n).enumerate() {
                     let p = (off + i) as u8;
                     *dst = match p {
-                        0x00..=0x3F => self.bus.ppu.io_read8(p),
+                        0x00..=0x3F => self.bus.ppu.io_read8(p, self.bus.model.is_color()),
                         0x60 => self.bus.sys_ctrl2,
                         0x64..=0x6B | 0x80..=0x95 => {
                             self.bus.apu.io_read8(p, self.bus.model.is_color())
@@ -225,13 +225,14 @@ impl DebugInspector for WsMachine {
                         0xA2 => self.bus.timer_ctrl,
                         0xB0 => self.bus.int_base,
                         0xB2 => self.bus.int_enable,
-                        0xB4 => self.bus.int_status,
+                        0xB4 => self.bus.effective_int_status(),
                         0xB5 => self.bus.read_keypad(),
                         0xBA => self.bus.ieeprom.read_data_lo(),
                         0xBB => self.bus.ieeprom.read_data_hi(),
                         0xBC => self.bus.ieeprom.read_cmd_lo(),
                         0xBD => self.bus.ieeprom.read_cmd_hi(),
                         0xBE => self.bus.ieeprom.read_status(),
+                        0xBF | 0xC9 => 0x00,
                         0xC0 | 0xCF => self.bus.cart.rom_bank_linear,
                         0xC1 | 0xD0 => self.bus.cart.sram_bank as u8,
                         0xC2 | 0xD2 => self.bus.cart.rom_bank0 as u8,
@@ -417,7 +418,7 @@ impl DebugInspector for WsMachine {
             RegisterEntry::new("HW_FLAGS", u32::from(self.bus.hw_flags), 8),
             RegisterEntry::new("INT_BASE", u32::from(self.bus.int_base), 8),
             RegisterEntry::new("INT_EN", u32::from(self.bus.int_enable), 8),
-            RegisterEntry::new("INT_ST", u32::from(self.bus.int_status), 8),
+            RegisterEntry::new("INT_ST", u32::from(self.bus.effective_int_status()), 8),
             RegisterEntry::new("SND_CTRL", u32::from(apu.snd_ctrl), 8),
             RegisterEntry::new("WAVE_BASE", u32::from(apu.wave_base), 8),
             RegisterEntry::new("NOISE_LFSR", u32::from(apu.noise_lfsr), 16),

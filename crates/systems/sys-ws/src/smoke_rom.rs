@@ -623,9 +623,17 @@ pub fn build_synthetic_smoke_rom_with_options(
     a.pop_ds();
 
     // Probe Internal EEPROM word $30 (owner name) -> IRAM `IEEPROM_WORD`
-    // Mono uses 6-bit cmd `0x0180 | 0x30`, Color uses 10-bit cmd `0x1800 | 0x30`.
-    // Using direct READ strobe `$BE = 0x10` only needs the low address `0x0030` in `$BC/$BD`!
-    a.out16(0xBC, 0x0030);
+    // Real Microwire READ requires start bit + opcode `10`:
+    // - Mono (6-bit addr): `0x0180 | 0x30 = 0x01B0`
+    // - Color (10-bit addr): `0x1800 | 0x30 = 0x1830`
+    a.in_al_imm(0xA0);
+    a.test_al_imm(0x02);
+    let jz_eep_mono = a.jz_placeholder();
+    a.out16(0xBC, 0x1830);
+    let jmp_eep_go = a.jmp16_placeholder();
+    a.patch_rel8(jz_eep_mono);
+    a.out16(0xBC, 0x01B0);
+    a.patch_rel16(jmp_eep_go);
     a.out8(0xBE, 0x10);
     a.in_ax_imm(0xBA);
     a.mov_mem_ax(smoke_addrs::IEEPROM_WORD as u16);
@@ -727,9 +735,9 @@ pub fn build_synthetic_smoke_rom_with_options(
     a.rep_stosw();
 
     // ---- Initialize 16 Hardware Sprites ($0800..$083F) ----
-    // Sprite 0: Player cursor (tile 4, sprite pal 4 -> palette 12 `0x0800`, above Screen 2 `0x2000`)
+    // Sprite 0: Player cursor (tile 4, sprite pal 4 -> palette 12 `0x0800`, inside SprWin `0x1000`, above Screen 2 `0x2000`)
     a.mov_di_imm(smoke_addrs::SPR_TABLE as u16);
-    a.mov_ax_imm(0x2804);
+    a.mov_ax_imm(0x3804);
     a.stosw();
     a.mov_ax_imm((108 << 8) | 68); // X=108, Y=68
     a.stosw();
@@ -738,7 +746,7 @@ pub fn build_synthetic_smoke_rom_with_options(
     a.mov_bl_imm(16);
     a.mov_cx_imm(11);
     let hud_spr_loop = a.pc();
-    a.mov_ax_imm(0x2806); // tile 6 (inactive box), sprite pal 4 (pal 12), above Screen 2
+    a.mov_ax_imm(0x3806); // tile 6 (inactive box), sprite pal 4 (pal 12), inside SprWin, above Screen 2
     a.stosw();
     a.mov_al_imm(132); // Y = 132
     a.stosb();
@@ -749,11 +757,11 @@ pub fn build_synthetic_smoke_rom_with_options(
     a.mov_bl_al();
     a.loop_to(hud_spr_loop);
 
-    // Sprites 12..=15: 4 animated orbital star sprites (tile 5, sprite pal 5 -> pal 13)
+    // Sprites 12..=15: 4 animated orbital star sprites (tile 5, sprite pal 5 -> pal 13, inside SprWin)
     a.mov_bl_imm(40);
     a.mov_cx_imm(4);
     let orb_spr_loop = a.pc();
-    a.mov_ax_imm(0x2A05); // tile 5, sprite pal 5, above Screen 2
+    a.mov_ax_imm(0x3A05); // tile 5, sprite pal 5, inside SprWin, above Screen 2
     a.stosw();
     a.mov_al_bl(); // Y
     a.stosb();
@@ -782,7 +790,7 @@ pub fn build_synthetic_smoke_rom_with_options(
     a.out8(0x0E, 219);
     a.out8(0x0F, 141);
     a.out8(0x03, 72); // LINE_CMP = 72
-    a.out8(0x00, 0x1F); // Enable Scr1 + Scr2 + Sprites + SprWin + Scr2Win (inside)
+    a.out8(0x00, 0x2F); // Enable Scr1 + Scr2 + Sprites + SprWin + Scr2Win (inside: bit 5=1, bit 4=0)
     a.out8(0x14, 0x01); // LCD On
 
     // ---- Configure 4-Ch Wavetable + Sweep + Noise Audio ----
@@ -912,10 +920,10 @@ pub fn build_synthetic_smoke_rom_with_options(
         asm.mov_al_mem(mem_addr);
         asm.test_al_imm(mask);
         let jz = asm.jz_placeholder();
-        asm.mov_ax_imm(0x2807); // active tile 7
+        asm.mov_ax_imm(0x3807); // active tile 7, inside SprWin, above Screen 2
         let jmp_end = asm.jmp16_placeholder();
         asm.patch_rel8(jz);
-        asm.mov_ax_imm(0x2806); // inactive tile 6
+        asm.mov_ax_imm(0x3806); // inactive tile 6, inside SprWin, above Screen 2
         asm.patch_rel16(jmp_end);
         asm.mov_mem_ax((smoke_addrs::SPR_TABLE as u16) + spr_idx * 4);
     };

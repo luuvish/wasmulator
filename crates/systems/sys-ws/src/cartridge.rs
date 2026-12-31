@@ -34,7 +34,7 @@ pub struct WsCartHeader {
     pub sram_bytes: usize,
     pub eeprom_bytes: usize,
     pub is_vertical: bool,
-    pub is_8bit_bus: bool,
+    pub is_16bit_bus: bool,
     pub is_1cycle_rom: bool,
     pub has_rtc: bool,
     pub header_checksum: u16,
@@ -85,7 +85,7 @@ impl WsCartHeader {
             sram_bytes,
             eeprom_bytes,
             is_vertical: (flags & 0x01) != 0,
-            is_8bit_bus: (flags & 0x04) != 0,
+            is_16bit_bus: (flags & 0x04) != 0,
             is_1cycle_rom: (flags & 0x08) != 0,
             has_rtc: (rtc_flag & 0x01) != 0,
             header_checksum,
@@ -93,10 +93,10 @@ impl WsCartHeader {
         }
     }
 
-    /// Returns hardware bus width / speed bits for SoC `$A0` (`bits 3..2`).
+    /// Returns hardware bus width / speed bits for SoC `$A0` (`bits 3..2`: bit 2 = 16-bit ROM bus, bit 3 = 1-cycle ROM).
     #[inline]
     pub const fn hw_bus_flags(self) -> u8 {
-        (if self.is_8bit_bus { 0x04 } else { 0x00 })
+        (if self.is_16bit_bus { 0x04 } else { 0x00 })
             | (if self.is_1cycle_rom { 0x08 } else { 0x00 })
     }
 }
@@ -203,6 +203,11 @@ impl WsCartridge {
         };
         let rtc = SeikoS3511aRtc::new(header.has_rtc);
 
+        let (rom_bank_linear, bank16_init) = match mapper {
+            WsMapperKind::Bandai2001 => (0x0F, 0x00FF),
+            WsMapperKind::Bandai2003 => (0x3F, 0x03FF),
+        };
+
         Ok(Self {
             raw_rom,
             rom_pow2,
@@ -212,10 +217,10 @@ impl WsCartridge {
             fingerprint,
             header,
             mapper,
-            rom_bank_linear: 0xFF,
-            sram_bank: 0x00FF,
-            rom_bank0: 0x00FF,
-            rom_bank1: 0x00FF,
+            rom_bank_linear,
+            sram_bank: bank16_init,
+            rom_bank0: bank16_init,
+            rom_bank1: bank16_init,
             flash_ctrl: 0,
             sram,
             sram_dirty: false,
@@ -227,10 +232,14 @@ impl WsCartridge {
 
     /// Resets volatile mapper bank registers & serial interfaces while keeping persistent saves.
     pub fn reset(&mut self) {
-        self.rom_bank_linear = 0xFF;
-        self.sram_bank = 0x00FF;
-        self.rom_bank0 = 0x00FF;
-        self.rom_bank1 = 0x00FF;
+        let (lin_init, bank16_init) = match self.mapper {
+            WsMapperKind::Bandai2001 => (0x0F, 0x00FF),
+            WsMapperKind::Bandai2003 => (0x3F, 0x03FF),
+        };
+        self.rom_bank_linear = lin_init;
+        self.sram_bank = bank16_init;
+        self.rom_bank0 = bank16_init;
+        self.rom_bank1 = bank16_init;
         self.flash_ctrl = 0;
         if let Some(eep) = self.eeprom.as_mut() {
             eep.reset_interface();
@@ -271,9 +280,14 @@ impl WsCartridge {
         self.read_rom_at(addr)
     }
 
-    /// Reads a byte from Cart SRAM (`$10000..$1FFFF`).
+    /// Reads a byte from Cart SRAM (`$10000..$1FFFF`), or from ROM bank `sram_bank` when Bandai
+    /// 2003 self-flash mode (`$CE bit 0 == 1`) is active.
     #[inline(always)]
     pub fn read_sram(&self, offset16: u16) -> u8 {
+        if (self.flash_ctrl & 0x01) != 0 {
+            let addr = (usize::from(self.sram_bank) << 16) | usize::from(offset16);
+            return self.read_rom_at(addr);
+        }
         if self.sram.is_empty() {
             return 0xFF;
         }
@@ -284,7 +298,7 @@ impl WsCartridge {
     /// Writes a byte to Cart SRAM (`$10000..$1FFFF`) and marks persistent storage dirty.
     #[inline(always)]
     pub fn write_sram(&mut self, offset16: u16, val: u8) {
-        if self.sram.is_empty() {
+        if (self.flash_ctrl & 0x01) != 0 || self.sram.is_empty() {
             return;
         }
         let full = (usize::from(self.sram_bank) << 16) | usize::from(offset16);
@@ -380,6 +394,7 @@ impl WsCartridge {
                 .eeprom
                 .as_ref()
                 .map_or(0xFF, WsEepromController::read_status),
+            0xC9 => 0x00,
             0xCA => self.rtc.read_ctrl(),
             0xCB => self.rtc.read_data(),
             _ => 0xFF,
@@ -389,44 +404,61 @@ impl WsCartridge {
     pub fn io_write8(&mut self, port: u8, val: u8) {
         match port {
             0xC0 => {
-                self.rom_bank_linear = val;
+                let mask = if self.mapper == WsMapperKind::Bandai2003 {
+                    0x3F
+                } else {
+                    0x0F
+                };
+                self.rom_bank_linear = val & mask;
             }
             0xCF => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.rom_bank_linear = val;
+                self.rom_bank_linear = val & 0x3F;
             }
             0xC1 => {
-                self.sram_bank = u16::from(val);
+                if self.mapper == WsMapperKind::Bandai2003 {
+                    self.sram_bank = (self.sram_bank & 0x0300) | u16::from(val);
+                } else {
+                    self.sram_bank = u16::from(val);
+                }
             }
             0xD0 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.sram_bank = (self.sram_bank & 0xFF00) | u16::from(val);
+                self.sram_bank = (self.sram_bank & 0x0300) | u16::from(val);
             }
             0xD1 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.sram_bank = (self.sram_bank & 0x00FF) | (u16::from(val) << 8);
+                self.sram_bank = (self.sram_bank & 0x00FF) | (u16::from(val & 0x03) << 8);
             }
             0xC2 => {
-                self.rom_bank0 = u16::from(val);
+                if self.mapper == WsMapperKind::Bandai2003 {
+                    self.rom_bank0 = (self.rom_bank0 & 0x0300) | u16::from(val);
+                } else {
+                    self.rom_bank0 = u16::from(val);
+                }
             }
             0xD2 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.rom_bank0 = (self.rom_bank0 & 0xFF00) | u16::from(val);
+                self.rom_bank0 = (self.rom_bank0 & 0x0300) | u16::from(val);
             }
             0xD3 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.rom_bank0 = (self.rom_bank0 & 0x00FF) | (u16::from(val) << 8);
+                self.rom_bank0 = (self.rom_bank0 & 0x00FF) | (u16::from(val & 0x03) << 8);
             }
             0xC3 => {
-                self.rom_bank1 = u16::from(val);
+                if self.mapper == WsMapperKind::Bandai2003 {
+                    self.rom_bank1 = (self.rom_bank1 & 0x0300) | u16::from(val);
+                } else {
+                    self.rom_bank1 = u16::from(val);
+                }
             }
             0xD4 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.rom_bank1 = (self.rom_bank1 & 0xFF00) | u16::from(val);
+                self.rom_bank1 = (self.rom_bank1 & 0x0300) | u16::from(val);
             }
             0xD5 => {
                 self.mapper = WsMapperKind::Bandai2003;
-                self.rom_bank1 = (self.rom_bank1 & 0x00FF) | (u16::from(val) << 8);
+                self.rom_bank1 = (self.rom_bank1 & 0x00FF) | (u16::from(val & 0x03) << 8);
             }
             0xCE => {
                 self.mapper = WsMapperKind::Bandai2003;
@@ -457,6 +489,7 @@ impl WsCartridge {
                     eep.write_ctrl(val);
                 }
             }
+            0xC9 => {}
             0xCA => self.rtc.write_ctrl(val),
             0xCB => self.rtc.write_data(val),
             _ => {}

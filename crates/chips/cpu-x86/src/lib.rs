@@ -101,7 +101,15 @@ impl<E: BlockExecutor> CpuX86<E> {
     /// invalidating any modified 4 KiB physical pages in the block cache.
     #[inline]
     pub fn step<B: X86Bus>(&mut self, bus: &mut B) -> StepResult {
-        let res = self.state.step_one(bus);
+        self.step_budgeted(bus, u32::MAX)
+    }
+
+    /// Execute one single architectural instruction within `max_cycles` (chunking long `REP`
+    /// string instructions so hardware IRQs can preempt cleanly), invalidating any modified
+    /// 4 KiB physical pages in the block cache.
+    #[inline]
+    pub fn step_budgeted<B: X86Bus>(&mut self, bus: &mut B, max_cycles: u32) -> StepResult {
+        let res = self.state.step_one_budgeted(bus, max_cycles);
         if self.state.dirty_overflow {
             self.executor.invalidate_all();
         } else {

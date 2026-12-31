@@ -1380,14 +1380,12 @@ impl WasmJitExecutor {
             CacheProbe::PromoteNeeded => {
                 let cs_is_32 = state.cs_is_32();
                 let is_pm_non_v86 = state.is_pm() && !state.is_v86();
-                let cs_limit = if (!state.is_pm()
-                    && (state.model.is_8086_class() || state.model.is_v30()))
-                    || state.is_v86()
-                {
-                    0xFFFF
-                } else {
-                    state.segs[seg::CS].limit
-                };
+                let cs_limit =
+                    if (!state.is_pm() && state.model.is_real_mode_only()) || state.is_v86() {
+                        0xFFFF
+                    } else {
+                        state.segs[seg::CS].limit
+                    };
 
                 let lowered = lower_decoded_block_to_wasm_ir(
                     self.stage1.block_at(s1_idx),
@@ -1559,7 +1557,8 @@ impl BlockExecutor for WasmJitExecutor {
             let block_len = self.stage1.block_at(s1_idx).len();
 
             if block_len == 0 {
-                let res = state.step_one(bus);
+                let rem = max_cycles.saturating_sub(elapsed).max(1);
+                let res = state.step_one_budgeted(bus, rem);
                 let _ = self.process_dirty_pages(state, u32::MAX);
                 elapsed = elapsed.saturating_add(res.cycles);
                 if bus.should_yield() {
@@ -1630,7 +1629,8 @@ impl BlockExecutor for WasmJitExecutor {
                 }
 
                 let insn = self.stage1.block_at(s1_idx).insns()[op_i];
-                let res = state.exec_decoded(bus, insn);
+                let rem = max_cycles.saturating_sub(elapsed).max(1);
+                let res = state.exec_decoded_budgeted(bus, insn, rem);
                 elapsed = elapsed.saturating_add(res.cycles);
 
                 let self_mod = self.process_dirty_pages(state, block_page);

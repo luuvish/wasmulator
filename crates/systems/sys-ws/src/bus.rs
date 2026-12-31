@@ -42,6 +42,10 @@ pub mod irq_bit {
     pub const VBL_TIMER: u8 = 1 << 5;
     pub const VBLANK: u8 = 1 << 6;
     pub const HBL_TIMER: u8 = 1 << 7;
+    /// Level-triggered IRQ sources (`SERIAL_TX`, `CART_RTC`, `SERIAL_RX`), derived live and not cleared by `$B6`.
+    pub const LEVEL_MASK: u8 = SERIAL_TX | CART_RTC | SERIAL_RX;
+    /// Edge-triggered IRQ sources latched into `$B4` only when enabled in `$B2`, and cleared by `$B6`.
+    pub const EDGE_MASK: u8 = !LEVEL_MASK;
 }
 
 /// Guest-only deterministic SaveState snapshot of SoC DMA, Timers, IRQs, Serial, Keypad & Internal EEPROM.
@@ -72,6 +76,7 @@ pub struct WsSocSaveState {
     pub int_enable: u8,
     pub int_status: u8,
     pub int_nmi_ctrl: u8,
+    pub nmi_pending_latch: bool,
     // Serial loopback (`$B1/$B3`)
     pub ser_data: u8,
     pub ser_status: u8,
@@ -129,6 +134,7 @@ pub struct WsBus {
     pub int_enable: u8,
     pub int_status: u8,
     pub int_nmi_ctrl: u8,
+    pub nmi_pending_latch: bool,
 
     // Serial loopback (`$B1/$B3`)
     pub ser_data: u8,
@@ -186,6 +192,7 @@ impl WsBus {
             int_enable: 0,
             int_status: 0,
             int_nmi_ctrl: 0,
+            nmi_pending_latch: false,
             ser_data: 0,
             ser_status: 0x04,
             serial_log: Vec::new(),
@@ -233,14 +240,24 @@ impl WsBus {
         self.ppu.reset(direct_boot);
         self.apu.reset();
         self.ieeprom.reset_interface();
+        if direct_boot {
+            // Direct Boot mimics post-boot-ROM state where internal EEPROM owner profile is locked (`$BE bit 7`).
+            self.ieeprom.write_protected = true;
+        }
 
         self.sys_ctrl2 = 0x00;
         // Bit 0: 1 = direct boot (boot ROM locked out), 0 = BYO ws-boot mapped at reset.
         // Bit 1: 1 = Color/SwanCrystal silicon, 0 = Mono.
-        // Bits 3..2: Cartridge bus flags from footer. Bit 7: Built-in self-test OK.
+        // Bits 3..2: Cartridge bus flags from footer in Direct Boot, cold-reset 0 (8-bit/3-cycle) under BYO boot ROM.
+        // Bit 7: Built-in self-test OK.
         let lock_bit = if direct_boot { 0x01 } else { 0x00 };
         let color_bit = if self.model.is_color() { 0x02 } else { 0x00 };
-        self.hw_flags = 0x80 | lock_bit | color_bit | self.cart.header.hw_bus_flags();
+        let bus_bits = if direct_boot {
+            self.cart.header.hw_bus_flags()
+        } else {
+            0x00
+        };
+        self.hw_flags = 0x80 | lock_bit | color_bit | bus_bits;
 
         self.gdma_src = 0;
         self.gdma_dst = 0;
@@ -266,6 +283,7 @@ impl WsBus {
         self.int_enable = 0;
         self.int_status = 0;
         self.int_nmi_ctrl = 0;
+        self.nmi_pending_latch = false;
 
         self.ser_data = 0;
         self.ser_status = 0x04; // TX empty ready
@@ -277,7 +295,7 @@ impl WsBus {
 
     /// Latches the host `InputFrame` for this frame, applying dynamic `90°` CCW TATE dual-D-pad
     /// rotation when `effective_vertical && config.auto_rotate_controls`, and raises `KEY_PRESS`
-    /// IRQ on rising button edges.
+    /// IRQ on rising button edges in the rows currently selected by `$B5` (`keypad_sel & 0x70`).
     pub fn latch_input(&mut self, input: &InputFrame, effective_vertical: bool, config: WsConfig) {
         let raw = input.pad_buttons[0] & ws_button_bits::ALL_MASK;
         let next = rotate_ws_input_bits(raw, effective_vertical, config.auto_rotate_controls)
@@ -285,14 +303,64 @@ impl WsBus {
         let rising = next & !self.buttons_eff;
         self.buttons_eff = next;
         if rising != 0 {
-            self.raise_irq(irq_bit::KEY_PRESS);
+            let sel = self.keypad_sel & 0x70;
+            let mut selected_mask = 0u32;
+            if (sel & 0x10) != 0 {
+                selected_mask |= ws_button_bits::Y1
+                    | ws_button_bits::Y2
+                    | ws_button_bits::Y3
+                    | ws_button_bits::Y4;
+            }
+            if (sel & 0x20) != 0 {
+                selected_mask |= ws_button_bits::X1
+                    | ws_button_bits::X2
+                    | ws_button_bits::X3
+                    | ws_button_bits::X4;
+            }
+            if (sel & 0x40) != 0 {
+                selected_mask |= ws_button_bits::A | ws_button_bits::B | ws_button_bits::START;
+            }
+            if (rising & selected_mask) != 0 {
+                self.raise_irq(irq_bit::KEY_PRESS);
+            }
         }
     }
 
-    /// Raises one or more IRQ source bits in `INT_STATUS` (`$B4`).
+    /// Raises one or more edge-triggered IRQ source bits in `INT_STATUS` (`$B4`).
+    /// Real WonderSwan silicon only latches edge-triggered IRQs when enabled in `$B2` (`int_enable`).
     #[inline]
     pub fn raise_irq(&mut self, mask: u8) {
-        self.int_status |= mask;
+        self.int_status |= mask & irq_bit::EDGE_MASK & self.int_enable;
+    }
+
+    /// Computes live level-triggered IRQ status bits (`bit 0 SERIAL_TX`, `bit 2 CART_RTC`, `bit 3 SERIAL_RX`).
+    #[inline]
+    pub fn level_irq_status(&self) -> u8 {
+        let mut lvl = 0u8;
+        if (self.ser_status & 0x80) != 0 {
+            if (self.ser_status & 0x04) != 0 {
+                lvl |= irq_bit::SERIAL_TX;
+            }
+            if (self.ser_status & 0x01) != 0 {
+                lvl |= irq_bit::SERIAL_RX;
+            }
+        }
+        if self.cart.rtc.present && self.cart.rtc.alarm_irq_pending {
+            lvl |= irq_bit::CART_RTC;
+        }
+        lvl
+    }
+
+    /// Returns effective `$B4` (`INT_STATUS`) combining latched edge bits with live level lines.
+    #[inline]
+    pub fn effective_int_status(&self) -> u8 {
+        (self.int_status & irq_bit::EDGE_MASK) | self.level_irq_status()
+    }
+
+    /// Asserts the hardware low-battery NMI signal (delivered via V30MZ NMI when `$B7 bit 4 == 1`).
+    #[inline]
+    pub fn trigger_low_battery_nmi(&mut self) {
+        self.nmi_pending_latch = true;
     }
 
     /// Reads the keypad matrix (`$B5`) using the currently selected row mask (`$10`/`$20`/`$40`).
@@ -353,9 +421,8 @@ impl WsBus {
     /// Advances Audio (`48 kHz` = every `64` master cycles), Sound DMA (SDMA), and Cartridge
     /// Seiko S-3511A RTC deterministically by `master_cycles`.
     pub fn tick_audio_and_rtc(&mut self, master_cycles: u32) {
-        if self.cart.rtc.tick_cycles(master_cycles) {
-            self.raise_irq(irq_bit::CART_RTC);
-        }
+        // Level-triggered `CART_RTC` is derived dynamically from `self.cart.rtc.alarm_irq_pending`.
+        let _ = self.cart.rtc.tick_cycles(master_cycles);
 
         let color_mode = self.model.is_color() && (self.sys_ctrl2 & 0x80) != 0;
         let is_color_hw = self.model.is_color();
@@ -365,7 +432,7 @@ impl WsBus {
             if is_color_hw && (self.sdma_ctrl & 0x80) != 0 {
                 self.tick_sdma_64_cycles();
             }
-            self.apu.step_64_cycles(&self.iram, color_mode);
+            self.apu.step_64_cycles(&self.iram, color_mode, is_color_hw);
         }
     }
 
@@ -383,9 +450,10 @@ impl WsBus {
 
         let to_hyper = (self.sdma_ctrl & 0x10) != 0;
         if (self.sdma_ctrl & 0x04) != 0 {
-            // Hold mode: output zero without advancing address/length.
+            // Hold mode: mute Hyper Voice cleanly to 0 (no unsigned-mode -32768 DC spike),
+            // or output 0 to Ch2 Voice without advancing address/length.
             if to_hyper {
-                self.apu.push_hyper_voice_byte(0);
+                self.apu.mute_hyper_voice();
             } else {
                 self.apu.write_ch2_voice_sample(0);
             }
@@ -402,7 +470,13 @@ impl WsBus {
             }
         }
 
-        let byte = self.peek8(self.sdma_src & 0x000F_FFFF);
+        // Real WSC Sound DMA cannot read 8-bit Cart SRAM (`$10000..$1FFFF`).
+        let src = self.sdma_src & 0x000F_FFFF;
+        let byte = if (src >> 16) == 0x01 {
+            0x00
+        } else {
+            self.peek8(src)
+        };
         if to_hyper {
             self.apu.push_hyper_voice_byte(byte);
         } else {
@@ -437,6 +511,12 @@ impl WsBus {
             self.gdma_ctrl &= !0x80;
             return;
         }
+        // Real WSC GDMA immediately aborts if source lies in 8-bit Cart SRAM (`$10000..$1FFFF`).
+        let initial_seg = (self.gdma_src >> 16) & 0x0F;
+        if initial_seg == 0x01 {
+            self.gdma_ctrl &= !0x80;
+            return;
+        }
         let dec = (self.gdma_ctrl & 0x40) != 0;
         let iram_limit = if self.iram_64k_unlocked() {
             0x10000usize
@@ -444,8 +524,12 @@ impl WsBus {
             0x4000usize
         };
         let words = usize::from(len >> 1);
+        let mut transferred_words = 0usize;
         for _ in 0..words {
             let src = self.gdma_src & 0x000F_FFFE;
+            if ((src >> 16) & 0x0F) == 0x01 {
+                break;
+            }
             let dst = usize::from(self.gdma_dst & 0xFFFE);
             let lo = self.peek8(src);
             let hi = self.peek8((src + 1) & 0x000F_FFFF);
@@ -461,13 +545,23 @@ impl WsBus {
                 self.gdma_src = self.gdma_src.wrapping_add(2) & 0x000F_FFFE;
                 self.gdma_dst = self.gdma_dst.wrapping_add(2) & 0xFFFE;
             }
+            transferred_words += 1;
         }
-        self.gdma_len = 0;
+        let transferred_bytes = (transferred_words * 2) as u16;
+        self.gdma_len = len.saturating_sub(transferred_bytes);
         self.gdma_ctrl &= !0x80;
-        self.pending_gdma_cycles = self
-            .pending_gdma_cycles
-            .saturating_add(5 + u32::from(len >> 1));
-        self.pending_smc_invalidate = true;
+        if transferred_bytes > 0 {
+            // Real WSC GDMA stalls `5 + 2 * words` (`5 + bytes`) on IRAM / 1-cycle ROM,
+            // and `5 + 4 * words` (`5 + 2 * bytes`) on 3-cycle ROM (`$A0 bit 3 == 0`).
+            let src_is_rom = initial_seg >= 2;
+            let stall = if src_is_rom && (self.hw_flags & 0x08) == 0 {
+                5u32.saturating_add(u32::from(transferred_bytes).saturating_mul(2))
+            } else {
+                5u32.saturating_add(u32::from(transferred_bytes))
+            };
+            self.pending_gdma_cycles = self.pending_gdma_cycles.saturating_add(stall);
+            self.pending_smc_invalidate = true;
+        }
     }
 
     /// Writes a byte directly into Internal RAM (marking its 4 KiB dirty page).
@@ -580,6 +674,7 @@ impl WsBus {
             int_enable: self.int_enable,
             int_status: self.int_status,
             int_nmi_ctrl: self.int_nmi_ctrl,
+            nmi_pending_latch: self.nmi_pending_latch,
             ser_data: self.ser_data,
             ser_status: self.ser_status,
             keypad_sel: self.keypad_sel,
@@ -613,6 +708,7 @@ impl WsBus {
         self.int_enable = st.int_enable;
         self.int_status = st.int_status;
         self.int_nmi_ctrl = st.int_nmi_ctrl;
+        self.nmi_pending_latch = st.nmi_pending_latch;
         self.ser_data = st.ser_data;
         self.ser_status = st.ser_status;
         self.keypad_sel = st.keypad_sel;
@@ -640,12 +736,11 @@ impl X86Bus for WsBus {
             0x2 => self.cart.read_rom_bank0(addr as u16),
             0x3 => self.cart.read_rom_bank1(addr as u16),
             _ => {
-                if self.boot_rom_active() {
+                // Mirror active BYO Boot ROM across all of segment 0xF (`$F0000..$FFFFF`).
+                if seg_nibble == 0x0F && self.boot_rom_active() {
                     if let Some(boot) = self.boot_rom.as_deref() {
-                        let boot_base = 0x10_0000usize.saturating_sub(boot.len());
-                        let a = addr as usize;
-                        if a >= boot_base {
-                            return boot[a - boot_base];
+                        if !boot.is_empty() {
+                            return boot[(addr as usize) & (boot.len() - 1)];
                         }
                     }
                 }
@@ -687,10 +782,11 @@ impl X86Bus for WsBus {
         let p = (port & 0xFF) as u8;
         let is_color = self.model.is_color();
         match p {
-            0x00..=0x3F => self.ppu.io_read8(p),
+            0x00..=0x3F => self.ppu.io_read8(p, is_color),
             0x40 if is_color => self.gdma_src as u8,
             0x41 if is_color => (self.gdma_src >> 8) as u8,
             0x42 if is_color => ((self.gdma_src >> 16) & 0x0F) as u8,
+            0x43 if is_color => 0x00,
             0x44 if is_color => self.gdma_dst as u8,
             0x45 if is_color => (self.gdma_dst >> 8) as u8,
             0x46 if is_color => self.gdma_len as u8,
@@ -699,9 +795,11 @@ impl X86Bus for WsBus {
             0x4A if is_color => self.sdma_src as u8,
             0x4B if is_color => (self.sdma_src >> 8) as u8,
             0x4C if is_color => ((self.sdma_src >> 16) & 0x0F) as u8,
+            0x4D if is_color => 0x00,
             0x4E if is_color => self.sdma_len as u8,
             0x4F if is_color => (self.sdma_len >> 8) as u8,
             0x50 if is_color => ((self.sdma_len >> 16) & 0x0F) as u8,
+            0x51 if is_color => 0x00,
             0x52 if is_color => self.sdma_ctrl,
             0x60 => {
                 if is_color {
@@ -710,7 +808,7 @@ impl X86Bus for WsBus {
                     0x00
                 }
             }
-            0x64..=0x6B => self.apu.io_read8(p, is_color),
+            0x64..=0x6B if is_color => self.apu.io_read8(p, true),
             0x80..=0x95 => self.apu.io_read8(p, is_color),
             0xA0 => self.hw_flags,
             0xA2 => self.timer_ctrl,
@@ -724,14 +822,13 @@ impl X86Bus for WsBus {
             0xAB => (self.vbl_timer_cnt >> 8) as u8,
             0xB0 => self.int_base,
             0xB1 => {
-                // Reading RX data clears RX ready bit
+                // Reading RX data clears RX ready bit (de-asserting level-triggered SERIAL_RX).
                 self.ser_status &= !0x01;
-                self.int_status &= !irq_bit::SERIAL_RX;
                 self.ser_data
             }
             0xB2 => self.int_enable,
             0xB3 => self.ser_status,
-            0xB4 => self.int_status,
+            0xB4 => self.effective_int_status(),
             0xB5 => self.read_keypad(),
             0xB6 => 0x00,
             0xB7 => self.int_nmi_ctrl,
@@ -740,6 +837,7 @@ impl X86Bus for WsBus {
             0xBC => self.ieeprom.read_cmd_lo(),
             0xBD => self.ieeprom.read_cmd_hi(),
             0xBE => self.ieeprom.read_status(),
+            0xBF => 0x00,
             0xC0..=0xD5 => self.cart.io_read8(p),
             _ => 0x90,
         }
@@ -749,7 +847,7 @@ impl X86Bus for WsBus {
         let p = (port & 0xFF) as u8;
         let is_color = self.model.is_color();
         match p {
-            0x00..=0x3F => self.ppu.io_write8(p, val),
+            0x00..=0x3F => self.ppu.io_write8(p, val, is_color),
             0x40 if is_color => {
                 self.gdma_src = (self.gdma_src & 0x000F_FF00) | u32::from(val & 0xFE);
             }
@@ -759,6 +857,7 @@ impl X86Bus for WsBus {
             0x42 if is_color => {
                 self.gdma_src = (self.gdma_src & 0x0000_FFFE) | (u32::from(val & 0x0F) << 16);
             }
+            0x43 if is_color => {}
             0x44 if is_color => {
                 self.gdma_dst = (self.gdma_dst & 0xFF00) | u16::from(val & 0xFE);
             }
@@ -789,6 +888,7 @@ impl X86Bus for WsBus {
                 self.sdma_src = (self.sdma_src & 0x0000_FFFF) | (u32::from(val & 0x0F) << 16);
                 self.sdma_reload_src = self.sdma_src;
             }
+            0x4D if is_color => {}
             0x4E if is_color => {
                 self.sdma_len = (self.sdma_len & 0x000F_FF00) | u32::from(val);
                 self.sdma_reload_len = self.sdma_len;
@@ -801,6 +901,7 @@ impl X86Bus for WsBus {
                 self.sdma_len = (self.sdma_len & 0x0000_FFFF) | (u32::from(val & 0x0F) << 16);
                 self.sdma_reload_len = self.sdma_len;
             }
+            0x51 if is_color => {}
             0x52 if is_color => {
                 let was_en = (self.sdma_ctrl & 0x80) != 0;
                 self.sdma_ctrl = val & 0xDF;
@@ -811,7 +912,7 @@ impl X86Bus for WsBus {
             0x60 if is_color => {
                 self.sys_ctrl2 = val & 0xE0;
             }
-            0x64..=0x6B => self.apu.io_write8(p, val, is_color),
+            0x64..=0x6B if is_color => self.apu.io_write8(p, val, true),
             0x80..=0x95 => self.apu.io_write8(p, val, is_color),
             0xA0 => {
                 // Bit 0 (boot ROM lockout) is write-once `0 -> 1` (sticky until reset).
@@ -858,9 +959,8 @@ impl X86Bus for WsBus {
                     self.serial_log.push(val);
                 }
                 if (self.ser_status & 0x80) != 0 {
-                    // Loopback stub: immediately marks RX ready & TX empty
+                    // Loopback stub: marks RX ready & TX empty (level-triggered IRQs derive live).
                     self.ser_status |= 0x05;
-                    self.raise_irq(irq_bit::SERIAL_RX | irq_bit::SERIAL_TX);
                 }
             }
             0xB2 => self.int_enable = val,
@@ -874,27 +974,33 @@ impl X86Bus for WsBus {
                 self.ser_status = (val & 0xC0) | 0x04 | rx_ready;
             }
             0xB5 => self.keypad_sel = val & 0x70,
-            0xB6 => self.int_status &= !val,
-            0xB7 => self.int_nmi_ctrl = val,
+            // `$B6` only acknowledges edge-triggered IRQ bits (`0xF2`), never level-triggered sources (`0x0D`).
+            0xB6 => self.int_status &= !(val & irq_bit::EDGE_MASK),
+            0xB7 => self.int_nmi_ctrl = val & 0x10,
             0xBA => self.ieeprom.write_data_lo(val),
             0xBB => self.ieeprom.write_data_hi(val),
             0xBC => self.ieeprom.write_cmd_lo(val),
             0xBD => self.ieeprom.write_cmd_hi(val),
             0xBE => self.ieeprom.write_ctrl(val),
+            0xBF => {}
             0xC0..=0xD5 => {
                 let prev_banks = (
                     self.cart.rom_bank_linear,
+                    self.cart.sram_bank,
                     self.cart.rom_bank0,
                     self.cart.rom_bank1,
+                    self.cart.flash_ctrl,
                 );
                 self.cart.io_write8(p, val);
                 if (
                     self.cart.rom_bank_linear,
+                    self.cart.sram_bank,
                     self.cart.rom_bank0,
                     self.cart.rom_bank1,
+                    self.cart.flash_ctrl,
                 ) != prev_banks
                 {
-                    // ROM bank switch may remap executable code pages in `$20000..$FFFFF`.
+                    // Bank or self-flash switch may remap executable code pages in `$10000..$FFFFF`.
                     self.pending_smc_invalidate = true;
                 }
             }
@@ -904,13 +1010,23 @@ impl X86Bus for WsBus {
 
     #[inline]
     fn irq_ack(&mut self) -> Option<u8> {
-        let active = self.int_status & self.int_enable;
+        let active = self.effective_int_status() & self.int_enable;
         if active == 0 {
             return None;
         }
         // Highest bit index (7 = HBL Timer .. 0 = Serial TX) has highest priority.
         let irq = 7u8 - (active.leading_zeros() as u8);
         Some((self.int_base & 0xF8) | irq)
+    }
+
+    #[inline]
+    fn nmi_pending(&mut self) -> bool {
+        if self.nmi_pending_latch && (self.int_nmi_ctrl & 0x10) != 0 {
+            self.nmi_pending_latch = false;
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]

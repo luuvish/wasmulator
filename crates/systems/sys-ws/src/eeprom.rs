@@ -219,72 +219,88 @@ impl WsEepromController {
     }
 
     /// Executes an EEPROM control write (`$BE` internal / `$C8` external).
+    ///
+    /// Real WonderSwan Microwire EEPROM hardware validates the start bit (`1 << (addr_bits + 2)`)
+    /// and 2-bit opcode uniformly across strobes:
+    /// - `0x10` (READ): `op == 0b10` (READ)
+    /// - `0x20` (WRITE): `op == 0b01` (WRITE) or `op == 0b00, ext == 0b01` (WRAL)
+    /// - `0x40` (SHORT): `op == 0b00` (`00`=EWDS, `10`=ERAL, `11`=EWEN) or `op == 0b11` (ERASE)
+    /// - `0x80`: internal write-protect lock (`$BE`) / external abort (`$C8`)
+    /// - Simultaneous control bits (`count_ones() != 1`) abort / no-op.
     pub fn write_ctrl(&mut self, val: u8) {
         if self.is_internal && (val & 0x80) != 0 {
             self.write_protected = true;
         }
 
+        let cmd_bits = val & 0xF0;
+        if cmd_bits.count_ones() != 1 {
+            return;
+        }
+
+        let start_bit: u16 = 1u16 << (self.addr_bits + 2);
+        let has_start = (self.cmd_reg & start_bit) != 0;
         let addr_mask: u16 = (1u16 << self.addr_bits) - 1;
         let addr = usize::from(self.cmd_reg & addr_mask);
         let op = ((self.cmd_reg >> self.addr_bits) & 0x03) as u8;
         let ext = ((self.cmd_reg >> (self.addr_bits - 2)) & 0x03) as u8;
 
-        if (val & 0x10) != 0 {
-            // Direct READ strobe
-            self.data_reg = self.read_word(addr);
-            self.read_ready = true;
-            self.write_ready = true;
-        } else if (val & 0x20) != 0 {
-            // Direct WRITE strobe
-            if self.write_enabled {
-                self.write_word(addr, self.data_reg);
-            }
-            self.write_ready = true;
-        } else if (val & 0x40) != 0 {
-            // Execute Microwire command encoded in `cmd_reg`
-            match op {
-                0b00 => match ext {
-                    0b00 => self.write_enabled = false, // EWDS
-                    0b01 => {
-                        // WRAL
-                        if self.write_enabled {
-                            let val = self.data_reg;
-                            let n = self.word_count();
-                            for w in 0..n {
-                                self.write_word(w, val);
-                            }
-                        }
-                    }
-                    0b10 => {
-                        // ERAL
-                        if self.write_enabled {
-                            let n = self.word_count();
-                            for w in 0..n {
-                                self.write_word(w, 0xFFFF);
-                            }
-                        }
-                    }
-                    _ => self.write_enabled = true, // EWEN (0b11)
-                },
-                0b01 => {
-                    // WRITE
-                    if self.write_enabled {
-                        self.write_word(addr, self.data_reg);
-                    }
-                }
-                0b10 => {
-                    // READ
+        match cmd_bits {
+            0x10 => {
+                // READ strobe: requires Microwire start bit + READ opcode (`10`)
+                if has_start && op == 0b10 {
                     self.data_reg = self.read_word(addr);
-                    self.read_ready = true;
+                } else {
+                    self.data_reg = 0xFFFF;
                 }
-                _ => {
-                    // ERASE (0b11)
-                    if self.write_enabled {
-                        self.write_word(addr, 0xFFFF);
+                self.read_ready = true;
+                self.write_ready = true;
+            }
+            0x20 => {
+                // WRITE / WRAL strobe: requires Microwire start bit + WRITE (`01`) or WRAL (`00/01`)
+                if has_start && self.write_enabled {
+                    if op == 0b01 {
+                        self.write_word(addr, self.data_reg);
+                    } else if op == 0b00 && ext == 0b01 {
+                        let fill_val = self.data_reg;
+                        let n = self.word_count();
+                        for w in 0..n {
+                            self.write_word(w, fill_val);
+                        }
                     }
                 }
+                self.write_ready = true;
             }
-            self.write_ready = true;
+            0x40 => {
+                // SHORT / ERASE / EWEN / EWDS / ERAL strobe (no 16-bit data phase)
+                if has_start {
+                    match op {
+                        0b00 => match ext {
+                            0b00 => self.write_enabled = false, // EWDS
+                            0b10 => {
+                                // ERAL
+                                if self.write_enabled {
+                                    let n = self.word_count();
+                                    for w in 0..n {
+                                        self.write_word(w, 0xFFFF);
+                                    }
+                                }
+                            }
+                            0b11 => self.write_enabled = true, // EWEN
+                            _ => {}                            // WRAL requires 0x20 WRITE strobe
+                        },
+                        0b11 if self.write_enabled => {
+                            // ERASE
+                            self.write_word(addr, 0xFFFF);
+                        }
+                        _ => {}
+                    }
+                }
+                self.write_ready = true;
+            }
+            0x80 => {
+                // Internal write-protect lock (already latched above) or External Abort
+            }
+            _ => {}
         }
     }
 
@@ -355,7 +371,12 @@ pub struct WsRtcSaveState {
 #[derive(Clone, Debug)]
 pub struct SeikoS3511aRtc {
     pub present: bool,
-    /// Status register (`0x40` = 24-hour mode enabled, `0x02` = alarm IRQ enable).
+    /// Status register:
+    /// - bit 7 (`0x80`): `POWER` flag (read-only, cleared on status read or reset)
+    /// - bit 6 (`0x40`): `24H` mode
+    /// - bit 5 (`0x20`): `INT1AE` (Alarm interrupt enable)
+    /// - bit 4 (`0x10`): `INT1ME` (Per-minute interrupt enable)
+    /// - bit 3 (`0x08`): `INT1FE` (Selected frequency interrupt enable)
     pub status: u8,
     /// Calendar fields in binary (`year`: `0..=99` representing `2000..=2099`).
     pub year: u8,
@@ -389,7 +410,8 @@ impl SeikoS3511aRtc {
     pub fn new(present: bool) -> Self {
         Self {
             present,
-            status: 0x40,
+            // Power-on flag (bit 7) + 24-hour mode (bit 6); bit 7 clears on first status read.
+            status: if present { 0xC0 } else { 0x40 },
             year: 0,
             month: 1,
             day: 1,
@@ -449,6 +471,38 @@ impl SeikoS3511aRtc {
         ((v >> 4) & 0x0F).saturating_mul(10) + (v & 0x0F)
     }
 
+    /// Encodes `hour` (`0..=23`) in Seiko S-3511A BCD format.
+    /// Note: Real S-3511A sets bit 7 (`0x80` = PM) for `hour >= 12` in BOTH 12h AND 24h modes.
+    #[inline]
+    const fn encode_hour_bcd(&self, hour: u8) -> u8 {
+        let pm_bit = if hour >= 12 { 0x80 } else { 0x00 };
+        if (self.status & 0x40) != 0 {
+            Self::to_bcd(hour) | pm_bit
+        } else {
+            let h12 = match hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            Self::to_bcd(h12) | pm_bit
+        }
+    }
+
+    /// Decodes a Seiko S-3511A BCD hour byte to `0..=23`.
+    #[inline]
+    fn decode_hour_bcd(&self, raw_h: u8) -> u8 {
+        if (self.status & 0x40) != 0 {
+            Self::from_bcd(raw_h & 0x3F).min(23)
+        } else {
+            let pm = (raw_h & 0x80) != 0;
+            let h12 = Self::from_bcd(raw_h & 0x1F).clamp(1, 12) % 12;
+            if pm {
+                h12 + 12
+            } else {
+                h12
+            }
+        }
+    }
+
     #[inline]
     const fn days_in_month(year: u8, month: u8) -> u8 {
         match month {
@@ -477,13 +531,19 @@ impl SeikoS3511aRtc {
         while self.cycle_accum >= WS_MASTER_CLOCK_HZ {
             self.cycle_accum -= WS_MASTER_CLOCK_HZ;
             self.increment_one_second();
-            if (self.status & 0x02) != 0
-                && self.second == 0
-                && self.hour == self.alarm_hour
-                && self.minute == self.alarm_minute
-            {
-                self.alarm_irq_pending = true;
-                fired = true;
+            // S-3511A INT1AE alarm enable is bit 5 (`0x20`).
+            if (self.status & 0x20) != 0 {
+                if self.second == 0
+                    && self.hour == self.alarm_hour
+                    && self.minute == self.alarm_minute
+                {
+                    self.alarm_irq_pending = true;
+                    fired = true;
+                } else if self.hour != self.alarm_hour || self.minute != self.alarm_minute {
+                    self.alarm_irq_pending = false;
+                }
+            } else {
+                self.alarm_irq_pending = false;
             }
         }
         fired
@@ -554,52 +614,52 @@ impl SeikoS3511aRtc {
                 self.xfer_len = 1;
             }
             (1, true) => {
-                // Read 1-byte status register
+                // Read 1-byte status register; POWER flag (bit 7) clears on read
                 self.xfer_buf[0] = self.status;
+                self.status &= !0x80;
                 self.xfer_len = 1;
             }
             (2, false) => {
-                // Write 7-byte Date/Time
+                // Write 7-byte Date/Time (`0x14`)
                 self.xfer_len = 7;
             }
             (2, true) => {
-                // Read 7-byte Date/Time (BCD)
-                let hour_bcd = if (self.status & 0x40) != 0 {
-                    Self::to_bcd(self.hour)
-                } else {
-                    let pm = self.hour >= 12;
-                    let h12 = match self.hour % 12 {
-                        0 => 12,
-                        h => h,
-                    };
-                    Self::to_bcd(h12) | if pm { 0x80 } else { 0x00 }
-                };
+                // Read 7-byte Date/Time (`0x15`, BCD with 24h PM bit 7)
                 self.xfer_buf[0] = Self::to_bcd(self.year);
                 self.xfer_buf[1] = Self::to_bcd(self.month);
                 self.xfer_buf[2] = Self::to_bcd(self.day);
                 self.xfer_buf[3] = self.dow & 0x07;
-                self.xfer_buf[4] = hour_bcd;
+                self.xfer_buf[4] = self.encode_hour_bcd(self.hour);
                 self.xfer_buf[5] = Self::to_bcd(self.minute);
                 self.xfer_buf[6] = Self::to_bcd(self.second);
                 self.xfer_len = 7;
             }
             (3, false) => {
-                // Write 2-byte Alarm `[hour, minute]`
-                self.xfer_len = 2;
+                // Write 3-byte Time-Only `[hour, minute, second]` (`0x16`)
+                self.xfer_len = 3;
             }
             (3, true) => {
-                // Read 2-byte Alarm `[hour, minute]`
-                self.xfer_buf[0] = Self::to_bcd(self.alarm_hour);
-                self.xfer_buf[1] = Self::to_bcd(self.alarm_minute);
-                self.xfer_len = 2;
+                // Read 3-byte Time-Only `[hour, minute, second]` (`0x17`)
+                self.xfer_buf[0] = self.encode_hour_bcd(self.hour);
+                self.xfer_buf[1] = Self::to_bcd(self.minute);
+                self.xfer_buf[2] = Self::to_bcd(self.second);
+                self.xfer_len = 3;
             }
             (4, false) => {
-                // Write 1-byte INT/frequency control
-                self.xfer_len = 1;
+                // Write INT1 / Alarm (`0x18`): 1 byte in freq/minute mode (`INT1FE`/`INT1ME`),
+                // 2 bytes `[hour, minute]` in alarm mode (`INT1AE` / default).
+                self.xfer_len = if (self.status & 0x18) != 0 { 1 } else { 2 };
             }
             (4, true) => {
-                self.xfer_buf[0] = self.int_ctrl;
-                self.xfer_len = 1;
+                // Read INT1 / Alarm (`0x19`)
+                if (self.status & 0x18) != 0 {
+                    self.xfer_buf[0] = self.int_ctrl;
+                    self.xfer_len = 1;
+                } else {
+                    self.xfer_buf[0] = self.encode_hour_bcd(self.alarm_hour);
+                    self.xfer_buf[1] = Self::to_bcd(self.alarm_minute);
+                    self.xfer_len = 2;
+                }
             }
             _ => {
                 self.xfer_len = 0;
@@ -632,7 +692,11 @@ impl SeikoS3511aRtc {
             let cmd = (self.cmd_reg >> 1) & 0x07;
             match cmd {
                 1 => {
-                    self.status = self.xfer_buf[0] & 0x7E;
+                    // Bits 6..3 (`24H`, `INT1AE`, `INT1ME`, `INT1FE`) are writable; bit 7 (`POWER`) is RO.
+                    self.status = (self.status & 0x80) | (self.xfer_buf[0] & 0x78);
+                    if (self.status & 0x20) == 0 {
+                        self.alarm_irq_pending = false;
+                    }
                     self.dirty = true;
                 }
                 2 => {
@@ -641,25 +705,27 @@ impl SeikoS3511aRtc {
                     let max_d = Self::days_in_month(self.year, self.month);
                     self.day = Self::from_bcd(self.xfer_buf[2]).clamp(1, max_d);
                     self.dow = self.xfer_buf[3] % 7;
-                    let raw_h = self.xfer_buf[4];
-                    if (self.status & 0x40) != 0 {
-                        self.hour = Self::from_bcd(raw_h & 0x3F).min(23);
-                    } else {
-                        let pm = (raw_h & 0x80) != 0;
-                        let h12 = Self::from_bcd(raw_h & 0x1F).clamp(1, 12) % 12;
-                        self.hour = if pm { h12 + 12 } else { h12 };
-                    }
+                    self.hour = self.decode_hour_bcd(self.xfer_buf[4]);
                     self.minute = Self::from_bcd(self.xfer_buf[5] & 0x7F).min(59);
                     self.second = Self::from_bcd(self.xfer_buf[6] & 0x7F).min(59);
                     self.dirty = true;
                 }
                 3 => {
-                    self.alarm_hour = Self::from_bcd(self.xfer_buf[0] & 0x3F).min(23);
-                    self.alarm_minute = Self::from_bcd(self.xfer_buf[1] & 0x7F).min(59);
+                    // 3-byte Time-Only write (`0x16`)
+                    self.hour = self.decode_hour_bcd(self.xfer_buf[0]);
+                    self.minute = Self::from_bcd(self.xfer_buf[1] & 0x7F).min(59);
+                    self.second = Self::from_bcd(self.xfer_buf[2] & 0x7F).min(59);
                     self.dirty = true;
                 }
                 4 => {
-                    self.int_ctrl = self.xfer_buf[0];
+                    // INT1 / Alarm write (`0x18`)
+                    if self.xfer_len == 1 {
+                        self.int_ctrl = self.xfer_buf[0];
+                    } else {
+                        self.alarm_hour = self.decode_hour_bcd(self.xfer_buf[0]);
+                        self.alarm_minute = Self::from_bcd(self.xfer_buf[1] & 0x7F).min(59);
+                        self.alarm_irq_pending = false;
+                    }
                     self.dirty = true;
                 }
                 _ => {}

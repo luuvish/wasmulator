@@ -499,7 +499,7 @@ impl X86State {
         };
 
         if !self.is_pm() {
-            if self.model.is_8086_class() || self.model.is_v30() {
+            if self.model.is_real_mode_only() {
                 return Ok(s.base.wrapping_add(offset & 0xFFFF));
             }
             // 286 / 386 Real Mode (respects unreal-mode segment limits).
@@ -578,11 +578,8 @@ impl X86State {
         seg_idx: usize,
         offset: u32,
     ) -> CpuResult<u16> {
-        // Strict 8086/8088/V30 16-bit segment wraparound at offset 0xFFFF!
-        if !self.is_pm()
-            && (self.model.is_8086_class() || self.model.is_v30())
-            && (offset & 0xFFFF) == 0xFFFF
-        {
+        // Strict 8086/8088/V30/V30MZ 16-bit segment wraparound at offset 0xFFFF!
+        if !self.is_pm() && self.model.is_real_mode_only() && (offset & 0xFFFF) == 0xFFFF {
             let lo = self.read_mem8(bus, seg_idx, 0xFFFF)?;
             let hi = self.read_mem8(bus, seg_idx, 0x0000)?;
             return Ok(u16::from_le_bytes([lo, hi]));
@@ -598,10 +595,7 @@ impl X86State {
         seg_idx: usize,
         offset: u32,
     ) -> CpuResult<u32> {
-        if !self.is_pm()
-            && (self.model.is_8086_class() || self.model.is_v30())
-            && (offset & 0xFFFF) > 0xFFFC
-        {
+        if !self.is_pm() && self.model.is_real_mode_only() && (offset & 0xFFFF) > 0xFFFC {
             let lo = self.read_mem16(bus, seg_idx, offset & 0xFFFF)?;
             let hi = self.read_mem16(bus, seg_idx, offset.wrapping_add(2) & 0xFFFF)?;
             return Ok(u32::from(lo) | (u32::from(hi) << 16));
@@ -630,10 +624,7 @@ impl X86State {
         offset: u32,
         val: u16,
     ) -> CpuResult<()> {
-        if !self.is_pm()
-            && (self.model.is_8086_class() || self.model.is_v30())
-            && (offset & 0xFFFF) == 0xFFFF
-        {
+        if !self.is_pm() && self.model.is_real_mode_only() && (offset & 0xFFFF) == 0xFFFF {
             let [lo, hi] = val.to_le_bytes();
             self.write_mem8(bus, seg_idx, 0xFFFF, lo)?;
             self.write_mem8(bus, seg_idx, 0x0000, hi)?;
@@ -651,10 +642,7 @@ impl X86State {
         offset: u32,
         val: u32,
     ) -> CpuResult<()> {
-        if !self.is_pm()
-            && (self.model.is_8086_class() || self.model.is_v30())
-            && (offset & 0xFFFF) > 0xFFFC
-        {
+        if !self.is_pm() && self.model.is_real_mode_only() && (offset & 0xFFFF) > 0xFFFC {
             self.write_mem16(bus, seg_idx, offset & 0xFFFF, val as u16)?;
             self.write_mem16(
                 bus,

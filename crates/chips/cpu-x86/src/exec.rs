@@ -212,7 +212,14 @@ impl X86State {
     }
 
     /// Fetch, decode, and execute one architectural instruction (reference single-step path).
+    #[inline]
     pub fn step_one<B: X86Bus>(&mut self, bus: &mut B) -> StepResult {
+        self.step_one_budgeted(bus, u32::MAX)
+    }
+
+    /// Fetch, decode, and execute one architectural instruction within `max_cycles`
+    /// (chunking long `REP` string instructions so hardware IRQs can preempt cleanly).
+    pub fn step_one_budgeted<B: X86Bus>(&mut self, bus: &mut B, max_cycles: u32) -> StepResult {
         self.clear_dirty_pages();
 
         if self.shutdown {
@@ -247,7 +254,7 @@ impl X86State {
         });
 
         match decoded {
-            Ok(insn) => self.exec_decoded(bus, insn),
+            Ok(insn) => self.exec_decoded_budgeted(bus, insn, max_cycles),
             Err(fault) => {
                 self.eip = start_eip;
                 self.handle_fault(bus, fault);
@@ -264,7 +271,19 @@ impl X86State {
     ///
     /// Called identically by [`X86State::step_one`] and Stage 1 [`crate::DecodedBlockCache`],
     /// guaranteeing 100% bit-exact parity across both executors.
+    #[inline]
     pub fn exec_decoded<B: X86Bus>(&mut self, bus: &mut B, insn: DecodedInsn) -> StepResult {
+        self.exec_decoded_budgeted(bus, insn, u32::MAX)
+    }
+
+    /// Execute one already-decoded [`DecodedInsn`] within `max_cycles` (allowing long `REP`
+    /// string instructions to yield between iterations so hardware IRQs preempt cleanly).
+    pub fn exec_decoded_budgeted<B: X86Bus>(
+        &mut self,
+        bus: &mut B,
+        insn: DecodedInsn,
+        max_cycles: u32,
+    ) -> StepResult {
         self.clear_dirty_pages();
 
         let start_eip = self.effective_eip();
@@ -296,7 +315,7 @@ impl X86State {
                 exec_0f(self, bus, insn)
             }
         } else {
-            self.exec_primary(bus, insn, start_eip)
+            self.exec_primary(bus, insn, start_eip, max_cycles)
         };
 
         match result {
@@ -358,6 +377,7 @@ impl X86State {
         bus: &mut B,
         insn: DecodedInsn,
         start_eip: u32,
+        max_cycles: u32,
     ) -> CpuResult<u32> {
         let op = insn.opcode;
         let op32 = insn.op32;
@@ -491,10 +511,15 @@ impl X86State {
                 Ok(8)
             }
             0x0F => {
-                // Only reached on 8086/8088 -> POP CS!
-                let sel = self.pop16(bus)?;
-                self.segs[seg::CS] = crate::state::SegmentReg::new_real_code(sel);
-                Ok(8)
+                if self.model.is_8086_class() {
+                    // 8086/8088 -> POP CS!
+                    let sel = self.pop16(bus)?;
+                    self.segs[seg::CS] = crate::state::SegmentReg::new_real_code(sel);
+                    Ok(8)
+                } else {
+                    // NEC V30MZ omits legacy V30 0x0F extensions -> #UD.
+                    Err(X86Fault::InvalidOpcode)
+                }
             }
 
             // ---- BCD: DAA, DAS, AAA, AAS ----
@@ -684,6 +709,10 @@ impl X86State {
                 }
                 Ok(10)
             }
+            0x63..=0x67 if self.model.is_v30mz() => {
+                // NEC V30MZ executes 0x63..=0x67 as 1-byte, 1-cycle NOPs.
+                Ok(1)
+            }
             0x63 => {
                 // ARPL r/m16, r16 (valid only in 286/386 protected mode!)
                 if !self.is_pm() || self.is_v86() {
@@ -732,7 +761,7 @@ impl X86State {
                 }
                 Ok(22)
             }
-            0x6C..=0x6F => self.exec_string_op(bus, insn),
+            0x6C..=0x6F => self.exec_string_op(bus, insn, start_eip, max_cycles),
 
             // ---- Jcc rel8 ----
             0x70..=0x7F => {
@@ -1077,7 +1106,7 @@ impl X86State {
             }
 
             // ---- String operations ----
-            0xA4..=0xA7 | 0xAA..=0xAF => self.exec_string_op(bus, insn),
+            0xA4..=0xA7 | 0xAA..=0xAF => self.exec_string_op(bus, insn, start_eip, max_cycles),
 
             // ---- TEST AL/AX/EAX, imm ----
             0xA8 => {
@@ -2038,7 +2067,13 @@ impl X86State {
     // String Instructions (`MOVS`/`CMPS`/`STOS`/`LODS`/`SCAS`/`INS`/`OUTS`)
     // ========================================================================
 
-    fn exec_string_op<B: X86Bus>(&mut self, bus: &mut B, insn: DecodedInsn) -> CpuResult<u32> {
+    fn exec_string_op<B: X86Bus>(
+        &mut self,
+        bus: &mut B,
+        insn: DecodedInsn,
+        start_eip: u32,
+        max_cycles: u32,
+    ) -> CpuResult<u32> {
         let op = insn.opcode;
         let op32 = insn.op32;
         let addr32 = insn.addr32;
@@ -2058,10 +2093,17 @@ impl X86State {
             step_size as i32
         };
 
+        let max_iters: u32 = if has_rep && max_cycles < u32::MAX {
+            max_cycles.div_ceil(4).max(1)
+        } else {
+            u32::MAX
+        };
+
         let mut cycles = 4u32;
 
         // Fast bulk path for common real-mode forward `REP MOVSB/MOVSW/STOSB/STOSW` loops
-        // when no segment-wrap or A20 wrap occurs (100% bit-exact bus, register, SMC & cycle parity).
+        // when no segment-wrap or A20 wrap occurs (100% bit-exact bus, register, SMC & cycle parity,
+        // chunked by `max_iters` so hardware IRQs preempt cleanly between slices!).
         if has_rep
             && !self.is_pm()
             && !self.is_v86()
@@ -2074,7 +2116,8 @@ impl X86State {
             if count == 0 {
                 return Ok(cycles);
             }
-            let total_bytes = count * step_size;
+            let chunk = count.min(max_iters);
+            let total_bytes = chunk * step_size;
             let di = u32::from(self.reg16(reg::DI));
             let es_base = self.segs[seg::ES].base;
             let es_limit = self.segs[seg::ES].limit;
@@ -2089,12 +2132,12 @@ impl X86State {
                 if op == 0xAA || op == 0xAB {
                     if op == 0xAA {
                         let v = self.reg8(0);
-                        for i in 0..count {
+                        for i in 0..chunk {
                             bus.write8(dst_phys.wrapping_add(i), v);
                         }
                     } else {
                         let v = self.reg16(reg::AX);
-                        for i in 0..count {
+                        for i in 0..chunk {
                             bus.write16(dst_phys.wrapping_add(i << 1), v);
                         }
                     }
@@ -2109,8 +2152,12 @@ impl X86State {
                         p = p.wrapping_add(4096);
                     }
                     self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
-                    self.set_reg16(reg::CX, 0);
-                    return Ok(cycles.saturating_add(count.saturating_mul(4)));
+                    self.set_reg16(reg::CX, (count - chunk) as u16);
+                    if chunk < count {
+                        self.eip = start_eip;
+                        return Ok(chunk.saturating_mul(4));
+                    }
+                    return Ok(cycles.saturating_add(chunk.saturating_mul(4)));
                 } else {
                     let si = u32::from(self.reg16(reg::SI));
                     let src_base = self.segs[src_seg].base;
@@ -2122,12 +2169,12 @@ impl X86State {
                     if src_ok {
                         let src_phys = src_base.wrapping_add(si) & phys_mask;
                         if op == 0xA4 {
-                            for i in 0..count {
+                            for i in 0..chunk {
                                 let v = bus.read8(src_phys.wrapping_add(i));
                                 bus.write8(dst_phys.wrapping_add(i), v);
                             }
                         } else {
-                            for i in 0..count {
+                            for i in 0..chunk {
                                 let v = bus.read16(src_phys.wrapping_add(i << 1));
                                 bus.write16(dst_phys.wrapping_add(i << 1), v);
                             }
@@ -2144,12 +2191,18 @@ impl X86State {
                         }
                         self.set_reg16(reg::SI, si.wrapping_add(total_bytes) as u16);
                         self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
-                        self.set_reg16(reg::CX, 0);
-                        return Ok(cycles.saturating_add(count.saturating_mul(4)));
+                        self.set_reg16(reg::CX, (count - chunk) as u16);
+                        if chunk < count {
+                            self.eip = start_eip;
+                            return Ok(chunk.saturating_mul(4));
+                        }
+                        return Ok(cycles.saturating_add(chunk.saturating_mul(4)));
                     }
                 }
             }
         }
+
+        let mut iters = 0u32;
 
         loop {
             if has_rep {
@@ -2378,6 +2431,12 @@ impl X86State {
                 if (insn.prefixes & pfx::V30_REPNC) != 0 && self.flag(eflags::CF) {
                     break;
                 }
+            }
+
+            iters = iters.saturating_add(1);
+            if iters >= max_iters || bus.should_yield() {
+                self.eip = start_eip;
+                return Ok(iters.saturating_mul(4));
             }
         }
 

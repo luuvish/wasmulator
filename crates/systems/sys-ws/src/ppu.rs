@@ -65,6 +65,8 @@ pub struct WsPpuSaveState {
     pub lcd_vsync: u8,
     pub shade_lut: [u8; 4],
     pub mono_palettes: [u8; 32],
+    pub oam_latch_count: u8,
+    pub oam_latch: Vec<u8>,
     pub prev_frame_valid: bool,
     pub prev_frame: Vec<u8>,
 }
@@ -82,7 +84,8 @@ enum TileFormat {
 struct ActiveSprite {
     tile: u16,
     palette: u8,
-    clip_outside: bool,
+    /// Sprite attribute bit 12 (`0x1000`): `true` = display INSIDE Sprite Window, `false` = OUTSIDE.
+    draw_inside: bool,
     above_scr2: bool,
     h_flip: bool,
     row: u8,
@@ -120,6 +123,10 @@ pub struct WsPpu {
     // Monochrome shade LUT (`$1C..$1F`) & 16×4-color palettes (`$20..$3F`)
     pub shade_lut: [u8; 4],
     pub mono_palettes: [u8; 32],
+
+    // Internal hardware Sprite Attribute Table (OAM) latched at scanline 142
+    pub oam_latch: [[u8; 4]; WS_TOTAL_SPRITES],
+    pub oam_latch_count: u8,
 
     // Host rendering buffers (224×144 RGBA8888 native orientation + 1-frame persistence buffer)
     pub framebuffer: Box<[u8; WS_FB_BYTES]>,
@@ -167,6 +174,8 @@ impl WsPpu {
             lcd_vsync: 155,
             shade_lut: [0x20, 0x64, 0xA8, 0xFE],
             mono_palettes: [0u8; 32],
+            oam_latch: [[0u8; 4]; WS_TOTAL_SPRITES],
+            oam_latch_count: 0,
             framebuffer: vec![0u8; WS_FB_BYTES]
                 .into_boxed_slice()
                 .try_into()
@@ -225,20 +234,44 @@ impl WsPpu {
             self.mono_palettes[p * 2] = 0x20;
             self.mono_palettes[p * 2 + 1] = 0x75;
         }
+        self.oam_latch.fill([0u8; 4]);
+        self.oam_latch_count = 0;
         self.framebuffer.fill(0);
         self.prev_frame.fill(0);
         self.prev_frame_valid = false;
     }
 
+    /// Latches up to `128` active sprite attribute entries (`4` bytes each) from IRAM into
+    /// internal PPU OAM storage (triggered on real hardware at scanline `142`).
+    pub fn latch_oam(&mut self, iram: &[u8; 65536], sys_ctrl2: u8, model: WsEffectiveModel) {
+        let color_mode = model.is_color() && (sys_ctrl2 & 0x80) != 0;
+        let iram_mask = if color_mode { 0xFFFF } else { 0x3FFF };
+        let spr_table_mask = if color_mode { 0x3F } else { 0x1F };
+        let spr_table_base = usize::from(self.spr_base & spr_table_mask) << 9;
+        let count = usize::from(self.spr_count).min(WS_TOTAL_SPRITES);
+        let first = usize::from(self.spr_first & 0x7F);
+        self.oam_latch_count = count as u8;
+        for i in 0..count {
+            let idx = (first + i) & 0x7F;
+            let addr = (spr_table_base + idx * 4) & iram_mask;
+            self.oam_latch[i] = [
+                iram[addr],
+                iram[(addr + 1) & iram_mask],
+                iram[(addr + 2) & iram_mask],
+                iram[(addr + 3) & iram_mask],
+            ];
+        }
+    }
+
     // ---- I/O Register Reads / Writes (`$00..$3F`) ----
 
-    pub fn io_read8(&self, port: u8) -> u8 {
+    pub fn io_read8(&self, port: u8, is_color: bool) -> u8 {
         match port {
             0x00 => self.disp_ctrl,
             0x01 => self.back_color,
             0x02 => self.line_cur,
             0x03 => self.line_cmp,
-            0x04 => self.spr_base,
+            0x04 => self.spr_base & if is_color { 0x3F } else { 0x1F },
             0x05 => self.spr_first,
             0x06 => self.spr_count,
             0x07 => self.map_base,
@@ -264,13 +297,13 @@ impl WsPpu {
         }
     }
 
-    pub fn io_write8(&mut self, port: u8, val: u8) {
+    pub fn io_write8(&mut self, port: u8, val: u8, is_color: bool) {
         match port {
             0x00 => self.disp_ctrl = val & 0x3F,
             0x01 => self.back_color = val,
             0x02 => {} // LINE_CUR is read-only
             0x03 => self.line_cmp = val,
-            0x04 => self.spr_base = val & 0x3F,
+            0x04 => self.spr_base = val & if is_color { 0x3F } else { 0x1F },
             0x05 => self.spr_first = val & 0x7F,
             0x06 => self.spr_count = val,
             0x07 => self.map_base = val,
@@ -425,7 +458,8 @@ impl WsPpu {
         let cc = config.lcd_color_correction;
         let sc = model.is_swancrystal();
 
-        // LCD disabled -> blank lightest screen (or black on color LCD off)
+        // LCD disabled -> blank lightest screen (or black on color LCD off) and invalidate
+        // persistence history so stale ghosts do not appear when LCD turns back on.
         if (self.lcd_ctrl & 0x01) == 0 {
             let blank = if color_mode {
                 [0x00, 0x00, 0x00, 0xFF]
@@ -435,7 +469,11 @@ impl WsPpu {
             for x in 0..WS_DISPLAY_WIDTH as usize {
                 let dst = row_off + x * 4;
                 self.framebuffer[dst..dst + 4].copy_from_slice(&blank);
+                if config.lcd_persistence {
+                    self.prev_frame[dst..dst + 4].copy_from_slice(&blank);
+                }
             }
+            self.prev_frame_valid = false;
             return;
         }
 
@@ -501,28 +539,22 @@ impl WsPpu {
             }
         }
 
-        // 3. Collect up to 32 active sprites intersecting scanline `y`
+        // 3. Collect up to 32 active sprites intersecting scanline `y` from the OAM table latched at line 142
         let mut active_sprites = [ActiveSprite::default(); WS_MAX_SPRITES_PER_LINE];
         let mut sprite_hits = 0usize;
-        if (self.disp_ctrl & 0x04) != 0 && self.spr_count > 0 {
-            let spr_table_mask = if color_mode { 0x3F } else { 0x1F };
-            let spr_table_base = usize::from(self.spr_base & spr_table_mask) << 9;
-            let count = usize::from(self.spr_count).min(WS_TOTAL_SPRITES);
-            let first = usize::from(self.spr_first & 0x7F);
-
-            for i in 0..count {
-                let idx = (first + i) & 0x7F;
-                let addr = (spr_table_base + idx * 4) & iram_mask;
-                let attr = u16::from_le_bytes([iram[addr], iram[(addr + 1) & iram_mask]]);
-                let spr_y = iram[(addr + 2) & iram_mask];
+        if (self.disp_ctrl & 0x04) != 0 && self.oam_latch_count > 0 {
+            let count = usize::from(self.oam_latch_count).min(WS_TOTAL_SPRITES);
+            for entry in &self.oam_latch[..count] {
+                let spr_y = entry[2];
                 let dy = y_u8.wrapping_sub(spr_y);
                 if dy < 8 {
-                    let spr_x = iram[(addr + 3) & iram_mask];
+                    let attr = u16::from_le_bytes([entry[0], entry[1]]);
+                    let spr_x = entry[3];
                     let v_flip = (attr & 0x8000) != 0;
                     active_sprites[sprite_hits] = ActiveSprite {
                         tile: attr & 0x01FF,
                         palette: 8 + (((attr >> 9) & 0x07) as u8),
-                        clip_outside: (attr & 0x1000) != 0,
+                        draw_inside: (attr & 0x1000) != 0,
                         above_scr2: (attr & 0x2000) != 0,
                         h_flip: (attr & 0x4000) != 0,
                         row: if v_flip { 7 - dy } else { dy },
@@ -554,7 +586,7 @@ impl WsPpu {
                     }
                     if spr_win_en {
                         let inside = spr_win_y_in && sx >= self.spr_win_x1 && sx <= self.spr_win_x2;
-                        if inside == s.clip_outside {
+                        if inside != s.draw_inside {
                             continue;
                         }
                     }
@@ -574,13 +606,14 @@ impl WsPpu {
         }
 
         // 4. Screen 2 (`DISP_CTRL bit 1`) with optional inside/outside Screen 2 Window (`$08..$0B`)
+        // `$00 DISP_CTRL`: bit 5 (`0x20`) = Screen 2 Window Enable, bit 4 (`0x10`) = Mode (`0`=inside, `1`=outside).
         if (self.disp_ctrl & 0x02) != 0 {
             let sy = y_u8.wrapping_add(self.scr2_y);
             let tile_y = usize::from(sy >> 3);
             let fine_y = sy & 7;
             let map_row_base = scr2_map_base + tile_y * 64;
-            let win_en = (self.disp_ctrl & 0x10) != 0;
-            let win_outside = (self.disp_ctrl & 0x20) != 0;
+            let win_en = (self.disp_ctrl & 0x20) != 0;
+            let win_outside = (self.disp_ctrl & 0x10) != 0;
             let win_y_in = y_u8 >= self.scr2_win_y1 && y_u8 <= self.scr2_win_y2;
 
             for (x, pixel) in line_rgba.iter_mut().enumerate() {
@@ -641,7 +674,7 @@ impl WsPpu {
                     }
                     if spr_win_en {
                         let inside = spr_win_y_in && sx >= self.spr_win_x1 && sx <= self.spr_win_x2;
-                        if inside == s.clip_outside {
+                        if inside != s.draw_inside {
                             continue;
                         }
                     }
@@ -776,6 +809,15 @@ impl WsPpu {
             lcd_vsync: self.lcd_vsync,
             shade_lut: self.shade_lut,
             mono_palettes: self.mono_palettes,
+            oam_latch_count: self.oam_latch_count,
+            oam_latch: {
+                let cnt = usize::from(self.oam_latch_count).min(WS_TOTAL_SPRITES);
+                let mut raw = Vec::with_capacity(cnt * 4);
+                for entry in &self.oam_latch[..cnt] {
+                    raw.extend_from_slice(entry);
+                }
+                raw
+            },
             prev_frame_valid: self.prev_frame_valid,
             prev_frame: if include_prev_frame && self.prev_frame_valid {
                 self.prev_frame.to_vec()
@@ -812,6 +854,17 @@ impl WsPpu {
         self.lcd_vsync = st.lcd_vsync;
         self.shade_lut = st.shade_lut;
         self.mono_palettes = st.mono_palettes;
+        self.oam_latch.fill([0u8; 4]);
+        let latch_cnt = usize::from(st.oam_latch_count)
+            .min(WS_TOTAL_SPRITES)
+            .min(st.oam_latch.len() / 4);
+        self.oam_latch_count = latch_cnt as u8;
+        for (dst, chunk) in self.oam_latch[..latch_cnt]
+            .iter_mut()
+            .zip(st.oam_latch.chunks_exact(4))
+        {
+            dst.copy_from_slice(chunk);
+        }
         self.prev_frame_valid = st.prev_frame_valid;
         if st.prev_frame.len() == WS_FB_BYTES {
             self.prev_frame.copy_from_slice(&st.prev_frame);
