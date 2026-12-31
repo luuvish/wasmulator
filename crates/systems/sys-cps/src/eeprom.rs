@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::{BlockStorage, CoreError};
+use wasmulator_core_api::{BlockStorage, CoreError, StorageError};
 
 /// Size of the 93C46 Serial EEPROM in bytes (`64 × 16-bit` words = `128` bytes).
 pub const CPS_EEPROM_BYTES: usize = 128;
@@ -33,6 +33,8 @@ enum EepromPhase {
     ShiftOutRead = 2,
     ShiftInWrite = 3,
     ShiftInWriteAll = 4,
+    /// Command completed; ignore any stray clocks while `CS` remains HIGH until `CS` drops LOW.
+    WaitCsLow = 5,
 }
 
 /// Guest-only deterministic SaveState snapshot of [`CpsEeprom93C46`] + Board NVRAM.
@@ -230,7 +232,7 @@ impl CpsEeprom93C46 {
                                 self.write_word(addr, 0xFFFF);
                             }
                             self.do_line = true;
-                            self.phase = EepromPhase::WaitStart;
+                            self.phase = EepromPhase::WaitCsLow;
                         }
                         _ => {
                             // Extended opcode `00`: top 2 address bits select EWDS/WRAL/ERAL/EWEN.
@@ -238,7 +240,7 @@ impl CpsEeprom93C46 {
                                 0b00 => {
                                     // EWDS
                                     self.write_enabled = false;
-                                    self.phase = EepromPhase::WaitStart;
+                                    self.phase = EepromPhase::WaitCsLow;
                                 }
                                 0b01 => {
                                     // WRAL
@@ -254,12 +256,12 @@ impl CpsEeprom93C46 {
                                         }
                                     }
                                     self.do_line = true;
-                                    self.phase = EepromPhase::WaitStart;
+                                    self.phase = EepromPhase::WaitCsLow;
                                 }
                                 _ => {
                                     // EWEN (`00_11xxxx`)
                                     self.write_enabled = true;
-                                    self.phase = EepromPhase::WaitStart;
+                                    self.phase = EepromPhase::WaitCsLow;
                                 }
                             }
                         }
@@ -285,7 +287,7 @@ impl CpsEeprom93C46 {
                         self.write_word(self.active_addr, self.data_shift);
                     }
                     self.do_line = true;
-                    self.phase = EepromPhase::WaitStart;
+                    self.phase = EepromPhase::WaitCsLow;
                 }
             }
             EepromPhase::ShiftInWriteAll => {
@@ -298,8 +300,12 @@ impl CpsEeprom93C46 {
                         }
                     }
                     self.do_line = true;
-                    self.phase = EepromPhase::WaitStart;
+                    self.phase = EepromPhase::WaitCsLow;
                 }
+            }
+            EepromPhase::WaitCsLow => {
+                // Command already completed; remain idle/ready until CS drops LOW.
+                self.do_line = true;
             }
         }
     }
@@ -345,17 +351,29 @@ impl CpsEeprom93C46 {
     }
 
     /// Flushes dirty EEPROM / Board NVRAM writes back to mounted [`BlockStorage`].
+    ///
+    /// Attempts to write the full persistent payload (`128` B EEPROM-only or `8320` B EEPROM +
+    /// Board NVRAM) first so growable host storage expands automatically, falling back to the
+    /// storage's fixed capacity only on [`StorageError::OutOfBounds`].
     pub fn flush_storage(&mut self) -> Result<(), CoreError> {
         if !self.dirty {
             return Ok(());
         }
         let bytes = self.export_persistent_bytes();
         if let Some(storage) = self.storage.as_mut() {
-            if storage.is_writable() && !storage.is_empty() {
-                let write_len = bytes.len().min(storage.len() as usize);
-                if write_len > 0 {
-                    storage.write_at(0, &bytes[..write_len])?;
-                    storage.flush()?;
+            if storage.is_writable() && !bytes.is_empty() {
+                match storage.write_at(0, &bytes) {
+                    Ok(_) => {
+                        storage.flush()?;
+                    }
+                    Err(StorageError::OutOfBounds { .. }) => {
+                        let write_len = bytes.len().min(storage.len() as usize);
+                        if write_len > 0 {
+                            storage.write_at(0, &bytes[..write_len])?;
+                            storage.flush()?;
+                        }
+                    }
+                    Err(err) => return Err(CoreError::from(err)),
                 }
             }
         }

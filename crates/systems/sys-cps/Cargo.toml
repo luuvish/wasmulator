@@ -23,6 +23,7 @@ wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
 wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
 wasmulator-sound-opm = { workspace = true, features = ["serde"] }
 wasmulator-sound-okim6295 = { workspace = true, features = ["serde"] }
+miniz_oxide = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

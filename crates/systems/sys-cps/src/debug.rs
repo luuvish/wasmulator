@@ -28,8 +28,9 @@ use crate::bus::{
 use crate::eeprom::{CPS_BOARD_NVRAM_BYTES, CPS_EEPROM_BYTES};
 use crate::machine::CpsMachine;
 use crate::ppu::{CPS2_OBJ_BANK_BYTES, CPS2_OBJ_RAM_TOTAL_BYTES, CPS_GFX_RAM_BYTES};
+use crate::profile::CpsEffectiveBoard;
 
-/// Static inspectable Capcom CPS-1 / CPS-2 memory regions.
+/// Static inspectable Capcom CPS-1 memory regions (`Z80_RAM` at hardware `$D000`).
 ///
 /// `region_id = 0` (`WRAM_68K`) and `region_id = 1` (`Z80_RAM`) match
 /// `wasmulator_runtime::CPS_CHEAT_REGION_M68K_WRAM` / `CPS_CHEAT_REGION_Z80_RAM` 1:1.
@@ -44,7 +45,127 @@ pub static CPS_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
     MemoryRegionDesc {
         id: 1,
         name: "Z80_RAM",
+        base_addr: 0x0000_D000,
+        size: CPS_Z80_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 2,
+        name: "GFX_RAM",
+        base_addr: 0x0090_0000,
+        size: CPS_GFX_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 3,
+        name: "CPS2_OBJ_RAM",
+        base_addr: 0x0070_8000,
+        size: CPS2_OBJ_RAM_TOTAL_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 4,
+        name: "QSOUND_RAM",
+        base_addr: 0x0061_8000,
+        size: CPS_QSOUND_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 5,
+        name: "EEPROM_93C46",
         base_addr: 0x0000_0000,
+        size: CPS_EEPROM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 6,
+        name: "BOARD_NVRAM",
+        base_addr: 0x0066_0000,
+        size: CPS_BOARD_NVRAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 7,
+        name: "BUS_68K",
+        base_addr: 0x0000_0000,
+        size: 0x0100_0000,
+        writable: true,
+    },
+];
+
+/// Static inspectable CPS-1.5 QSound memory regions (`Z80_RAM` at `$F000`, `QSOUND_RAM` at `$F18000`).
+static CPS1_QSOUND_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
+    MemoryRegionDesc {
+        id: 0,
+        name: "WRAM_68K",
+        base_addr: 0x00FF_0000,
+        size: CPS_WRAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 1,
+        name: "Z80_RAM",
+        base_addr: 0x0000_F000,
+        size: CPS_Z80_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 2,
+        name: "GFX_RAM",
+        base_addr: 0x0090_0000,
+        size: CPS_GFX_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 3,
+        name: "CPS2_OBJ_RAM",
+        base_addr: 0x0070_8000,
+        size: CPS2_OBJ_RAM_TOTAL_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 4,
+        name: "QSOUND_RAM",
+        base_addr: 0x00F1_8000,
+        size: CPS_QSOUND_RAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 5,
+        name: "EEPROM_93C46",
+        base_addr: 0x0000_0000,
+        size: CPS_EEPROM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 6,
+        name: "BOARD_NVRAM",
+        base_addr: 0x0066_0000,
+        size: CPS_BOARD_NVRAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 7,
+        name: "BUS_68K",
+        base_addr: 0x0000_0000,
+        size: 0x0100_0000,
+        writable: true,
+    },
+];
+
+/// Static inspectable CPS-2 memory regions (`Z80_RAM` at `$F000`, `QSOUND_RAM` at `$618000`).
+static CPS2_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
+    MemoryRegionDesc {
+        id: 0,
+        name: "WRAM_68K",
+        base_addr: 0x00FF_0000,
+        size: CPS_WRAM_BYTES as u32,
+        writable: true,
+    },
+    MemoryRegionDesc {
+        id: 1,
+        name: "Z80_RAM",
+        base_addr: 0x0000_F000,
         size: CPS_Z80_RAM_BYTES as u32,
         writable: true,
     },
@@ -278,7 +399,11 @@ impl DebugInspector for CpsMachine {
     }
 
     fn memory_regions(&self) -> &'static [MemoryRegionDesc] {
-        CPS_MEMORY_REGIONS
+        match self.bus.board {
+            CpsEffectiveBoard::Cps1 => CPS_MEMORY_REGIONS,
+            CpsEffectiveBoard::Cps1Qsound => CPS1_QSOUND_MEMORY_REGIONS,
+            CpsEffectiveBoard::Cps2 => CPS2_MEMORY_REGIONS,
+        }
     }
 
     fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
@@ -491,10 +616,11 @@ impl DebugInspector for CpsMachine {
             }
         }
 
-        // Summarize up to 16 active sprites from CPS-1 snapshot or CPS-2 banked Object RAM.
+        // Summarize up to 16 active sprites from CPS-1 or CPS-2 VBlank-buffered Object snapshot.
         let mut oam_summary = Vec::with_capacity(16);
-        let obj_slice: &[u8] = if self.bus.board.is_cps2() {
-            &ppu.cps2_obj_ram[usize::from(ppu.obj_bank & 1)]
+        let is_cps2 = self.bus.board.is_cps2();
+        let obj_slice: &[u8] = if is_cps2 {
+            ppu.cps2_obj_snapshot.as_slice()
         } else {
             ppu.cps1_obj_snapshot.as_slice()
         };
@@ -502,20 +628,30 @@ impl DebugInspector for CpsMachine {
             let off = i * 8;
             let x = u16::from_be_bytes([obj_slice[off], obj_slice[off + 1]]);
             let y = u16::from_be_bytes([obj_slice[off + 2], obj_slice[off + 3]]);
-            let code = u16::from_be_bytes([obj_slice[off + 4], obj_slice[off + 5]]);
+            let code_lo = u16::from_be_bytes([obj_slice[off + 4], obj_slice[off + 5]]);
             let attr = u16::from_be_bytes([obj_slice[off + 6], obj_slice[off + 7]]);
-            if attr == 0x8000 || (attr & 0xFF00) == 0xFF00 {
+            if (is_cps2 && (y & 0x8000) != 0) || (attr & 0xFF00) == 0xFF00 {
                 break;
             }
             let w_t = ((attr >> 8) & 0x0F) + 1;
             let h_t = ((attr >> 12) & 0x0F) + 1;
-            oam_summary.push(format!(
-                "OBJ#{i:02} ({},{}) code={code:04X} {w_t}x{h_t} pal={} pri={}",
-                x & 0x3FF,
-                y & 0x1FF,
-                attr & 0x1F,
-                (y >> 13) & 7
-            ));
+            if is_cps2 {
+                let full_code = (u32::from(y & 0x6000) << 3) | u32::from(code_lo);
+                oam_summary.push(format!(
+                    "OBJ#{i:02} ({},{}) code={full_code:05X} {w_t}x{h_t} pal={} pri={}",
+                    x & 0x3FF,
+                    y & 0x3FF,
+                    attr & 0x1F,
+                    (x >> 13) & 7
+                ));
+            } else {
+                oam_summary.push(format!(
+                    "OBJ#{i:02} ({},{}) code={code_lo:04X} {w_t}x{h_t} pal={}",
+                    x & 0x1FF,
+                    y & 0x1FF,
+                    attr & 0x1F
+                ));
+            }
         }
 
         let extra_registers = vec![

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
 use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
 use wasmulator_sound_okim6295::{
-    OkiM6295, OkiM6295Snapshot, OkiPin7, OkiRomSlice, OKIM6295_CPS1_CLOCK_HZ,
+    OkiM6295, OkiM6295Snapshot, OkiPin7, OkiRomRead, OKIM6295_CPS1_CLOCK_HZ,
 };
 use wasmulator_sound_opm::{OpmSnapshot, Ym2151, OPM_CLOCKS_PER_SAMPLE, YM2151_ARCADE_CLOCK_HZ};
 
@@ -31,6 +31,23 @@ const DC_BLOCK_ALPHA: f32 = 0.9970;
 
 /// Relative OKI MSM6295 mix gain alongside YM2151 FM on CPS-1.
 const OKI_MIX_GAIN: f32 = 0.72;
+
+/// Zero-allocation, modulo-mirroring [`OkiRomRead`] adapter for CPS-1 OKI MSM6295 sample ROMs.
+///
+/// Mirrors banked addresses past the end of `sample_rom` cleanly instead of returning silence
+/// if a 256 KiB CPS-1 board writes a non-zero `$F006` bank select.
+pub(crate) struct WrappingOkiRom<'a>(pub &'a [u8]);
+
+impl OkiRomRead for WrappingOkiRom<'_> {
+    #[inline]
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        if self.0.is_empty() {
+            0
+        } else {
+            self.0[(addr as usize) % self.0.len()]
+        }
+    }
+}
 
 /// Deterministic guest-only SaveState snapshot of [`CpsAudio`] (zero sample ROM bytes!).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,7 +241,7 @@ impl CpsAudio {
                 return;
             }
 
-            let mut rom_view = OkiRomSlice::new(sample_rom);
+            let mut rom_view = WrappingOkiRom(sample_rom);
             let oki_per_opm_num = u64::from(OPM_CLOCKS_PER_SAMPLE) * u64::from(CPS1_OKI_CLOCK_HZ);
             let oki_den = u64::from(CPS1_Z80_CLOCK_HZ);
 

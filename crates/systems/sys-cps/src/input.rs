@@ -181,13 +181,13 @@ impl CpsInput {
         out
     }
 
-    /// Player 1 stick + LP/MP/HP active-LOW byte (`$800000` / `$804000` high byte).
+    /// Player 1 stick + LP/MP/HP active-LOW byte (odd/low byte of `$800000` / `$804000`).
     #[inline]
     pub fn read_p1_byte(&self) -> u8 {
         Self::encode_stick_and_punches(self.effective_pads[0], false)
     }
 
-    /// Player 2 stick + LP/MP/HP active-LOW byte (`$800001` / `$804001` low byte).
+    /// Player 2 stick + LP/MP/HP active-LOW byte (even/high byte of `$800000` / `$804000`).
     #[inline]
     pub fn read_p2_byte(&self) -> u8 {
         Self::encode_stick_and_punches(self.effective_pads[1], false)
@@ -276,7 +276,63 @@ impl CpsInput {
         out
     }
 
-    /// System inputs byte (`$800018` / `$804020` high byte, active-LOW):
+    /// CPS-2 Player 1 Kick harness byte (`$804011` odd/low byte of `$804010` in 2P mode):
+    /// bits `0..=2` = P1 `LK/MK/HK` (active-LOW), bits `3..=7` = `1`.
+    #[inline]
+    pub fn read_cps2_p1_kick_byte(&self) -> u8 {
+        let mut out = 0xFFu8;
+        let p1 = self.effective_pads[0];
+        if (p1 & cps_button_bits::LK) != 0 {
+            out &= !(1 << 0);
+        }
+        if (p1 & cps_button_bits::MK) != 0 {
+            out &= !(1 << 1);
+        }
+        if (p1 & cps_button_bits::HK) != 0 {
+            out &= !(1 << 2);
+        }
+        out
+    }
+
+    /// CPS-2 Player 2 Kick harness byte (`$804010` even/high byte of `$804010` in 2P mode):
+    /// bits `0..=2` (word bits `8..=10`) = P2 `LK/MK/HK` (active-LOW), bits `3..=7` = `1`.
+    #[inline]
+    pub fn read_cps2_p2_kick_byte(&self) -> u8 {
+        let mut out = 0xFFu8;
+        let p2 = self.effective_pads[1];
+        if (p2 & cps_button_bits::LK) != 0 {
+            out &= !(1 << 0);
+        }
+        if (p2 & cps_button_bits::MK) != 0 {
+            out &= !(1 << 1);
+        }
+        if (p2 & cps_button_bits::HK) != 0 {
+            out &= !(1 << 2);
+        }
+        out
+    }
+
+    /// CPS-2 `IN1` high byte (`$804010` even): P2 kicks in 2P mode, or Player 4 in 4P mode.
+    #[inline]
+    pub fn read_cps2_in1_hi_byte(&self) -> u8 {
+        if self.players == 4 {
+            self.read_p4_byte()
+        } else {
+            self.read_cps2_p2_kick_byte()
+        }
+    }
+
+    /// CPS-2 `IN1` low byte (`$804011` odd): P1 kicks in 2P mode, or Player 3 in 4P mode.
+    #[inline]
+    pub fn read_cps2_in1_lo_byte(&self) -> u8 {
+        if self.players == 4 {
+            self.read_p3_byte()
+        } else {
+            self.read_cps2_p1_kick_byte()
+        }
+    }
+
+    /// System inputs byte (`$800018` / `$804021` low byte of `$804020`, active-LOW):
     /// - bit 0: Coin 1
     /// - bit 1: Coin 2
     /// - bit 2: Service (P1 bit 12)
@@ -311,12 +367,11 @@ impl CpsInput {
         out
     }
 
-    /// CPS-2 auxiliary status byte (`$804021`, low byte of `$804020`):
+    /// CPS-2 `IN2` high byte (`$804020` even, word bits `15..8`) / QSound EEPROM status byte:
     /// - bit 0: 93C46 EEPROM `DO` pin (`1` = high / ready)
     /// - bit 1: Test switch (active-LOW)
     /// - bit 2: Service switch (active-LOW)
-    /// - bits 4..=5: Region hardware code (`0 = JP`, `1 = US`, `2 = EU`)
-    /// - bit 6: 4P cabinet flag (`1` = 4P, `0` = 2P)
+    /// - bits 3..=7: `1` (active-LOW Volume Up/Down idle so QSound digital volume never mutes)
     #[inline]
     pub fn read_cps2_aux_byte(&self, eeprom_do: bool) -> u8 {
         let mut out = 0xFEu8;
@@ -329,12 +384,6 @@ impl CpsInput {
         }
         if (p1 & cps_button_bits::SERVICE) != 0 {
             out &= !(1 << 2);
-        }
-        out = (out & !0x30) | ((self.region.hardware_code() & 0x03) << 4);
-        if self.players == 4 {
-            out |= 0x40;
-        } else {
-            out &= !0x40;
         }
         out
     }

@@ -33,6 +33,10 @@ pub const CPS_FPS_DEN: u32 = 10_000;
 pub const CPS_LINES_PER_FRAME: u16 = 262;
 /// Active visible scanlines per frame (`224`).
 pub const CPS_ACTIVE_LINES: u16 = 224;
+/// First hardware visible scanline (`16`, mapping `16..=239` to visible rows `0..=223`).
+pub const CPS_FIRST_ACTIVE_LINE: u16 = 16;
+/// Hardware VBlank start scanline (`240`, raising 68000 IPL2 VBlank IRQ).
+pub const CPS_VBLANK_LINE: u16 = CPS_FIRST_ACTIVE_LINE + CPS_ACTIVE_LINES;
 
 /// CPS-1 Motorola 68000 clock frequency (`10.000 MHz`).
 pub const CPS1_M68K_CLOCK_HZ: u32 = 10_000_000;

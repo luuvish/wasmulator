@@ -61,14 +61,16 @@ pub use input::{rotate_cps_dpad_bits, CpsInput, CpsInputSaveState};
 pub use machine::{CpsMachine, CPS_SCHEMA_VERSION};
 pub use media::{
     build_cps_container, classify_cps_bundle_entry, decode_cps_gfx_planar_in_place,
-    encode_cps_planar_span, CpsBundlePartKind, CpsMediaSourceKind, CpsRomMetadata, CpsRomSet,
-    CPS_CONTAINER_HEADER_LEN, CPS_FLAG_ENCRYPTED, CPS_FLAG_GFX_PREPACKED, MAGIC_CPS1, MAGIC_CPS2,
-    MAGIC_CPSQ,
+    encode_cps_planar_span, interleave_gfx_64_byte, interleave_gfx_64_word,
+    interleave_m68k_even_odd, normalize_cps_m68k_endianness, unshuffle_cps2_gfx,
+    unshuffle_u64_slice, CpsBundlePartKind, CpsMediaSourceKind, CpsRomMetadata, CpsRomSet,
+    CPS2_GFX_UNSHUFFLE_BANK_BYTES, CPS_CONTAINER_HEADER_LEN, CPS_FLAG_ENCRYPTED,
+    CPS_FLAG_GFX_PREPACKED, CPS_FLAG_NO_BYTESWAP, MAGIC_CPS1, MAGIC_CPS2, MAGIC_CPSQ,
 };
 pub use ppu::{
-    cps_color_to_rgba_u32, CpsLayerMask, CpsPpu, CpsPpuSaveState, CPS1_OBJ_SNAPSHOT_BYTES,
-    CPS2_OBJ_BANK_BYTES, CPS2_OBJ_RAM_TOTAL_BYTES, CPS_GFX_RAM_BYTES, CPS_PALETTE_ENTRIES,
-    CPS_PALETTE_PAGES,
+    cps_color_to_rgba_u32, CpsBLayout, CpsLayerMask, CpsPpu, CpsPpuSaveState,
+    CPS1_OBJ_SNAPSHOT_BYTES, CPS2_OBJ_BANK_BYTES, CPS2_OBJ_RAM_TOTAL_BYTES, CPS_GFX_RAM_BYTES,
+    CPS_PALETTE_ENTRIES, CPS_PALETTE_PAGES,
 };
 pub use profile::{
     cps_button_bits, media_slots, CpsBoardProfile, CpsConfig, CpsEffectiveBoard, CpsRegion,
@@ -76,14 +78,14 @@ pub use profile::{
     CPS1_QSOUND_M68K_CLOCK_HZ, CPS1_QSOUND_M68K_CYCLES_PER_LINE, CPS1_Z80_CLOCK_HZ,
     CPS2_M68K_CLOCK_HZ, CPS2_M68K_CYCLES_PER_LINE, CPS_ACTIVE_LINES, CPS_DESCRIPTOR,
     CPS_DISPLAY_HEIGHT, CPS_DISPLAY_MAX_HEIGHT, CPS_DISPLAY_MAX_WIDTH, CPS_DISPLAY_WIDTH,
-    CPS_FPS_DEN, CPS_FPS_NUM, CPS_LINES_PER_FRAME, CPS_QSOUND_Z80_CLOCK_HZ,
+    CPS_FIRST_ACTIVE_LINE, CPS_FPS_DEN, CPS_FPS_NUM, CPS_LINES_PER_FRAME, CPS_QSOUND_Z80_CLOCK_HZ,
     CPS_QSOUND_Z80_CYCLES_PER_LINE, CPS_TATE_DESCRIPTOR, CPS_TATE_DISPLAY_HEIGHT,
-    CPS_TATE_DISPLAY_WIDTH,
+    CPS_TATE_DISPLAY_WIDTH, CPS_VBLANK_LINE,
 };
 pub use qsound::{
     QSoundAdpcmChannel, QSoundDsp, QSoundPcmChannel, QSoundSnapshot, QSOUND_ADPCM_CHANNELS,
-    QSOUND_ECHO_BUF_LEN, QSOUND_PAN_POSITIONS, QSOUND_PCM_CHANNELS, QSOUND_SAMPLE_RATE_HZ,
-    QSOUND_STATUS_READY,
+    QSOUND_ECHO_BUF_LEN, QSOUND_ECHO_DELAY_BASE_OFFSET, QSOUND_PAN_POSITIONS, QSOUND_PCM_CHANNELS,
+    QSOUND_SAMPLE_RATE_HZ, QSOUND_STATUS_READY,
 };
 pub use smoke_rom::{build_synthetic_smoke_rom, build_synthetic_smoke_rom_for_board, smoke_addrs};
 

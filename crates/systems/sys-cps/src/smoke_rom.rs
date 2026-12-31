@@ -28,19 +28,19 @@ pub mod smoke_addrs {
     pub const WRAM_P1_X: u32 = 0x00FF_0004;
     /// 68000 Work RAM Player 1 sprite raw Y coordinate (`0xFF0006`, starts at `16 + 96 = 112`).
     pub const WRAM_P1_Y: u32 = 0x00FF_0006;
-    /// 68000 Work RAM polled Player 1 byte (`$804000`, active-LOW).
+    /// 68000 Work RAM polled Player 1 byte (`$804001` odd, active-LOW).
     pub const WRAM_P1_RAW: u32 = 0x00FF_0008;
-    /// 68000 Work RAM polled Player 2 byte (`$804001`, active-LOW).
+    /// 68000 Work RAM polled Player 2 byte (`$804000` even, active-LOW).
     pub const WRAM_P2_RAW: u32 = 0x00FF_0009;
-    /// 68000 Work RAM polled P1/P2 Kick byte (`$804010`, active-LOW).
+    /// 68000 Work RAM polled P1/P2 Kick byte (`$800177`, active-LOW).
     pub const WRAM_KICK_12: u32 = 0x00FF_000A;
-    /// 68000 Work RAM polled Player 3 byte (`$804011`, active-LOW).
+    /// 68000 Work RAM polled Player 3 byte (`$800179`, active-LOW).
     pub const WRAM_P3_RAW: u32 = 0x00FF_000B;
-    /// 68000 Work RAM polled System byte (`$804020`, active-LOW).
+    /// 68000 Work RAM polled System byte (`$804021` odd, active-LOW).
     pub const WRAM_SYS_RAW: u32 = 0x00FF_000C;
-    /// 68000 Work RAM polled Player 4 byte (`$804030`, active-LOW).
+    /// 68000 Work RAM polled Player 4 byte (`$80017B`, active-LOW).
     pub const WRAM_P4_RAW: u32 = 0x00FF_000D;
-    /// 68000 Work RAM polled P3/P4 Kick+Coin byte (`$804031`, active-LOW).
+    /// 68000 Work RAM polled P3/P4 Kick+Coin byte (`$80017D`, active-LOW).
     pub const WRAM_KICK_34: u32 = 0x00FF_000E;
     /// 68000 Work RAM polled Region hardware code (`$804032`).
     pub const WRAM_REGION_CODE: u32 = 0x00FF_000F;
@@ -214,11 +214,12 @@ impl M68kAsm {
         self.w16(0x0103);
     }
 
-    /// Emits a 93C46 bit-bang write pulse (`CS=1`, `DI=bit`, `CLK 0->1->0`) to `$804040`.
+    /// Emits a 93C46 bit-bang write pulse on authentic CPS-2 EVEN `$804040`
+    /// (`CS = 0x40`, `CLK = 0x20`, `DI = 0x10`).
     fn eeprom_clock_bit(&mut self, bit: bool) {
-        let base = if bit { 0xA0u8 } else { 0x80u8 };
+        let base = if bit { 0x50u8 } else { 0x40u8 };
         self.move_b_imm_abs(base, 0x0080_4040);
-        self.move_b_imm_abs(base | 0x40, 0x0080_4040);
+        self.move_b_imm_abs(base | 0x20, 0x0080_4040);
         self.move_b_imm_abs(base, 0x0080_4040);
     }
 
@@ -405,10 +406,10 @@ fn build_smoke_z80_rom() -> Vec<u8> {
     // LD SP, $FFFF
     z.extend_from_slice(&[0x31, 0xFF, 0xFF]);
 
-    // Helper: write QSound register (cmd, val16) via $D000/$D001/$D002
+    // Helper: write authentic QSound register (cmd, val16) via $D000/$D001/$D002
     let q_writes: &[(u8, u16)] = &[
-        // PCM Ch 0: bank 0, start 0x1000, end 0x13FF, loop 0x0400, pitch 0x0600, pan left, vol 0x2000
-        (0x00, 0x8000),
+        // PCM Ch 0: bank 0 (`0x78` = Ch0 bank!), start 0x1000, end 0x13FF, loop 0x0400, pitch 0x0600, pan left, vol 0x2000
+        (0x78, 0x8000),
         (0x01, 0x1000),
         (0x05, 0x13FF),
         (0x04, 0x0400),
@@ -416,8 +417,8 @@ fn build_smoke_z80_rom() -> Vec<u8> {
         (0x80, 0x0114),
         (0xBA, 0x2800),
         (0x06, 0x2000),
-        // PCM Ch 1: bank 0, start 0x1000, end 0x13FF, loop 0x0400, pitch 0x0900, pan right, vol 0x1800
-        (0x08, 0x8000),
+        // PCM Ch 1: bank 0 (`0x00` = Ch1 bank!), start 0x1000, end 0x13FF, loop 0x0400, pitch 0x0900, pan right, vol 0x1800
+        (0x00, 0x8000),
         (0x09, 0x1000),
         (0x0D, 0x13FF),
         (0x0C, 0x0400),
@@ -425,16 +426,16 @@ fn build_smoke_z80_rom() -> Vec<u8> {
         (0x81, 0x012C),
         (0xBB, 0x2400),
         (0x0E, 0x1800),
-        // ADPCM Ch 0: bank 0, start 0x0400, end 0x07FF, vol 0x1800, pan center, key-on
-        (0xD0, 0x8000),
+        // ADPCM Ch 0 (stride-4 `0xCA..0xCD`): start 0x0400, end 0x07FF, bank 0, vol 0x1800, pan center, key-on
         (0xCA, 0x0400),
-        (0xCD, 0x07FF),
-        (0xD3, 0x1800),
+        (0xCB, 0x07FF),
+        (0xCC, 0x8000),
+        (0xCD, 0x1800),
         (0x90, 0x0120),
         (0xD6, 0x0001),
-        // Echo DSP: feedback 0x2400, delay 384 samples
+        // Echo DSP: feedback 0x2400, delay = `0x0554 + 384 = 0x06D4`
         (0x93, 0x2400),
-        (0xD9, 0x0180),
+        (0xD9, 0x06D4),
     ];
     // LD HL, $D000
     z.extend_from_slice(&[0x21, 0x00, 0xD0]);
@@ -500,24 +501,26 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     a.move_w_imm_abs(0x90C0, 0x0080_0104); // scroll2_base
     a.move_w_imm_abs(0x9100, 0x0080_0106); // scroll3_base
     a.move_w_imm_abs(0x9020, 0x0080_0108); // rowscroll_base
-    a.move_w_imm_abs(0x9040, 0x0080_010A); // palette_base
     a.move_w_imm_abs(0x0000, 0x0080_0120); // rowscroll_start = 0
     a.move_w_imm_abs(0x0001, 0x0080_0122); // video_control = Rowscroll ON
 
     // Configure CPS-B:
-    // layer_ctrl: enable Scroll1/2/3 + Star1 + Star2 (`0x003E`), order back->front `[3, 2, 0, 1]` ->
-    // `3<<12 | 2<<10 | 0<<8 | 1<<6 | 0x3E = 0x387E` (Scroll 1 in front of Objects, Scroll 2/3 behind Objects)
-    a.move_w_imm_abs(0x387E, 0x0080_0166);
+    // Canonical Capcom layer_ctrl back->front `[l0=3(S3), l1=2(S2), l2=0(Obj), l3=1(S1)]`:
+    // `(3<<6) | (2<<8) | (0<<10) | (1<<12) | 0x3E = 0x12FE` (S1/2/3 + Star1/2 enabled)
+    a.move_w_imm_abs(0x12FE, 0x0080_0166);
     // Priority mask 0: promote color index 2 (`bit 2 = 0x0004`) above Objects!
     a.move_w_imm_abs(0x0004, 0x0080_0168);
     a.move_w_imm_abs(0x003F, 0x0080_0170); // Enable all 6 palette pages
 
-    // Configure CPS-2 FRG registers (ignored cleanly on CPS-1, active on CPS-2):
-    a.move_w_imm_abs(0x0000, 0x0040_0000); // Object RAM bank 0
+    // Configure authentic CPS-2 FRG registers (`$400004=PRI, $400008=XOFFS, $40000A=YOFFS, $40000E=BANK`)
+    // and CPS-B scanline raster IRQs (`$80014E=IRQ0, $800150=IRQ1, $800152=CTRL`):
+    a.move_w_imm_abs(0x1240, 0x0040_0004); // CPS2_OBJ_PRI (S3=1, S2=2, S1=4)
     a.move_w_imm_abs(0x0040, 0x0040_0008); // obj_x_offset = 64
     a.move_w_imm_abs(0x0010, 0x0040_000A); // obj_y_offset = 16
-    a.move_w_imm_abs(0x1240, 0x0040_000E); // CPS-2 layer priorities (S3=1, S2=2, S1=4)
-    a.move_w_imm_abs(0x8070, 0x0040_0004); // IRQ0 enabled on scanline 112 (`0x70`)!
+    a.move_w_imm_abs(0x0000, 0x0040_000E); // obj_bank = 0
+    a.move_w_imm_abs(16 + 112, 0x0080_014E); // IRQ0 on hardware scanline 128 (visible line 112)!
+    a.move_w_imm_abs(0x01FF, 0x0080_0150); // IRQ1 disabled
+    a.move_w_imm_abs(0x0010, 0x0080_0152); // IRQ0 auto-reload enabled
 
     // Populate Palettes in GFX RAM (`$904000`, 6 pages × 1024 bytes):
     // Page 0 (Objects @ $904000): Pal 0 colors 0..5
@@ -556,38 +559,39 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
 
     // Backdrop color (`0xBFF` -> `$904000 + 0x17FE = $9057FE`): deep arcade sky blue
     a.move_w_imm_abs(0xF125, 0x0090_57FE);
+    // Trigger authentic hardware palette DMA into CRAM via `$80010A`!
+    a.move_w_imm_abs(0x9040, 0x0080_010A);
 
-    // Populate Scroll 1 (`$908000`, rows 1..=2 across all 64 columns): Tile 1, attr 0 (group 0)
+    // Populate Scroll 1 (`$908000`, tile row 3 -> map_y 24..31 -> visible y 8..15 with +16 Y viewport offset):
     a.movea_l_imm(0, 0x0090_8000);
     a.move_w_imm_dn(0, 63);
     let s1_col_loop = a.pc();
-    // Row 0 = tile 0 (transparent), Row 1 = tile 1 (HUD banner), rows 2..63 = tile 0
-    a.move_w_imm_an_post(0, 0x0000);
-    a.move_w_imm_an_post(0, 0x0000);
+    // Skip rows 0..2 (`3 * 4 = 12` bytes), write Tile 1 at row 3, skip rows 4..63 (`60 * 4 = 240` bytes)
+    a.w16(0xD0FC);
+    a.w16(12);
     a.move_w_imm_an_post(0, 0x0001);
     a.move_w_imm_an_post(0, 0x0000);
-    // Advance A0 by remaining 62 cells * 4 = 248 bytes: ADDA.W #248, A0 (`0xD0FC`, 248)
     a.w16(0xD0FC);
-    a.w16(248);
+    a.w16(240);
     a.dbra(0, s1_col_loop);
 
-    // Populate Scroll 2 (`$90C000`, lower floor rows 9..=13 across all 64 columns): Tile 2
+    // Populate Scroll 2 (`$90C000`, tile rows 10..=14 -> map_y 160..239 -> visible y 144..223):
     a.movea_l_imm(0, 0x0090_C000);
     a.move_w_imm_dn(0, 63);
     let s2_col_loop = a.pc();
-    // Skip rows 0..8 (`9 * 4 = 36` bytes)
+    // Skip rows 0..9 (`10 * 4 = 40` bytes)
     a.w16(0xD0FC);
-    a.w16(36);
+    a.w16(40);
     for _ in 0..5 {
         a.move_w_imm_an_post(0, 0x0002);
         a.move_w_imm_an_post(0, 0x0000);
     }
-    // Skip remaining 50 cells (`50 * 4 = 200` bytes)
+    // Skip remaining 49 cells (`49 * 4 = 196` bytes)
     a.w16(0xD0FC);
-    a.w16(200);
+    a.w16(196);
     a.dbra(0, s2_col_loop);
 
-    // Populate Scroll 3 (`$910000`, row 4 skyline across all 64 columns): Tile 1
+    // Populate Scroll 3 (`$910000`, row 4 -> map_y 128..159 -> visible y 112..143 skyline): Tile 1
     a.movea_l_imm(0, 0x0091_0000);
     a.move_w_imm_dn(0, 63);
     let s3_col_loop = a.pc();
@@ -599,7 +603,8 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     a.w16(236); // skip rows 5..63
     a.dbra(0, s3_col_loop);
 
-    // Exercise 93C46 Serial EEPROM: EWEN -> WRITE addr 0 = 0xC0DE -> READ addr 0 -> WRAM
+    // Exercise 93C46 Serial EEPROM via authentic CPS-2 EVEN `$804040` (`CS=0x40, CLK=0x20, DI=0x10`)
+    // and EVEN `$804020` bit 0 (`DO`): EWEN -> WRITE addr 0 = 0xC0DE -> READ addr 0 -> WRAM
     // 1. EWEN (`1_0011_0000`, 9 bits)
     a.move_b_imm_abs(0x00, 0x0080_4040);
     a.eeprom_send_bits(0b1_0011_0000, 9);
@@ -610,20 +615,20 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
         25,
     );
     a.move_b_imm_abs(0x00, 0x0080_4040);
-    // 3. READ addr 0 (`1_1000_0000`, 9 bits) then clock out 16 bits from `$804021` bit 0 into D0
+    // 3. READ addr 0 (`1_1000_0000`, 9 bits) then clock out 16 bits from `$804020` bit 0 into D0
     a.eeprom_send_bits(0b1_1000_0000, 9);
     a.move_w_imm_dn(0, 0x0000); // D0 = accumulator
     a.move_w_imm_dn(1, 15); // D1 = 16-bit loop counter
     let eep_read_loop = a.pc();
-    a.move_b_imm_abs(0xC0, 0x0080_4040); // CS=1, CLK=1 (shifts next bit onto DO)
+    a.move_b_imm_abs(0x60, 0x0080_4040); // CS=0x40 | CLK=0x20 (shifts next bit onto DO)
     a.lsl_w_1_dn(0); // D0 <<= 1
-                     // Test bit 0 of `$804021`: BTST #0, ($00804021).L -> `0x0839, 0x0000, 0x00804021`
+                     // Test bit 0 of `$804020`: BTST #0, ($00804020).L -> `0x0839, 0x0000, 0x00804020`
     a.w16(0x0839);
     a.w16(0x0000);
-    a.w32(0x0080_4021);
+    a.w32(0x0080_4020);
     a.beq_s(2); // skip 2-byte ADDQ.W #1, D0 if bit 0 == 0
     a.addq_w_dn(1, 0);
-    a.move_b_imm_abs(0x80, 0x0080_4040); // CS=1, CLK=0
+    a.move_b_imm_abs(0x40, 0x0080_4040); // CS=0x40, CLK=0
     a.dbra(1, eep_read_loop);
     a.move_b_imm_abs(0x00, 0x0080_4040); // CS=0 (end transaction)
     a.move_w_dn_to_abs(0, smoke_addrs::WRAM_EEPROM_READBACK);
@@ -640,9 +645,10 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     a.move_w_imm_abs(64 + 272, smoke_addrs::WRAM_P4_X);
     a.move_w_imm_abs(16 + 136, smoke_addrs::WRAM_P4_Y);
 
-    // Send initial sound command `0x01` to CPS-1 latch (`$800180`) & QSound shared RAM (`$618001`)
+    // Send initial sound command `0x01` to CPS-1 latch (`$800180`), CPS-2 (`$618001`), & CPS-1.5 (`$F18001`)
     a.move_b_imm_abs(0x01, 0x0080_0180);
     a.move_b_imm_abs(0x01, 0x0061_8001);
+    a.move_b_imm_abs(0x01, 0x00F1_8001);
 
     // Main idle loop waiting cleanly for Level 2 VBlank & Level 4 Raster IRQs
     let main_loop = a.pc();
@@ -656,10 +662,11 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     // ---- 3. CPS-2 Scanline Raster IRQ Handler (`RASTER_PC = $000A00`, Level 4) ----
     let mut r = M68kAsm::new(RASTER_PC);
     r.addq_w_abs(1, smoke_addrs::WRAM_RASTER_COUNTER);
-    // Mid-frame backdrop split to warm arcade sunset orange (`0xF831`)
+    // Mid-frame backdrop split to warm arcade sunset orange (`0xF831`) + trigger palette DMA!
     r.move_w_imm_abs(0xF831, 0x0090_57FE);
-    // Ack IRQ0 while keeping IRQ0 enabled
-    r.move_w_imm_abs(0x0011, 0x0040_000C);
+    r.move_w_imm_abs(0x9040, 0x0080_010A);
+    // Ack IRQ0 while keeping IRQ0 auto-reload enabled (`$800152`)
+    r.move_w_imm_abs(0x0011, 0x0080_0152);
     r.rte();
     assert!(r.pc() < VBLANK_PC, "raster handler overlapped VBlank");
     rom[RASTER_PC as usize..RASTER_PC as usize + r.buf.len()].copy_from_slice(&r.buf);
@@ -668,8 +675,9 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     let mut v = M68kAsm::new(VBLANK_PC);
     v.movem_push_d0_d1_a0();
 
-    // Restore top-of-frame sky backdrop color (`0xF125`)
+    // Restore top-of-frame sky backdrop color (`0xF125`) + trigger palette DMA!
     v.move_w_imm_abs(0xF125, 0x0090_57FE);
+    v.move_w_imm_abs(0x9040, 0x0080_010A);
 
     // Increment frame counter
     v.addq_w_abs(1, smoke_addrs::WRAM_FRAME_COUNTER);
@@ -682,23 +690,23 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     v.addq_w_dn(1, 0);
     v.move_w_dn_to_abs(0, 0x0080_011C); // star2_x
 
-    // Fill 224-line Scroll 2 Rowscroll table (`$902000`) with per-scanline perspective slant
+    // Fill 240-line Scroll 2 Rowscroll table (`$902000`) covering hardware scanlines `0..239`
     v.movea_l_imm(0, 0x0090_2000);
     v.move_w_abs_to_dn(smoke_addrs::WRAM_FRAME_COUNTER, 0);
-    v.move_w_imm_dn(1, 223);
+    v.move_w_imm_dn(1, 239);
     let rs_loop = v.pc();
     v.move_w_d0_an_post(0);
     v.addq_w_dn(1, 0);
     v.dbra(1, rs_loop);
 
-    // Poll P1..P4 & System & Kick harness registers into WRAM
-    v.move_b_abs_to_abs(0x0080_4000, smoke_addrs::WRAM_P1_RAW);
-    v.move_b_abs_to_abs(0x0080_4001, smoke_addrs::WRAM_P2_RAW);
-    v.move_b_abs_to_abs(0x0080_4010, smoke_addrs::WRAM_KICK_12);
-    v.move_b_abs_to_abs(0x0080_4011, smoke_addrs::WRAM_P3_RAW);
-    v.move_b_abs_to_abs(0x0080_4020, smoke_addrs::WRAM_SYS_RAW);
-    v.move_b_abs_to_abs(0x0080_4030, smoke_addrs::WRAM_P4_RAW);
-    v.move_b_abs_to_abs(0x0080_4031, smoke_addrs::WRAM_KICK_34);
+    // Poll authentic big-endian P1 (`$804001`), P2 (`$804000`), System (`$804021`), & 4P/Kick inputs
+    v.move_b_abs_to_abs(0x0080_4001, smoke_addrs::WRAM_P1_RAW);
+    v.move_b_abs_to_abs(0x0080_4000, smoke_addrs::WRAM_P2_RAW);
+    v.move_b_abs_to_abs(0x0080_0177, smoke_addrs::WRAM_KICK_12);
+    v.move_b_abs_to_abs(0x0080_0179, smoke_addrs::WRAM_P3_RAW);
+    v.move_b_abs_to_abs(0x0080_4021, smoke_addrs::WRAM_SYS_RAW);
+    v.move_b_abs_to_abs(0x0080_017B, smoke_addrs::WRAM_P4_RAW);
+    v.move_b_abs_to_abs(0x0080_017D, smoke_addrs::WRAM_KICK_34);
     v.move_b_abs_to_abs(0x0080_4032, smoke_addrs::WRAM_REGION_CODE);
 
     // Helper: update `(x_addr, y_addr)` by ±2 px from active-LOW stick byte at `raw_addr`
@@ -745,16 +753,14 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
     }
 
     // Write 4 sprites to BOTH CPS-1 Object Table (`$900000`) and CPS-2 Object RAM (`$708000`):
-    // Sprite 0 (P1): `2×2` multi-tile block (`attr = 0x1100`, code `16`, pal `0`, prio `3` on CPS-2)
-    // Sprites 1..3 (P2..P4): `1×1` sprites (`attr = 0x0000`, codes `17/32/33`)
+    // Authentic CPS-2 encodes 3-bit priority in Word 0 (`raw_x >> 13`) and terminator in Word 1 (`raw_y & 0x8000`)!
     for &obj_base in &[0x0090_0000u32, 0x0070_8000u32] {
-        // Sprite 0 (P1 `2×2` grouped block)
-        v.move_w_abs_to_abs(smoke_addrs::WRAM_P1_X, obj_base);
-        v.move_w_abs_to_dn(smoke_addrs::WRAM_P1_Y, 0);
-        // OR priority 3 (`0x6000`) into Y bits 15..13 for CPS-2 8-level priority interleaving
+        // Sprite 0 (P1 `2×2` grouped block, prio 3 = `0x6000` in raw_x bits 15..13)
+        v.move_w_abs_to_dn(smoke_addrs::WRAM_P1_X, 0);
         v.w16(0x0040); // ORI.W #0x6000, D0
         v.w16(0x6000);
-        v.move_w_dn_to_abs(0, obj_base + 2);
+        v.move_w_dn_to_abs(0, obj_base);
+        v.move_w_abs_to_abs(smoke_addrs::WRAM_P1_Y, obj_base + 2);
         v.move_w_imm_abs(16, obj_base + 4);
         v.move_w_imm_abs(0x1100, obj_base + 6); // w=2, h=2, pal=0
 
@@ -776,16 +782,21 @@ fn build_smoke_m68k_rom() -> Vec<u8> {
         v.move_w_imm_abs(33, obj_base + 28);
         v.move_w_imm_abs(0x0000, obj_base + 30);
 
-        // End-of-list sentinel (`0xFF00`)
+        // End-of-list sentinel (`raw_y = 0x8000` for CPS-2 + `attr = 0xFF00` for CPS-1)
         v.move_w_imm_abs(0x0000, obj_base + 32);
-        v.move_w_imm_abs(0x0000, obj_base + 34);
+        v.move_w_imm_abs(0x8000, obj_base + 34);
         v.move_w_imm_abs(0x0000, obj_base + 36);
         v.move_w_imm_abs(0xFF00, obj_base + 38);
     }
 
+    // Flip CPS-2 double-buffered Object RAM bank (`$40000E`) so PPU latches the bank just written!
+    v.move_w_abs_to_dn(smoke_addrs::WRAM_FRAME_COUNTER, 0);
+    v.move_w_dn_to_abs(0, 0x0040_000E);
+
     // Echo frame counter low byte to sound command latch & QSound shared RAM
     v.move_b_abs_to_abs(smoke_addrs::WRAM_FRAME_COUNTER + 1, 0x0080_0180);
     v.move_b_abs_to_abs(smoke_addrs::WRAM_FRAME_COUNTER + 1, 0x0061_8001);
+    v.move_b_abs_to_abs(smoke_addrs::WRAM_FRAME_COUNTER + 1, 0x00F1_8001);
 
     v.movem_pop_d0_d1_a0();
     v.rte();

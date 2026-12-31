@@ -34,14 +34,15 @@ use crate::media::CpsRomSet;
 use crate::ppu::{CpsPpuSaveState, CPS2_OBJ_BANK_BYTES, CPS_GFX_RAM_BYTES};
 use crate::profile::{
     media_slots, CpsBoardProfile, CpsConfig, CpsEffectiveBoard, CpsRegion, CpsRotation,
-    CPS_ACTIVE_LINES, CPS_DESCRIPTOR, CPS_LINES_PER_FRAME, CPS_TATE_DESCRIPTOR,
+    CPS_DESCRIPTOR, CPS_FIRST_ACTIVE_LINE, CPS_LINES_PER_FRAME, CPS_TATE_DESCRIPTOR,
+    CPS_VBLANK_LINE,
 };
 
 /// Current `WMLT` SaveState schema version for `SystemId::Cps = 19`.
 pub const CPS_SCHEMA_VERSION: u16 = 1;
 
-/// QSound 250 Hz timer IRQ interval in scanlines (~4 IRQs per 262-line frame).
-const QSOUND_IRQ_LINE_INTERVAL: u16 = 65;
+/// Exact `250.0 Hz` QSound timer IRQ interval in Z80 T-states (`8_000_000 Hz / 250 Hz = 32_000`).
+const QSOUND_IRQ_Z80_CYCLES: u32 = 32_000;
 
 /// Serializable scheduler & latch metadata section (`"META"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +51,14 @@ struct CpsMetaSaveState {
     config: CpsConfig,
     effective_board: CpsEffectiveBoard,
     m68k_cycle_debt: u32,
+    z80_cycle_debt: u32,
     z80_clock_accum: u64,
     current_scanline: u16,
-    qsound_irq_counter: u16,
+    line_cycle_accum: u32,
+    line_rendered: bool,
+    line_started: bool,
+    qsound_irq_cycle_accum: u32,
+    qsound_irq_pending: bool,
     sound_cmd: u8,
     sound_fade: u8,
     z80_rom_bank: u8,
@@ -67,9 +73,14 @@ pub struct CpsMachine {
     pub(crate) bus: CpsBus,
     pub(crate) frame_number: u64,
     m68k_cycle_debt: u32,
+    z80_cycle_debt: u32,
     z80_clock_accum: u64,
     pub(crate) current_scanline: u16,
-    qsound_irq_counter: u16,
+    line_cycle_accum: u32,
+    line_rendered: bool,
+    line_started: bool,
+    qsound_irq_cycle_accum: u32,
+    qsound_irq_pending: bool,
     active_cheats: CheatTable,
     pub(crate) breakpoints: Vec<Breakpoint>,
     pub(crate) next_bp_id: u32,
@@ -101,9 +112,14 @@ impl CpsMachine {
             bus,
             frame_number: 0,
             m68k_cycle_debt: 0,
+            z80_cycle_debt: 0,
             z80_clock_accum: 0,
             current_scanline: 0,
-            qsound_irq_counter: 0,
+            line_cycle_accum: 0,
+            line_rendered: false,
+            line_started: false,
+            qsound_irq_cycle_accum: 0,
+            qsound_irq_pending: false,
             active_cheats: CheatTable::new(),
             breakpoints: Vec::new(),
             next_bp_id: 1,
@@ -299,12 +315,53 @@ impl CpsMachine {
         (u64::from(ran), instrs)
     }
 
+    /// Steps Z80 for `budget` T-states with dynamic per-instruction YM2151 IRQ line checks
+    /// (preventing same-scanline ISR double-firing) and exact `250 Hz` (`32_000`-cycle)
+    /// edge-acknowledged QSound timer IRQs cleared immediately upon Z80 IACK.
+    #[inline]
+    fn run_z80_budget(&mut self, budget: u32) -> u32 {
+        let uses_qsound = self.bus.board.uses_qsound();
+        let mut ran = 0u32;
+        while ran < budget {
+            if uses_qsound {
+                self.z80.set_int_line(self.qsound_irq_pending);
+            } else {
+                self.z80.set_int_line(self.bus.audio.opm_irq_active());
+            }
+
+            let mut zbus = Z80BusView { bus: &mut self.bus };
+            let cyc = u32::from(self.z80.step(&mut zbus));
+            ran = ran.saturating_add(cyc);
+
+            if uses_qsound {
+                if self.bus.z80_irq_acked {
+                    self.bus.z80_irq_acked = false;
+                    self.qsound_irq_pending = false;
+                    self.z80.set_int_line(false);
+                }
+                self.qsound_irq_cycle_accum = self.qsound_irq_cycle_accum.saturating_add(cyc);
+                if self.qsound_irq_cycle_accum >= QSOUND_IRQ_Z80_CYCLES {
+                    self.qsound_irq_cycle_accum -= QSOUND_IRQ_Z80_CYCLES;
+                    self.qsound_irq_pending = true;
+                    self.z80.set_int_line(true);
+                }
+            }
+        }
+        if !uses_qsound {
+            self.z80.set_int_line(self.bus.audio.opm_irq_active());
+        }
+        ran
+    }
+
     #[inline]
     fn run_z80_and_audio_slice(&mut self, m68k_cycles: u32) {
         if self.bus.z80_reset_strobe {
             self.bus.z80_reset_strobe = false;
             self.z80.reset();
             self.z80.set_int_line(false);
+            self.z80_cycle_debt = 0;
+            self.qsound_irq_pending = false;
+            self.bus.z80_irq_acked = false;
         }
 
         // Advance active audio chips (YM2151 + OKI6295 on CPS-1, or HLE QSound on CPS-1Q/CPS-2)
@@ -312,28 +369,71 @@ impl CpsMachine {
             .audio
             .advance_m68k_cycles(m68k_cycles, &self.bus.rom.sample_rom);
 
-        // Update Z80 INT line from YM2151 Timer IRQ on CPS-1
-        if !self.bus.board.uses_qsound() {
-            self.z80.set_int_line(self.bus.audio.opm_irq_active());
-        }
-
-        // Run Z80 proportionally via exact integer ratio: `z80_hz / m68k_hz`
+        // Run Z80 proportionally via exact integer ratio `z80_hz / m68k_hz`, carrying overshoot
+        // cycles in `z80_cycle_debt` so Z80 stays locked to hardware clock with zero fast drift.
         let m68k_hz = u64::from(self.bus.board.m68k_clock_hz());
         let z80_hz = u64::from(self.bus.board.z80_clock_hz());
         self.z80_clock_accum = self
             .z80_clock_accum
             .saturating_add(u64::from(m68k_cycles) * z80_hz);
-        let z80_budget = (self.z80_clock_accum / m68k_hz) as u32;
+        let raw_budget = (self.z80_clock_accum / m68k_hz) as u32;
         self.z80_clock_accum %= m68k_hz;
 
-        if z80_budget > 0 && !self.bus.z80_reset_held {
-            let mut zbus = Z80BusView { bus: &mut self.bus };
-            let ran = self.z80.run_cycles(&mut zbus, z80_budget);
-            if ran > z80_budget {
-                let over = u64::from(ran - z80_budget) * m68k_hz;
-                self.z80_clock_accum = self.z80_clock_accum.saturating_sub(over);
+        if raw_budget > 0 && !self.bus.z80_reset_held {
+            if self.z80_cycle_debt >= raw_budget {
+                self.z80_cycle_debt -= raw_budget;
+            } else {
+                let budget = raw_budget - self.z80_cycle_debt;
+                let ran = self.run_z80_budget(budget);
+                self.z80_cycle_debt = ran.saturating_sub(budget);
             }
         }
+    }
+
+    /// Advances PPU scanline state, rendering, CPS-2 raster IRQs, and VBlank during single-step
+    /// (`step_cycles` / `step_instruction`) execution. Returns `true` when a frame finishes.
+    fn advance_scanline_progress(&mut self, m68k_cycles: u32, ctx: &mut FrameContext<'_>) -> bool {
+        let line_cycles = self.bus.board.m68k_cycles_per_line();
+        let active_cycles = (line_cycles * 3) / 4;
+        let mut frame_completed = false;
+
+        if !self.line_started {
+            self.bus.ppu.begin_scanline(self.current_scanline);
+            self.line_started = true;
+        }
+
+        self.line_cycle_accum = self.line_cycle_accum.saturating_add(m68k_cycles);
+
+        if !self.line_rendered && self.line_cycle_accum >= active_cycles {
+            if (CPS_FIRST_ACTIVE_LINE..CPS_VBLANK_LINE).contains(&self.current_scanline) {
+                self.bus.ppu.render_scanline(
+                    self.current_scanline - CPS_FIRST_ACTIVE_LINE,
+                    &self.bus.rom.gfx_rom,
+                    ctx.present_video,
+                );
+            }
+            self.line_rendered = true;
+        }
+
+        while self.line_cycle_accum >= line_cycles {
+            self.line_cycle_accum -= line_cycles;
+            self.line_rendered = false;
+            self.current_scanline = self.current_scanline.wrapping_add(1);
+            if self.current_scanline >= CPS_LINES_PER_FRAME {
+                self.current_scanline = 0;
+                frame_completed = true;
+                if ctx.present_video {
+                    self.bus
+                        .ppu
+                        .present_to_sink(ctx.video, self.config.rotation);
+                }
+                self.frame_number = self.frame_number.wrapping_add(1);
+            }
+            self.bus.ppu.begin_scanline(self.current_scanline);
+            self.line_started = true;
+        }
+
+        frame_completed
     }
 
     fn apply_active_ram_cheats(&mut self) {
@@ -390,9 +490,14 @@ impl Machine for CpsMachine {
         let hard = kind == ResetKind::Hard;
         self.bus.reset(hard);
         self.m68k_cycle_debt = 0;
+        self.z80_cycle_debt = 0;
         self.z80_clock_accum = 0;
         self.current_scanline = 0;
-        self.qsound_irq_counter = 0;
+        self.line_cycle_accum = 0;
+        self.line_rendered = false;
+        self.line_started = false;
+        self.qsound_irq_cycle_accum = 0;
+        self.qsound_irq_pending = false;
 
         if hard {
             self.frame_number = 0;
@@ -417,31 +522,22 @@ impl Machine for CpsMachine {
         let mut total_m68k_cycles = 0u64;
         let mut total_m68k_instrs = 0u64;
 
-        for line in 0..CPS_LINES_PER_FRAME {
-            self.current_scanline = line;
-            self.bus.ppu.begin_scanline(line);
-
-            // Periodic 250 Hz QSound timer IRQ pulse to Z80 on QSound/CPS-2 boards.
-            if self.bus.board.uses_qsound() {
-                self.qsound_irq_counter = self.qsound_irq_counter.wrapping_add(1);
-                if self.qsound_irq_counter >= QSOUND_IRQ_LINE_INTERVAL {
-                    self.qsound_irq_counter = 0;
-                    self.z80.set_int_line(true);
-                } else {
-                    self.z80.set_int_line(false);
-                }
-            }
+        for hw_line in 0..CPS_LINES_PER_FRAME {
+            self.current_scanline = hw_line;
+            self.bus.ppu.begin_scanline(hw_line);
 
             // Phase 1: Active display portion of scanline
             let (c1, i1) = self.run_m68k_slice(active_cycles);
             total_m68k_cycles += c1;
             total_m68k_instrs += i1;
 
-            // Render active scanline right before HBlank so mid-frame raster IRQs take effect cleanly.
-            if line < CPS_ACTIVE_LINES {
-                self.bus
-                    .ppu
-                    .render_scanline(line, &self.bus.rom.gfx_rom, ctx.present_video);
+            // Render visible scanlines (`hw_line = 16..240` -> visible `y = 0..224`) right before HBlank.
+            if (CPS_FIRST_ACTIVE_LINE..CPS_VBLANK_LINE).contains(&hw_line) {
+                self.bus.ppu.render_scanline(
+                    hw_line - CPS_FIRST_ACTIVE_LINE,
+                    &self.bus.rom.gfx_rom,
+                    ctx.present_video,
+                );
             }
 
             // Phase 2: HBlank portion of scanline
@@ -452,6 +548,11 @@ impl Machine for CpsMachine {
             // Advance Z80 Sound CPU + Audio chips in lockstep with this scanline
             self.run_z80_and_audio_slice(line_cycles);
         }
+
+        self.current_scanline = 0;
+        self.line_cycle_accum = 0;
+        self.line_rendered = false;
+        self.line_started = false;
 
         if ctx.present_video {
             self.bus
@@ -487,6 +588,7 @@ impl Machine for CpsMachine {
 
         let mut cycles = 0u32;
         let mut instrs = 0u32;
+        let mut frame_completed = false;
         let mut hit_bp = None;
 
         while cycles < max_cycles {
@@ -496,6 +598,9 @@ impl Machine for CpsMachine {
             instrs = instrs.saturating_add(1);
 
             self.run_z80_and_audio_slice(c);
+            if self.advance_scanline_progress(c, ctx) {
+                frame_completed = true;
+            }
 
             if has_mem_bp {
                 for &(cpu_id, addr, _, is_write) in &self.bus.step_mem_accesses {
@@ -520,7 +625,7 @@ impl Machine for CpsMachine {
         Ok(StepStats {
             cycles_executed: cycles,
             instructions_executed: instrs,
-            frame_completed: false,
+            frame_completed,
             hit_breakpoint: hit_bp,
         })
     }
@@ -566,6 +671,7 @@ impl Machine for CpsMachine {
         }
 
         self.run_z80_and_audio_slice(cycles);
+        let frame_completed = self.advance_scanline_progress(cycles, ctx);
         let _ = self.bus.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 
         let hit_bp = self
@@ -580,7 +686,7 @@ impl Machine for CpsMachine {
         Ok(StepStats {
             cycles_executed: cycles,
             instructions_executed: 1,
-            frame_completed: false,
+            frame_completed,
             hit_breakpoint: hit_bp,
         })
     }
@@ -627,9 +733,14 @@ impl Machine for CpsMachine {
             config: self.config,
             effective_board: self.bus.board,
             m68k_cycle_debt: self.m68k_cycle_debt,
+            z80_cycle_debt: self.z80_cycle_debt,
             z80_clock_accum: self.z80_clock_accum,
             current_scanline: self.current_scanline,
-            qsound_irq_counter: self.qsound_irq_counter,
+            line_cycle_accum: self.line_cycle_accum,
+            line_rendered: self.line_rendered,
+            line_started: self.line_started,
+            qsound_irq_cycle_accum: self.qsound_irq_cycle_accum,
+            qsound_irq_pending: self.qsound_irq_pending,
             sound_cmd: self.bus.sound_cmd,
             sound_fade: self.bus.sound_fade,
             z80_rom_bank: self.bus.z80_rom_bank,
@@ -703,14 +814,20 @@ impl Machine for CpsMachine {
         self.config = meta.config;
         self.bus.board = meta.effective_board;
         self.m68k_cycle_debt = meta.m68k_cycle_debt;
+        self.z80_cycle_debt = meta.z80_cycle_debt;
         self.z80_clock_accum = meta.z80_clock_accum;
         self.current_scanline = meta.current_scanline;
-        self.qsound_irq_counter = meta.qsound_irq_counter;
+        self.line_cycle_accum = meta.line_cycle_accum;
+        self.line_rendered = meta.line_rendered;
+        self.line_started = meta.line_started;
+        self.qsound_irq_cycle_accum = meta.qsound_irq_cycle_accum;
+        self.qsound_irq_pending = meta.qsound_irq_pending;
         self.bus.sound_cmd = meta.sound_cmd;
         self.bus.sound_fade = meta.sound_fade;
         self.bus.z80_rom_bank = meta.z80_rom_bank;
         self.bus.z80_reset_held = meta.z80_reset_held;
         self.bus.z80_reset_strobe = false;
+        self.bus.z80_irq_acked = false;
 
         self.m68k.load_state(&m68k_st);
         self.z80 = CpuZ80::from_bytes(&z80_arr);

@@ -32,9 +32,8 @@ use wasmulator_cpu_z80::BusZ80;
 use wasmulator_runtime::{
     DirtyPageBitset, CPS_CHEAT_REGION_M68K_WRAM, CPS_CHEAT_REGION_Z80_RAM, PAGE_SHIFT, PAGE_SIZE,
 };
-use wasmulator_sound_okim6295::OkiRomSlice;
 
-use crate::audio::CpsAudio;
+use crate::audio::{CpsAudio, WrappingOkiRom};
 use crate::eeprom::{CpsEeprom93C46, CPS_BOARD_NVRAM_BYTES};
 use crate::input::CpsInput;
 use crate::media::CpsRomSet;
@@ -83,6 +82,8 @@ pub struct CpsBus {
     pub z80_reset_held: bool,
     /// Pending one-shot Z80 reset strobe observed by [`crate::CpsMachine`].
     pub z80_reset_strobe: bool,
+    /// Set by [`Z80BusView::read_irq_data`] when the Z80 acknowledges an INT cycle.
+    pub z80_irq_acked: bool,
 
     /// 4 KiB Dirty-Page tracker over `MAIN_RAM` (`WRAM + GFX RAM + CPS-2 Obj RAM`).
     pub dirty_pages: DirtyPageBitset,
@@ -115,6 +116,7 @@ impl CpsBus {
             z80_rom_bank: 0,
             z80_reset_held: false,
             z80_reset_strobe: false,
+            z80_irq_acked: false,
             dirty_pages: DirtyPageBitset::new(CPS_MAIN_RAM_PAGES),
             track_mem_access: false,
             step_mem_accesses: Vec::new(),
@@ -143,6 +145,7 @@ impl CpsBus {
         self.z80_rom_bank = 0;
         self.z80_reset_held = false;
         self.z80_reset_strobe = false;
+        self.z80_irq_acked = false;
         self.dirty_pages.mark_all_dirty();
         self.step_mem_accesses.clear();
     }
@@ -154,19 +157,41 @@ impl CpsBus {
         }
     }
 
-    /// Writes a 93C46 EEPROM control byte using CPS-2 / QSound standard bit layout:
-    /// - bit 7 (`0x80`): `DI` (or bit 0 when bit 5/6/7 unused — wait: let's support standard CPS-2!)
-    ///
-    /// Exact CPS-2 `$804040` / QSound `$F1C006` 93C46 bit layout:
-    /// - bit 7 (`0x80`): `CS` (Chip Select)
-    /// - bit 6 (`0x40`): `CLK` (Serial Clock)
-    /// - bit 5 (`0x20`): `DI` (Data In)
+    /// Updates 68k->Z80 reset control line, pulsing `z80_reset_strobe` on any state edge.
     #[inline]
-    fn write_eeprom_ctrl(&mut self, val: u8) {
-        let cs = (val & 0x80) != 0;
-        let clk = (val & 0x40) != 0;
-        let di = (val & 0x20) != 0;
+    pub fn set_z80_reset(&mut self, held: bool) {
+        if held != self.z80_reset_held {
+            self.z80_reset_held = held;
+            self.z80_reset_strobe = true;
+        }
+    }
+
+    /// Writes CPS-2 93C46 EEPROM control byte on EVEN `$804040` (high byte of word `$804040`):
+    /// - bit 4 (`0x10`, word bit 12): `DI` (Data In)
+    /// - bit 5 (`0x20`, word bit 13): `CLK` (Serial Clock)
+    /// - bit 6 (`0x40`, word bit 14): `CS` (Chip Select)
+    /// - bit 7 (`0x80`, word bit 15): Z80 reset control (active-HIGH: `1` = hold reset)
+    #[inline]
+    fn write_cps2_eeprom_ctrl(&mut self, val: u8) {
+        let di = (val & 0x10) != 0;
+        let clk = (val & 0x20) != 0;
+        let cs = (val & 0x40) != 0;
         self.eeprom.write_pins(cs, clk, di);
+        self.set_z80_reset((val & 0x80) != 0);
+    }
+
+    /// Writes CPS-1 QSound 93C46 EEPROM control byte on `$F1C006`/`$F1C007` (and `$800032`):
+    /// - bit 0 (`0x01`): `DI` (Data In)
+    /// - bit 1 (`0x02`): Z80 reset control (active-HIGH: `1` = hold reset)
+    /// - bit 6 (`0x40`): `CLK` (Serial Clock)
+    /// - bit 7 (`0x80`): `CS` (Chip Select)
+    #[inline]
+    fn write_qsound_eeprom_ctrl(&mut self, val: u8) {
+        let di = (val & 0x01) != 0;
+        let clk = (val & 0x40) != 0;
+        let cs = (val & 0x80) != 0;
+        self.eeprom.write_pins(cs, clk, di);
+        self.set_z80_reset((val & 0x02) != 0);
     }
 
     /// Applies a single `CheatKind::RamWrite` entry decoded by `CpsCheatDecoder`
@@ -250,8 +275,9 @@ impl CpsBus {
     fn read_io_u8(&self, addr: u32) -> u8 {
         match addr {
             // CPS-1 standard inputs & DIP switches (`$800000..$80001F`)
-            0x0080_0000 => self.input.read_p1_byte(),
-            0x0080_0001 => self.input.read_p2_byte(),
+            // Big-endian 68000 word `$800000` (`IN1`): EVEN `$800000` = P2, ODD `$800001` = P1.
+            0x0080_0000 => self.input.read_p2_byte(),
+            0x0080_0001 => self.input.read_p1_byte(),
             0x0080_0018 | 0x0080_0019 => self.input.read_system_byte(),
             0x0080_001A | 0x0080_001B => self.input.dip_a,
             0x0080_001C | 0x0080_001D => self.input.dip_b,
@@ -295,15 +321,19 @@ impl CpsBus {
             0x0080_0180..=0x0080_0187 => self.sound_cmd,
             0x0080_0188..=0x0080_018F => self.sound_fade,
 
-            // CPS-2 inputs & EEPROM DO (`$804000..$80403F`)
-            0x0080_4000 => self.input.read_p1_byte(),
-            0x0080_4001 => self.input.read_p2_byte(),
-            0x0080_4010 => self.input.read_kick_p1_p2_byte(),
-            0x0080_4011 => self.input.read_p3_byte(),
-            0x0080_4020 => self.input.read_system_byte(),
-            0x0080_4021 => self.input.read_cps2_aux_byte(self.eeprom.read_do()),
-            0x0080_4030 => self.input.read_p4_byte(),
-            0x0080_4031 => self.input.read_kick_p3_p4_byte(),
+            // CPS-2 inputs & EEPROM DO (`$804000..$80403F`):
+            // - `$804000` (`IN0`): EVEN `$804000` = P2, ODD `$804001` = P1
+            // - `$804010` (`IN1`): EVEN `$804010` = P2 kicks (or P4 in 4P), ODD `$804011` = P1 kicks (or P3 in 4P)
+            // - `$804020` (`IN2`): EVEN `$804020` = EEPROM DO / Volume / Diag, ODD `$804021` = System (Coins/Starts)
+            // - `$804030`: CPS-2 QSound digital volume / board config (`0xE021`)
+            0x0080_4000 => self.input.read_p2_byte(),
+            0x0080_4001 => self.input.read_p1_byte(),
+            0x0080_4010 => self.input.read_cps2_in1_hi_byte(),
+            0x0080_4011 => self.input.read_cps2_in1_lo_byte(),
+            0x0080_4020 => self.input.read_cps2_aux_byte(self.eeprom.read_do()),
+            0x0080_4021 => self.input.read_system_byte(),
+            0x0080_4030 => 0xE0,
+            0x0080_4031 => 0x21,
             0x0080_4032 | 0x0080_4033 => self.input.region.hardware_code(),
 
             // QSound EEPROM auxiliary readback (`$F1C000..$F1C00F`)
@@ -319,7 +349,7 @@ impl CpsBus {
                 self.input.write_coin_control(val);
             }
             0x0080_0032 | 0x0080_0033 => {
-                self.write_eeprom_ctrl(val);
+                self.write_qsound_eeprom_ctrl(val);
             }
             0x0080_0100..=0x0080_013F => {
                 let off = (addr - 0x0080_0100) & !1;
@@ -347,14 +377,17 @@ impl CpsBus {
             0x0080_0188..=0x0080_018F => {
                 self.sound_fade = val;
             }
-            // CPS-2 EEPROM & coin control (`$804040..$804043`)
-            0x0080_4040 | 0x0080_4041 => {
-                self.write_eeprom_ctrl(val);
-                self.input.write_coin_control(val & 0x0F);
+            // CPS-2 EEPROM control on EVEN `$804040` ONLY!
+            0x0080_4040 => {
+                self.write_cps2_eeprom_ctrl(val);
             }
-            // CPS-1 QSound EEPROM mirror (`$F1C006`/`$F1C007`)
+            // CPS-2 Coin counter / lockout on ODD `$804041` ONLY (never clobbers EEPROM!).
+            0x0080_4041 => {
+                self.input.write_coin_control(val);
+            }
+            // CPS-1.5 QSound EEPROM & Z80 reset (`$F1C006`/`$F1C007`).
             0x00F1_C006 | 0x00F1_C007 => {
-                self.write_eeprom_ctrl(val);
+                self.write_qsound_eeprom_ctrl(val);
             }
             _ => {}
         }
@@ -374,13 +407,19 @@ impl CpsBus {
                     self.rom.z80_rom[a % self.rom.z80_rom.len()]
                 }
             }
-            // `16 KiB` banked Z80 Sound ROM window (`$8000..$BFFF`)
+            // `16 KiB` banked Z80 Sound ROM window (`$8000..$BFFF`):
+            // On real CPS-1 / QSound / CPS-2 hardware, Bank 0 starts at ROM offset `0x8000`.
             0x8000..=0xBFFF => {
                 if self.rom.z80_rom.is_empty() {
                     0x76
                 } else {
-                    let bank_off = usize::from(self.z80_rom_bank) * 0x4000 + (a - 0x8000);
-                    self.rom.z80_rom[bank_off % self.rom.z80_rom.len()]
+                    let len = self.rom.z80_rom.len();
+                    let bank_base = if len > 0x8000 {
+                        0x8000 + usize::from(self.z80_rom_bank) * 0x4000
+                    } else {
+                        usize::from(self.z80_rom_bank) * 0x4000
+                    };
+                    self.rom.z80_rom[(bank_base + (a - 0x8000)) % len]
                 }
             }
             _ if self.board.uses_qsound() => match a {
@@ -394,8 +433,8 @@ impl CpsBus {
             },
             // CPS-1 Z80 address map
             _ => match a {
-                // `2 KiB` Z80 Sound RAM (`$D000..$D7FF`)
-                0xD000..=0xD7FF => self.z80_ram[a - 0xD000],
+                // `2 KiB` Z80 Sound RAM (`$D000..$D7FF`, hardware mirrored at `$D800..$DFFF`)
+                0xD000..=0xDFFF => self.z80_ram[(a - 0xD000) & 0x07FF],
                 // YM2151 OPM status (`$F001`)
                 0xF001 => self.audio.opm.read_status(),
                 // OKI MSM6295 status (`$F002`: `0xF0 | active_mask`)
@@ -430,13 +469,13 @@ impl CpsBus {
             }
         } else {
             match a {
-                0xD000..=0xD7FF => {
-                    self.z80_ram[a - 0xD000] = val;
+                0xD000..=0xDFFF => {
+                    self.z80_ram[(a - 0xD000) & 0x07FF] = val;
                 }
                 0xF000 => self.audio.opm.write_address(val),
                 0xF001 => self.audio.opm.write_data(val),
                 0xF002 => {
-                    let mut rom_view = OkiRomSlice::new(&self.rom.sample_rom);
+                    let mut rom_view = WrappingOkiRom(&self.rom.sample_rom);
                     self.audio.oki.write_command(val, &mut rom_view);
                 }
                 0xF004 => self.z80_rom_bank = val & 0x3F,
@@ -461,8 +500,13 @@ impl CpsBus {
                 if self.rom.z80_rom.is_empty() {
                     0x76
                 } else {
-                    let bank_off = usize::from(self.z80_rom_bank) * 0x4000 + (a - 0x8000);
-                    self.rom.z80_rom[bank_off % self.rom.z80_rom.len()]
+                    let len = self.rom.z80_rom.len();
+                    let bank_base = if len > 0x8000 {
+                        0x8000 + usize::from(self.z80_rom_bank) * 0x4000
+                    } else {
+                        usize::from(self.z80_rom_bank) * 0x4000
+                    };
+                    self.rom.z80_rom[(bank_base + (a - 0x8000)) % len]
                 }
             }
             _ if self.board.uses_qsound() => match a {
@@ -472,7 +516,7 @@ impl CpsBus {
                 _ => 0xFF,
             },
             _ => match a {
-                0xD000..=0xD7FF => self.z80_ram[a - 0xD000],
+                0xD000..=0xDFFF => self.z80_ram[(a - 0xD000) & 0x07FF],
                 0xF001 => self.audio.opm.read_status(),
                 0xF002 => self.audio.oki.read_status(),
                 0xF008 => self.sound_cmd,
@@ -498,8 +542,20 @@ impl BusM68k for CpsBus {
                 }
             }
             0x0061_8000..=0x0061_9FFF => {
-                let idx = ((a - 0x0061_8000) >> 1) as usize;
-                self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                if (a & 1) == 0 {
+                    0xFF
+                } else {
+                    let idx = ((a - 0x0061_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                }
+            }
+            0x00F1_8000..=0x00F1_9FFF => {
+                if (a & 1) == 0 {
+                    0xFF
+                } else {
+                    let idx = ((a - 0x00F1_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                }
             }
             0x0066_0000..=0x0066_1FFF => self
                 .eeprom
@@ -522,6 +578,11 @@ impl BusM68k for CpsBus {
             0x0040_0000..=0x0040_000E => self.ppu.read_frg_u16(a - 0x0040_0000),
             0x0061_8000..=0x0061_9FFE => {
                 let idx = ((a - 0x0061_8000) >> 1) as usize;
+                let lo = self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)];
+                0xFF00 | u16::from(lo)
+            }
+            0x00F1_8000..=0x00F1_9FFE => {
+                let idx = ((a - 0x00F1_8000) >> 1) as usize;
                 let lo = self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)];
                 0xFF00 | u16::from(lo)
             }
@@ -568,9 +629,22 @@ impl BusM68k for CpsBus {
                 };
                 self.ppu.write_frg_u16(off, next);
             }
+            // CPS-2 & CPS-1.5 QSound Shared RAM (`$618000..$619FFF`, `$F18000..$F19FFF`, odd bytes only;
+            // even `$619FFE`/`$F19FFE` drives 68k->Z80 reset control).
+            0x0061_9FFE | 0x00F1_9FFE => {
+                self.set_z80_reset(val != 0);
+            }
             0x0061_8000..=0x0061_9FFF => {
-                let idx = ((a - 0x0061_8000) >> 1) as usize;
-                self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)] = val;
+                if (a & 1) != 0 {
+                    let idx = ((a - 0x0061_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)] = val;
+                }
+            }
+            0x00F1_8000..=0x00F1_9FFF => {
+                if (a & 1) != 0 {
+                    let idx = ((a - 0x00F1_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)] = val;
+                }
             }
             0x0066_0000..=0x0066_1FFF => {
                 self.eeprom.write_nvram(
@@ -579,10 +653,10 @@ impl BusM68k for CpsBus {
                 );
             }
             0x0070_8000..=0x0070_BFFF => {
-                let off = ((a - 0x0070_8000) as usize) & (CPS2_OBJ_BANK_BYTES - 1);
-                let bank = usize::from(self.ppu.obj_bank & 1);
-                self.ppu.write_cps2_obj_u8(off, val);
-                let obj_page = (bank * CPS2_OBJ_BANK_BYTES + off) >> PAGE_SHIFT;
+                let raw_off = (a - 0x0070_8000) as usize;
+                let (bank, in_bank) = self.ppu.cps2_obj_bank_and_offset(raw_off);
+                self.ppu.write_cps2_obj_u8(raw_off, val);
+                let obj_page = (bank * CPS2_OBJ_BANK_BYTES + in_bank) >> PAGE_SHIFT;
                 self.dirty_pages.mark_dirty(DIRTY_PAGE_OBJ_BASE + obj_page);
             }
             0x0080_0000..=0x0080_404F | 0x00F1_C000..=0x00F1_C00F => {
@@ -612,8 +686,20 @@ impl BusM68k for CpsBus {
             0x0040_0000..=0x0040_000E => {
                 self.ppu.write_frg_u16(a - 0x0040_0000, val);
             }
-            0x0061_8000..=0x0061_9FFE => {
+            0x0061_9FFE => {
+                self.set_z80_reset((val >> 8) != 0);
+                self.qsound_ram[CPS_QSOUND_RAM_BYTES - 1] = val as u8;
+            }
+            0x00F1_9FFE => {
+                self.set_z80_reset((val >> 8) != 0);
+                self.qsound_ram[CPS_QSOUND_RAM_BYTES - 1] = val as u8;
+            }
+            0x0061_8000..=0x0061_9FFC => {
                 let idx = ((a - 0x0061_8000) >> 1) as usize;
+                self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)] = val as u8;
+            }
+            0x00F1_8000..=0x00F1_9FFC => {
+                let idx = ((a - 0x00F1_8000) >> 1) as usize;
                 self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)] = val as u8;
             }
             0x0066_0000..=0x0066_1FFE => {
@@ -623,12 +709,12 @@ impl BusM68k for CpsBus {
                 self.eeprom.write_nvram(off + 1, lo);
             }
             0x0070_8000..=0x0070_BFFE => {
-                let off = ((a - 0x0070_8000) as usize) & (CPS2_OBJ_BANK_BYTES - 1);
-                let bank = usize::from(self.ppu.obj_bank & 1);
+                let raw_off = (a - 0x0070_8000) as usize;
+                let (bank, in_bank) = self.ppu.cps2_obj_bank_and_offset(raw_off);
                 let [hi, lo] = val.to_be_bytes();
-                self.ppu.write_cps2_obj_u8(off, hi);
-                self.ppu.write_cps2_obj_u8(off + 1, lo);
-                let obj_page = (bank * CPS2_OBJ_BANK_BYTES + off) >> PAGE_SHIFT;
+                self.ppu.write_cps2_obj_u8(raw_off, hi);
+                self.ppu.write_cps2_obj_u8(raw_off + 1, lo);
+                let obj_page = (bank * CPS2_OBJ_BANK_BYTES + in_bank) >> PAGE_SHIFT;
                 self.dirty_pages.mark_dirty(DIRTY_PAGE_OBJ_BASE + obj_page);
             }
             0x0080_0100..=0x0080_013E => {
@@ -644,8 +730,11 @@ impl BusM68k for CpsBus {
                 self.sound_fade = val as u8;
             }
             0x0080_4040 => {
-                self.write_eeprom_ctrl((val >> 8) as u8);
-                self.input.write_coin_control((val & 0x0F) as u8);
+                self.write_cps2_eeprom_ctrl((val >> 8) as u8);
+                self.input.write_coin_control(val as u8);
+            }
+            0x0080_0032 | 0x00F1_C006 => {
+                self.write_qsound_eeprom_ctrl(val as u8);
             }
             0x0090_0000..=0x0092_FFFE => {
                 let off = (a - 0x0090_0000) as usize;
@@ -684,8 +773,20 @@ impl BusM68k for CpsBus {
                 }
             }
             0x0061_8000..=0x0061_9FFF => {
-                let idx = ((a - 0x0061_8000) >> 1) as usize;
-                self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                if (a & 1) == 0 {
+                    0xFF
+                } else {
+                    let idx = ((a - 0x0061_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                }
+            }
+            0x00F1_8000..=0x00F1_9FFF => {
+                if (a & 1) == 0 {
+                    0xFF
+                } else {
+                    let idx = ((a - 0x00F1_8000) >> 1) as usize;
+                    self.qsound_ram[idx & (CPS_QSOUND_RAM_BYTES - 1)]
+                }
             }
             0x0066_0000..=0x0066_1FFF => self
                 .eeprom
@@ -738,6 +839,12 @@ impl BusZ80 for Z80BusView<'_> {
 
     #[inline]
     fn write_io(&mut self, _port: u16, _val: u8) {}
+
+    #[inline]
+    fn read_irq_data(&mut self) -> u8 {
+        self.bus.z80_irq_acked = true;
+        0xFF
+    }
 }
 
 /// Zero-overhead read-only Z80 peek view for `DebugInspector::disassemble`.

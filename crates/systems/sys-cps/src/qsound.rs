@@ -40,6 +40,9 @@ const SPATIAL_DELAY_MASK: usize = SPATIAL_DELAY_LEN - 1;
 /// Maximum echo feedback delay buffer length in stereo frames (`~64 ms` @ `24.038 kHz`).
 pub const QSOUND_ECHO_BUF_LEN: usize = 1536;
 
+/// Hardware QSound echo delay base offset subtracted from `0xD9` writes (`0x0554..=0x0954` -> `0..=1024`).
+pub const QSOUND_ECHO_DELAY_BASE_OFFSET: u16 = 0x0554;
+
 /// QSound DSP ready status bit returned on Z80 `$D007` reads.
 pub const QSOUND_STATUS_READY: u8 = 0x80;
 
@@ -134,8 +137,8 @@ pub struct QSoundPcmChannel {
     pub end_addr: u16,
     /// Unsigned 4.12 pitch increment per DSP sample (`0x1000 = 1.0`).
     pub pitch: u16,
-    /// Linear channel volume (`0x0000..=0xFFFF`).
-    pub volume: u16,
+    /// Signed 16-bit channel volume (`-32768..=32767`; negative values invert phase).
+    pub volume: i16,
     /// Spatial pan position (`0..=32`, center = `16`).
     pub pan: u8,
     /// Per-channel echo send level (`0x0000..=0x7FFF`).
@@ -163,7 +166,7 @@ impl QSoundPcmChannel {
             pitch: 0,
             volume: 0,
             pan: 16,
-            echo_send: 0x1800,
+            echo_send: 0,
             active: false,
             last_sample: 0,
         }
@@ -210,8 +213,8 @@ impl QSoundPcmChannel {
             self.pos_q12 = next_pos;
         }
 
-        // Apply channel volume (Q12 full-scale: 0x1000 = 1.0, clamped smoothly for 0x0000..=0xFFFF).
-        let vol_gain = i32::from(self.volume).min(0x4000);
+        // Apply signed 16-bit channel volume (negative values invert phase).
+        let vol_gain = i32::from(self.volume).clamp(-0x4000, 0x4000);
         let out = (sample_15 * vol_gain) >> 13;
         self.last_sample = out.clamp(-32_768, 32_767) as i16;
         out
@@ -324,8 +327,8 @@ pub struct QSoundSnapshot {
     pub echo_lp_r: i32,
     pub echo_buf_l: Vec<i16>,
     pub echo_buf_r: Vec<i16>,
-    pub spatial_ring_l: [i16; SPATIAL_DELAY_LEN],
-    pub spatial_ring_r: [i16; SPATIAL_DELAY_LEN],
+    pub spatial_ring_l: [i32; SPATIAL_DELAY_LEN],
+    pub spatial_ring_r: [i32; SPATIAL_DELAY_LEN],
     pub spatial_pos: u8,
 }
 
@@ -343,16 +346,16 @@ pub struct QSoundDsp {
     pub echo_enabled: bool,
     /// Echo feedback gain (`0x0000..=0x7FFF`, Q15).
     pub echo_feedback: u16,
-    /// Active echo delay in DSP samples (`1..=QSOUND_ECHO_BUF_LEN`).
+    /// Active echo delay in DSP samples (`0..=1024`).
     pub echo_delay: u16,
     echo_pos: usize,
     echo_lp_l: i32,
     echo_lp_r: i32,
     echo_buf_l: [i16; QSOUND_ECHO_BUF_LEN],
     echo_buf_r: [i16; QSOUND_ECHO_BUF_LEN],
-    /// Short per-ear spatial ITD/phase-widening delay lines (`32` samples).
-    spatial_ring_l: [i16; SPATIAL_DELAY_LEN],
-    spatial_ring_r: [i16; SPATIAL_DELAY_LEN],
+    /// Per-ear scatter-add spatial ITD/phase-widening delay lines (`32` samples).
+    spatial_ring_l: [i32; SPATIAL_DELAY_LEN],
+    spatial_ring_r: [i32; SPATIAL_DELAY_LEN],
     spatial_pos: usize,
 }
 
@@ -371,8 +374,8 @@ impl QSoundDsp {
             pcm: [QSoundPcmChannel::new(); QSOUND_PCM_CHANNELS],
             adpcm: [QSoundAdpcmChannel::new(); QSOUND_ADPCM_CHANNELS],
             echo_enabled,
-            echo_feedback: 0x2400,
-            echo_delay: 512,
+            echo_feedback: 0,
+            echo_delay: 0,
             echo_pos: 0,
             echo_lp_l: 0,
             echo_lp_r: 0,
@@ -442,54 +445,55 @@ impl QSoundDsp {
             0x00..=0x7F => {
                 let ch = usize::from(cmd >> 3);
                 let reg = cmd & 0x07;
-                let voice = &mut self.pcm[ch];
-                match reg {
-                    0 => {
-                        // Bank select (mask bit 15 convention used by QSound drivers: 0x8000 | bank)
-                        voice.bank = val & 0x7FFF;
-                    }
-                    1 => {
-                        // Start / current sample offset
-                        voice.start_addr = val;
-                        voice.pos_q12 = u32::from(val) << 12;
-                    }
-                    2 => {
-                        // 4.12 unsigned pitch increment
-                        voice.pitch = val;
-                        if val > 0 && voice.volume > 0 {
-                            voice.active = true;
-                        } else if val == 0 {
-                            voice.active = false;
+                if reg == 0 {
+                    // Hardware QSound DL-1425 maps `(ch << 3) + 0` (`0x78` = Ch0, `0x00` = Ch1, ...)
+                    // to `pcm[(ch + 1) & 15].bank`.
+                    self.pcm[(ch + 1) & 0x0F].bank = val & 0x7FFF;
+                } else {
+                    let voice = &mut self.pcm[ch];
+                    match reg {
+                        1 => {
+                            // Start / current sample offset (integer part).
+                            voice.start_addr = val;
+                            voice.pos_q12 = u32::from(val) << 12;
+                            if voice.pitch != 0 && voice.volume != 0 {
+                                voice.active = true;
+                            }
                         }
-                    }
-                    3 => {
-                        // Phase / explicit key-on control
-                        if val != 0 {
-                            voice.pos_q12 = u32::from(voice.start_addr) << 12;
-                            voice.active = true;
-                        } else {
-                            voice.active = false;
+                        2 => {
+                            // 4.12 unsigned pitch increment.
+                            voice.pitch = val;
+                            if val != 0 && voice.volume != 0 {
+                                voice.active = true;
+                            } else if val == 0 {
+                                voice.active = false;
+                            }
                         }
-                    }
-                    4 => {
-                        // Loop length (`0` = one-shot)
-                        voice.loop_len = val;
-                    }
-                    5 => {
-                        // End address
-                        voice.end_addr = val;
-                    }
-                    6 => {
-                        // Channel linear volume
-                        voice.volume = val;
-                        if val > 0 && voice.pitch > 0 {
-                            voice.active = true;
-                        } else if val == 0 {
-                            voice.active = false;
+                        3 => {
+                            // 16-bit fractional phase register (upper 12 bits -> fractional Q12).
+                            // Does NOT mute/deactivate the voice when written as 0x0000!
+                            voice.pos_q12 = (voice.pos_q12 & !0x0FFF) | u32::from(val >> 4);
                         }
-                    }
-                    _ => {
-                        // Reg 7 reserved / auxiliary pitch fine
+                        4 => {
+                            // Loop length (`0` = one-shot).
+                            voice.loop_len = val;
+                        }
+                        5 => {
+                            // End address.
+                            voice.end_addr = val;
+                        }
+                        6 => {
+                            // Signed 16-bit channel volume.
+                            voice.volume = val as i16;
+                            if val != 0 && voice.pitch != 0 {
+                                voice.active = true;
+                            } else if val == 0 {
+                                voice.active = false;
+                            }
+                        }
+                        _ => {
+                            // Reg 7 reserved / auxiliary.
+                        }
                     }
                 }
             }
@@ -512,35 +516,35 @@ impl QSoundDsp {
                 let ch = usize::from(cmd - 0xBA);
                 self.pcm[ch].echo_send = val & 0x7FFF;
             }
-            // 3-channel ADPCM start address (`0xCA..=0xCC`)
-            0xCA..=0xCC => {
-                let ch = usize::from(cmd - 0xCA);
-                self.adpcm[ch].start_addr = val;
-            }
-            // 3-channel ADPCM end address (`0xCD..=0xCF`)
-            0xCD..=0xCF => {
-                let ch = usize::from(cmd - 0xCD);
-                self.adpcm[ch].end_addr = val;
-            }
-            // 3-channel ADPCM bank select (`0xD0..=0xD2`)
-            0xD0..=0xD2 => {
-                let ch = usize::from(cmd - 0xD0);
-                self.adpcm[ch].bank = val & 0x7FFF;
-            }
-            // 3-channel ADPCM volume (`0xD3..=0xD5`)
-            0xD3..=0xD5 => {
-                let ch = usize::from(cmd - 0xD3);
-                self.adpcm[ch].volume = val;
+            // 3-channel ADPCM stride-4 per channel (`0xCA..=0xD5`):
+            // `(ch << 2) + 0xCA = start`, `+0xCB = end`, `+0xCC = bank`, `+0xCD = volume`.
+            0xCA..=0xD5 => {
+                let rel = cmd - 0xCA;
+                let ch = usize::from(rel >> 2);
+                match rel & 3 {
+                    0 => self.adpcm[ch].start_addr = val,
+                    1 => self.adpcm[ch].end_addr = val,
+                    2 => self.adpcm[ch].bank = val & 0x7FFF,
+                    _ => self.adpcm[ch].volume = val,
+                }
             }
             // 3-channel ADPCM key-on / key-off (`0xD6..=0xD8`)
             0xD6..=0xD8 => {
                 let ch = usize::from(cmd - 0xD6);
                 self.adpcm[ch].trigger(val != 0);
             }
-            // Global echo delay tap length (`0xD9`)
+            // Global echo delay tap length (`0xD9`):
+            // Real QSound drivers write `end_pos` around `0x0554..=0x0954` (`DELAY_BASE_OFFSET = 0x0554`);
+            // values `< 0x0500` are accepted as direct small clean-room sample delays.
             0xD9 => {
-                let clamped = (val as usize).clamp(16, QSOUND_ECHO_BUF_LEN - 1);
-                self.echo_delay = clamped as u16;
+                let delay = if val >= QSOUND_ECHO_DELAY_BASE_OFFSET {
+                    (val - QSOUND_ECHO_DELAY_BASE_OFFSET).min(1024)
+                } else if val >= 0x0500 {
+                    0
+                } else {
+                    val.min(1024)
+                };
+                self.echo_delay = delay;
             }
             _ => {}
         }
@@ -569,16 +573,13 @@ impl QSoundDsp {
     /// and optional damped stereo echo feedback with zero heap allocations.
     #[inline]
     pub fn step_sample(&mut self, sample_rom: &[u8]) -> (f32, f32) {
+        let wp = self.spatial_pos;
         let mut dry_l = 0i32;
         let mut dry_r = 0i32;
-        let mut delayed_acc_l = 0i32;
-        let mut delayed_acc_r = 0i32;
         let mut echo_in_l = 0i32;
         let mut echo_in_r = 0i32;
-        let mut itd_tap_l = 0usize;
-        let mut itd_tap_r = 0usize;
 
-        // 1. Mix 16 PCM channels with 33-position spatial gain + ITD weighting.
+        // 1. Mix 16 PCM channels with independent per-channel exact ITD scatter-add (0..=16 samples).
         for ch in &mut self.pcm {
             if !ch.active {
                 continue;
@@ -595,26 +596,31 @@ impl QSoundDsp {
             let ch_r = (s * gr) >> 10;
 
             if dl == 0 {
-                dry_l += ch_l;
+                dry_l = dry_l.saturating_add(ch_l);
             } else {
-                delayed_acc_l += ch_l;
-                itd_tap_l = itd_tap_l.max(dl);
+                let slot = (wp + dl) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_l[slot] = self.spatial_ring_l[slot].saturating_add(ch_l);
+                // Subtle cross-ear anti-phase widening cue (~-18 dB at 6-sample offset).
+                let cross = (wp + 6) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_r[cross] = self.spatial_ring_r[cross].saturating_sub(ch_l >> 3);
             }
             if dr == 0 {
-                dry_r += ch_r;
+                dry_r = dry_r.saturating_add(ch_r);
             } else {
-                delayed_acc_r += ch_r;
-                itd_tap_r = itd_tap_r.max(dr);
+                let slot = (wp + dr) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_r[slot] = self.spatial_ring_r[slot].saturating_add(ch_r);
+                let cross = (wp + 6) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_l[cross] = self.spatial_ring_l[cross].saturating_sub(ch_r >> 3);
             }
 
             if self.echo_enabled && ch.echo_send > 0 {
                 let send = i32::from(ch.echo_send);
-                echo_in_l += (ch_l * send) >> 15;
-                echo_in_r += (ch_r * send) >> 15;
+                echo_in_l = echo_in_l.saturating_add((ch_l * send) >> 15);
+                echo_in_r = echo_in_r.saturating_add((ch_r * send) >> 15);
             }
         }
 
-        // 2. Mix 3 ADPCM channels with 33-position spatial panning.
+        // 2. Mix 3 ADPCM channels with 33-position spatial panning + independent ITD.
         for ch in &mut self.adpcm {
             if !ch.playing {
                 continue;
@@ -625,39 +631,36 @@ impl QSoundDsp {
             }
             let pan_idx = usize::from(ch.pan.min((QSOUND_PAN_POSITIONS - 1) as u8));
             let [gl, gr] = PAN_GAIN_Q10[pan_idx];
+            let [dl, dr] = PAN_ITD_TAPS[pan_idx];
             let ch_l = (s * gl) >> 10;
             let ch_r = (s * gr) >> 10;
-            dry_l += ch_l;
-            dry_r += ch_r;
-            if self.echo_enabled {
-                echo_in_l += ch_l >> 2;
-                echo_in_r += ch_r >> 2;
+            if dl == 0 {
+                dry_l = dry_l.saturating_add(ch_l);
+            } else {
+                let slot = (wp + dl) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_l[slot] = self.spatial_ring_l[slot].saturating_add(ch_l);
+            }
+            if dr == 0 {
+                dry_r = dry_r.saturating_add(ch_r);
+            } else {
+                let slot = (wp + dr) & SPATIAL_DELAY_MASK;
+                self.spatial_ring_r[slot] = self.spatial_ring_r[slot].saturating_add(ch_r);
             }
         }
 
-        // 3. Spatial ITD + subtle phase-inverted cross-ear widening (zero allocations).
-        let wp = self.spatial_pos;
-        self.spatial_ring_l[wp] = delayed_acc_l.clamp(-32_768, 32_767) as i16;
-        self.spatial_ring_r[wp] = delayed_acc_r.clamp(-32_768, 32_767) as i16;
-
-        let rp_l = wp.wrapping_sub(itd_tap_l) & SPATIAL_DELAY_MASK;
-        let rp_r = wp.wrapping_sub(itd_tap_r) & SPATIAL_DELAY_MASK;
-        let itd_l = i32::from(self.spatial_ring_l[rp_l]);
-        let itd_r = i32::from(self.spatial_ring_r[rp_r]);
-
-        // Cross-ear anti-phase spatial cue (~-16 dB opposite delayed ear) widens stereo image.
-        let cross_tap = wp.wrapping_sub(6) & SPATIAL_DELAY_MASK;
-        let cross_l = -(i32::from(self.spatial_ring_r[cross_tap]) >> 3);
-        let cross_r = -(i32::from(self.spatial_ring_l[cross_tap]) >> 3);
-
+        // 3. Drain current slot of the per-ear spatial ITD delay ring (exact per-voice delay!).
+        let itd_l = self.spatial_ring_l[wp];
+        let itd_r = self.spatial_ring_r[wp];
+        self.spatial_ring_l[wp] = 0;
+        self.spatial_ring_r[wp] = 0;
         self.spatial_pos = (wp + 1) & SPATIAL_DELAY_MASK;
 
-        let mut mix_l = dry_l + itd_l + cross_l;
-        let mut mix_r = dry_r + itd_r + cross_r;
+        let mut mix_l = dry_l.saturating_add(itd_l);
+        let mut mix_r = dry_r.saturating_add(itd_r);
 
         // 4. Toggleable damped stereo echo / reverb feedback delay line.
-        if self.echo_enabled {
-            let delay = (usize::from(self.echo_delay)).clamp(16, QSOUND_ECHO_BUF_LEN - 1);
+        if self.echo_enabled && self.echo_delay > 0 {
+            let delay = (usize::from(self.echo_delay)).clamp(1, QSOUND_ECHO_BUF_LEN - 1);
             let read_pos = (self.echo_pos + QSOUND_ECHO_BUF_LEN - delay) % QSOUND_ECHO_BUF_LEN;
             let tap_l = i32::from(self.echo_buf_l[read_pos]);
             let tap_r = i32::from(self.echo_buf_r[read_pos]);
@@ -674,8 +677,8 @@ impl QSoundDsp {
             self.echo_buf_r[self.echo_pos] = next_r.clamp(-32_768, 32_767) as i16;
             self.echo_pos = (self.echo_pos + 1) % QSOUND_ECHO_BUF_LEN;
 
-            mix_l += tap_l >> 1;
-            mix_r += tap_r >> 1;
+            mix_l = mix_l.saturating_add(tap_l >> 1);
+            mix_r = mix_r.saturating_add(tap_r >> 1);
         }
 
         // Normalize into [-1.0, 1.0] with generous 16-channel headroom.
@@ -713,7 +716,7 @@ impl QSoundDsp {
         self.adpcm = st.adpcm;
         self.echo_enabled = st.echo_enabled;
         self.echo_feedback = st.echo_feedback;
-        self.echo_delay = st.echo_delay.clamp(16, (QSOUND_ECHO_BUF_LEN - 1) as u16);
+        self.echo_delay = st.echo_delay.min((QSOUND_ECHO_BUF_LEN - 1) as u16);
         self.echo_pos = usize::from(st.echo_pos) % QSOUND_ECHO_BUF_LEN;
         self.echo_lp_l = st.echo_lp_l;
         self.echo_lp_r = st.echo_lp_r;

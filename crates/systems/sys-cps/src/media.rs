@@ -10,14 +10,22 @@
 //! - Rejects any explicitly encrypted header, encrypted ZIP entry, or key/XOR/DSP ROM bundle
 //!   cleanly with [`CoreError::EncryptedMediaUnsupported`].
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use wasmulator_core_api::{CheatEntry, CheatKind, CoreError};
 use wasmulator_runtime::{sha256, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 
 use crate::profile::CpsEffectiveBoard;
+
+/// Maximum uncompressed size of any single ZIP bundle entry (`64 MiB`, zip-bomb guard).
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Standard Capcom CPS-2 PCB GFX unshuffle bank size (`2 MiB = 0x20_0000` bytes).
+pub const CPS2_GFX_UNSHUFFLE_BANK_BYTES: usize = 0x20_0000;
 
 /// Clean-room unencrypted container magic bytes.
 pub const MAGIC_CPS1: [u8; 4] = *b"CPS1";
@@ -31,6 +39,8 @@ pub const CPS_CONTAINER_HEADER_LEN: usize = 32;
 pub const CPS_FLAG_ENCRYPTED: u16 = 0x0001;
 /// Container header flag bit 1: GFX ROM is already packed 4bpp nibbles (otherwise CPS 4bpp planar).
 pub const CPS_FLAG_GFX_PREPACKED: u16 = 0x0002;
+/// Container header flag bit 2: disables automatic 68000 reset-vector 16-bit word-swap detection.
+pub const CPS_FLAG_NO_BYTESWAP: u16 = 0x0004;
 
 /// Clean-room `.cps` container header metadata.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -174,7 +184,192 @@ pub const fn encode_cps_planar_span(pixels: [u8; 8]) -> [u8; 4] {
     [bp0, bp1, bp2, bp3]
 }
 
-/// Part category classified from filenames inside an unencrypted PKZIP STORE ROM bundle.
+/// Checks whether a candidate `(ssp, pc)` pair looks like a valid CPS 68000 reset vector pair.
+#[inline]
+fn is_valid_cps_m68k_vectors(ssp: u32, pc: u32, rom_len: usize) -> bool {
+    let ssp_ok = (ssp & 1) == 0
+        && ((0x00FF_0000..=0x0100_0000).contains(&ssp)
+            || (0x0090_0000..=0x0093_0000).contains(&ssp));
+    let pc_limit = rom_len.clamp(0x0000_0100, 0x0040_0000) as u32;
+    let pc_ok = (pc & 1) == 0 && pc >= 0x0000_0008 && pc < pc_limit;
+    ssp_ok && pc_ok
+}
+
+/// Auto-detects 16-bit word-swapped (`ROM_LOAD16_WORD_SWAP`) 68000 program ROMs via the initial
+/// SSP/PC reset vectors at `$000000..$000007` and byte-swaps in-place to big-endian 68000 order.
+///
+/// Returns `true` if the ROM was swapped. Pure endianness normalization — zero decryption.
+pub fn normalize_cps_m68k_endianness(prog: &mut [u8]) -> bool {
+    if prog.len() < 8 || (prog.len() & 1) != 0 {
+        return false;
+    }
+    let ssp_be = u32::from_be_bytes([prog[0], prog[1], prog[2], prog[3]]);
+    let pc_be = u32::from_be_bytes([prog[4], prog[5], prog[6], prog[7]]);
+    if is_valid_cps_m68k_vectors(ssp_be, pc_be, prog.len()) {
+        return false;
+    }
+    let ssp_sw = u32::from_be_bytes([prog[1], prog[0], prog[3], prog[2]]);
+    let pc_sw = u32::from_be_bytes([prog[5], prog[4], prog[7], prog[6]]);
+    if is_valid_cps_m68k_vectors(ssp_sw, pc_sw, prog.len()) {
+        for pair in prog.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        return true;
+    }
+    false
+}
+
+/// Interleaves paired even (high byte) and odd (low byte) 68000 program ROM chips into
+/// big-endian 16-bit words (`[even[i], odd[i]]`).
+pub fn interleave_m68k_even_odd(even: &[u8], odd: &[u8]) -> Vec<u8> {
+    let n = even.len().min(odd.len());
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        out.push(even[i]);
+        out.push(odd[i]);
+    }
+    out
+}
+
+/// Interleaves 4 equal-sized 16-bit CPS GFX ROM chips (`ROM_LOAD64_WORD`) into a 64-bit bus
+/// stream (`[p0[w], p1[w], p2[w], p3[w]]`, 2 bytes per chip per 8-byte 64-bit group).
+pub fn interleave_gfx_64_word(parts: [&[u8]; 4]) -> Vec<u8> {
+    let words = parts.iter().map(|p| p.len() / 2).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(words * 8);
+    for w in 0..words {
+        let off = w * 2;
+        for part in &parts {
+            out.push(part[off]);
+            out.push(part[off + 1]);
+        }
+    }
+    out
+}
+
+/// Interleaves 8 equal-sized 8-bit CPS-1 GFX ROM chips (`ROM_LOAD64_BYTE`) into a 64-bit bus
+/// stream (`[p0[i], p1[i], ..., p7[i]]`, 1 byte per chip per 8-byte 64-bit group).
+pub fn interleave_gfx_64_byte(parts: [&[u8]; 8]) -> Vec<u8> {
+    let len = parts.iter().map(|p| p.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(len * 8);
+    for i in 0..len {
+        for part in &parts {
+            out.push(part[i]);
+        }
+    }
+    out
+}
+
+/// In-place recursive 64-bit perfect-unshuffle over a power-of-two slice of 8-byte (`u64`) blocks
+/// matching Capcom CPS-2 PCB GFX address line routing (zero allocations, `#![forbid(unsafe_code)]`).
+pub fn unshuffle_u64_slice(buf: &mut [u8]) {
+    if (buf.len() & 7) != 0 {
+        return;
+    }
+    let len_u64 = buf.len() / 8;
+    if len_u64 < 4 || !len_u64.is_power_of_two() {
+        return;
+    }
+    let half_u64 = len_u64 / 2;
+    let half_bytes = half_u64 * 8;
+    let (left, right) = buf.split_at_mut(half_bytes);
+    unshuffle_u64_slice(left);
+    unshuffle_u64_slice(right);
+    let quarter_bytes = (half_u64 / 2) * 8;
+    left[quarter_bytes..half_bytes].swap_with_slice(&mut right[0..quarter_bytes]);
+}
+
+/// Unshuffles authentic Capcom CPS-2 64-bit GFX ROM banks (`0x20_0000`-byte = `2 MiB` banks,
+/// or a smaller power-of-two `>= 32`-byte buffer) in-place before 4bpp planar decoding.
+pub fn unshuffle_cps2_gfx(gfx: &mut [u8]) {
+    if gfx.len() >= CPS2_GFX_UNSHUFFLE_BANK_BYTES {
+        for bank in gfx.chunks_exact_mut(CPS2_GFX_UNSHUFFLE_BANK_BYTES) {
+            unshuffle_u64_slice(bank);
+        }
+    } else if gfx.len() >= 32 && (gfx.len() & 7) == 0 && (gfx.len() / 8).is_power_of_two() {
+        unshuffle_u64_slice(gfx);
+    }
+}
+
+/// Parses standard MAME CPS-2 PCB numeric socket extensions (`*.01`, `*.03a`, `*.11m`, `*.13m`..`*.20m`).
+fn parse_cps_pcb_socket_num(lower_base: &str) -> Option<(u8, bool)> {
+    let (_, ext) = lower_base.rsplit_once('.')?;
+    let bytes = ext.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 3 {
+        return None;
+    }
+    if !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return None;
+    }
+    let mut has_m_suffix = false;
+    if bytes.len() == 3 {
+        if !bytes[2].is_ascii_alphabetic() {
+            return None;
+        }
+        has_m_suffix = bytes[2] == b'm';
+    }
+    let num = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
+    if (1..=20).contains(&num) {
+        Some((num, has_m_suffix))
+    } else {
+        None
+    }
+}
+
+/// Natural numeric filename comparator (`g2` before `g10`, case-insensitive).
+fn natural_cmp_ascii(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            let j0 = j;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut na = 0u64;
+            for &d in &ab[i0..i] {
+                na = na.saturating_mul(10).saturating_add(u64::from(d - b'0'));
+            }
+            let mut nb = 0u64;
+            for &d in &bb[j0..j] {
+                nb = nb.saturating_mul(10).saturating_add(u64::from(d - b'0'));
+            }
+            match na.cmp(&nb) {
+                Ordering::Equal => match (i - i0).cmp(&(j - j0)) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                },
+                ord => return ord,
+            }
+        } else {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[j].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+/// Extracts lowercase basename from a ZIP path (`dir/sub/file.bin` -> `file.bin`).
+#[inline]
+fn basename_lower(name: &str) -> String {
+    name.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Part category classified from filenames inside an unencrypted PKZIP ROM bundle.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CpsBundlePartKind {
     Prog68k,
@@ -186,17 +381,12 @@ pub enum CpsBundlePartKind {
     Other,
 }
 
-/// Classifies a filename inside an unencrypted CPS PKZIP STORE bundle.
+/// Classifies a filename inside an unencrypted CPS PKZIP bundle.
 ///
 /// Strictly flags `.key` / `.xor` / `.enc` decryption key files and proprietary QSound DSP ROMs
 /// (`dl-1425`, `qsound.bin`) as [`CpsBundlePartKind::EncryptedForbidden`].
 pub fn classify_cps_bundle_entry(name: &str) -> CpsBundlePartKind {
-    let base = name
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let base = basename_lower(name);
     if base.is_empty() {
         return CpsBundlePartKind::Other;
     }
@@ -221,32 +411,27 @@ pub fn classify_cps_bundle_entry(name: &str) -> CpsBundlePartKind {
         return CpsBundlePartKind::Eeprom;
     }
 
-    // Z80 Sound Program ROM
+    // Explicit Z80 audio CPU tokens (checked before generic `"qsound"` so `qsound_z80.bin` -> Z80)
     if base.contains("z80")
         || base.contains("audiocpu")
         || base.contains("soundcpu")
-        || base.contains("snd")
         || has_part_tag(&base, b'z')
         || has_part_tag(&base, b'm')
     {
         return CpsBundlePartKind::Z80Sound;
     }
 
-    // OKI MSM6295 / QSound Sample ROM
-    if base.contains("oki")
-        || base.contains("adpcm")
-        || base.contains("qsound")
-        || base.contains("qsnd")
-        || base.contains("sample")
-        || base.contains("pcm")
-        || has_part_tag(&base, b'q')
-        || has_part_tag(&base, b'o')
-        || has_part_tag(&base, b'v')
+    // Explicit 68000 program tokens (checked before generic `"qsound"` so `cps2_qsound_prog.bin` -> Prog68k)
+    if base.contains("prog")
+        || base.contains("main")
+        || base.contains("68k")
+        || base.contains("m68k")
+        || has_part_tag(&base, b'p')
     {
-        return CpsBundlePartKind::SampleOkiQsound;
+        return CpsBundlePartKind::Prog68k;
     }
 
-    // GFX Tile ROM
+    // Explicit GFX tile tokens (checked before `"qsound"` / `"snd"`)
     if base.contains("gfx")
         || base.contains("tile")
         || base.contains("chr")
@@ -258,13 +443,38 @@ pub fn classify_cps_bundle_entry(name: &str) -> CpsBundlePartKind {
         return CpsBundlePartKind::GfxTile;
     }
 
-    // 68000 Main Program ROM
-    if base.contains("prog")
-        || base.contains("main")
-        || base.contains("68k")
-        || base.contains("m68k")
-        || has_part_tag(&base, b'p')
-        || base.ends_with(".cps")
+    // Explicit OKI MSM6295 / QSound sample tokens (checked BEFORE generic `"snd"` so `snd_oki.bin` -> Sample!)
+    if base.contains("oki")
+        || base.contains("adpcm")
+        || base.contains("sample")
+        || base.contains("pcm")
+        || base.contains("qsnd")
+        || base.contains("qsound")
+        || has_part_tag(&base, b'q')
+        || has_part_tag(&base, b'o')
+        || has_part_tag(&base, b'v')
+    {
+        return CpsBundlePartKind::SampleOkiQsound;
+    }
+
+    // Generic sound CPU token (after OKI/sample checks)
+    if base.contains("snd") || base.contains("sound") {
+        return CpsBundlePartKind::Z80Sound;
+    }
+
+    // Standard Capcom CPS-2 PCB socket extensions (`*.01..02` Z80, `*.03..10` 68k, `*.11..12` QSound, `*.13..20` GFX)
+    if let Some((sock, _)) = parse_cps_pcb_socket_num(&base) {
+        return match sock {
+            1..=2 => CpsBundlePartKind::Z80Sound,
+            3..=10 => CpsBundlePartKind::Prog68k,
+            11..=12 => CpsBundlePartKind::SampleOkiQsound,
+            13..=20 => CpsBundlePartKind::GfxTile,
+            _ => CpsBundlePartKind::Other,
+        };
+    }
+
+    // Generic 68k ROM / container fallback extensions
+    if base.ends_with(".cps")
         || base.ends_with(".cps1")
         || base.ends_with(".cps2")
         || base.ends_with(".bin")
@@ -351,21 +561,23 @@ impl CpsRomSet {
             return Self::parse_cps_container(bytes, false);
         }
 
-        // 2. Uncompressed PKZIP STORE bundle (`PK\x03\x04`)
-        if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
-            return Self::parse_zip_store_bundle(bytes);
+        // 2. PKZIP bundle (STORE method 0 or DEFLATE method 8, parsed via Central Directory)
+        if bytes.len() >= 4 && (&bytes[0..4] == b"PK\x03\x04" || &bytes[0..4] == b"PK\x05\x06") {
+            return Self::parse_zip_bundle(bytes);
         }
 
-        // 3. Raw unencrypted 68000 ROM binary
+        // 3. Raw unencrypted 68000 ROM binary (auto-normalizes 16-bit byte-swapped reset vectors)
         if bytes.len() < 8 {
             return Err(CoreError::InvalidMedia(String::from(
                 "CPS ROM image too small (minimum 8 bytes for 68000 reset vector)",
             )));
         }
         let fingerprint = sha256(bytes);
+        let mut prog_rom = bytes.to_vec();
+        let _ = normalize_cps_m68k_endianness(&mut prog_rom);
         Ok(Self {
             raw_container: bytes.to_vec(),
-            prog_rom: bytes.to_vec(),
+            prog_rom,
             gfx_rom: Vec::new(),
             z80_rom: Vec::new(),
             sample_rom: Vec::new(),
@@ -446,7 +658,7 @@ impl CpsRomSet {
         }
 
         let mut cursor = CPS_CONTAINER_HEADER_LEN;
-        let prog_rom = bytes[cursor..cursor + prog_len].to_vec();
+        let mut prog_rom = bytes[cursor..cursor + prog_len].to_vec();
         cursor += prog_len;
         let mut gfx_rom = bytes[cursor..cursor + gfx_len].to_vec();
         cursor += gfx_len;
@@ -454,6 +666,9 @@ impl CpsRomSet {
         cursor += z80_len;
         let sample_rom = bytes[cursor..cursor + sample_len].to_vec();
 
+        if (flags & CPS_FLAG_NO_BYTESWAP) == 0 && !prog_rom.is_empty() {
+            let _ = normalize_cps_m68k_endianness(&mut prog_rom);
+        }
         if (flags & CPS_FLAG_GFX_PREPACKED) == 0 && !gfx_rom.is_empty() {
             decode_cps_gfx_planar_in_place(&mut gfx_rom);
         }
@@ -558,6 +773,9 @@ impl CpsRomSet {
                 "CPS v2 tagged container missing PROG 68000 ROM chunk",
             )));
         }
+        if (flags & CPS_FLAG_NO_BYTESWAP) == 0 {
+            let _ = normalize_cps_m68k_endianness(&mut prog_rom);
+        }
         if (flags & CPS_FLAG_GFX_PREPACKED) == 0 && !gfx_rom.is_empty() {
             decode_cps_gfx_planar_in_place(&mut gfx_rom);
         }
@@ -581,66 +799,23 @@ impl CpsRomSet {
         })
     }
 
-    /// Parses an uncompressed PKZIP STORE (`method = 0`) bundle matching
-    /// `apps/web/src/worker/cps-control.ts::packUncompressedRomBundleZip`.
-    fn parse_zip_store_bundle(bytes: &[u8]) -> Result<Self, CoreError> {
-        let mut entries: Vec<(String, &[u8])> = Vec::new();
-        let mut offset = 0usize;
-
-        while offset + 30 <= bytes.len() && &bytes[offset..offset + 4] == b"PK\x03\x04" {
-            let gp_flags = u16::from_le_bytes([bytes[offset + 6], bytes[offset + 7]]);
-            if (gp_flags & 0x0001) != 0 {
-                return Err(CoreError::EncryptedMediaUnsupported(
-                    "encrypted PKZIP archive entries are not supported",
-                ));
-            }
-            let method = u16::from_le_bytes([bytes[offset + 8], bytes[offset + 9]]);
-            if method != 0 {
-                return Err(CoreError::UnsupportedFormat(format!(
-                    "CPS ZIP bundle uses compression method {method}; only uncompressed STORE (method 0) bundles are supported"
-                )));
-            }
-            let comp_size = u32::from_le_bytes([
-                bytes[offset + 18],
-                bytes[offset + 19],
-                bytes[offset + 20],
-                bytes[offset + 21],
-            ]) as usize;
-            let name_len = u16::from_le_bytes([bytes[offset + 26], bytes[offset + 27]]) as usize;
-            let extra_len = u16::from_le_bytes([bytes[offset + 28], bytes[offset + 29]]) as usize;
-
-            let name_start = offset + 30;
-            let data_start = name_start
-                .checked_add(name_len)
-                .and_then(|v| v.checked_add(extra_len))
-                .ok_or_else(|| CoreError::InvalidMedia(String::from("ZIP header overflow")))?;
-            let data_end = data_start
-                .checked_add(comp_size)
-                .ok_or_else(|| CoreError::InvalidMedia(String::from("ZIP entry size overflow")))?;
-            if data_end > bytes.len() {
-                return Err(CoreError::InvalidMedia(String::from(
-                    "truncated PKZIP STORE bundle entry",
-                )));
-            }
-
-            let name = core::str::from_utf8(&bytes[name_start..name_start + name_len])
-                .unwrap_or("rom.bin");
-            let data = &bytes[data_start..data_end];
-            if !name.ends_with('/') {
-                entries.push((String::from(name), data));
-            }
-            offset = data_end;
-        }
+    /// Parses an unencrypted PKZIP bundle (STORE `method = 0` or DEFLATE `method = 8`) via the
+    /// End-of-Central-Directory (`PK\x05\x06`) and Central Directory (`PK\x01\x02`), properly
+    /// supporting Data Descriptor Bit 3 (`gp_flags & 0x0008`), natural numeric sorting, 68000
+    /// odd/even byte interleaving & word-swap normalization, 4-way/8-way 64-bit GFX interleaving,
+    /// and CPS-2 64-bit GFX bank unshuffling.
+    fn parse_zip_bundle(bytes: &[u8]) -> Result<Self, CoreError> {
+        let entries = extract_zip_central_directory_entries(bytes)?;
 
         if entries.is_empty() {
             return Err(CoreError::InvalidMedia(String::from(
-                "PKZIP STORE bundle contains no ROM files",
+                "PKZIP bundle contains no ROM files",
             )));
         }
 
-        // If the ZIP contains a single `.cps`/`.cps1`/`.cps2` container, unwrap directly!
+        // If the ZIP contains a single `.cps`/`.cps1`/`.cps2`/`CPSQ` container, unwrap directly!
         if entries.len() == 1 {
-            let (_, payload) = entries[0];
+            let payload = entries[0].1.as_ref();
             if payload.len() >= 4
                 && (payload[0..4] == MAGIC_CPS1
                     || payload[0..4] == MAGIC_CPS2
@@ -650,46 +825,66 @@ impl CpsRomSet {
             }
         }
 
-        // Sort deterministically by lowercase filename so part concatenation order is stable.
-        entries.sort_by_key(|a| a.0.to_ascii_lowercase());
+        // Sort deterministically in natural numeric order (`g2` before `g10`).
+        let mut entries = entries;
+        entries.sort_by(|a, b| natural_cmp_ascii(&a.0, &b.0));
 
-        let mut prog_rom = Vec::new();
-        let mut gfx_rom = Vec::new();
+        let mut prog_parts: Vec<(String, Cow<'_, [u8]>)> = Vec::new();
+        let mut gfx_parts: Vec<(String, Cow<'_, [u8]>)> = Vec::new();
         let mut z80_rom = Vec::new();
         let mut sample_rom = Vec::new();
         let mut initial_eeprom = None;
         let mut hint_cps2 = false;
         let mut hint_qsound = false;
+        let mut has_cps2_m_gfx = false;
 
-        for (name, data) in &entries {
-            check_explicitly_encrypted_magic(data)?;
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("cps2") {
+        for (name, data) in entries {
+            check_explicitly_encrypted_magic(&data)?;
+            let lower_path = name.to_ascii_lowercase();
+            let base = basename_lower(&name);
+            if lower_path.contains("cps2") {
                 hint_cps2 = true;
             }
-            if lower.contains("qsound") || lower.contains("qsnd") || has_part_tag(&lower, b'q') {
+            if base.contains("qsound") || base.contains("qsnd") || has_part_tag(&base, b'q') {
                 hint_qsound = true;
             }
-            match classify_cps_bundle_entry(name) {
+            if let Some((sock, has_m)) = parse_cps_pcb_socket_num(&base) {
+                if (11..=12).contains(&sock) {
+                    hint_qsound = true;
+                    if has_m {
+                        hint_cps2 = true;
+                    }
+                } else if (13..=20).contains(&sock) && has_m {
+                    has_cps2_m_gfx = true;
+                }
+            }
+            match classify_cps_bundle_entry(&name) {
                 CpsBundlePartKind::EncryptedForbidden => {
                     return Err(CoreError::EncryptedMediaUnsupported(
                         "bundle contains forbidden Kabuki/CPS-2 key, XOR table, or proprietary QSound DSP ROM",
                     ));
                 }
-                CpsBundlePartKind::Prog68k => prog_rom.extend_from_slice(data),
-                CpsBundlePartKind::GfxTile => gfx_rom.extend_from_slice(data),
-                CpsBundlePartKind::Z80Sound => z80_rom.extend_from_slice(data),
-                CpsBundlePartKind::SampleOkiQsound => sample_rom.extend_from_slice(data),
-                CpsBundlePartKind::Eeprom => initial_eeprom = Some((*data).to_vec()),
+                CpsBundlePartKind::Prog68k => prog_parts.push((base, data)),
+                CpsBundlePartKind::GfxTile => gfx_parts.push((base, data)),
+                CpsBundlePartKind::Z80Sound => z80_rom.extend_from_slice(&data),
+                CpsBundlePartKind::SampleOkiQsound => sample_rom.extend_from_slice(&data),
+                CpsBundlePartKind::Eeprom => initial_eeprom = Some(data.into_owned()),
                 CpsBundlePartKind::Other => {}
             }
         }
+        if has_cps2_m_gfx && hint_qsound {
+            hint_cps2 = true;
+        }
 
+        let mut prog_rom = assemble_bundle_prog_rom(&prog_parts);
         if prog_rom.is_empty() {
             return Err(CoreError::InvalidMedia(String::from(
                 "CPS ZIP bundle contains no 68000 P-ROM entries",
             )));
         }
+        let _ = normalize_cps_m68k_endianness(&mut prog_rom);
+
+        let mut gfx_rom = assemble_bundle_gfx_rom(&gfx_parts, hint_cps2);
         if !gfx_rom.is_empty() {
             decode_cps_gfx_planar_in_place(&mut gfx_rom);
         }
@@ -795,4 +990,306 @@ impl CpsRomSet {
     pub fn cow_page_count(&self) -> usize {
         self.cow_prog_pages.len()
     }
+}
+
+/// Extracted `(path, payload)` entry from a PKZIP Central Directory.
+type ZipEntry<'a> = (String, Cow<'a, [u8]>);
+
+/// Locates the PKZIP End-of-Central-Directory (`PK\x05\x06`) and extracts every non-directory
+/// entry using Central Directory sizes (handling Data Descriptor Bit 3) and inflating DEFLATE
+/// (`method = 8`) via `miniz_oxide`.
+fn extract_zip_central_directory_entries<'a>(
+    bytes: &'a [u8],
+) -> Result<Vec<ZipEntry<'a>>, CoreError> {
+    if bytes.len() < 22 {
+        return Err(CoreError::InvalidMedia(String::from(
+            "truncated PKZIP archive (smaller than EOCD header)",
+        )));
+    }
+    let min_eocd = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == min_eocd {
+            break;
+        }
+        pos -= 1;
+    }
+
+    let eocd = eocd_pos.ok_or_else(|| {
+        CoreError::InvalidMedia(String::from(
+            "PKZIP archive missing End-of-Central-Directory (PK\\x05\\x06)",
+        ))
+    })?;
+
+    let entry_count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        bytes[eocd + 12],
+        bytes[eocd + 13],
+        bytes[eocd + 14],
+        bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| CoreError::InvalidMedia(String::from("ZIP Central Directory overflow")))?;
+    if cd_end > bytes.len() {
+        return Err(CoreError::InvalidMedia(String::from(
+            "truncated PKZIP Central Directory",
+        )));
+    }
+
+    let mut entries = Vec::with_capacity(entry_count.min(256));
+    let mut cursor = cd_offset;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err(CoreError::InvalidMedia(String::from(
+                "invalid PKZIP Central Directory file header",
+            )));
+        }
+        let gp_flags = u16::from_le_bytes([bytes[cursor + 8], bytes[cursor + 9]]);
+        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        if (gp_flags & 0x0001) != 0 || method == 99 {
+            return Err(CoreError::EncryptedMediaUnsupported(
+                "encrypted PKZIP archive entries are not supported",
+            ));
+        }
+        let comp_size = u32::from_le_bytes([
+            bytes[cursor + 20],
+            bytes[cursor + 21],
+            bytes[cursor + 22],
+            bytes[cursor + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            bytes[cursor + 24],
+            bytes[cursor + 25],
+            bytes[cursor + 26],
+            bytes[cursor + 27],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let lfh_off = u32::from_le_bytes([
+            bytes[cursor + 42],
+            bytes[cursor + 43],
+            bytes[cursor + 44],
+            bytes[cursor + 45],
+        ]) as usize;
+
+        let name_start = cursor + 46;
+        let next_cursor = name_start
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| {
+                CoreError::InvalidMedia(String::from("ZIP Central Directory entry overflow"))
+            })?;
+        if next_cursor > cd_end {
+            return Err(CoreError::InvalidMedia(String::from(
+                "truncated PKZIP Central Directory entry",
+            )));
+        }
+        let name =
+            core::str::from_utf8(&bytes[name_start..name_start + name_len]).unwrap_or("rom.bin");
+        cursor = next_cursor;
+
+        if name.ends_with('/') {
+            continue;
+        }
+
+        if lfh_off + 30 > bytes.len() || &bytes[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+            return Err(CoreError::InvalidMedia(String::from(
+                "invalid PKZIP Local File Header referenced by Central Directory",
+            )));
+        }
+        let lfh_flags = u16::from_le_bytes([bytes[lfh_off + 6], bytes[lfh_off + 7]]);
+        if (lfh_flags & 0x0001) != 0 {
+            return Err(CoreError::EncryptedMediaUnsupported(
+                "encrypted PKZIP archive entries are not supported",
+            ));
+        }
+        let lfh_name_len = u16::from_le_bytes([bytes[lfh_off + 26], bytes[lfh_off + 27]]) as usize;
+        let lfh_extra_len = u16::from_le_bytes([bytes[lfh_off + 28], bytes[lfh_off + 29]]) as usize;
+        let data_start = lfh_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(lfh_name_len))
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .ok_or_else(|| CoreError::InvalidMedia(String::from("ZIP LFH offset overflow")))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| CoreError::InvalidMedia(String::from("ZIP payload size overflow")))?;
+        if data_end > bytes.len() {
+            return Err(CoreError::InvalidMedia(String::from(
+                "truncated PKZIP entry payload",
+            )));
+        }
+
+        let raw_payload = &bytes[data_start..data_end];
+        let decoded: Cow<'a, [u8]> = match method {
+            0 => Cow::Borrowed(raw_payload),
+            8 => {
+                if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+                    return Err(CoreError::InvalidMedia(format!(
+                        "ZIP entry '{name}' exceeds 64 MiB uncompressed limit ({uncomp_size} B)"
+                    )));
+                }
+                let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
+                    raw_payload,
+                    MAX_ZIP_ENTRY_BYTES,
+                )
+                .map_err(|_| {
+                    CoreError::InvalidMedia(format!("failed to inflate DEFLATE ZIP entry '{name}'"))
+                })?;
+                Cow::Owned(inflated)
+            }
+            other => {
+                return Err(CoreError::UnsupportedFormat(format!(
+                    "CPS ZIP bundle uses unsupported compression method {other} (only STORE 0 and DEFLATE 8 are supported)"
+                )));
+            }
+        };
+        entries.push((String::from(name), decoded));
+    }
+
+    Ok(entries)
+}
+
+/// Checks if a lowercase filename denotes an even/high or odd/low 8-bit 68000 ROM chip.
+fn classify_even_odd_token(base: &str) -> Option<bool> {
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    let tail = stem.rsplit(['-', '_', '.']).next().unwrap_or(stem);
+    if tail == "even" || tail == "hi" || tail == "high" || tail == "u" {
+        Some(true)
+    } else if tail == "odd" || tail == "lo" || tail == "low" || tail == "l" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Assembles 68000 P-ROM entries, interleaving paired even/odd 8-bit chips when present.
+fn assemble_bundle_prog_rom(parts: &[(String, Cow<'_, [u8]>)]) -> Vec<u8> {
+    let mut evens: Vec<&[u8]> = Vec::new();
+    let mut odds: Vec<&[u8]> = Vec::new();
+    let mut all_tagged = !parts.is_empty() && (parts.len() & 1) == 0;
+    for (base, data) in parts {
+        match classify_even_odd_token(base) {
+            Some(true) => evens.push(data.as_ref()),
+            Some(false) => odds.push(data.as_ref()),
+            None => {
+                all_tagged = false;
+                break;
+            }
+        }
+    }
+    if all_tagged && evens.len() == odds.len() {
+        let mut out = Vec::new();
+        for (e, o) in evens.iter().zip(odds.iter()) {
+            out.extend_from_slice(&interleave_m68k_even_odd(e, o));
+        }
+        return out;
+    }
+    let total: usize = parts.iter().map(|(_, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for (_, data) in parts {
+        out.extend_from_slice(data.as_ref());
+    }
+    out
+}
+
+/// Assembles CPS-1 / CPS-2 GFX ROM parts, performing 4-way 64-bit word interleaving
+/// (`ROM_LOAD64_WORD`) across 4-chip banks (grouping CPS-2 odd/even socket banks `[13,15,17,19]`
+/// and `[14,16,18,20]` cleanly) and CPS-2 64-bit bank unshuffling when appropriate.
+fn assemble_bundle_gfx_rom(parts: &[(String, Cow<'_, [u8]>)], is_cps2: bool) -> Vec<u8> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        return parts[0].1.as_ref().to_vec();
+    }
+
+    // Check if parts follow CPS-2 PCB socket numbering (`13m..20m`): separate odd (13,15,17,19)
+    // and even (14,16,18,20) 4-chip 64-bit banks!
+    let mut odd_bank: Vec<&[u8]> = Vec::new();
+    let mut even_bank: Vec<&[u8]> = Vec::new();
+    let mut all_pcb_gfx = true;
+    for (base, data) in parts {
+        if let Some((sock, _)) = parse_cps_pcb_socket_num(base) {
+            if (13..=20).contains(&sock) {
+                if (sock & 1) == 1 {
+                    odd_bank.push(data.as_ref());
+                } else {
+                    even_bank.push(data.as_ref());
+                }
+                continue;
+            }
+        }
+        all_pcb_gfx = false;
+        break;
+    }
+
+    if all_pcb_gfx && (odd_bank.len() == 4 || even_bank.len() == 4) {
+        let mut out = Vec::new();
+        if odd_bank.len() == 4 {
+            out.extend_from_slice(&interleave_gfx_64_word([
+                odd_bank[0],
+                odd_bank[1],
+                odd_bank[2],
+                odd_bank[3],
+            ]));
+        }
+        if even_bank.len() == 4 {
+            out.extend_from_slice(&interleave_gfx_64_word([
+                even_bank[0],
+                even_bank[1],
+                even_bank[2],
+                even_bank[3],
+            ]));
+        }
+        if is_cps2 {
+            unshuffle_cps2_gfx(&mut out);
+        }
+        return out;
+    }
+
+    // Generic 4-way (or N × 4-way) equal-sized 16-bit GFX ROM banks (`ROM_LOAD64_WORD`).
+    let first_len = parts[0].1.len();
+    let all_equal_even =
+        first_len >= 2 && (first_len & 1) == 0 && parts.iter().all(|(_, d)| d.len() == first_len);
+    if all_equal_even && parts.len().is_multiple_of(4) {
+        let mut out = Vec::with_capacity(first_len * parts.len());
+        for group in parts.chunks_exact(4) {
+            out.extend_from_slice(&interleave_gfx_64_word([
+                group[0].1.as_ref(),
+                group[1].1.as_ref(),
+                group[2].1.as_ref(),
+                group[3].1.as_ref(),
+            ]));
+        }
+        if is_cps2 {
+            unshuffle_cps2_gfx(&mut out);
+        }
+        return out;
+    }
+
+    // Fallback: direct concatenation for pre-merged / uneven test fixtures.
+    let total: usize = parts.iter().map(|(_, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for (_, data) in parts {
+        out.extend_from_slice(data.as_ref());
+    }
+    out
 }
