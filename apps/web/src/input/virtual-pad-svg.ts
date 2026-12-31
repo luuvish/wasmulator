@@ -24,6 +24,7 @@ export interface VirtualPadOptions {
   readonly smsProfile?: SmsProfile;
   readonly x68kJoypadMode?: X68kJoypadMode;
   readonly neogeoMachineMode?: NeoGeoMachineMode;
+  readonly wsVertical?: boolean;
 }
 
 export interface VirtualPadHitRect {
@@ -50,6 +51,16 @@ export interface VirtualPadButtonSpec {
   readonly r: number;
 }
 
+export interface VirtualPadDpadSpec {
+  readonly up: string;
+  readonly down: string;
+  readonly left: string;
+  readonly right: string;
+  readonly label: string;
+  readonly showButtonLabels?: boolean;
+  readonly placement?: "left" | "right";
+}
+
 export interface VirtualPadLayout {
   readonly systemName: string;
   readonly hasShoulders: boolean;
@@ -60,6 +71,10 @@ export interface VirtualPadLayout {
   readonly hasAnalogStick: boolean;
   readonly hasRightAnalogStick: boolean;
   readonly octagonalGate?: boolean;
+  readonly dpadStyle?: "cross" | "thumbstick-8way";
+  readonly adaptiveClass?: string;
+  readonly primaryDpad?: VirtualPadDpadSpec;
+  readonly secondaryDpad?: VirtualPadDpadSpec;
   readonly actionButtons: readonly VirtualPadButtonSpec[];
   readonly centerButtons: readonly string[];
 }
@@ -147,6 +162,92 @@ export function deriveVirtualPadLayout(
         { id: "HK", label: "HK", cx: 130, cy: 108, r: 20 },
       ],
       centerButtons: ["COIN", "START"],
+    };
+  }
+
+  if (descriptor.slug === "ws") {
+    const vertical = Boolean(options?.wsVertical);
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      adaptiveClass: vertical ? "vpad-ws--vertical" : "vpad-ws--horizontal",
+      primaryDpad: {
+        up: "X1",
+        down: "X3",
+        left: "X4",
+        right: "X2",
+        label: "X-Pad (X1–X4)",
+        showButtonLabels: true,
+      },
+      secondaryDpad: {
+        up: "Y1",
+        down: "Y3",
+        left: "Y4",
+        right: "Y2",
+        label: "Y-Pad (Y1–Y4)",
+        showButtonLabels: true,
+        placement: vertical ? "right" : "left",
+      },
+      actionButtons: [
+        { id: "B", label: "B", cx: 52, cy: 96, r: 28 },
+        { id: "A", label: "A", cx: 118, cy: 66, r: 28 },
+      ],
+      centerButtons: ["START"],
+    };
+  }
+
+  if (descriptor.slug === "ngp") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      dpadStyle: "thumbstick-8way",
+      actionButtons: [
+        { id: "A", label: "A", cx: 52, cy: 96, r: 28 },
+        { id: "B", label: "B", cx: 118, cy: 66, r: 28 },
+      ],
+      centerButtons: ["OPTION"],
+    };
+  }
+
+  if (descriptor.slug === "vb") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: true,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      primaryDpad: {
+        up: "L_UP",
+        down: "L_DOWN",
+        left: "L_LEFT",
+        right: "L_RIGHT",
+        label: "Left D-Pad (L-Pad)",
+      },
+      secondaryDpad: {
+        up: "R_UP",
+        down: "R_DOWN",
+        left: "R_LEFT",
+        right: "R_RIGHT",
+        label: "Right D-Pad (R-Pad)",
+        placement: "right",
+      },
+      actionButtons: [
+        { id: "B", label: "B", cx: 52, cy: 96, r: 26 },
+        { id: "A", label: "A", cx: 118, cy: 66, r: 26 },
+      ],
+      centerButtons: ["SELECT", "START"],
     };
   }
 
@@ -452,10 +553,64 @@ export function renderVirtualPadSvgMarkup(
     })
     .join("");
 
-  const dpadHitsSvg = DPAD_HIT_RECTS.map(
-    (r) =>
-      `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" rx="8" class="vpad-hit" data-btn="${r.id}" aria-label="${r.id}" />`,
-  ).join("\n        ");
+  const renderDpadSvg = (
+    spec: VirtualPadDpadSpec,
+    sizePx: number,
+    style: "cross" | "thumbstick-8way" = "cross",
+    extraClass = "",
+  ): string => {
+    const idByDir: Record<string, string> = {
+      UP: spec.up,
+      DOWN: spec.down,
+      LEFT: spec.left,
+      RIGHT: spec.right,
+    };
+    const hits = DPAD_HIT_RECTS.map((r) => {
+      const btnId = idByDir[r.id] ?? r.id;
+      return `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" rx="8" class="vpad-hit" data-btn="${btnId}" aria-label="${btnId}" />`;
+    }).join("\n        ");
+    const ring =
+      style === "thumbstick-8way"
+        ? `<polygon points="104,12 148,56 148,104 104,148 56,148 12,104 12,56 56,12" class="vpad-stick-base" data-el="vpad-8way-gate" />`
+        : "";
+    const labels = spec.showButtonLabels
+      ? `
+          <text x="80" y="37" text-anchor="middle" class="vpad-btn-label vpad-btn-label--sm">${spec.up}</text>
+          <text x="80" y="133" text-anchor="middle" class="vpad-btn-label vpad-btn-label--sm">${spec.down}</text>
+          <text x="33" y="85" text-anchor="middle" class="vpad-btn-label vpad-btn-label--sm">${spec.left}</text>
+          <text x="127" y="85" text-anchor="middle" class="vpad-btn-label vpad-btn-label--sm">${spec.right}</text>`
+      : `
+          <polygon points="80,22 70,38 90,38" class="vpad-arrow" />
+          <polygon points="80,138 70,122 90,122" class="vpad-arrow" />
+          <polygon points="22,80 38,70 38,90" class="vpad-arrow" />
+          <polygon points="138,80 122,70 122,90" class="vpad-arrow" />`;
+    return `
+        <svg class="vpad-dpad${extraClass ? ` ${extraClass}` : ""}" viewBox="0 0 160 160" width="${sizePx}" height="${sizePx}" aria-label="${spec.label}">
+          ${ring}
+          <rect x="56" y="10" width="48" height="140" rx="10" class="vpad-cross-base" />
+          <rect x="10" y="56" width="140" height="48" rx="10" class="vpad-cross-base" />
+          <circle cx="80" cy="80" r="14" class="vpad-cross-hub" />
+          ${hits}
+          ${labels}
+        </svg>`;
+  };
+
+  const primaryDpadSpec: VirtualPadDpadSpec = layout.primaryDpad ?? {
+    up: "UP",
+    down: "DOWN",
+    left: "LEFT",
+    right: "RIGHT",
+    label: layout.dpadStyle === "thumbstick-8way" ? "8-Way Thumbstick D-Pad" : "Directional Pad",
+  };
+  const primaryDpadSvg = renderDpadSvg(primaryDpadSpec, 144, layout.dpadStyle ?? "cross");
+  const secondaryLeftDpadSvg =
+    layout.secondaryDpad && layout.secondaryDpad.placement !== "right"
+      ? renderDpadSvg(layout.secondaryDpad, 112, "cross", "vpad-dpad--secondary")
+      : "";
+  const secondaryRightDpadSvg =
+    layout.secondaryDpad && layout.secondaryDpad.placement === "right"
+      ? renderDpadSvg(layout.secondaryDpad, 112, "cross", "vpad-dpad--secondary")
+      : "";
 
   const analogStickSvg = layout.hasAnalogStick
     ? `
@@ -481,24 +636,19 @@ export function renderVirtualPadSvgMarkup(
         </svg>`
     : "";
 
+  const rowClass = layout.adaptiveClass ? `vpad-main-row ${layout.adaptiveClass}` : "vpad-main-row";
+
   return `
     ${shouldersHtml}
-    <div class="vpad-main-row">
+    <div class="${rowClass}">
       <div class="vpad-left-cluster">
-        <svg class="vpad-dpad" viewBox="0 0 160 160" width="144" height="144" aria-label="Directional Pad">
-          <rect x="56" y="10" width="48" height="140" rx="10" class="vpad-cross-base" />
-          <rect x="10" y="56" width="140" height="48" rx="10" class="vpad-cross-base" />
-          <circle cx="80" cy="80" r="14" class="vpad-cross-hub" />
-          ${dpadHitsSvg}
-          <polygon points="80,22 70,38 90,38" class="vpad-arrow" />
-          <polygon points="80,138 70,122 90,122" class="vpad-arrow" />
-          <polygon points="22,80 38,70 38,90" class="vpad-arrow" />
-          <polygon points="138,80 122,70 122,90" class="vpad-arrow" />
-        </svg>
+        ${primaryDpadSvg}
+        ${secondaryLeftDpadSvg}
         ${analogStickSvg}
       </div>
       <div class="vpad-center">${centerHtml}</div>
       <div class="vpad-right-cluster">
+        ${secondaryRightDpadSvg}
         ${rightAnalogStickSvg}
         <svg class="vpad-actions" viewBox="0 0 160 160" width="144" height="144" aria-label="Action Buttons">
           ${actionSvg}

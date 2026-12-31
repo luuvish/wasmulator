@@ -103,6 +103,65 @@ export const CPS_BUTTON_BITS = {
 
 export type CpsButtonName = keyof typeof CPS_BUTTON_BITS;
 
+/**
+ * Locked Phase 18 Bandai WonderSwan / Color button bit definitions (`InputFrame.pad_buttons[0]`, 1P).
+ * Bits `0..10` (`0x07FF`): X1..X4, Y1..Y4, A, B, START.
+ */
+export const WS_BUTTON_BITS = {
+  X1: 1 << 0,
+  X2: 1 << 1,
+  X3: 1 << 2,
+  X4: 1 << 3,
+  Y1: 1 << 4,
+  Y2: 1 << 5,
+  Y3: 1 << 6,
+  Y4: 1 << 7,
+  A: 1 << 8,
+  B: 1 << 9,
+  START: 1 << 10,
+} as const;
+
+export type WsButtonName = keyof typeof WS_BUTTON_BITS;
+
+/**
+ * Locked Phase 18 SNK Neo Geo Pocket / Color button bit definitions (`InputFrame.pad_buttons[0]`, 1P).
+ * Bits `0..6` (`0x007F`): UP, DOWN, LEFT, RIGHT, A, B, OPTION.
+ */
+export const NGP_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  A: 1 << 4,
+  B: 1 << 5,
+  OPTION: 1 << 6,
+} as const;
+
+export type NgpButtonName = keyof typeof NGP_BUTTON_BITS;
+
+/**
+ * Locked Phase 18 Nintendo Virtual Boy button bit definitions (`InputFrame.pad_buttons[0]`, 1P Dual-D-Pad).
+ * Bits `0..13` (`0x3FFF`): L_UP..L_RIGHT, R_UP..R_RIGHT, A, B, L, R, START, SELECT.
+ */
+export const VB_BUTTON_BITS = {
+  L_UP: 1 << 0,
+  L_DOWN: 1 << 1,
+  L_LEFT: 1 << 2,
+  L_RIGHT: 1 << 3,
+  R_UP: 1 << 4,
+  R_DOWN: 1 << 5,
+  R_LEFT: 1 << 6,
+  R_RIGHT: 1 << 7,
+  A: 1 << 8,
+  B: 1 << 9,
+  L: 1 << 10,
+  R: 1 << 11,
+  START: 1 << 12,
+  SELECT: 1 << 13,
+} as const;
+
+export type VbButtonName = keyof typeof VB_BUTTON_BITS;
+
 export const POINTER_FLAG = {
   ACTIVE: 1 << 0,
   RELATIVE: 1 << 1,
@@ -442,6 +501,24 @@ export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
     }
     return 0;
   }
+  if (systemSlug === "ws") {
+    if (upper in WS_BUTTON_BITS) {
+      return WS_BUTTON_BITS[upper as WsButtonName];
+    }
+    return 0;
+  }
+  if (systemSlug === "ngp") {
+    if (upper in NGP_BUTTON_BITS) {
+      return NGP_BUTTON_BITS[upper as NgpButtonName];
+    }
+    return 0;
+  }
+  if (systemSlug === "vb") {
+    if (upper in VB_BUTTON_BITS) {
+      return VB_BUTTON_BITS[upper as VbButtonName];
+    }
+    return 0;
+  }
   if (upper === "C" && systemSlug === "saturn") {
     // Sega Saturn has 13 distinct digital buttons (A/B/C/X/Y/Z + L/R shoulders):
     // route Saturn face button C to C_RIGHT (bit 22) so it never collides with R shoulder (bit 9).
@@ -471,6 +548,40 @@ export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
       return NEOGEO_BUTTON_BITS.SERVICE;
     case "TEST":
       return NEOGEO_BUTTON_BITS.TEST;
+    case "X1":
+      return WS_BUTTON_BITS.X1;
+    case "X2":
+      return WS_BUTTON_BITS.X2;
+    case "X3":
+      return WS_BUTTON_BITS.X3;
+    case "X4":
+      return WS_BUTTON_BITS.X4;
+    case "Y1":
+      return WS_BUTTON_BITS.Y1;
+    case "Y2":
+      return WS_BUTTON_BITS.Y2;
+    case "Y3":
+      return WS_BUTTON_BITS.Y3;
+    case "Y4":
+      return WS_BUTTON_BITS.Y4;
+    case "OPTION":
+      return NGP_BUTTON_BITS.OPTION;
+    case "L_UP":
+      return VB_BUTTON_BITS.L_UP;
+    case "L_DOWN":
+      return VB_BUTTON_BITS.L_DOWN;
+    case "L_LEFT":
+      return VB_BUTTON_BITS.L_LEFT;
+    case "L_RIGHT":
+      return VB_BUTTON_BITS.L_RIGHT;
+    case "R_UP":
+      return VB_BUTTON_BITS.R_UP;
+    case "R_DOWN":
+      return VB_BUTTON_BITS.R_DOWN;
+    case "R_LEFT":
+      return VB_BUTTON_BITS.R_LEFT;
+    case "R_RIGHT":
+      return VB_BUTTON_BITS.R_RIGHT;
     case "N":
       return BUTTON_BITS.Y;
     case "S":

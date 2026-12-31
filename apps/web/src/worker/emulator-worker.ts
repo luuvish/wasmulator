@@ -129,6 +129,21 @@ import {
   getCpsRuntimeConfig,
   recommendedCpsRewindStride,
 } from "./cps-control.js";
+import {
+  dispatchWsControlMessage,
+  getWsRuntimeConfig,
+  recommendedWsRewindStride,
+} from "./ws-control.js";
+import {
+  dispatchNgpControlMessage,
+  getNgpRuntimeConfig,
+  recommendedNgpRewindStride,
+} from "./ngp-control.js";
+import {
+  dispatchVbControlMessage,
+  getVbRuntimeConfig,
+  recommendedVbRewindStride,
+} from "./vb-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -308,6 +323,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     rewindBuffer.setStride(recommendedNeoGeoRewindStride());
   } else if (core.descriptor.slug === "cps") {
     rewindBuffer.setStride(recommendedCpsRewindStride());
+  } else if (core.descriptor.slug === "ws") {
+    rewindBuffer.setStride(recommendedWsRewindStride());
+  } else if (core.descriptor.slug === "ngp") {
+    rewindBuffer.setStride(recommendedNgpRewindStride());
+  } else if (core.descriptor.slug === "vb") {
+    rewindBuffer.setStride(recommendedVbRewindStride());
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -345,6 +366,9 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     sega32xConfig: getSega32xRuntimeConfig(core),
     neogeoConfig: getNeoGeoRuntimeConfig(core),
     cpsConfig: getCpsRuntimeConfig(core),
+    wsConfig: getWsRuntimeConfig(core),
+    ngpConfig: getNgpRuntimeConfig(core),
+    vbConfig: getVbRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -1466,6 +1490,96 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "set-cps-dips": {
       if (!core) return;
       const result = dispatchCpsControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-ws-config":
+    case "set-ws-model":
+    case "set-ws-orientation":
+    case "set-ws-video-options":
+    case "set-ws-mono-palette": {
+      if (!core) return;
+      const result = dispatchWsControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-ngp-config":
+    case "set-ngp-model":
+    case "set-ngp-language":
+    case "set-ngp-video-options":
+    case "set-ngp-bios-mode": {
+      if (!core) return;
+      const result = dispatchNgpControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-vb-config":
+    case "set-vb-stereo-mode":
+    case "set-vb-eye-select":
+    case "set-vb-anaglyph-ghosting":
+    case "set-vb-parallax-scale": {
+      if (!core) return;
+      const result = dispatchVbControlMessage(core, msg);
       if (result.clearRewind) {
         rewindBuffer.clear();
       }

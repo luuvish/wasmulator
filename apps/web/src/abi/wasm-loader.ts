@@ -18,6 +18,7 @@ import {
   validateDcFirmwareBytes,
   validateGbBootRomBytes,
   validateNeoGeoFirmwareBytes,
+  validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
@@ -25,6 +26,7 @@ import {
   validateSaturnFirmwareBytes,
   validateSega32xFirmwareBytes,
   validateSmsFirmwareBytes,
+  validateWsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
@@ -50,6 +52,7 @@ import {
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
+  DEFAULT_NGP_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -61,6 +64,8 @@ import {
   DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_VB_RUNTIME_CONFIG,
+  DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
@@ -75,6 +80,7 @@ import {
   N64_PAL_FPS,
   NDS_MEDIA_SLOT,
   NEOGEO_MEDIA_SLOT,
+  NGP_MEDIA_SLOT,
   normalizeRumbleState,
   PC88_FPS_15KHZ,
   PC88_FPS_24KHZ,
@@ -99,6 +105,8 @@ import {
   SNES_MEDIA_SLOT,
   SNES_NTSC_FPS,
   SNES_PAL_FPS,
+  VB_MEDIA_SLOT,
+  WS_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
@@ -147,6 +155,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -189,7 +202,14 @@ import {
   type SnesVideoOptions,
   type SystemDescriptor,
   type SystemSlug,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
   type VideoSurfaceView,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kCowOverlayStats,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
@@ -387,6 +407,39 @@ export interface WasmBridgeMachineInstance {
   set_cps_region?(region: string): void;
   set_cps_qsound_echo?(enabled: boolean): void;
   set_cps_dips?(dipA: number, dipB: number, dipC: number): void;
+  set_ws_config?(
+    model: string,
+    orientation: string,
+    autoRotateControls: boolean,
+    lcdColorCorrection: boolean,
+    lcdPersistence: boolean,
+    monoPalette: string,
+  ): void;
+  set_ws_model?(model: string): void;
+  set_ws_orientation?(orientation: string, autoRotateControls: boolean): void;
+  set_ws_video_options?(lcdColorCorrection: boolean, lcdPersistence: boolean): void;
+  set_ws_mono_palette?(monoPalette: string): void;
+  set_ngp_config?(
+    model: string,
+    language: string,
+    lcdColorCorrection: boolean,
+    monoPalette: string,
+    biosMode: string,
+  ): void;
+  set_ngp_model?(model: string): void;
+  set_ngp_language?(language: string): void;
+  set_ngp_video_options?(lcdColorCorrection: boolean, monoPalette: string): void;
+  set_ngp_bios_mode?(biosMode: string): void;
+  set_vb_config?(
+    stereoMode: string,
+    eyeSelect: string,
+    anaglyphGhosting: number,
+    parallaxScale: number,
+  ): void;
+  set_vb_stereo_mode?(stereoMode: string): void;
+  set_vb_eye_select?(eyeSelect: string): void;
+  set_vb_anaglyph_ghosting?(ghosting: number): void;
+  set_vb_parallax_scale?(scale: number): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -522,6 +575,8 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "dc-flash" ||
     key === "saturn-bios" ||
     key === "neogeo-bios" ||
+    key === "ws-boot" ||
+    key === "ngp-bios" ||
     key === "32x-g" ||
     key === "32x-m" ||
     key === "32x-s"
@@ -758,6 +813,9 @@ export class WasmHybridCore implements CoreInstance {
   };
   private neogeoConfig: NeoGeoRuntimeConfig = { ...DEFAULT_NEOGEO_RUNTIME_CONFIG };
   private cpsConfig: CpsRuntimeConfig = { ...DEFAULT_CPS_RUNTIME_CONFIG };
+  private wsConfig: WsRuntimeConfig = { ...DEFAULT_WS_RUNTIME_CONFIG };
+  private ngpConfig: NgpRuntimeConfig = { ...DEFAULT_NGP_RUNTIME_CONFIG };
+  private vbConfig: VbRuntimeConfig = { ...DEFAULT_VB_RUNTIME_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -795,6 +853,12 @@ export class WasmHybridCore implements CoreInstance {
     } else if (slug === "cps") {
       // Register 93C46 Serial EEPROM / Board NVRAM writable slot at boot.
       this.activeWritableSlotIds.add(CPS_MEDIA_SLOT.EEPROM);
+    } else if (slug === "ws") {
+      this.activeWritableSlotIds.add(WS_MEDIA_SLOT.SRAM);
+    } else if (slug === "ngp") {
+      this.activeWritableSlotIds.add(NGP_MEDIA_SLOT.FLASH);
+    } else if (slug === "vb") {
+      this.activeWritableSlotIds.add(VB_MEDIA_SLOT.SRAM);
     }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
@@ -1112,6 +1176,16 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateNeoGeoFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Neo Geo firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "ws") {
+      const check = validateWsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid WonderSwan firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "ngp") {
+      const check = validateNgpFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Neo Geo Pocket firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -2688,6 +2762,261 @@ export class WasmHybridCore implements CoreInstance {
     return { ...this.cpsConfig };
   }
 
+  setWsModel(model: WsModel): void {
+    const norm: WsModel =
+      model === "mono" || model === "color" || model === "swancrystal" ? model : "auto";
+    this.wsConfig = { ...this.wsConfig, model: norm };
+    this.bridge.set_ws_model?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setWsOrientation(orientation: WsOrientation, autoRotateControls?: boolean): void {
+    const normOri: WsOrientation =
+      orientation === "horizontal" || orientation === "vertical" ? orientation : "auto";
+    const normRot =
+      typeof autoRotateControls === "boolean"
+        ? autoRotateControls
+        : this.wsConfig.autoRotateControls;
+    this.wsConfig = {
+      ...this.wsConfig,
+      orientation: normOri,
+      autoRotateControls: normRot,
+    };
+    this.bridge.set_ws_orientation?.(normOri, normRot);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setWsVideoOptions(lcdColorCorrection: boolean, lcdPersistence: boolean): void {
+    const cc = Boolean(lcdColorCorrection);
+    const pers = Boolean(lcdPersistence);
+    this.wsConfig = {
+      ...this.wsConfig,
+      lcdColorCorrection: cc,
+      lcdPersistence: pers,
+    };
+    if (typeof this.bridge.set_ws_video_options === "function") {
+      this.bridge.set_ws_video_options(cc, pers);
+    } else {
+      this.bridge.set_video_options?.(cc, pers);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setWsMonoPalette(monoPalette: WsMonoPalette): void {
+    const norm: WsMonoPalette =
+      monoPalette === "grayscale" || monoPalette === "amber" ? monoPalette : "classic";
+    this.wsConfig = { ...this.wsConfig, monoPalette: norm };
+    this.bridge.set_ws_mono_palette?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setWsConfig(config: WsRuntimeConfig): void {
+    const model: WsModel =
+      config.model === "mono" || config.model === "color" || config.model === "swancrystal"
+        ? config.model
+        : "auto";
+    const orientation: WsOrientation =
+      config.orientation === "horizontal" || config.orientation === "vertical"
+        ? config.orientation
+        : "auto";
+    const autoRotateControls = Boolean(config.autoRotateControls);
+    const lcdColorCorrection = Boolean(config.lcdColorCorrection);
+    const lcdPersistence = Boolean(config.lcdPersistence);
+    const monoPalette: WsMonoPalette =
+      config.monoPalette === "grayscale" || config.monoPalette === "amber"
+        ? config.monoPalette
+        : "classic";
+    this.wsConfig = {
+      model,
+      orientation,
+      autoRotateControls,
+      lcdColorCorrection,
+      lcdPersistence,
+      monoPalette,
+    };
+    if (typeof this.bridge.set_ws_config === "function") {
+      this.bridge.set_ws_config(
+        model,
+        orientation,
+        autoRotateControls,
+        lcdColorCorrection,
+        lcdPersistence,
+        monoPalette,
+      );
+    } else {
+      this.bridge.set_ws_model?.(model);
+      this.bridge.set_ws_orientation?.(orientation, autoRotateControls);
+      if (typeof this.bridge.set_ws_video_options === "function") {
+        this.bridge.set_ws_video_options(lcdColorCorrection, lcdPersistence);
+      } else {
+        this.bridge.set_video_options?.(lcdColorCorrection, lcdPersistence);
+      }
+      this.bridge.set_ws_mono_palette?.(monoPalette);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getWsConfig(): WsRuntimeConfig {
+    return { ...this.wsConfig };
+  }
+
+  setNgpModel(model: NgpModel): void {
+    const norm: NgpModel = model === "mono" || model === "color" ? model : "auto";
+    this.ngpConfig = { ...this.ngpConfig, model: norm };
+    this.bridge.set_ngp_model?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNgpLanguage(language: NgpLanguage): void {
+    const norm: NgpLanguage = language === "jp" ? "jp" : "en";
+    this.ngpConfig = { ...this.ngpConfig, language: norm };
+    this.bridge.set_ngp_language?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNgpVideoOptions(lcdColorCorrection: boolean, monoPalette: NgpMonoPalette): void {
+    const cc = Boolean(lcdColorCorrection);
+    const pal: NgpMonoPalette =
+      monoPalette === "k1ge-green" ||
+      monoPalette === "k1ge-amber" ||
+      monoPalette === "k1ge-red"
+        ? monoPalette
+        : "grayscale";
+    this.ngpConfig = { ...this.ngpConfig, lcdColorCorrection: cc, monoPalette: pal };
+    this.bridge.set_ngp_video_options?.(cc, pal);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNgpBiosMode(biosMode: NgpBiosMode): void {
+    const norm: NgpBiosMode = biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.ngpConfig = { ...this.ngpConfig, biosMode: norm };
+    this.bridge.set_ngp_bios_mode?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNgpConfig(config: NgpRuntimeConfig): void {
+    const model: NgpModel =
+      config.model === "mono" || config.model === "color" ? config.model : "auto";
+    const language: NgpLanguage = config.language === "jp" ? "jp" : "en";
+    const lcdColorCorrection = Boolean(config.lcdColorCorrection);
+    const monoPalette: NgpMonoPalette =
+      config.monoPalette === "k1ge-green" ||
+      config.monoPalette === "k1ge-amber" ||
+      config.monoPalette === "k1ge-red"
+        ? config.monoPalette
+        : "grayscale";
+    const biosMode: NgpBiosMode =
+      config.biosMode === "hle" || config.biosMode === "bios" ? config.biosMode : "auto";
+    this.ngpConfig = {
+      model,
+      language,
+      lcdColorCorrection,
+      monoPalette,
+      biosMode,
+    };
+    if (typeof this.bridge.set_ngp_config === "function") {
+      this.bridge.set_ngp_config(model, language, lcdColorCorrection, monoPalette, biosMode);
+    } else {
+      this.bridge.set_ngp_model?.(model);
+      this.bridge.set_ngp_language?.(language);
+      this.bridge.set_ngp_video_options?.(lcdColorCorrection, monoPalette);
+      this.bridge.set_ngp_bios_mode?.(biosMode);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getNgpConfig(): NgpRuntimeConfig {
+    return { ...this.ngpConfig };
+  }
+
+  setVbStereoMode(stereoMode: VbStereoMode): void {
+    const norm: VbStereoMode =
+      stereoMode === "2d-red" ||
+      stereoMode === "2d-grayscale" ||
+      stereoMode === "sbs-3d" ||
+      stereoMode === "anaglyph-red-blue"
+        ? stereoMode
+        : "anaglyph-red-cyan";
+    this.vbConfig = { ...this.vbConfig, stereoMode: norm };
+    this.bridge.set_vb_stereo_mode?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setVbEyeSelect(eyeSelect: VbEyeSelect): void {
+    const norm: VbEyeSelect = eyeSelect === "right" ? "right" : "left";
+    this.vbConfig = { ...this.vbConfig, eyeSelect: norm };
+    this.bridge.set_vb_eye_select?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setVbAnaglyphGhosting(ghosting: number): void {
+    const norm = Math.max(0, Math.min(100, Math.round(Number(ghosting) || 0)));
+    this.vbConfig = { ...this.vbConfig, anaglyphGhosting: norm };
+    this.bridge.set_vb_anaglyph_ghosting?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setVbParallaxScale(scale: number): void {
+    const raw = Number(scale);
+    const norm = Number.isFinite(raw) ? Math.max(0, Math.min(200, Math.round(raw))) : 100;
+    this.vbConfig = { ...this.vbConfig, parallaxScale: norm };
+    this.bridge.set_vb_parallax_scale?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setVbConfig(config: VbRuntimeConfig): void {
+    const stereoMode: VbStereoMode =
+      config.stereoMode === "2d-red" ||
+      config.stereoMode === "2d-grayscale" ||
+      config.stereoMode === "sbs-3d" ||
+      config.stereoMode === "anaglyph-red-blue"
+        ? config.stereoMode
+        : "anaglyph-red-cyan";
+    const eyeSelect: VbEyeSelect = config.eyeSelect === "right" ? "right" : "left";
+    const rawGhost = Number(config.anaglyphGhosting);
+    const anaglyphGhosting = Number.isFinite(rawGhost)
+      ? Math.max(0, Math.min(100, Math.round(rawGhost)))
+      : DEFAULT_VB_RUNTIME_CONFIG.anaglyphGhosting;
+    const rawParallax = Number(config.parallaxScale);
+    const parallaxScale = Number.isFinite(rawParallax)
+      ? Math.max(0, Math.min(200, Math.round(rawParallax)))
+      : DEFAULT_VB_RUNTIME_CONFIG.parallaxScale;
+    this.vbConfig = {
+      stereoMode,
+      eyeSelect,
+      anaglyphGhosting,
+      parallaxScale,
+    };
+    if (typeof this.bridge.set_vb_config === "function") {
+      this.bridge.set_vb_config(stereoMode, eyeSelect, anaglyphGhosting, parallaxScale);
+    } else {
+      this.bridge.set_vb_stereo_mode?.(stereoMode);
+      this.bridge.set_vb_eye_select?.(eyeSelect);
+      this.bridge.set_vb_anaglyph_ghosting?.(anaglyphGhosting);
+      this.bridge.set_vb_parallax_scale?.(parallaxScale);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getVbConfig(): VbRuntimeConfig {
+    return { ...this.vbConfig };
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -3086,6 +3415,15 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "cps") {
       return this.getMediaBytes(CPS_MEDIA_SLOT.EEPROM);
     }
+    if (this.descriptor.slug === "ws") {
+      return this.getMediaBytes(WS_MEDIA_SLOT.SRAM);
+    }
+    if (this.descriptor.slug === "ngp") {
+      return this.getMediaBytes(NGP_MEDIA_SLOT.FLASH);
+    }
+    if (this.descriptor.slug === "vb") {
+      return this.getMediaBytes(VB_MEDIA_SLOT.SRAM);
+    }
     return null;
   }
 
@@ -3161,6 +3499,21 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(CPS_MEDIA_SLOT.EEPROM, bytes, true);
       this.activeWritableSlotIds.add(CPS_MEDIA_SLOT.EEPROM);
       this.mountedWritableSlots.set(CPS_MEDIA_SLOT.EEPROM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "ws" && bytes.byteLength > 0) {
+      this.bridge.mount_media(WS_MEDIA_SLOT.SRAM, bytes, true);
+      this.activeWritableSlotIds.add(WS_MEDIA_SLOT.SRAM);
+      this.mountedWritableSlots.set(WS_MEDIA_SLOT.SRAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "ngp" && bytes.byteLength > 0) {
+      this.bridge.mount_media(NGP_MEDIA_SLOT.FLASH, bytes, true);
+      this.activeWritableSlotIds.add(NGP_MEDIA_SLOT.FLASH);
+      this.mountedWritableSlots.set(NGP_MEDIA_SLOT.FLASH, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "vb" && bytes.byteLength > 0) {
+      this.bridge.mount_media(VB_MEDIA_SLOT.SRAM, bytes, true);
+      this.activeWritableSlotIds.add(VB_MEDIA_SLOT.SRAM);
+      this.mountedWritableSlots.set(VB_MEDIA_SLOT.SRAM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -3248,6 +3601,9 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   "32x": "Wasmulator32x",
   neogeo: "WasmulatorNeoGeo",
   cps: "WasmulatorCps",
+  ws: "WasmulatorWs",
+  ngp: "WasmulatorNgp",
+  vb: "WasmulatorVb",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

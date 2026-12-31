@@ -19,10 +19,23 @@ import {
   NEOGEO_DISPLAY_HEIGHT,
   NEOGEO_DISPLAY_WIDTH,
   NEOGEO_MVS_FPS,
+  NGP_DISPLAY_HEIGHT,
+  NGP_DISPLAY_WIDTH,
+  NGP_FPS,
   SATURN_NTSC_FPS,
   SATURN_PAL_FPS,
   SEGA32X_NTSC_FPS,
   SEGA32X_PAL_FPS,
+  VB_DISPLAY_HEIGHT,
+  VB_DISPLAY_WIDTH,
+  VB_FPS,
+  VB_SBS_DISPLAY_HEIGHT,
+  VB_SBS_DISPLAY_WIDTH,
+  WS_DISPLAY_HEIGHT,
+  WS_DISPLAY_WIDTH,
+  WS_FPS,
+  WS_TATE_DISPLAY_HEIGHT,
+  WS_TATE_DISPLAY_WIDTH,
   X68K_FPS_15KHZ,
   X68K_FPS_31KHZ,
   type CpsBoardProfile,
@@ -37,13 +50,21 @@ import {
   type NdsDualScreenLayout,
   type NeoGeoMachineMode,
   type NeoGeoRegion,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
   type SaturnDeinterlaceMode,
   type SaturnRegion,
   type SecondaryDisplayMeta,
   type Sega32xRegion,
   type SnesDeinterlaceMode,
   type SystemSlug,
+  type VbEyeSelect,
+  type VbStereoMode,
   type VideoSurfaceView,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
 } from "../abi/types.js";
 
 export type ParMode = "8:7" | "1:1" | "4:3" | "3:4" | "16:9";
@@ -295,6 +316,32 @@ export function createCalibrationForSystem(
         overscanCrop: false,
         lcdColorCorrection: false,
         tateRotation: "normal",
+        ...overrides,
+      };
+    case "ws":
+      // WonderSwan Color reflective LCD color correction executes natively inside the 2D PPU via set_ws_config
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "ngp":
+      // Neo Geo Pocket Color reflective LCD color correction executes natively inside K2GE via set_ngp_config
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "vb":
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: false,
         ...overrides,
       };
     case "nes":
@@ -1270,6 +1317,354 @@ export function describeCpsDisplayMode(options?: {
     aspectLabel: dims.aspectLabel,
     nativeFpsNum: CPS_FPS.num,
     nativeFpsDen: CPS_FPS.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface WsDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly model: WsModel;
+  readonly orientation: WsOrientation;
+  readonly isVertical: boolean;
+  readonly aspectLabel: "14:9" | "9:14";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/**
+ * Resolves Bandai WonderSwan / Color active pixel dimensions (`224×144` landscape `14:9`
+ * or `144×224` vertical TATE `9:14`, `1:1` PAR).
+ */
+export function resolveWsDisplayDimensions(
+  orientation: WsOrientation,
+  cartHeaderVertical = false,
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly aspectLabel: "14:9" | "9:14";
+  readonly isVertical: boolean;
+} {
+  const isVertical =
+    orientation === "vertical" || (orientation === "auto" && Boolean(cartHeaderVertical));
+  if (isVertical) {
+    return {
+      width: WS_TATE_DISPLAY_WIDTH,
+      height: WS_TATE_DISPLAY_HEIGHT,
+      aspectLabel: "9:14",
+      isVertical: true,
+    };
+  }
+  return {
+    width: WS_DISPLAY_WIDTH,
+    height: WS_DISPLAY_HEIGHT,
+    aspectLabel: "14:9",
+    isVertical: false,
+  };
+}
+
+/**
+ * Clean-room 8-shade WonderSwan Mono LCD RGB palette LUT (`0` lightest .. `7` darkest).
+ */
+export function resolveWsMonoPaletteRgb(
+  palette: WsMonoPalette,
+): readonly GbRgbTriple[] {
+  if (palette === "grayscale") {
+    return [
+      [0xf4, 0xf6, 0xf4],
+      [0xd2, 0xd6, 0xd2],
+      [0xb0, 0xb4, 0xb0],
+      [0x8e, 0x92, 0x8e],
+      [0x6c, 0x70, 0x6c],
+      [0x4a, 0x4e, 0x4a],
+      [0x28, 0x2c, 0x28],
+      [0x10, 0x12, 0x10],
+    ];
+  }
+  if (palette === "amber") {
+    return [
+      [0xff, 0xe8, 0xb8],
+      [0xe4, 0xc2, 0x84],
+      [0xc6, 0x9c, 0x58],
+      [0xa4, 0x78, 0x36],
+      [0x80, 0x56, 0x20],
+      [0x5a, 0x38, 0x12],
+      [0x36, 0x1e, 0x08],
+      [0x18, 0x0c, 0x04],
+    ];
+  }
+  // Classic WonderSwan reflective FSTN green-olive tint
+  return [
+    [0xdc, 0xe4, 0xc8],
+    [0xc0, 0xcc, 0xaa],
+    [0xa2, 0xb0, 0x8c],
+    [0x84, 0x94, 0x6e],
+    [0x66, 0x76, 0x54],
+    [0x48, 0x58, 0x3c],
+    [0x2c, 0x3a, 0x24],
+    [0x14, 0x1e, 0x10],
+  ];
+}
+
+export function describeWsDisplayMode(options?: {
+  readonly model?: WsModel;
+  readonly orientation?: WsOrientation;
+  readonly cartHeaderVertical?: boolean;
+  readonly autoRotateControls?: boolean;
+  readonly lcdColorCorrection?: boolean;
+  readonly lcdPersistence?: boolean;
+}): WsDisplayModeInfo {
+  const model: WsModel =
+    options?.model === "mono" ||
+    options?.model === "color" ||
+    options?.model === "swancrystal"
+      ? options.model
+      : "auto";
+  const orientation: WsOrientation =
+    options?.orientation === "horizontal" || options?.orientation === "vertical"
+      ? options.orientation
+      : "auto";
+  const dims = resolveWsDisplayDimensions(orientation, options?.cartHeaderVertical ?? false);
+  const hzText = (WS_FPS.num / WS_FPS.den).toFixed(4);
+  const flags: string[] = [
+    model === "auto" ? "Auto" : model === "swancrystal" ? "SwanCrystal" : model.toUpperCase(),
+    dims.isVertical ? "Vertical TATE 90°" : "Horizontal",
+    `${hzText} Hz`,
+    dims.aspectLabel,
+  ];
+  if (dims.isVertical && options?.autoRotateControls !== false) {
+    flags.push("Auto-Rotate Controls");
+  }
+  if (options?.lcdPersistence) flags.push("Persistence");
+  return {
+    width: dims.width,
+    height: dims.height,
+    model,
+    orientation,
+    isVertical: dims.isVertical,
+    aspectLabel: dims.aspectLabel,
+    nativeFpsNum: WS_FPS.num,
+    nativeFpsDen: WS_FPS.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface NgpDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly model: NgpModel;
+  readonly language: NgpLanguage;
+  readonly monoPalette: NgpMonoPalette;
+  readonly aspectLabel: "20:19";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/**
+ * Clean-room 8-shade Neo Geo Pocket K1GE monochrome palette LUT (`0` lightest .. `7` darkest).
+ */
+export function resolveNgpMonoPaletteRgb(
+  palette: NgpMonoPalette,
+): readonly GbRgbTriple[] {
+  if (palette === "k1ge-green") {
+    return [
+      [0xe0, 0xf4, 0xd4],
+      [0xbe, 0xd8, 0xb0],
+      [0x9a, 0xba, 0x8a],
+      [0x78, 0x9a, 0x68],
+      [0x58, 0x78, 0x48],
+      [0x3c, 0x58, 0x2e],
+      [0x22, 0x38, 0x1a],
+      [0x0e, 0x1a, 0x0a],
+    ];
+  }
+  if (palette === "k1ge-amber") {
+    return [
+      [0xff, 0xe8, 0xb4],
+      [0xe2, 0xc0, 0x80],
+      [0xc2, 0x98, 0x52],
+      [0xa0, 0x74, 0x30],
+      [0x7c, 0x52, 0x1c],
+      [0x58, 0x34, 0x10],
+      [0x36, 0x1c, 0x08],
+      [0x18, 0x0c, 0x04],
+    ];
+  }
+  if (palette === "k1ge-red") {
+    return [
+      [0xff, 0xdc, 0xd8],
+      [0xe2, 0xb0, 0xaa],
+      [0xc2, 0x86, 0x80],
+      [0xa0, 0x60, 0x5a],
+      [0x7c, 0x40, 0x3c],
+      [0x58, 0x28, 0x24],
+      [0x36, 0x14, 0x12],
+      [0x18, 0x08, 0x08],
+    ];
+  }
+  // Grayscale K1GE default
+  return [
+    [0xf4, 0xf4, 0xf4],
+    [0xd2, 0xd2, 0xd2],
+    [0xb0, 0xb0, 0xb0],
+    [0x8e, 0x8e, 0x8e],
+    [0x6c, 0x6c, 0x6c],
+    [0x4a, 0x4a, 0x4a],
+    [0x28, 0x28, 0x28],
+    [0x0e, 0x0e, 0x0e],
+  ];
+}
+
+export function describeNgpDisplayMode(options?: {
+  readonly model?: NgpModel;
+  readonly language?: NgpLanguage;
+  readonly monoPalette?: NgpMonoPalette;
+  readonly lcdColorCorrection?: boolean;
+}): NgpDisplayModeInfo {
+  const model: NgpModel =
+    options?.model === "mono" || options?.model === "color" ? options.model : "auto";
+  const language: NgpLanguage = options?.language === "jp" ? "jp" : "en";
+  const monoPalette: NgpMonoPalette =
+    options?.monoPalette === "k1ge-green" ||
+    options?.monoPalette === "k1ge-amber" ||
+    options?.monoPalette === "k1ge-red"
+      ? options.monoPalette
+      : "grayscale";
+  const hzText = (NGP_FPS.num / NGP_FPS.den).toFixed(4);
+  const flags: string[] = [
+    model === "auto" ? "Auto" : model === "mono" ? "K1GE Mono" : "K2GE Color",
+    language.toUpperCase(),
+    `${hzText} Hz`,
+    "20:19",
+  ];
+  if (options?.lcdColorCorrection !== false) flags.push("LCD CC");
+  return {
+    width: NGP_DISPLAY_WIDTH,
+    height: NGP_DISPLAY_HEIGHT,
+    model,
+    language,
+    monoPalette,
+    aspectLabel: "20:19",
+    nativeFpsNum: NGP_FPS.num,
+    nativeFpsDen: NGP_FPS.den,
+    label: `${NGP_DISPLAY_WIDTH}×${NGP_DISPLAY_HEIGHT} (${flags.join(" · ")})`,
+  };
+}
+
+export interface VbDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly stereoMode: VbStereoMode;
+  readonly eyeSelect: VbEyeSelect;
+  readonly isSbs3d: boolean;
+  readonly aspectLabel: "12:7" | "24:7";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/**
+ * Resolves Nintendo Virtual Boy active pixel dimensions:
+ * - `384×224` (`12:7`, `1:1` PAR) in 2D & Anaglyph modes
+ * - `768×224` (`24:7`, `1:1` PAR) in Side-by-Side 3D (`"sbs-3d"`).
+ */
+export function resolveVbDisplayDimensions(
+  stereoMode: VbStereoMode,
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly aspectLabel: "12:7" | "24:7";
+  readonly isSbs3d: boolean;
+} {
+  if (stereoMode === "sbs-3d") {
+    return {
+      width: VB_SBS_DISPLAY_WIDTH,
+      height: VB_SBS_DISPLAY_HEIGHT,
+      aspectLabel: "24:7",
+      isSbs3d: true,
+    };
+  }
+  return {
+    width: VB_DISPLAY_WIDTH,
+    height: VB_DISPLAY_HEIGHT,
+    aspectLabel: "12:7",
+    isSbs3d: false,
+  };
+}
+
+/**
+ * Composites Virtual Boy dual-eye LED brightness intensities (`0..255` each) into a single
+ * RGB triple according to the active stereoscopic mode (`anaglyph-red-cyan`, `anaglyph-red-blue`,
+ * `2d-red`, `2d-grayscale`) and anti-ghosting percentage (`0..100`).
+ */
+export function compositeVbStereoPixel(
+  leftIntensity: number,
+  rightIntensity: number,
+  stereoMode: VbStereoMode,
+  eyeSelect: VbEyeSelect = "left",
+  anaglyphGhosting = 0,
+): GbRgbTriple {
+  const l = clampColorChannel(leftIntensity);
+  const r = clampColorChannel(rightIntensity);
+  if (stereoMode === "2d-red") {
+    const v = eyeSelect === "right" ? r : l;
+    return [v, 0, 0];
+  }
+  if (stereoMode === "2d-grayscale") {
+    const v = eyeSelect === "right" ? r : l;
+    return [v, v, v];
+  }
+  const ghost = Math.max(0, Math.min(100, anaglyphGhosting)) / 100;
+  const bleedL = clampColorChannel(l - r * ghost * 0.25);
+  const bleedR = clampColorChannel(r - l * ghost * 0.25);
+  if (stereoMode === "anaglyph-red-blue") {
+    return [bleedL, 0, bleedR];
+  }
+  // Default: anaglyph-red-cyan (Left -> Red, Right -> Green+Blue)
+  return [bleedL, bleedR, bleedR];
+}
+
+export function describeVbDisplayMode(options?: {
+  readonly stereoMode?: VbStereoMode;
+  readonly eyeSelect?: VbEyeSelect;
+  readonly anaglyphGhosting?: number;
+  readonly parallaxScale?: number;
+}): VbDisplayModeInfo {
+  const stereoMode: VbStereoMode =
+    options?.stereoMode === "2d-red" ||
+    options?.stereoMode === "2d-grayscale" ||
+    options?.stereoMode === "sbs-3d" ||
+    options?.stereoMode === "anaglyph-red-blue"
+      ? options.stereoMode
+      : "anaglyph-red-cyan";
+  const eyeSelect: VbEyeSelect = options?.eyeSelect === "right" ? "right" : "left";
+  const dims = resolveVbDisplayDimensions(stereoMode);
+  const hzText = (VB_FPS.num / VB_FPS.den).toFixed(4);
+  const modeLabel =
+    stereoMode === "sbs-3d"
+      ? "SBS 3D"
+      : stereoMode === "2d-red"
+        ? `2D Red (${eyeSelect === "right" ? "R" : "L"})`
+        : stereoMode === "2d-grayscale"
+          ? `2D Grayscale (${eyeSelect === "right" ? "R" : "L"})`
+          : stereoMode === "anaglyph-red-blue"
+            ? "Anaglyph R/B"
+            : "Anaglyph R/C";
+  const flags: string[] = [modeLabel, `${hzText} Hz`, dims.aspectLabel];
+  if (typeof options?.parallaxScale === "number" && options.parallaxScale !== 100) {
+    flags.push(`Parallax ${Math.round(options.parallaxScale)}%`);
+  }
+  return {
+    width: dims.width,
+    height: dims.height,
+    stereoMode,
+    eyeSelect,
+    isSbs3d: dims.isSbs3d,
+    aspectLabel: dims.aspectLabel,
+    nativeFpsNum: VB_FPS.num,
+    nativeFpsDen: VB_FPS.den,
     label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
   };
 }

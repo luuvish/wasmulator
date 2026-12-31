@@ -13,10 +13,13 @@ import {
   INPUT_PORT_COUNT,
   keyboardLayoutToCode,
   MIC_FLAG,
+  NGP_BUTTON_BITS,
   packInputFrame,
   PAD_BIT,
   padButtonBit,
   POINTER_FLAG,
+  VB_BUTTON_BITS,
+  WS_BUTTON_BITS,
   type InputFrameState,
 } from "../abi/input-frame.js";
 import {
@@ -527,6 +530,47 @@ const CPS_P2_KEYS: Record<string, string> = {
   COIN: "Digit6",
 };
 
+const WS_P1_KEYS: Record<string, string> = {
+  X1: "ArrowUp",
+  X2: "ArrowRight",
+  X3: "ArrowDown",
+  X4: "ArrowLeft",
+  Y1: "KeyW",
+  Y2: "KeyD",
+  Y3: "KeyS",
+  Y4: "KeyA",
+  A: "KeyX",
+  B: "KeyZ",
+  START: "Enter",
+};
+
+const NGP_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  OPTION: "Enter",
+};
+
+const VB_P1_KEYS: Record<string, string> = {
+  L_UP: "KeyW",
+  L_DOWN: "KeyS",
+  L_LEFT: "KeyA",
+  L_RIGHT: "KeyD",
+  R_UP: "ArrowUp",
+  R_DOWN: "ArrowDown",
+  R_LEFT: "ArrowLeft",
+  R_RIGHT: "ArrowRight",
+  A: "KeyX",
+  B: "KeyZ",
+  L: "KeyQ",
+  R: "KeyE",
+  START: "Enter",
+  SELECT: "ShiftRight",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -635,7 +679,19 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
                 : gamepadIndex === 1
                   ? CPS_P2_KEYS
                   : {}
-              : descriptor.slug === "n64"
+              : descriptor.slug === "ws"
+                ? gamepadIndex === 0
+                  ? WS_P1_KEYS
+                  : {}
+                : descriptor.slug === "ngp"
+                  ? gamepadIndex === 0
+                    ? NGP_P1_KEYS
+                    : {}
+                  : descriptor.slug === "vb"
+                    ? gamepadIndex === 0
+                      ? VB_P1_KEYS
+                      : {}
+                    : descriptor.slug === "n64"
             ? gamepadIndex === 0
               ? N64_P1_KEYS
               : gamepadIndex === 1
@@ -1819,6 +1875,9 @@ export class InputManager {
     const isSaturnGamepad = this.descriptor.slug === "saturn";
     const isNeoGeoGamepad = this.descriptor.slug === "neogeo";
     const isCpsGamepad = this.descriptor.slug === "cps";
+    const isWsGamepad = this.descriptor.slug === "ws";
+    const isNgpGamepad = this.descriptor.slug === "ngp";
+    const isVbGamepad = this.descriptor.slug === "vb";
 
     let mask = 0;
     for (const [idx, defaultBtnName] of GAMEPAD_STANDARD_BUTTONS) {
@@ -1859,6 +1918,32 @@ export class InputManager {
           else if (idx === 10 && portId === 0) btnName = "SERVICE";
           else if (idx === 11 && portId === 0) btnName = "TEST";
           else if (idx < 12 || idx > 15) btnName = "";
+        } else if (isWsGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 9) btnName = "START";
+          else if (idx === 12) btnName = "X1";
+          else if (idx === 13) btnName = "X3";
+          else if (idx === 14) btnName = "X4";
+          else if (idx === 15) btnName = "X2";
+          else btnName = "";
+        } else if (isNgpGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 8 || idx === 9) btnName = "OPTION";
+          else if (idx < 12 || idx > 15) btnName = "";
+        } else if (isVbGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 4 || idx === 6) btnName = "L";
+          else if (idx === 5 || idx === 7) btnName = "R";
+          else if (idx === 8) btnName = "SELECT";
+          else if (idx === 9) btnName = "START";
+          else if (idx === 12) btnName = "L_UP";
+          else if (idx === 13) btnName = "L_DOWN";
+          else if (idx === 14) btnName = "L_LEFT";
+          else if (idx === 15) btnName = "L_RIGHT";
+          else btnName = "";
         }
         if (btnName) {
           mask |= padButtonBit(btnName, this.descriptor.slug);
@@ -1897,9 +1982,33 @@ export class InputManager {
     const lt = analogTriggerToI16(rawLT);
     const rt = analogTriggerToI16(rawRT);
 
-    // Map left stick tilt to D-Pad ONLY on digital-only systems (8/16-bit/NDS);
-    // analog-capable systems (PSP/PS1/N64/DC) keep left stick and D-Pad cleanly independent.
-    if (!this.hasAnalogStick()) {
+    // Map left/right analog stick tilt cleanly for handhelds with system-specific bitmasks
+    // (WonderSwan X1–X4 / Y1–Y4, NGP D-Pad, Virtual Boy L-Pad & Right Stick -> R-Pad)
+    // and digital-only systems; analog-capable systems (PSP/PS1/N64/DC) keep left stick independent.
+    if (isWsGamepad) {
+      if (rawLY < -0.45) mask |= WS_BUTTON_BITS.X1;
+      else if (rawLY > 0.45) mask |= WS_BUTTON_BITS.X3;
+      if (rawLX > 0.45) mask |= WS_BUTTON_BITS.X2;
+      else if (rawLX < -0.45) mask |= WS_BUTTON_BITS.X4;
+      if (rawRY < -0.45) mask |= WS_BUTTON_BITS.Y1;
+      else if (rawRY > 0.45) mask |= WS_BUTTON_BITS.Y3;
+      if (rawRX > 0.45) mask |= WS_BUTTON_BITS.Y2;
+      else if (rawRX < -0.45) mask |= WS_BUTTON_BITS.Y4;
+    } else if (isNgpGamepad) {
+      if (rawLX < -0.45) mask |= NGP_BUTTON_BITS.LEFT;
+      else if (rawLX > 0.45) mask |= NGP_BUTTON_BITS.RIGHT;
+      if (rawLY < -0.45) mask |= NGP_BUTTON_BITS.UP;
+      else if (rawLY > 0.45) mask |= NGP_BUTTON_BITS.DOWN;
+    } else if (isVbGamepad) {
+      if (rawLX < -0.45) mask |= VB_BUTTON_BITS.L_LEFT;
+      else if (rawLX > 0.45) mask |= VB_BUTTON_BITS.L_RIGHT;
+      if (rawLY < -0.45) mask |= VB_BUTTON_BITS.L_UP;
+      else if (rawLY > 0.45) mask |= VB_BUTTON_BITS.L_DOWN;
+      if (rawRX < -0.45) mask |= VB_BUTTON_BITS.R_LEFT;
+      else if (rawRX > 0.45) mask |= VB_BUTTON_BITS.R_RIGHT;
+      if (rawRY < -0.45) mask |= VB_BUTTON_BITS.R_UP;
+      else if (rawRY > 0.45) mask |= VB_BUTTON_BITS.R_DOWN;
+    } else if (!this.hasAnalogStick()) {
       if (rawLX < -0.45) mask |= BUTTON_BITS.LEFT;
       else if (rawLX > 0.45) mask |= BUTTON_BITS.RIGHT;
       if (rawLY < -0.45) mask |= BUTTON_BITS.UP;

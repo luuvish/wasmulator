@@ -6,6 +6,7 @@ import {
   applyGgLcdColorCorrectionRgb,
   applyPceCompositeColorSpaceRgb,
   cloneGbDmgPalette,
+  compositeVbStereoPixel,
   generateNtscYiqPalette,
   ggCram12ToRgb888,
   mdCram9ToRgb888,
@@ -13,8 +14,12 @@ import {
   resolveCpsDisplayDimensions,
   resolveGbDmgPalette,
   resolveNeoGeoNativeFps,
+  resolveNgpMonoPaletteRgb,
   resolveSaturnNativeFps,
   resolveSega32xNativeFps,
+  resolveVbDisplayDimensions,
+  resolveWsDisplayDimensions,
+  resolveWsMonoPaletteRgb,
   smsCram6ToRgb888,
 } from "../renderer/calibration.js";
 import {
@@ -23,14 +28,20 @@ import {
   createFormattedCpsEeprom,
   createFormattedNeoGeoMemcard,
   createFormattedNeoGeoNvram,
+  createFormattedNgpFlashSave,
   createFormattedPceBram,
   createFormattedSaturnBackupRam,
+  createFormattedVbSram,
+  createFormattedWsSram,
   inspectCpsMediaHeader,
   inspectGbCartridgeHeader,
   inspectMdMediaHeader,
   inspectNeoGeoMediaHeader,
+  inspectNgpCartridgeHeader,
   inspectSega32xMediaHeader,
   inspectSmsMediaHeader,
+  inspectVbCartridgeHeader,
+  inspectWsCartridgeHeader,
   normalizePceBramBytes,
   packGbBatteryAndRtc,
   PC98_COW_BLOCK_SIZE,
@@ -38,6 +49,7 @@ import {
   validateDcFirmwareBytes,
   validateGbBootRomBytes,
   validateNeoGeoFirmwareBytes,
+  validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
@@ -45,6 +57,7 @@ import {
   validateSaturnFirmwareBytes,
   validateSega32xFirmwareBytes,
   validateSmsFirmwareBytes,
+  validateWsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
 import { MemoryBlockDevice } from "../storage/block-storage.js";
@@ -139,11 +152,15 @@ import {
   createEmptyInputFrame,
   MIC_FLAG,
   NEOGEO_BUTTON_BITS,
+  NGP_BUTTON_BITS,
   PAD_BIT,
   POINTER_FLAG,
   unpackInputFrame,
+  VB_BUTTON_BITS,
+  WS_BUTTON_BITS,
 } from "./input-frame.js";
 import { rotateCpsDpadBits } from "../worker/cps-control.js";
+import { resolveWsEffectiveVertical, rotateWsInputBits } from "../worker/ws-control.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
   CPS_DISPLAY_HEIGHT,
@@ -174,6 +191,7 @@ import {
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
+  DEFAULT_NGP_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -185,6 +203,8 @@ import {
   DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_VB_RUNTIME_CONFIG,
+  DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   GB_BOOT_ROM_SIZE_BYTES,
@@ -260,6 +280,11 @@ import {
   NEOGEO_MEDIA_SLOT,
   NEOGEO_MEMCARD_SIZE_BYTES,
   NEOGEO_MVS_NVRAM_SIZE_BYTES,
+  NGP_BIOS_SIZE_BYTES,
+  NGP_DISPLAY_HEIGHT,
+  NGP_DISPLAY_WIDTH,
+  NGP_FPS,
+  NGP_MEDIA_SLOT,
   SEGA32X_BOOT_G_SIZE_BYTES,
   SEGA32X_BOOT_M_SIZE_BYTES,
   SEGA32X_BOOT_S_SIZE_BYTES,
@@ -280,6 +305,21 @@ import {
   SNES_PAL_FPS,
   SystemId,
   systemIdFromSlug,
+  VB_DISPLAY_HEIGHT,
+  VB_DISPLAY_MAX_HEIGHT,
+  VB_DISPLAY_MAX_WIDTH,
+  VB_DISPLAY_WIDTH,
+  VB_FPS,
+  VB_MEDIA_SLOT,
+  VB_SRAM_DEFAULT_SIZE_BYTES,
+  WS_BOOT_COLOR_SIZE_BYTES,
+  WS_DISPLAY_HEIGHT,
+  WS_DISPLAY_MAX_HEIGHT,
+  WS_DISPLAY_MAX_WIDTH,
+  WS_DISPLAY_WIDTH,
+  WS_FPS,
+  WS_MEDIA_SLOT,
+  WS_SRAM_DEFAULT_SIZE_BYTES,
   X68K_CGROM_SIZE_BYTES,
   X68K_DISPLAY_MAX_HEIGHT,
   X68K_DISPLAY_MAX_WIDTH,
@@ -341,6 +381,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -370,7 +415,14 @@ import {
   type SnesVideoOptions,
   type SystemDescriptor,
   type SystemSlug,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
   type VideoSurfaceView,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kCowOverlayStats,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
@@ -2503,6 +2555,206 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         defaultRewindStride: 1,
       };
     }
+    case "ws": {
+      return {
+        id: SystemId.Ws,
+        slug: "ws",
+        displayName: "Bandai WonderSwan / Color",
+        nativeFpsNum: WS_FPS.num,
+        nativeFpsDen: WS_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "WonderSwan LCD",
+            maxWidth: WS_DISPLAY_MAX_WIDTH,
+            maxHeight: WS_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 14,
+            aspectDen: 9,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "WonderSwan Dual-D-Pad Controls",
+            device: {
+              kind: "gamepad",
+              buttons: ["X1", "X2", "X3", "X4", "Y1", "Y2", "Y3", "Y4", "A", "B", "START"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: WS_MEDIA_SLOT.CART,
+            label: "Cartridge (.ws / .wsc)",
+            extensions: [".ws", ".wsc"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: WS_MEDIA_SLOT.SRAM,
+            label: "Save RAM / EEPROM",
+            extensions: [".sav", ".srm", ".eep"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "ws-boot",
+            label: "WonderSwan Boot ROM (4 KiB Mono / 8 KiB Color, optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: WS_BOOT_COLOR_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "ngp": {
+      return {
+        id: SystemId.Ngp,
+        slug: "ngp",
+        displayName: "SNK Neo Geo Pocket / Color",
+        nativeFpsNum: NGP_FPS.num,
+        nativeFpsDen: NGP_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "K1GE / K2GE LCD",
+            maxWidth: NGP_DISPLAY_WIDTH,
+            maxHeight: NGP_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 20,
+            aspectDen: 19,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "NGP Thumbstick Controls",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "OPTION"],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: NGP_MEDIA_SLOT.CART,
+            label: "Cartridge (.ngp / .ngc / .npc)",
+            extensions: [".ngp", ".ngc", ".npc"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: NGP_MEDIA_SLOT.FLASH,
+            label: "Flash Save (.ngf / .sav / .fla)",
+            extensions: [".ngf", ".sav", ".fla"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "ngp-bios",
+            label: "Neo Geo Pocket BIOS ROM (64 KiB, optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: NGP_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "vb": {
+      return {
+        id: SystemId.Vb,
+        slug: "vb",
+        displayName: "Nintendo Virtual Boy",
+        nativeFpsNum: VB_FPS.num,
+        nativeFpsDen: VB_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VIP Stereoscopic Display",
+            maxWidth: VB_DISPLAY_MAX_WIDTH,
+            maxHeight: VB_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 12,
+            aspectDen: 7,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Virtual Boy Dual-D-Pad",
+            device: {
+              kind: "gamepad",
+              buttons: [
+                "L_UP",
+                "L_DOWN",
+                "L_LEFT",
+                "L_RIGHT",
+                "R_UP",
+                "R_DOWN",
+                "R_LEFT",
+                "R_RIGHT",
+                "A",
+                "B",
+                "L",
+                "R",
+                "START",
+                "SELECT",
+              ],
+              axes: [],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: VB_MEDIA_SLOT.CART,
+            label: "Cartridge (.vb / .vboy / .bin)",
+            extensions: [".vb", ".vboy", ".bin"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: VB_MEDIA_SLOT.SRAM,
+            label: "Battery SRAM (.sav / .srm)",
+            extensions: [".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -2778,6 +3030,15 @@ export class MockCore implements CoreInstance {
   private neogeoLastButtons: [number, number] = [0, 0];
   private cpsConfig: CpsRuntimeConfig = { ...DEFAULT_CPS_RUNTIME_CONFIG };
   private cpsLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
+  private wsConfig: WsRuntimeConfig = { ...DEFAULT_WS_RUNTIME_CONFIG };
+  private wsCartHeaderVertical = false;
+  private wsCartColorSupported = true;
+  private wsLastEffectiveButtons = 0;
+  private ngpConfig: NgpRuntimeConfig = { ...DEFAULT_NGP_RUNTIME_CONFIG };
+  private ngpCartColorSupported = true;
+  private ngpLastButtons = 0;
+  private vbConfig: VbRuntimeConfig = { ...DEFAULT_VB_RUNTIME_CONFIG };
+  private vbLastButtons = 0;
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -2931,6 +3192,33 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (slug === "ws") {
+      this.width = WS_DISPLAY_WIDTH;
+      this.height = WS_DISPLAY_HEIGHT;
+      this.mediaSlots.set(WS_MEDIA_SLOT.SRAM, {
+        name: "ws-save.sav",
+        bytes: createFormattedWsSram(WS_SRAM_DEFAULT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "ngp") {
+      this.width = NGP_DISPLAY_WIDTH;
+      this.height = NGP_DISPLAY_HEIGHT;
+      this.mediaSlots.set(NGP_MEDIA_SLOT.FLASH, {
+        name: "ngp-save.ngf",
+        bytes: createFormattedNgpFlashSave(64),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "vb") {
+      this.width = VB_DISPLAY_WIDTH;
+      this.height = VB_DISPLAY_HEIGHT;
+      this.mediaSlots.set(VB_MEDIA_SLOT.SRAM, {
+        name: "vb-save.sav",
+        bytes: createFormattedVbSram(VB_SRAM_DEFAULT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -3045,7 +3333,10 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
+      (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
@@ -3053,6 +3344,27 @@ export class MockCore implements CoreInstance {
         this.mediaSlots.set(CPS_MEDIA_SLOT.EEPROM, {
           name,
           bytes: copy.byteLength > 0 ? copy : createFormattedCpsEeprom(CPS_EEPROM_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      } else if (this.descriptor.slug === "ws") {
+        this.mediaSlots.set(WS_MEDIA_SLOT.SRAM, {
+          name,
+          bytes: copy.byteLength > 0 ? copy : createFormattedWsSram(WS_SRAM_DEFAULT_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      } else if (this.descriptor.slug === "ngp") {
+        this.mediaSlots.set(NGP_MEDIA_SLOT.FLASH, {
+          name,
+          bytes: copy.byteLength > 0 ? copy : createFormattedNgpFlashSave(64),
+          writable: true,
+          dirty: false,
+        });
+      } else if (this.descriptor.slug === "vb") {
+        this.mediaSlots.set(VB_MEDIA_SLOT.SRAM, {
+          name,
+          bytes: copy.byteLength > 0 ? copy : createFormattedVbSram(VB_SRAM_DEFAULT_SIZE_BYTES),
           writable: true,
           dirty: false,
         });
@@ -3088,6 +3400,24 @@ export class MockCore implements CoreInstance {
       if (this.cpsConfig.board === "auto" && info.suggestedBoard !== "auto") {
         this.cpsConfig = { ...this.cpsConfig, board: info.suggestedBoard };
       }
+    }
+
+    if (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
+      const info = inspectWsCartridgeHeader(name, copy);
+      this.wsCartHeaderVertical = info.isVertical;
+      this.wsCartColorSupported = info.colorSupported;
+      const dims = resolveWsDisplayDimensions(this.wsConfig.orientation, this.wsCartHeaderVertical);
+      this.width = dims.width;
+      this.height = dims.height;
+    }
+
+    if (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) {
+      const info = inspectNgpCartridgeHeader(name, copy);
+      this.ngpCartColorSupported = info.colorSupported;
+    }
+
+    if (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.CART) {
+      void inspectVbCartridgeHeader(name, copy);
     }
 
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
@@ -3267,7 +3597,10 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
+      (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
     ) {
       this.batteryRam.fill(0);
       if (this.descriptor.slug === "gb") {
@@ -3353,6 +3686,16 @@ export class MockCore implements CoreInstance {
       const check = validateNeoGeoFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Neo Geo firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "ws") {
+      const check = validateWsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid WonderSwan firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "ngp") {
+      const check = validateNgpFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Neo Geo Pocket firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -4159,6 +4502,188 @@ export class MockCore implements CoreInstance {
     return this.cpsLastEffectiveButtons[port & 3] ?? 0;
   }
 
+  setWsModel(model: WsModel): void {
+    const norm: WsModel =
+      model === "mono" || model === "color" || model === "swancrystal" ? model : "auto";
+    this.wsConfig = { ...this.wsConfig, model: norm };
+    if (this.descriptor.slug === "ws") {
+      this.renderCurrentSurface(this.wsLastEffectiveButtons, 0);
+    }
+  }
+
+  setWsOrientation(orientation: WsOrientation, autoRotateControls?: boolean): void {
+    const normOri: WsOrientation =
+      orientation === "horizontal" || orientation === "vertical" ? orientation : "auto";
+    const normRot =
+      typeof autoRotateControls === "boolean"
+        ? autoRotateControls
+        : this.wsConfig.autoRotateControls;
+    this.wsConfig = {
+      ...this.wsConfig,
+      orientation: normOri,
+      autoRotateControls: normRot,
+    };
+    if (this.descriptor.slug === "ws") {
+      const dims = resolveWsDisplayDimensions(normOri, this.wsCartHeaderVertical);
+      this.width = dims.width;
+      this.height = dims.height;
+      this.p1X = this.p1X % this.width;
+      this.p1Y = this.p1Y % this.height;
+      this.p2X = this.p2X % this.width;
+      this.p2Y = this.p2Y % this.height;
+      this.renderCurrentSurface(this.wsLastEffectiveButtons, 0);
+    }
+  }
+
+  setWsVideoOptions(lcdColorCorrection: boolean, lcdPersistence: boolean): void {
+    this.wsConfig = {
+      ...this.wsConfig,
+      lcdColorCorrection: Boolean(lcdColorCorrection),
+      lcdPersistence: Boolean(lcdPersistence),
+    };
+    if (this.descriptor.slug === "ws") {
+      this.renderCurrentSurface(this.wsLastEffectiveButtons, 0);
+    }
+  }
+
+  setWsMonoPalette(monoPalette: WsMonoPalette): void {
+    const norm: WsMonoPalette =
+      monoPalette === "grayscale" || monoPalette === "amber" ? monoPalette : "classic";
+    this.wsConfig = { ...this.wsConfig, monoPalette: norm };
+    if (this.descriptor.slug === "ws") {
+      this.renderCurrentSurface(this.wsLastEffectiveButtons, 0);
+    }
+  }
+
+  setWsConfig(config: WsRuntimeConfig): void {
+    this.setWsModel(config.model);
+    this.setWsOrientation(config.orientation, config.autoRotateControls);
+    this.setWsVideoOptions(config.lcdColorCorrection, config.lcdPersistence);
+    this.setWsMonoPalette(config.monoPalette);
+  }
+
+  getWsConfig(): WsRuntimeConfig {
+    return { ...this.wsConfig };
+  }
+
+  getWsLastEffectiveButtons(): number {
+    return this.wsLastEffectiveButtons;
+  }
+
+  setNgpModel(model: NgpModel): void {
+    const norm: NgpModel = model === "mono" || model === "color" ? model : "auto";
+    this.ngpConfig = { ...this.ngpConfig, model: norm };
+    if (this.descriptor.slug === "ngp") {
+      this.renderCurrentSurface(this.ngpLastButtons, 0);
+    }
+  }
+
+  setNgpLanguage(language: NgpLanguage): void {
+    const norm: NgpLanguage = language === "jp" ? "jp" : "en";
+    this.ngpConfig = { ...this.ngpConfig, language: norm };
+    if (this.descriptor.slug === "ngp") {
+      this.renderCurrentSurface(this.ngpLastButtons, 0);
+    }
+  }
+
+  setNgpVideoOptions(lcdColorCorrection: boolean, monoPalette: NgpMonoPalette): void {
+    const pal: NgpMonoPalette =
+      monoPalette === "k1ge-green" ||
+      monoPalette === "k1ge-amber" ||
+      monoPalette === "k1ge-red"
+        ? monoPalette
+        : "grayscale";
+    this.ngpConfig = {
+      ...this.ngpConfig,
+      lcdColorCorrection: Boolean(lcdColorCorrection),
+      monoPalette: pal,
+    };
+    if (this.descriptor.slug === "ngp") {
+      this.renderCurrentSurface(this.ngpLastButtons, 0);
+    }
+  }
+
+  setNgpBiosMode(biosMode: NgpBiosMode): void {
+    const norm: NgpBiosMode = biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.ngpConfig = { ...this.ngpConfig, biosMode: norm };
+  }
+
+  setNgpConfig(config: NgpRuntimeConfig): void {
+    this.setNgpModel(config.model);
+    this.setNgpLanguage(config.language);
+    this.setNgpVideoOptions(config.lcdColorCorrection, config.monoPalette);
+    this.setNgpBiosMode(config.biosMode);
+  }
+
+  getNgpConfig(): NgpRuntimeConfig {
+    return { ...this.ngpConfig };
+  }
+
+  getNgpLastButtons(): number {
+    return this.ngpLastButtons;
+  }
+
+  setVbStereoMode(stereoMode: VbStereoMode): void {
+    const norm: VbStereoMode =
+      stereoMode === "2d-red" ||
+      stereoMode === "2d-grayscale" ||
+      stereoMode === "sbs-3d" ||
+      stereoMode === "anaglyph-red-blue"
+        ? stereoMode
+        : "anaglyph-red-cyan";
+    this.vbConfig = { ...this.vbConfig, stereoMode: norm };
+    if (this.descriptor.slug === "vb") {
+      const dims = resolveVbDisplayDimensions(norm);
+      this.width = dims.width;
+      this.height = dims.height;
+      this.p1X = this.p1X % VB_DISPLAY_WIDTH;
+      this.p1Y = this.p1Y % this.height;
+      this.p2X = this.p2X % VB_DISPLAY_WIDTH;
+      this.p2Y = this.p2Y % this.height;
+      this.renderCurrentSurface(this.vbLastButtons, 0);
+    }
+  }
+
+  setVbEyeSelect(eyeSelect: VbEyeSelect): void {
+    const norm: VbEyeSelect = eyeSelect === "right" ? "right" : "left";
+    this.vbConfig = { ...this.vbConfig, eyeSelect: norm };
+    if (this.descriptor.slug === "vb") {
+      this.renderCurrentSurface(this.vbLastButtons, 0);
+    }
+  }
+
+  setVbAnaglyphGhosting(ghosting: number): void {
+    const norm = Math.max(0, Math.min(100, Math.round(Number(ghosting) || 0)));
+    this.vbConfig = { ...this.vbConfig, anaglyphGhosting: norm };
+    if (this.descriptor.slug === "vb") {
+      this.renderCurrentSurface(this.vbLastButtons, 0);
+    }
+  }
+
+  setVbParallaxScale(scale: number): void {
+    const raw = Number(scale);
+    const norm = Number.isFinite(raw) ? Math.max(0, Math.min(200, Math.round(raw))) : 100;
+    this.vbConfig = { ...this.vbConfig, parallaxScale: norm };
+    if (this.descriptor.slug === "vb") {
+      this.renderCurrentSurface(this.vbLastButtons, 0);
+    }
+  }
+
+  setVbConfig(config: VbRuntimeConfig): void {
+    this.setVbStereoMode(config.stereoMode);
+    this.setVbEyeSelect(config.eyeSelect);
+    this.setVbAnaglyphGhosting(config.anaglyphGhosting);
+    this.setVbParallaxScale(config.parallaxScale);
+  }
+
+  getVbConfig(): VbRuntimeConfig {
+    return { ...this.vbConfig };
+  }
+
+  getVbLastButtons(): number {
+    return this.vbLastButtons;
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -4776,7 +5301,10 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
+      (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
     ) {
       return new Uint8Array(this.batteryRam);
     }
@@ -4979,6 +5507,21 @@ export class MockCore implements CoreInstance {
       if (eeprom) {
         return new Uint8Array(eeprom.bytes);
       }
+    } else if (this.descriptor.slug === "ws") {
+      const sram = this.mediaSlots.get(WS_MEDIA_SLOT.SRAM);
+      if (sram) {
+        return new Uint8Array(sram.bytes);
+      }
+    } else if (this.descriptor.slug === "ngp") {
+      const flash = this.mediaSlots.get(NGP_MEDIA_SLOT.FLASH);
+      if (flash) {
+        return new Uint8Array(flash.bytes);
+      }
+    } else if (this.descriptor.slug === "vb") {
+      const sram = this.mediaSlots.get(VB_MEDIA_SLOT.SRAM);
+      if (sram) {
+        return new Uint8Array(sram.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -5087,6 +5630,33 @@ export class MockCore implements CoreInstance {
       padded.set(bytes);
       this.mediaSlots.set(CPS_MEDIA_SLOT.EEPROM, {
         name: "cps-eeprom.eep",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "ws") {
+      const padded = createFormattedWsSram(Math.max(WS_SRAM_DEFAULT_SIZE_BYTES, bytes.byteLength));
+      padded.set(bytes);
+      this.mediaSlots.set(WS_MEDIA_SLOT.SRAM, {
+        name: "ws-save.sav",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "ngp") {
+      const copy = new Uint8Array(Math.max(64, bytes.byteLength));
+      copy.set(bytes);
+      this.mediaSlots.set(NGP_MEDIA_SLOT.FLASH, {
+        name: "ngp-save.ngf",
+        bytes: copy,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "vb") {
+      const padded = createFormattedVbSram(Math.max(VB_SRAM_DEFAULT_SIZE_BYTES, bytes.byteLength));
+      padded.set(bytes);
+      this.mediaSlots.set(VB_MEDIA_SLOT.SRAM, {
+        name: "vb-save.sav",
         bytes: padded,
         writable: true,
         dirty: false,
@@ -5236,11 +5806,24 @@ export class MockCore implements CoreInstance {
       this.descriptor.slug === "cps"
         ? rotateCpsDpadBits(p2, this.cpsConfig.rotation, this.cpsConfig.tateRotateControls)
         : p2;
-    const speed = (p1Move & PAD_BIT.B) !== 0 ? 3 : 2;
-    if ((p1Move & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
-    if ((p1Move & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
-    if ((p1Move & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
-    if ((p1Move & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+    const speed =
+      this.descriptor.slug === "ws"
+        ? (p1 & WS_BUTTON_BITS.B) !== 0
+          ? 3
+          : 2
+        : this.descriptor.slug === "vb"
+          ? (p1 & VB_BUTTON_BITS.B) !== 0
+            ? 3
+            : 2
+          : (p1Move & PAD_BIT.B) !== 0
+            ? 3
+            : 2;
+    if (this.descriptor.slug !== "ws" && this.descriptor.slug !== "vb") {
+      if ((p1Move & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
+      if ((p1Move & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
+      if ((p1Move & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
+      if ((p1Move & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+    }
 
     if (this.descriptor.slug === "psp") {
       this.pspAnalogX = this.pspHoldActive ? 0 : (this.decodedInput.padAxes[0][0] ?? 0);
@@ -5455,6 +6038,34 @@ export class MockCore implements CoreInstance {
         if ((eff4 & CPS_BUTTON_BITS.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
         if ((eff4 & CPS_BUTTON_BITS.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
       }
+    } else if (this.descriptor.slug === "ws") {
+      const effectiveVertical = resolveWsEffectiveVertical(
+        this.wsConfig.orientation,
+        this.wsCartHeaderVertical,
+      );
+      const effWs = rotateWsInputBits(p1, effectiveVertical, this.wsConfig.autoRotateControls);
+      this.wsLastEffectiveButtons = effWs;
+      if ((effWs & WS_BUTTON_BITS.X4) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
+      if ((effWs & WS_BUTTON_BITS.X2) !== 0) this.p1X = (this.p1X + speed) % this.width;
+      if ((effWs & WS_BUTTON_BITS.X1) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
+      if ((effWs & WS_BUTTON_BITS.X3) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+      if ((effWs & WS_BUTTON_BITS.Y4) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
+      if ((effWs & WS_BUTTON_BITS.Y2) !== 0) this.p2X = (this.p2X + 2) % this.width;
+      if ((effWs & WS_BUTTON_BITS.Y1) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
+      if ((effWs & WS_BUTTON_BITS.Y3) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
+    } else if (this.descriptor.slug === "ngp") {
+      this.ngpLastButtons = p1 >>> 0;
+    } else if (this.descriptor.slug === "vb") {
+      this.vbLastButtons = p1 >>> 0;
+      const eyeW = VB_DISPLAY_WIDTH;
+      if ((p1 & VB_BUTTON_BITS.L_LEFT) !== 0) this.p1X = (this.p1X - speed + eyeW) % eyeW;
+      if ((p1 & VB_BUTTON_BITS.L_RIGHT) !== 0) this.p1X = (this.p1X + speed) % eyeW;
+      if ((p1 & VB_BUTTON_BITS.L_UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
+      if ((p1 & VB_BUTTON_BITS.L_DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+      if ((p1 & VB_BUTTON_BITS.R_LEFT) !== 0) this.p2X = (this.p2X - 2 + eyeW) % eyeW;
+      if ((p1 & VB_BUTTON_BITS.R_RIGHT) !== 0) this.p2X = (this.p2X + 2) % eyeW;
+      if ((p1 & VB_BUTTON_BITS.R_UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
+      if ((p1 & VB_BUTTON_BITS.R_DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
@@ -5491,7 +6102,13 @@ export class MockCore implements CoreInstance {
         ? NEOGEO_BUTTON_BITS.START
         : this.descriptor.slug === "cps"
           ? CPS_BUTTON_BITS.START
-          : PAD_BIT.START;
+          : this.descriptor.slug === "ws"
+            ? WS_BUTTON_BITS.START
+            : this.descriptor.slug === "ngp"
+              ? NGP_BUTTON_BITS.OPTION
+              : this.descriptor.slug === "vb"
+                ? VB_BUTTON_BITS.START
+                : PAD_BIT.START;
     if ((p1 & startBit) !== 0) {
       this.batteryRam[0] = ((this.batteryRam[0] ?? 0) + 1) & 0xff;
       this.batteryDirty = true;
@@ -5626,6 +6243,24 @@ export class MockCore implements CoreInstance {
           eeprom.bytes[0] = this.batteryRam[0]!;
           eeprom.dirty = true;
         }
+      } else if (this.descriptor.slug === "ws") {
+        const sram = this.mediaSlots.get(WS_MEDIA_SLOT.SRAM);
+        if (sram && sram.writable && sram.bytes.byteLength > 0) {
+          sram.bytes[0] = this.batteryRam[0]!;
+          sram.dirty = true;
+        }
+      } else if (this.descriptor.slug === "ngp") {
+        const flash = this.mediaSlots.get(NGP_MEDIA_SLOT.FLASH);
+        if (flash && flash.writable && flash.bytes.byteLength > 0) {
+          flash.bytes[0] = this.batteryRam[0]!;
+          flash.dirty = true;
+        }
+      } else if (this.descriptor.slug === "vb") {
+        const sram = this.mediaSlots.get(VB_MEDIA_SLOT.SRAM);
+        if (sram && sram.writable && sram.bytes.byteLength > 0) {
+          sram.bytes[0] = this.batteryRam[0]!;
+          sram.dirty = true;
+        }
       }
     }
 
@@ -5685,6 +6320,12 @@ export class MockCore implements CoreInstance {
           this.cpsLastEffectiveButtons[2],
           this.cpsLastEffectiveButtons[3],
         );
+      } else if (this.descriptor.slug === "ws") {
+        this.renderWsScreen(this.wsLastEffectiveButtons);
+      } else if (this.descriptor.slug === "ngp") {
+        this.renderNgpScreen(this.ngpLastButtons);
+      } else if (this.descriptor.slug === "vb") {
+        this.renderVbScreen(this.vbLastButtons);
       } else if (this.descriptor.slug === "sms") {
         this.renderSmsScreen(p1, p2);
       } else if (this.descriptor.slug === "x68k") {
@@ -5728,7 +6369,13 @@ export class MockCore implements CoreInstance {
         : this.descriptor.slug === "cps"
           ? (p1 & (CPS_BUTTON_BITS.LP | CPS_BUTTON_BITS.MP | CPS_BUTTON_BITS.HP | CPS_BUTTON_BITS.LK | CPS_BUTTON_BITS.MK | CPS_BUTTON_BITS.HK)) !== 0 ||
             (p2 & (CPS_BUTTON_BITS.LP | CPS_BUTTON_BITS.MP | CPS_BUTTON_BITS.HP | CPS_BUTTON_BITS.LK | CPS_BUTTON_BITS.MK | CPS_BUTTON_BITS.HK)) !== 0
-          : (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
+          : this.descriptor.slug === "ws"
+            ? (p1 & (WS_BUTTON_BITS.A | WS_BUTTON_BITS.B)) !== 0
+            : this.descriptor.slug === "ngp"
+              ? (p1 & (NGP_BUTTON_BITS.A | NGP_BUTTON_BITS.B)) !== 0
+              : this.descriptor.slug === "vb"
+                ? (p1 & (VB_BUTTON_BITS.A | VB_BUTTON_BITS.B | VB_BUTTON_BITS.L | VB_BUTTON_BITS.R)) !== 0
+                : (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
     const freqHz = (p1 & PAD_BIT.A) !== 0 ? 440 : (p1 & PAD_BIT.B) !== 0 ? 330 : 523.25;
     const phaseStep = (2 * Math.PI * freqHz) / this.sampleRate;
 
@@ -5871,6 +6518,12 @@ export class MockCore implements CoreInstance {
         this.cpsLastEffectiveButtons[2],
         this.cpsLastEffectiveButtons[3],
       );
+    } else if (this.descriptor.slug === "ws") {
+      this.renderWsScreen(this.wsLastEffectiveButtons);
+    } else if (this.descriptor.slug === "ngp") {
+      this.renderNgpScreen(this.ngpLastButtons);
+    } else if (this.descriptor.slug === "vb") {
+      this.renderVbScreen(this.vbLastButtons);
     } else if (this.descriptor.slug === "sms") {
       this.renderSmsScreen(p1, p2);
     } else {
@@ -8484,6 +9137,269 @@ export class MockCore implements CoreInstance {
         8,
         pressed ? [80, 248, 176] : [36, 48, 60],
       );
+    }
+  }
+
+  /**
+   * Renders a clean-room Bandai WonderSwan / Color 2D test pattern (`224×144` horizontal
+   * or `144×224` vertical TATE) supporting Mono 8-shade palettes (`classic`/`grayscale`/`amber`),
+   * Color/SwanCrystal 12-bit RGB444 (`4096` colors), LCD color correction, and live 11-bit dual-D-pad HUD.
+   */
+  private renderWsScreen(effButtons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const isMono =
+      this.wsConfig.model === "mono" ||
+      (this.wsConfig.model === "auto" && !this.wsCartColorSupported);
+    const monoLut = resolveWsMonoPaletteRgb(this.wsConfig.monoPalette);
+    const scroll = (this.frameIndex * 2) & 31;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r: number;
+        let g: number;
+        let b: number;
+        if (isMono) {
+          const shadeIdx =
+            y >= 8 && y < 28
+              ? Math.min(7, Math.floor((x * 8) / Math.max(1, w)))
+              : ((x + scroll) & 15) === 0 || (y & 15) === 0
+                ? 3
+                : 6;
+          const rgb = monoLut[shadeIdx]!;
+          r = rgb[0];
+          g = rgb[1];
+          b = rgb[2];
+        } else if (y >= 8 && y < 28) {
+          const r4 = Math.min(15, Math.floor((x * 16) / Math.max(1, w)));
+          const g4 = Math.min(15, Math.floor(((y - 8) * 16) / 20));
+          const b4 = 15 - r4;
+          r = r4 * 17;
+          g = g4 * 17;
+          b = b4 * 17;
+        } else {
+          const grid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          r = grid ? 44 : 18;
+          g = grid ? 88 : 30;
+          b = grid ? 124 : 52;
+        }
+        if (!isMono && this.wsConfig.lcdColorCorrection) {
+          [r, g, b] = applyCgbLcdColorCorrectionRgb(r, g, b);
+        }
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    // X-pad marker (p1) & Y-pad marker (p2)
+    this.drawRectRgb(
+      this.p1X - 4,
+      this.p1Y - 4,
+      9,
+      9,
+      (effButtons & WS_BUTTON_BITS.A) !== 0 ? [255, 224, 64] : [240, 96, 84],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 4,
+      this.p2Y - 4,
+      9,
+      9,
+      (effButtons & WS_BUTTON_BITS.B) !== 0 ? [120, 255, 200] : [80, 180, 255],
+      [255, 255, 255],
+    );
+
+    const wsBtns = [
+      WS_BUTTON_BITS.X1,
+      WS_BUTTON_BITS.X2,
+      WS_BUTTON_BITS.X3,
+      WS_BUTTON_BITS.X4,
+      WS_BUTTON_BITS.Y1,
+      WS_BUTTON_BITS.Y2,
+      WS_BUTTON_BITS.Y3,
+      WS_BUTTON_BITS.Y4,
+      WS_BUTTON_BITS.A,
+      WS_BUTTON_BITS.B,
+      WS_BUTTON_BITS.START,
+    ];
+    const step = Math.max(10, Math.floor((w - 12) / wsBtns.length));
+    for (let i = 0; i < wsBtns.length; i++) {
+      const pressed = (effButtons & wsBtns[i]!) !== 0;
+      this.drawRectRgb(
+        6 + i * step,
+        h - 12,
+        Math.max(6, step - 3),
+        7,
+        pressed ? [255, 212, 64] : [40, 48, 56],
+      );
+    }
+  }
+
+  /**
+   * Renders a clean-room SNK Neo Geo Pocket / Color 2D test pattern (`160×152`, `20:19`):
+   * - K1GE 8-shade monochrome (`grayscale`/`k1ge-green`/`k1ge-amber`/`k1ge-red`) or K2GE 4096-color
+   * - Optional LCD color correction + JP/EN indicator + 7-bit NGP button telemetry strip.
+   */
+  private renderNgpScreen(buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const isMono =
+      this.ngpConfig.model === "mono" ||
+      (this.ngpConfig.model === "auto" && !this.ngpCartColorSupported);
+    const monoLut = resolveNgpMonoPaletteRgb(this.ngpConfig.monoPalette);
+    const scroll = (this.frameIndex * 2) & 31;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r: number;
+        let g: number;
+        let b: number;
+        if (isMono) {
+          const shadeIdx =
+            y >= 6 && y < 24
+              ? Math.min(7, Math.floor((x * 8) / Math.max(1, w)))
+              : ((x + scroll) & 15) === 0 || (y & 15) === 0
+                ? 2
+                : 6;
+          const rgb = monoLut[shadeIdx]!;
+          r = rgb[0];
+          g = rgb[1];
+          b = rgb[2];
+        } else if (y >= 6 && y < 24) {
+          const r4 = Math.min(15, Math.floor((x * 16) / Math.max(1, w)));
+          const g4 = this.ngpConfig.language === "jp" ? 12 : 8;
+          const b4 = 15 - r4;
+          r = r4 * 17;
+          g = g4 * 17;
+          b = b4 * 17;
+        } else {
+          const grid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          r = grid ? 52 : 20;
+          g = grid ? 72 : 28;
+          b = grid ? 116 : 48;
+        }
+        if (!isMono && this.ngpConfig.lcdColorCorrection) {
+          [r, g, b] = applyCgbLcdColorCorrectionRgb(r, g, b);
+        }
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    this.drawRectRgb(
+      this.p1X - 4,
+      this.p1Y - 4,
+      9,
+      9,
+      (buttons & NGP_BUTTON_BITS.A) !== 0 ? [255, 224, 64] : [80, 220, 160],
+      [255, 255, 255],
+    );
+
+    const ngpBtns = [
+      NGP_BUTTON_BITS.UP,
+      NGP_BUTTON_BITS.DOWN,
+      NGP_BUTTON_BITS.LEFT,
+      NGP_BUTTON_BITS.RIGHT,
+      NGP_BUTTON_BITS.A,
+      NGP_BUTTON_BITS.B,
+      NGP_BUTTON_BITS.OPTION,
+    ];
+    for (let i = 0; i < ngpBtns.length; i++) {
+      const pressed = (buttons & ngpBtns[i]!) !== 0;
+      this.drawRectRgb(
+        10 + i * 20,
+        h - 12,
+        14,
+        7,
+        pressed ? [120, 255, 192] : [36, 44, 56],
+      );
+    }
+  }
+
+  /**
+   * Renders a clean-room Nintendo Virtual Boy stereoscopic VIP test pattern:
+   * - `384×224` in `anaglyph-red-cyan`, `anaglyph-red-blue`, `2d-red`, `2d-grayscale`
+   * - `768×224` in `sbs-3d` (Left-Eye `0..383`, Right-Eye `384..767` with live parallax offset).
+   */
+  private renderVbScreen(buttons: number): void {
+    const eyeW = VB_DISPLAY_WIDTH;
+    const h = this.height;
+    const mode = this.vbConfig.stereoMode;
+    const eyeSelect = this.vbConfig.eyeSelect;
+    const ghosting = this.vbConfig.anaglyphGhosting;
+    const parallaxPx = Math.round((6 * this.vbConfig.parallaxScale) / 100);
+    const scroll = (this.frameIndex * 2) & 31;
+
+    const sampleEye = (ex: number, ey: number, shift: number): number => {
+      const sx = ex + shift;
+      // Foreground L-Pad marker (high parallax depth)
+      if (Math.abs(sx - this.p1X) <= 6 && Math.abs(ey - this.p1Y) <= 6) {
+        return (buttons & VB_BUTTON_BITS.A) !== 0 ? 255 : 210;
+      }
+      // Midground R-Pad marker (half parallax depth)
+      const midShift = Math.round(shift * 0.5);
+      if (Math.abs(ex + midShift - this.p2X) <= 5 && Math.abs(ey - this.p2Y) <= 5) {
+        return (buttons & VB_BUTTON_BITS.B) !== 0 ? 245 : 175;
+      }
+      // Background wireframe grid
+      if (ey >= 8 && ey < 24) {
+        return Math.min(255, Math.floor((ex * 255) / Math.max(1, eyeW - 1)));
+      }
+      if (((ex + scroll) & 15) === 0 || (ey & 15) === 0) {
+        return 76;
+      }
+      return 12;
+    };
+
+    if (mode === "sbs-3d") {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < eyeW; x++) {
+          const leftVal = sampleEye(x, y, -parallaxPx);
+          const rightVal = sampleEye(x, y, parallaxPx);
+          this.setPixelRgb(x, y, leftVal, 0, 0);
+          this.setPixelRgb(eyeW + x, y, rightVal, 0, 0);
+        }
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < eyeW; x++) {
+          const leftVal = sampleEye(x, y, -parallaxPx);
+          const rightVal = sampleEye(x, y, parallaxPx);
+          const [r, g, b] = compositeVbStereoPixel(leftVal, rightVal, mode, eyeSelect, ghosting);
+          this.setPixelRgb(x, y, r, g, b);
+        }
+      }
+    }
+
+    // 14-bit Virtual Boy Dual-D-Pad button telemetry strip
+    const vbBtns = [
+      VB_BUTTON_BITS.L_UP,
+      VB_BUTTON_BITS.L_DOWN,
+      VB_BUTTON_BITS.L_LEFT,
+      VB_BUTTON_BITS.L_RIGHT,
+      VB_BUTTON_BITS.R_UP,
+      VB_BUTTON_BITS.R_DOWN,
+      VB_BUTTON_BITS.R_LEFT,
+      VB_BUTTON_BITS.R_RIGHT,
+      VB_BUTTON_BITS.A,
+      VB_BUTTON_BITS.B,
+      VB_BUTTON_BITS.L,
+      VB_BUTTON_BITS.R,
+      VB_BUTTON_BITS.START,
+      VB_BUTTON_BITS.SELECT,
+    ];
+    for (let i = 0; i < vbBtns.length; i++) {
+      const pressed = (buttons & vbBtns[i]!) !== 0;
+      const rgb: readonly [number, number, number] =
+        mode === "2d-grayscale"
+          ? pressed
+            ? [240, 240, 240]
+            : [42, 42, 42]
+          : pressed
+            ? [255, 64, 64]
+            : [48, 12, 12];
+      this.drawRectRgb(12 + i * 26, h - 12, 18, 7, rgb);
+      if (mode === "sbs-3d") {
+        this.drawRectRgb(eyeW + 12 + i * 26, h - 12, 18, 7, rgb);
+      }
     }
   }
 }

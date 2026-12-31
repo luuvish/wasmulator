@@ -14,6 +14,7 @@ import {
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
+  DEFAULT_NGP_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -27,6 +28,8 @@ import {
   DEFAULT_SMS_RUNTIME_CONFIG,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
+  DEFAULT_VB_RUNTIME_CONFIG,
+  DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   X68K_RAM_SIZES_MB,
@@ -60,6 +63,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -89,6 +97,13 @@ import {
   type SnesRegion,
   type SnesVideoOptions,
   type SystemSlug,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
   type X68kVideoOptions,
@@ -134,6 +149,9 @@ export interface DisplayPanelState {
   sega32xConfig: Sega32xRuntimeConfig;
   neogeoConfig: NeoGeoRuntimeConfig;
   cpsConfig: CpsRuntimeConfig;
+  wsConfig: WsRuntimeConfig;
+  ngpConfig: NgpRuntimeConfig;
+  vbConfig: VbRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -202,6 +220,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     neogeoConfig: { ...DEFAULT_NEOGEO_RUNTIME_CONFIG },
     cpsConfig: { ...DEFAULT_CPS_RUNTIME_CONFIG },
+    wsConfig: { ...DEFAULT_WS_RUNTIME_CONFIG },
+    ngpConfig: { ...DEFAULT_NGP_RUNTIME_CONFIG },
+    vbConfig: { ...DEFAULT_VB_RUNTIME_CONFIG },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -299,6 +320,15 @@ export class WmulDisplayPanelElement extends HTMLElement {
       cpsConfig: patch.cpsConfig
         ? { ...patch.cpsConfig }
         : this.state.cpsConfig,
+      wsConfig: patch.wsConfig
+        ? { ...patch.wsConfig }
+        : this.state.wsConfig,
+      ngpConfig: patch.ngpConfig
+        ? { ...patch.ngpConfig }
+        : this.state.ngpConfig,
+      vbConfig: patch.vbConfig
+        ? { ...patch.vbConfig }
+        : this.state.vbConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -975,6 +1005,119 @@ export class WmulDisplayPanelElement extends HTMLElement {
             </label>
           </div>
           <p class="wmul-hint">Scroll 1/2/3 + Rowscroll + Objects + Starfield with crisp 224×384 (3:4 DAR) TATE vertical mode. Zero Kabuki/CPS-2 XOR keys or QSound DSP ROMs.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="ws-video-card" hidden>
+          <h4>Bandai WonderSwan / Color Display &amp; TATE (75.4717 Hz · 1:1 PAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-ws-model">Hardware Model</label>
+            <select id="wmul-ws-model" class="wmul-select" data-el="ws-model">
+              <option value="auto">Auto (Cartridge Footer)</option>
+              <option value="mono">WonderSwan Mono (16 KiB RAM · 8-Shade)</option>
+              <option value="color">WonderSwan Color (64 KiB RAM · 4096 Colors)</option>
+              <option value="swancrystal">SwanCrystal (TFT LCD)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-ws-orientation">Screen Orientation (Dynamic TATE 90° CCW)</label>
+            <select id="wmul-ws-orientation" class="wmul-select" data-el="ws-orientation">
+              <option value="auto">Auto (Cartridge Header)</option>
+              <option value="horizontal">Horizontal Landscape (224×144 · 14:9)</option>
+              <option value="vertical">Vertical TATE 90° CCW (144×224 · 9:14)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="ws-auto-rotate-controls" />
+            <span>Auto-Rotate Dual-D-Pad (X1–X4 / Y1–Y4) in Vertical TATE</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="ws-lcd-color-correction" />
+            <span>Reflective TFT LCD Color Correction</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="ws-lcd-persistence" />
+            <span>Mono LCD Frame Persistence (Anti-Flicker)</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-ws-mono-palette">Mono 8-Shade Palette</label>
+            <select id="wmul-ws-mono-palette" class="wmul-select" data-el="ws-mono-palette">
+              <option value="classic">Classic FSTN Olive</option>
+              <option value="grayscale">Neutral Grayscale</option>
+              <option value="amber">Warm Amber</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Supports live mid-game Horizontal ↔ Vertical 90° CCW TATE switching (224×144 ↔ 144×224) at 75.4717 Hz.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="ngp-video-card" hidden>
+          <h4>SNK Neo Geo Pocket / Color K1GE / K2GE (160×152 · 59.9502 Hz)</h4>
+          <div class="wmul-field">
+            <label for="wmul-ngp-model">Hardware Model</label>
+            <select id="wmul-ngp-model" class="wmul-select" data-el="ngp-model">
+              <option value="auto">Auto (Cartridge Header)</option>
+              <option value="mono">Neo Geo Pocket Mono (K1GE 8-Shade)</option>
+              <option value="color">Neo Geo Pocket Color (K2GE 4096 Colors)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-ngp-language">System Language</label>
+            <select id="wmul-ngp-language" class="wmul-select" data-el="ngp-language">
+              <option value="en">English (EN)</option>
+              <option value="jp">Japanese (JP)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-ngp-bios-mode">BIOS Mode</label>
+            <select id="wmul-ngp-bios-mode" class="wmul-select" data-el="ngp-bios-mode">
+              <option value="auto">Auto (BYO if loaded, else Clean-Room HLE)</option>
+              <option value="hle">Clean-Room HLE BIOS</option>
+              <option value="bios">Local BYO 64 KiB BIOS</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="ngp-lcd-color-correction" />
+            <span>K2GE Reflective LCD Color Correction</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-ngp-mono-palette">K1GE Monochrome Palette</label>
+            <select id="wmul-ngp-mono-palette" class="wmul-select" data-el="ngp-mono-palette">
+              <option value="grayscale">Grayscale</option>
+              <option value="k1ge-green">K1GE Green</option>
+              <option value="k1ge-amber">K1GE Amber</option>
+              <option value="k1ge-red">K1GE Red</option>
+            </select>
+          </div>
+          <p class="wmul-hint">160×152 (20:19 · 1:1 PAR) with HBlank MicroDMA, T6W28 stereo PSG + Dual DAC, and sparse OPFS Flash saves.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="vb-video-card" hidden>
+          <h4>Nintendo Virtual Boy VIP Stereoscopic 3D (50.2715 Hz)</h4>
+          <div class="wmul-field">
+            <label for="wmul-vb-stereo-mode">Stereoscopic Presentation Mode</label>
+            <select id="wmul-vb-stereo-mode" class="wmul-select" data-el="vb-stereo-mode">
+              <option value="anaglyph-red-cyan">Anaglyph 3D (Red / Cyan · 384×224)</option>
+              <option value="anaglyph-red-blue">Anaglyph 3D (Red / Blue · 384×224)</option>
+              <option value="sbs-3d">Side-by-Side 3D (Full Dual-Eye · 768×224)</option>
+              <option value="2d-red">2D Monochrome Red (384×224)</option>
+              <option value="2d-grayscale">2D High-Contrast Grayscale (384×224)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-vb-eye-select">2D Single-Eye Select</label>
+            <select id="wmul-vb-eye-select" class="wmul-select" data-el="vb-eye-select">
+              <option value="left">Left Eye</option>
+              <option value="right">Right Eye</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-vb-ghosting">Anaglyph Anti-Ghosting: <strong data-el="vb-ghosting-val">0%</strong></label>
+            <input id="wmul-vb-ghosting" type="range" min="0" max="100" step="1" value="0" data-el="vb-ghosting" />
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-vb-parallax">Stereo Parallax Scale: <strong data-el="vb-parallax-val">100%</strong></label>
+            <input id="wmul-vb-parallax" type="range" min="0" max="200" step="5" value="100" data-el="vb-parallax" />
+          </div>
+          <p class="wmul-hint">Dual-eye VIP renderer (384×224 12:7 in 2D/Anaglyph, 768×224 24:7 in Side-by-Side 3D) with 6-ch VSU audio.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -1766,6 +1909,107 @@ export class WmulDisplayPanelElement extends HTMLElement {
     this.querySelector<HTMLInputElement>('[data-el="cps-dip-b"]')?.addEventListener("change", emitCpsDips);
     this.querySelector<HTMLInputElement>('[data-el="cps-dip-c"]')?.addEventListener("change", emitCpsDips);
 
+    this.querySelector<HTMLSelectElement>('[data-el="ws-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as WsModel;
+      this.state.wsConfig = { ...this.state.wsConfig, model };
+      this.emit("wmul:ws-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ws-orientation"]')?.addEventListener("change", (ev) => {
+      const orientation = (ev.target as HTMLSelectElement).value as WsOrientation;
+      this.state.wsConfig = { ...this.state.wsConfig, orientation };
+      this.emit("wmul:ws-orientation-change", {
+        orientation,
+        autoRotateControls: this.state.wsConfig.autoRotateControls,
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="ws-auto-rotate-controls"]')?.addEventListener("change", (ev) => {
+      const autoRotateControls = (ev.target as HTMLInputElement).checked;
+      this.state.wsConfig = { ...this.state.wsConfig, autoRotateControls };
+      this.emit("wmul:ws-orientation-change", {
+        orientation: this.state.wsConfig.orientation,
+        autoRotateControls,
+      });
+    });
+
+    const emitWsVideoOptions = (): void => {
+      const lcdColorCorrection = Boolean(
+        this.querySelector<HTMLInputElement>('[data-el="ws-lcd-color-correction"]')?.checked,
+      );
+      const lcdPersistence = Boolean(
+        this.querySelector<HTMLInputElement>('[data-el="ws-lcd-persistence"]')?.checked,
+      );
+      this.state.wsConfig = { ...this.state.wsConfig, lcdColorCorrection, lcdPersistence };
+      this.emit("wmul:ws-video-options-change", { lcdColorCorrection, lcdPersistence });
+    };
+    this.querySelector<HTMLInputElement>('[data-el="ws-lcd-color-correction"]')?.addEventListener("change", emitWsVideoOptions);
+    this.querySelector<HTMLInputElement>('[data-el="ws-lcd-persistence"]')?.addEventListener("change", emitWsVideoOptions);
+
+    this.querySelector<HTMLSelectElement>('[data-el="ws-mono-palette"]')?.addEventListener("change", (ev) => {
+      const monoPalette = (ev.target as HTMLSelectElement).value as WsMonoPalette;
+      this.state.wsConfig = { ...this.state.wsConfig, monoPalette };
+      this.emit("wmul:ws-mono-palette-change", { monoPalette });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as NgpModel;
+      this.state.ngpConfig = { ...this.state.ngpConfig, model };
+      this.emit("wmul:ngp-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-language"]')?.addEventListener("change", (ev) => {
+      const language = (ev.target as HTMLSelectElement).value as NgpLanguage;
+      this.state.ngpConfig = { ...this.state.ngpConfig, language };
+      this.emit("wmul:ngp-language-change", { language });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-bios-mode"]')?.addEventListener("change", (ev) => {
+      const biosMode = (ev.target as HTMLSelectElement).value as NgpBiosMode;
+      this.state.ngpConfig = { ...this.state.ngpConfig, biosMode };
+      this.emit("wmul:ngp-bios-mode-change", { biosMode });
+    });
+
+    const emitNgpVideoOptions = (): void => {
+      const lcdColorCorrection = Boolean(
+        this.querySelector<HTMLInputElement>('[data-el="ngp-lcd-color-correction"]')?.checked,
+      );
+      const monoPalette = (this.querySelector<HTMLSelectElement>('[data-el="ngp-mono-palette"]')
+        ?.value ?? this.state.ngpConfig.monoPalette) as NgpMonoPalette;
+      this.state.ngpConfig = { ...this.state.ngpConfig, lcdColorCorrection, monoPalette };
+      this.emit("wmul:ngp-video-options-change", { lcdColorCorrection, monoPalette });
+    };
+    this.querySelector<HTMLInputElement>('[data-el="ngp-lcd-color-correction"]')?.addEventListener("change", emitNgpVideoOptions);
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-mono-palette"]')?.addEventListener("change", emitNgpVideoOptions);
+
+    this.querySelector<HTMLSelectElement>('[data-el="vb-stereo-mode"]')?.addEventListener("change", (ev) => {
+      const stereoMode = (ev.target as HTMLSelectElement).value as VbStereoMode;
+      this.state.vbConfig = { ...this.state.vbConfig, stereoMode };
+      this.emit("wmul:vb-stereo-mode-change", { stereoMode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="vb-eye-select"]')?.addEventListener("change", (ev) => {
+      const eyeSelect = (ev.target as HTMLSelectElement).value as VbEyeSelect;
+      this.state.vbConfig = { ...this.state.vbConfig, eyeSelect };
+      this.emit("wmul:vb-eye-select-change", { eyeSelect });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="vb-ghosting"]')?.addEventListener("input", (ev) => {
+      const anaglyphGhosting = Math.max(0, Math.min(100, Math.round(Number((ev.target as HTMLInputElement).value) || 0)));
+      this.state.vbConfig = { ...this.state.vbConfig, anaglyphGhosting };
+      const lbl = this.querySelector<HTMLElement>('[data-el="vb-ghosting-val"]');
+      if (lbl) lbl.textContent = `${anaglyphGhosting}%`;
+      this.emit("wmul:vb-anaglyph-ghosting-change", { anaglyphGhosting });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="vb-parallax"]')?.addEventListener("input", (ev) => {
+      const parallaxScale = Math.max(0, Math.min(200, Math.round(Number((ev.target as HTMLInputElement).value) || 100)));
+      this.state.vbConfig = { ...this.state.vbConfig, parallaxScale };
+      const lbl = this.querySelector<HTMLElement>('[data-el="vb-parallax-val"]');
+      if (lbl) lbl.textContent = `${parallaxScale}%`;
+      this.emit("wmul:vb-parallax-scale-change", { parallaxScale });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -1835,6 +2079,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const is32x = this.state.systemSlug === "32x";
     const isNeoGeo = this.state.systemSlug === "neogeo";
     const isCps = this.state.systemSlug === "cps";
+    const isWs = this.state.systemSlug === "ws";
+    const isNgp = this.state.systemSlug === "ngp";
+    const isVb = this.state.systemSlug === "vb";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -2190,6 +2437,58 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (dipCBadge) dipCBadge.textContent = dipCHex;
     }
 
+    const wsCard = this.querySelector<HTMLElement>('[data-el="ws-video-card"]');
+    if (wsCard) wsCard.hidden = !isWs;
+
+    if (isWs) {
+      const wsModel = this.querySelector<HTMLSelectElement>('[data-el="ws-model"]');
+      if (wsModel) wsModel.value = this.state.wsConfig.model;
+      const wsOri = this.querySelector<HTMLSelectElement>('[data-el="ws-orientation"]');
+      if (wsOri) wsOri.value = this.state.wsConfig.orientation;
+      const wsRot = this.querySelector<HTMLInputElement>('[data-el="ws-auto-rotate-controls"]');
+      if (wsRot) wsRot.checked = this.state.wsConfig.autoRotateControls;
+      const wsCc = this.querySelector<HTMLInputElement>('[data-el="ws-lcd-color-correction"]');
+      if (wsCc) wsCc.checked = this.state.wsConfig.lcdColorCorrection;
+      const wsPers = this.querySelector<HTMLInputElement>('[data-el="ws-lcd-persistence"]');
+      if (wsPers) wsPers.checked = this.state.wsConfig.lcdPersistence;
+      const wsPal = this.querySelector<HTMLSelectElement>('[data-el="ws-mono-palette"]');
+      if (wsPal) wsPal.value = this.state.wsConfig.monoPalette;
+    }
+
+    const ngpCard = this.querySelector<HTMLElement>('[data-el="ngp-video-card"]');
+    if (ngpCard) ngpCard.hidden = !isNgp;
+
+    if (isNgp) {
+      const ngpModel = this.querySelector<HTMLSelectElement>('[data-el="ngp-model"]');
+      if (ngpModel) ngpModel.value = this.state.ngpConfig.model;
+      const ngpLang = this.querySelector<HTMLSelectElement>('[data-el="ngp-language"]');
+      if (ngpLang) ngpLang.value = this.state.ngpConfig.language;
+      const ngpBios = this.querySelector<HTMLSelectElement>('[data-el="ngp-bios-mode"]');
+      if (ngpBios) ngpBios.value = this.state.ngpConfig.biosMode;
+      const ngpCc = this.querySelector<HTMLInputElement>('[data-el="ngp-lcd-color-correction"]');
+      if (ngpCc) ngpCc.checked = this.state.ngpConfig.lcdColorCorrection;
+      const ngpPal = this.querySelector<HTMLSelectElement>('[data-el="ngp-mono-palette"]');
+      if (ngpPal) ngpPal.value = this.state.ngpConfig.monoPalette;
+    }
+
+    const vbCard = this.querySelector<HTMLElement>('[data-el="vb-video-card"]');
+    if (vbCard) vbCard.hidden = !isVb;
+
+    if (isVb) {
+      const vbMode = this.querySelector<HTMLSelectElement>('[data-el="vb-stereo-mode"]');
+      if (vbMode) vbMode.value = this.state.vbConfig.stereoMode;
+      const vbEye = this.querySelector<HTMLSelectElement>('[data-el="vb-eye-select"]');
+      if (vbEye) vbEye.value = this.state.vbConfig.eyeSelect;
+      const vbGhost = this.querySelector<HTMLInputElement>('[data-el="vb-ghosting"]');
+      if (vbGhost) vbGhost.value = String(this.state.vbConfig.anaglyphGhosting);
+      const vbGhostVal = this.querySelector<HTMLElement>('[data-el="vb-ghosting-val"]');
+      if (vbGhostVal) vbGhostVal.textContent = `${this.state.vbConfig.anaglyphGhosting}%`;
+      const vbPar = this.querySelector<HTMLInputElement>('[data-el="vb-parallax"]');
+      if (vbPar) vbPar.value = String(this.state.vbConfig.parallaxScale);
+      const vbParVal = this.querySelector<HTMLElement>('[data-el="vb-parallax-val"]');
+      if (vbParVal) vbParVal.textContent = `${this.state.vbConfig.parallaxScale}%`;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
     if (lcdGammaWrap) {
       lcdGammaWrap.hidden =
@@ -2206,7 +2505,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
         isSaturn ||
         is32x ||
         isNeoGeo ||
-        isCps;
+        isCps ||
+        isWs ||
+        isNgp ||
+        isVb;
     }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');

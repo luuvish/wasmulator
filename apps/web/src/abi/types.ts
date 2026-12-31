@@ -21,6 +21,9 @@ export const enum SystemId {
   Saturn = 17,
   NeoGeo = 18,
   Cps = 19,
+  Ws = 20,
+  Ngp = 21,
+  Vb = 22,
   Sega32x = 30,
 }
 
@@ -44,7 +47,10 @@ export type SystemSlug =
   | "saturn"
   | "32x"
   | "neogeo"
-  | "cps";
+  | "cps"
+  | "ws"
+  | "ngp"
+  | "vb";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1233,6 +1239,131 @@ export const DEFAULT_CPS_RUNTIME_CONFIG: CpsRuntimeConfig = {
   dipB: 0xff,
   dipC: 0xff,
 };
+
+export const WS_DISPLAY_WIDTH = 224;
+export const WS_DISPLAY_HEIGHT = 144;
+export const WS_TATE_DISPLAY_WIDTH = 144;
+export const WS_TATE_DISPLAY_HEIGHT = 224;
+export const WS_DISPLAY_MAX_WIDTH = 224;
+export const WS_DISPLAY_MAX_HEIGHT = 224;
+
+/** Bandai WonderSwan / Color native LCD refresh rate (`3_072_000 / 40_704 ≈ 75.4717 Hz`). */
+export const WS_FPS = {
+  num: 3072000,
+  den: 40704,
+} as const;
+
+export const WS_MEDIA_SLOT = {
+  CART: 0,
+  SRAM: 1,
+} as const;
+
+export const WS_FIRMWARE_KEYS = ["ws-boot"] as const;
+export const WS_BOOT_MONO_SIZE_BYTES = 4096; // 4 KiB Mono boot ROM
+export const WS_BOOT_COLOR_SIZE_BYTES = 8192; // 8 KiB Color / SwanCrystal boot ROM
+export const WS_SRAM_DEFAULT_SIZE_BYTES = 32 * 1024; // 32 KiB default battery SRAM
+
+export type WsModel = "auto" | "mono" | "color" | "swancrystal";
+export type WsOrientation = "auto" | "horizontal" | "vertical";
+export type WsMonoPalette = "classic" | "grayscale" | "amber";
+
+export interface WsRuntimeConfig {
+  readonly model: WsModel;
+  readonly orientation: WsOrientation;
+  readonly autoRotateControls: boolean;
+  readonly lcdColorCorrection: boolean;
+  readonly lcdPersistence: boolean;
+  readonly monoPalette: WsMonoPalette;
+}
+
+export const DEFAULT_WS_RUNTIME_CONFIG: WsRuntimeConfig = {
+  model: "auto",
+  orientation: "auto",
+  autoRotateControls: true,
+  lcdColorCorrection: true,
+  lcdPersistence: false,
+  monoPalette: "classic",
+};
+
+export const NGP_DISPLAY_WIDTH = 160;
+export const NGP_DISPLAY_HEIGHT = 152;
+
+/** SNK Neo Geo Pocket / Color native LCD refresh rate (`6_144_000 / 102_485 ≈ 59.9502 Hz`). */
+export const NGP_FPS = {
+  num: 6144000,
+  den: 102485,
+} as const;
+
+export const NGP_MEDIA_SLOT = {
+  CART: 0,
+  FLASH: 1,
+} as const;
+
+export const NGP_FIRMWARE_KEYS = ["ngp-bios"] as const;
+export const NGP_BIOS_SIZE_BYTES = 64 * 1024; // 64 KiB System BIOS ROM
+
+export type NgpModel = "auto" | "mono" | "color";
+export type NgpLanguage = "en" | "jp";
+export type NgpMonoPalette = "grayscale" | "k1ge-green" | "k1ge-amber" | "k1ge-red";
+export type NgpBiosMode = "auto" | "hle" | "bios";
+
+export interface NgpRuntimeConfig {
+  readonly model: NgpModel;
+  readonly language: NgpLanguage;
+  readonly lcdColorCorrection: boolean;
+  readonly monoPalette: NgpMonoPalette;
+  readonly biosMode: NgpBiosMode;
+}
+
+export const DEFAULT_NGP_RUNTIME_CONFIG: NgpRuntimeConfig = {
+  model: "auto",
+  language: "en",
+  lcdColorCorrection: true,
+  monoPalette: "grayscale",
+  biosMode: "auto",
+};
+
+export const VB_DISPLAY_WIDTH = 384;
+export const VB_DISPLAY_HEIGHT = 224;
+export const VB_SBS_DISPLAY_WIDTH = 768;
+export const VB_SBS_DISPLAY_HEIGHT = 224;
+export const VB_DISPLAY_MAX_WIDTH = 768;
+export const VB_DISPLAY_MAX_HEIGHT = 224;
+
+/** Nintendo Virtual Boy oscillating LED mirror native refresh rate (`20_000_000 / 397_840 ≈ 50.2715 Hz`). */
+export const VB_FPS = {
+  num: 20000000,
+  den: 397840,
+} as const;
+
+export const VB_MEDIA_SLOT = {
+  CART: 0,
+  SRAM: 1,
+} as const;
+
+export const VB_SRAM_DEFAULT_SIZE_BYTES = 8 * 1024; // 8 KiB default battery SRAM
+
+export type VbStereoMode =
+  | "anaglyph-red-cyan"
+  | "2d-red"
+  | "2d-grayscale"
+  | "sbs-3d"
+  | "anaglyph-red-blue";
+export type VbEyeSelect = "left" | "right";
+
+export interface VbRuntimeConfig {
+  readonly stereoMode: VbStereoMode;
+  readonly eyeSelect: VbEyeSelect;
+  readonly anaglyphGhosting: number; // 0..=100
+  readonly parallaxScale: number; // 0..=200
+}
+
+export const DEFAULT_VB_RUNTIME_CONFIG: VbRuntimeConfig = {
+  stereoMode: "anaglyph-red-cyan",
+  eyeSelect: "left",
+  anaglyphGhosting: 0,
+  parallaxScale: 100,
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1656,6 +1787,24 @@ export interface CoreInstance {
   setCpsRegion?(region: CpsRegion): void;
   setCpsQsoundEcho?(enabled: boolean): void;
   setCpsDips?(dipA: number, dipB: number, dipC: number): void;
+  setWsConfig?(config: WsRuntimeConfig): void;
+  getWsConfig?(): WsRuntimeConfig;
+  setWsModel?(model: WsModel): void;
+  setWsOrientation?(orientation: WsOrientation, autoRotateControls?: boolean): void;
+  setWsVideoOptions?(lcdColorCorrection: boolean, lcdPersistence: boolean): void;
+  setWsMonoPalette?(monoPalette: WsMonoPalette): void;
+  setNgpConfig?(config: NgpRuntimeConfig): void;
+  getNgpConfig?(): NgpRuntimeConfig;
+  setNgpModel?(model: NgpModel): void;
+  setNgpLanguage?(language: NgpLanguage): void;
+  setNgpVideoOptions?(lcdColorCorrection: boolean, monoPalette: NgpMonoPalette): void;
+  setNgpBiosMode?(biosMode: NgpBiosMode): void;
+  setVbConfig?(config: VbRuntimeConfig): void;
+  getVbConfig?(): VbRuntimeConfig;
+  setVbStereoMode?(stereoMode: VbStereoMode): void;
+  setVbEyeSelect?(eyeSelect: VbEyeSelect): void;
+  setVbAnaglyphGhosting?(ghosting: number): void;
+  setVbParallaxScale?(scale: number): void;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1711,6 +1860,9 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "32x",
   "neogeo",
   "cps",
+  "ws",
+  "ngp",
+  "vb",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1753,6 +1905,12 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "neogeo";
     case SystemId.Cps:
       return "cps";
+    case SystemId.Ws:
+      return "ws";
+    case SystemId.Ngp:
+      return "ngp";
+    case SystemId.Vb:
+      return "vb";
     case SystemId.Sega32x:
       return "32x";
   }
@@ -1798,6 +1956,12 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.NeoGeo;
     case "cps":
       return SystemId.Cps;
+    case "ws":
+      return SystemId.Ws;
+    case "ngp":
+      return SystemId.Ngp;
+    case "vb":
+      return SystemId.Vb;
     case "32x":
       return SystemId.Sega32x;
   }
@@ -1987,6 +2151,13 @@ export function detectSystemFromMedia(
     ) {
       return "cps";
     }
+    // SNK Neo Geo Pocket / Color cartridge header at $00 ("LICENSED BY SNK CORPORATION" / " COPYRIGHT BY SNK CORPORATION")
+    if (
+      asciiMatchAt(headerBytes, 0, "LICENSED BY SNK CORPORATION") ||
+      asciiMatchAt(headerBytes, 0, " COPYRIGHT BY SNK CORPORATION")
+    ) {
+      return "ngp";
+    }
   }
 
   if (lower.endsWith(".cso")) return "psp";
@@ -2083,6 +2254,15 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".cps") || lower.endsWith(".cps1") || lower.endsWith(".cps2")) {
     return "cps";
+  }
+  if (lower.endsWith(".ws") || lower.endsWith(".wsc")) {
+    return "ws";
+  }
+  if (lower.endsWith(".ngp") || lower.endsWith(".ngc") || lower.endsWith(".npc")) {
+    return "ngp";
+  }
+  if (lower.endsWith(".vb") || lower.endsWith(".vboy")) {
+    return "vb";
   }
   return null;
 }
@@ -2347,6 +2527,24 @@ export function detectMediaSlotForFilename(
       return CPS_MEDIA_SLOT.EEPROM;
     }
     return CPS_MEDIA_SLOT.ROMSET;
+  }
+  if (slug === "ws") {
+    if (lower.endsWith(".sav") || lower.endsWith(".srm") || lower.endsWith(".eep")) {
+      return WS_MEDIA_SLOT.SRAM;
+    }
+    return WS_MEDIA_SLOT.CART;
+  }
+  if (slug === "ngp") {
+    if (lower.endsWith(".ngf") || lower.endsWith(".sav") || lower.endsWith(".fla")) {
+      return NGP_MEDIA_SLOT.FLASH;
+    }
+    return NGP_MEDIA_SLOT.CART;
+  }
+  if (slug === "vb") {
+    if (lower.endsWith(".sav") || lower.endsWith(".srm")) {
+      return VB_MEDIA_SLOT.SRAM;
+    }
+    return VB_MEDIA_SLOT.CART;
   }
   return 0;
 }

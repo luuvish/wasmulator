@@ -112,7 +112,13 @@ export class WmulToolbarElement extends HTMLElement {
                               ? "Neo Geo"
                               : slug === "cps"
                                 ? "CPS-1 / CPS-2"
-                                : slug.toUpperCase();
+                                : slug === "ws"
+                                  ? "WonderSwan / Color"
+                                  : slug === "ngp"
+                                    ? "Neo Geo Pocket"
+                                    : slug === "vb"
+                                      ? "Virtual Boy"
+                                      : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 

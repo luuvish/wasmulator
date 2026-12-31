@@ -11,10 +11,13 @@ import {
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
+  DEFAULT_NGP_RUNTIME_CONFIG,
   DEFAULT_SATURN_RUNTIME_CONFIG,
   DEFAULT_SATURN_VIDEO_OPTIONS,
   DEFAULT_SEGA32X_RUNTIME_CONFIG,
   DEFAULT_SEGA32X_VIDEO_OPTIONS,
+  DEFAULT_VB_RUNTIME_CONFIG,
+  DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MD_RUNTIME_CONFIG,
@@ -95,6 +98,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -129,6 +137,13 @@ import {
   type SnesRuntimeConfig,
   type SystemDescriptor,
   type SystemSlug,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kJoypadMode,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
@@ -138,36 +153,66 @@ import {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
   formatNeoGeoFirmwareStatus,
+  formatNgpFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
+  formatWsFirmwareStatus,
   NEOGEO_HLE_BIOS_BADGE,
+  NGP_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
+  WS_DIRECT_BOOT_BADGE,
   type DcFirmwareStatusSummary,
   type NeoGeoFirmwareStatusSummary,
+  type NgpFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
   type Sega32xFirmwareStatusSummary,
+  type WsFirmwareStatusSummary,
 } from "./firmware-registry.js";
+import {
+  buildNgpServerConfigPayload,
+  type NgpServerConfigPatch,
+} from "../worker/ngp-control.js";
+import {
+  buildVbServerConfigPayload,
+  type VbServerConfigPatch,
+} from "../worker/vb-control.js";
+import {
+  buildWsServerConfigPayload,
+  type WsServerConfigPatch,
+} from "../worker/ws-control.js";
 
 export {
+  buildNgpServerConfigPayload,
+  buildVbServerConfigPayload,
+  buildWsServerConfigPayload,
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
   formatNeoGeoFirmwareStatus,
+  formatNgpFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
+  formatWsFirmwareStatus,
   NEOGEO_HLE_BIOS_BADGE,
+  NGP_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
+  WS_DIRECT_BOOT_BADGE,
   type DcFirmwareStatusSummary,
   type NeoGeoFirmwareStatusSummary,
+  type NgpFirmwareStatusSummary,
+  type NgpServerConfigPatch,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
   type Sega32xFirmwareStatusSummary,
+  type VbServerConfigPatch,
+  type WsFirmwareStatusSummary,
+  type WsServerConfigPatch,
 };
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
@@ -628,6 +673,9 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "32x") return sega32xBatterySaveFilename(mediaKey);
   if (systemSlug === "neogeo") return neogeoMemcardFilename();
   if (systemSlug === "cps") return cpsEepromFilename(mediaKey);
+  if (systemSlug === "ws") return wsSramFilename(mediaKey);
+  if (systemSlug === "ngp") return ngpFlashFilename(mediaKey);
+  if (systemSlug === "vb") return vbSramFilename(mediaKey);
   return `${mediaKey}.sav`;
 }
 
@@ -1139,6 +1187,126 @@ export function buildCpsServerConfigPayload(
     cpsDipA: config.dipA & 0xff,
     cpsDipB: config.dipB & 0xff,
     cpsDipC: config.dipC & 0xff,
+  };
+}
+
+export const WS_CONFIG_STORAGE_KEY = "wasmulator.ws.config.v1";
+export const NGP_CONFIG_STORAGE_KEY = "wasmulator.ngp.config.v1";
+export const VB_CONFIG_STORAGE_KEY = "wasmulator.vb.config.v1";
+export const VB_DIRECT_BOOT_BADGE =
+  "Direct Cartridge Boot Active (No BIOS Required)";
+
+export function wsSramFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
+
+export function ngpFlashFilename(mediaKey: string): string {
+  return `${mediaKey}.ngf`;
+}
+
+export function vbSramFilename(mediaKey: string): string {
+  return `${mediaKey}.sav`;
+}
+
+export function resolveWsRuntimeConfig(
+  persisted: Partial<WsRuntimeConfig> | null | undefined,
+): WsRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_WS_RUNTIME_CONFIG };
+  }
+  const model: WsModel =
+    persisted.model === "mono" ||
+    persisted.model === "color" ||
+    persisted.model === "swancrystal"
+      ? persisted.model
+      : "auto";
+  const orientation: WsOrientation =
+    persisted.orientation === "horizontal" || persisted.orientation === "vertical"
+      ? persisted.orientation
+      : "auto";
+  const autoRotateControls =
+    typeof persisted.autoRotateControls === "boolean"
+      ? persisted.autoRotateControls
+      : DEFAULT_WS_RUNTIME_CONFIG.autoRotateControls;
+  const lcdColorCorrection =
+    typeof persisted.lcdColorCorrection === "boolean"
+      ? persisted.lcdColorCorrection
+      : DEFAULT_WS_RUNTIME_CONFIG.lcdColorCorrection;
+  const lcdPersistence =
+    typeof persisted.lcdPersistence === "boolean"
+      ? persisted.lcdPersistence
+      : DEFAULT_WS_RUNTIME_CONFIG.lcdPersistence;
+  const monoPalette: WsMonoPalette =
+    persisted.monoPalette === "grayscale" || persisted.monoPalette === "amber"
+      ? persisted.monoPalette
+      : "classic";
+  return {
+    model,
+    orientation,
+    autoRotateControls,
+    lcdColorCorrection,
+    lcdPersistence,
+    monoPalette,
+  };
+}
+
+export function resolveNgpRuntimeConfig(
+  persisted: Partial<NgpRuntimeConfig> | null | undefined,
+): NgpRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_NGP_RUNTIME_CONFIG };
+  }
+  const model: NgpModel =
+    persisted.model === "mono" || persisted.model === "color" ? persisted.model : "auto";
+  const language: NgpLanguage = persisted.language === "jp" ? "jp" : "en";
+  const lcdColorCorrection =
+    typeof persisted.lcdColorCorrection === "boolean"
+      ? persisted.lcdColorCorrection
+      : DEFAULT_NGP_RUNTIME_CONFIG.lcdColorCorrection;
+  const monoPalette: NgpMonoPalette =
+    persisted.monoPalette === "k1ge-green" ||
+    persisted.monoPalette === "k1ge-amber" ||
+    persisted.monoPalette === "k1ge-red"
+      ? persisted.monoPalette
+      : "grayscale";
+  const biosMode: NgpBiosMode =
+    persisted.biosMode === "hle" || persisted.biosMode === "bios" ? persisted.biosMode : "auto";
+  return {
+    model,
+    language,
+    lcdColorCorrection,
+    monoPalette,
+    biosMode,
+  };
+}
+
+export function resolveVbRuntimeConfig(
+  persisted: Partial<VbRuntimeConfig> | null | undefined,
+): VbRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_VB_RUNTIME_CONFIG };
+  }
+  const stereoMode: VbStereoMode =
+    persisted.stereoMode === "2d-red" ||
+    persisted.stereoMode === "2d-grayscale" ||
+    persisted.stereoMode === "sbs-3d" ||
+    persisted.stereoMode === "anaglyph-red-blue"
+      ? persisted.stereoMode
+      : "anaglyph-red-cyan";
+  const eyeSelect: VbEyeSelect = persisted.eyeSelect === "right" ? "right" : "left";
+  const rawGhost = Number(persisted.anaglyphGhosting);
+  const anaglyphGhosting = Number.isFinite(rawGhost)
+    ? Math.max(0, Math.min(100, Math.round(rawGhost)))
+    : DEFAULT_VB_RUNTIME_CONFIG.anaglyphGhosting;
+  const rawParallax = Number(persisted.parallaxScale);
+  const parallaxScale = Number.isFinite(rawParallax)
+    ? Math.max(0, Math.min(200, Math.round(rawParallax)))
+    : DEFAULT_VB_RUNTIME_CONFIG.parallaxScale;
+  return {
+    stereoMode,
+    eyeSelect,
+    anaglyphGhosting,
+    parallaxScale,
   };
 }
 
@@ -2305,6 +2473,16 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     if (detectedSlug === "msx" && lower.endsWith(".rom")) {
       return true;
     }
+    if (detectedSlug === "psx" && lower.endsWith(".bin")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "vb") {
+    // Keep shared .bin Virtual Boy ROM drops on vb unless an explicit PS-X EXE magic is present.
     if (detectedSlug === "psx" && lower.endsWith(".bin")) {
       if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
         return false;

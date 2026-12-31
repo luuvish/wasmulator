@@ -78,7 +78,13 @@ export class WmulCheatPanelElement extends HTMLElement {
                           ? "Run a search to inspect live Neo Geo 64 KiB 68k Work RAM ($100000–$10FFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
                           : this.systemSlug === "cps"
                             ? "Run a search to inspect live CPS-1 / CPS-2 64 KiB 68k Work RAM ($FF0000–$FFFFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
-                            : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                            : this.systemSlug === "ws"
+                              ? "Run a search to inspect live WonderSwan / Color Internal RAM ($0000–$FFFF: 16 KiB Mono / 64 KiB Color; mock core stores P1 X/Y at $0000/$0001)."
+                              : this.systemSlug === "ngp"
+                                ? "Run a search to inspect live Neo Geo Pocket 12 KiB Main RAM ($004000–$006FFF / 0x0000–0x2FFF; mock core stores P1 X/Y at $0000/$0001)."
+                                : this.systemSlug === "vb"
+                                  ? "Run a search to inspect live Virtual Boy 64 KiB Work RAM ($05000000–$0500FFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
+                                  : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
       this.systemSlug === "x68k" ||

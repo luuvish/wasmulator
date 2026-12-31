@@ -49,6 +49,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -99,6 +104,13 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type TransportMode,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kCowOverlayStats,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
@@ -175,6 +187,9 @@ export interface WorkerReadyEvent {
   readonly sega32xConfig?: Sega32xRuntimeConfig;
   readonly neogeoConfig?: NeoGeoRuntimeConfig;
   readonly cpsConfig?: CpsRuntimeConfig;
+  readonly wsConfig?: WsRuntimeConfig;
+  readonly ngpConfig?: NgpRuntimeConfig;
+  readonly vbConfig?: VbRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -343,6 +358,27 @@ export interface CpsConfigUpdatedEvent {
   readonly recommendedRewindStride: number;
 }
 
+export interface WsConfigUpdatedEvent {
+  readonly config: WsRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface NgpConfigUpdatedEvent {
+  readonly config: NgpRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface VbConfigUpdatedEvent {
+  readonly config: VbRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -435,6 +471,30 @@ export interface WorkerClientCallbacks {
   onCpsRegionUpdated?(region: CpsRegion): void;
   onCpsQsoundEchoUpdated?(enabled: boolean): void;
   onCpsDipsUpdated?(ev: { readonly dipA: number; readonly dipB: number; readonly dipC: number }): void;
+  onWsConfigUpdated?(ev: WsConfigUpdatedEvent): void;
+  onWsModelUpdated?(model: WsModel): void;
+  onWsOrientationUpdated?(ev: {
+    readonly orientation: WsOrientation;
+    readonly autoRotateControls: boolean;
+  }): void;
+  onWsVideoOptionsUpdated?(ev: {
+    readonly lcdColorCorrection: boolean;
+    readonly lcdPersistence: boolean;
+  }): void;
+  onWsMonoPaletteUpdated?(monoPalette: WsMonoPalette): void;
+  onNgpConfigUpdated?(ev: NgpConfigUpdatedEvent): void;
+  onNgpModelUpdated?(model: NgpModel): void;
+  onNgpLanguageUpdated?(language: NgpLanguage): void;
+  onNgpVideoOptionsUpdated?(ev: {
+    readonly lcdColorCorrection: boolean;
+    readonly monoPalette: NgpMonoPalette;
+  }): void;
+  onNgpBiosModeUpdated?(biosMode: NgpBiosMode): void;
+  onVbConfigUpdated?(ev: VbConfigUpdatedEvent): void;
+  onVbStereoModeUpdated?(stereoMode: VbStereoMode): void;
+  onVbEyeSelectUpdated?(eyeSelect: VbEyeSelect): void;
+  onVbAnaglyphGhostingUpdated?(anaglyphGhosting: number): void;
+  onVbParallaxScaleUpdated?(parallaxScale: number): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -1112,6 +1172,66 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-cps-dips", dipA, dipB, dipC });
   }
 
+  setWsConfig(config: WsRuntimeConfig): void {
+    this.post({ type: "set-ws-config", config });
+  }
+
+  setWsModel(model: WsModel): void {
+    this.post({ type: "set-ws-model", model });
+  }
+
+  setWsOrientation(orientation: WsOrientation, autoRotateControls?: boolean): void {
+    this.post({ type: "set-ws-orientation", orientation, autoRotateControls });
+  }
+
+  setWsVideoOptions(lcdColorCorrection: boolean, lcdPersistence: boolean): void {
+    this.post({ type: "set-ws-video-options", lcdColorCorrection, lcdPersistence });
+  }
+
+  setWsMonoPalette(monoPalette: WsMonoPalette): void {
+    this.post({ type: "set-ws-mono-palette", monoPalette });
+  }
+
+  setNgpConfig(config: NgpRuntimeConfig): void {
+    this.post({ type: "set-ngp-config", config });
+  }
+
+  setNgpModel(model: NgpModel): void {
+    this.post({ type: "set-ngp-model", model });
+  }
+
+  setNgpLanguage(language: NgpLanguage): void {
+    this.post({ type: "set-ngp-language", language });
+  }
+
+  setNgpVideoOptions(lcdColorCorrection: boolean, monoPalette: NgpMonoPalette): void {
+    this.post({ type: "set-ngp-video-options", lcdColorCorrection, monoPalette });
+  }
+
+  setNgpBiosMode(biosMode: NgpBiosMode): void {
+    this.post({ type: "set-ngp-bios-mode", biosMode });
+  }
+
+  setVbConfig(config: VbRuntimeConfig): void {
+    this.post({ type: "set-vb-config", config });
+  }
+
+  setVbStereoMode(stereoMode: VbStereoMode): void {
+    this.post({ type: "set-vb-stereo-mode", stereoMode });
+  }
+
+  setVbEyeSelect(eyeSelect: VbEyeSelect): void {
+    this.post({ type: "set-vb-eye-select", eyeSelect });
+  }
+
+  setVbAnaglyphGhosting(anaglyphGhosting: number): void {
+    this.post({ type: "set-vb-anaglyph-ghosting", anaglyphGhosting });
+  }
+
+  setVbParallaxScale(parallaxScale: number): void {
+    this.post({ type: "set-vb-parallax-scale", parallaxScale });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1394,6 +1514,9 @@ export class EmulatorWorkerClient {
           sega32xConfig: msg.sega32xConfig,
           neogeoConfig: msg.neogeoConfig,
           cpsConfig: msg.cpsConfig,
+          wsConfig: msg.wsConfig,
+          ngpConfig: msg.ngpConfig,
+          vbConfig: msg.vbConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -2022,6 +2145,105 @@ export class EmulatorWorkerClient {
           dipB: msg.dipB,
           dipC: msg.dipC,
         });
+        break;
+      }
+
+      case "ws-config-updated": {
+        this.callbacks.onWsConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "ws-model-updated": {
+        this.callbacks.onWsModelUpdated?.(msg.model);
+        break;
+      }
+
+      case "ws-orientation-updated": {
+        this.callbacks.onWsOrientationUpdated?.({
+          orientation: msg.orientation,
+          autoRotateControls: msg.autoRotateControls,
+        });
+        break;
+      }
+
+      case "ws-video-options-updated": {
+        this.callbacks.onWsVideoOptionsUpdated?.({
+          lcdColorCorrection: msg.lcdColorCorrection,
+          lcdPersistence: msg.lcdPersistence,
+        });
+        break;
+      }
+
+      case "ws-mono-palette-updated": {
+        this.callbacks.onWsMonoPaletteUpdated?.(msg.monoPalette);
+        break;
+      }
+
+      case "ngp-config-updated": {
+        this.callbacks.onNgpConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "ngp-model-updated": {
+        this.callbacks.onNgpModelUpdated?.(msg.model);
+        break;
+      }
+
+      case "ngp-language-updated": {
+        this.callbacks.onNgpLanguageUpdated?.(msg.language);
+        break;
+      }
+
+      case "ngp-video-options-updated": {
+        this.callbacks.onNgpVideoOptionsUpdated?.({
+          lcdColorCorrection: msg.lcdColorCorrection,
+          monoPalette: msg.monoPalette,
+        });
+        break;
+      }
+
+      case "ngp-bios-mode-updated": {
+        this.callbacks.onNgpBiosModeUpdated?.(msg.biosMode);
+        break;
+      }
+
+      case "vb-config-updated": {
+        this.callbacks.onVbConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "vb-stereo-mode-updated": {
+        this.callbacks.onVbStereoModeUpdated?.(msg.stereoMode);
+        break;
+      }
+
+      case "vb-eye-select-updated": {
+        this.callbacks.onVbEyeSelectUpdated?.(msg.eyeSelect);
+        break;
+      }
+
+      case "vb-anaglyph-ghosting-updated": {
+        this.callbacks.onVbAnaglyphGhostingUpdated?.(msg.anaglyphGhosting);
+        break;
+      }
+
+      case "vb-parallax-scale-updated": {
+        this.callbacks.onVbParallaxScaleUpdated?.(msg.parallaxScale);
         break;
       }
 

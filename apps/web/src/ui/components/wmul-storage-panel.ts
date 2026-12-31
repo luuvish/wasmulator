@@ -15,6 +15,7 @@ import {
   N64_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   NEOGEO_MEDIA_SLOT,
+  NGP_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
@@ -23,6 +24,8 @@ import {
   SEGA32X_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
+  VB_MEDIA_SLOT,
+  WS_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   X68K_RAM_SIZES_MB,
   type CassetteStatus,
@@ -46,6 +49,9 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -66,6 +72,11 @@ import {
   type SmsProfile,
   type SnesRegion,
   type SystemSlug,
+  type VbRuntimeConfig,
+  type VbStereoMode,
+  type WsModel,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kCowOverlayStats,
   type X68kMachineProfile,
   type X68kRuntimeConfig,
@@ -84,6 +95,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
+  formatNgpFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
   formatPc98CowStatsSummary,
@@ -96,10 +108,12 @@ import {
   formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatWsFirmwareStatus,
   formatX68kFirmwareStatus,
   CPS_DIRECT_BOOT_BADGE,
   MD_DIRECT_BOOT_BADGE,
   N64_HLE_PIF_BOOT_BADGE,
+  VB_DIRECT_BOOT_BADGE,
 } from "../shell-policy.js";
 
 export { classifyFirmwareSlotStatus };
@@ -149,6 +163,9 @@ export interface StoragePanelState {
   sega32xConfig?: Sega32xRuntimeConfig | null;
   neogeoConfig?: NeoGeoRuntimeConfig | null;
   cpsConfig?: CpsRuntimeConfig | null;
+  wsConfig?: WsRuntimeConfig | null;
+  ngpConfig?: NgpRuntimeConfig | null;
+  vbConfig?: VbRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -247,6 +264,9 @@ export class WmulStoragePanelElement extends HTMLElement {
     const is32x = this.state.systemSlug === "32x";
     const isNeoGeo = this.state.systemSlug === "neogeo";
     const isCps = this.state.systemSlug === "cps";
+    const isWs = this.state.systemSlug === "ws";
+    const isNgp = this.state.systemSlug === "ngp";
+    const isVb = this.state.systemSlug === "vb";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -291,6 +311,12 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const neogeoFwStatus = isNeoGeo
       ? formatNeoGeoFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const wsFwStatus = isWs
+      ? formatWsFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const ngpFwStatus = isNgp
+      ? formatNgpFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const x68kFwStatus = isX68k
       ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
@@ -926,6 +952,93 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
       : "";
 
+    const wsModelVal = this.state.wsConfig?.model ?? "auto";
+    const wsOriVal = this.state.wsConfig?.orientation ?? "auto";
+    const wsConfigHtml =
+      isWs && wsFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="ws-config-card">
+            <h4>Bandai WonderSwan / Color Model, TATE &amp; Save RAM</h4>
+            <div class="wmul-field">
+              <label for="wmul-ws-storage-model">Hardware Model</label>
+              <select id="wmul-ws-storage-model" class="wmul-select" data-el="ws-storage-model">
+                <option value="auto" ${wsModelVal === "auto" ? "selected" : ""}>Auto (Cartridge Footer)</option>
+                <option value="mono" ${wsModelVal === "mono" ? "selected" : ""}>WonderSwan Mono</option>
+                <option value="color" ${wsModelVal === "color" ? "selected" : ""}>WonderSwan Color</option>
+                <option value="swancrystal" ${wsModelVal === "swancrystal" ? "selected" : ""}>SwanCrystal</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-ws-storage-orientation">Screen Orientation</label>
+              <select id="wmul-ws-storage-orientation" class="wmul-select" data-el="ws-storage-orientation">
+                <option value="auto" ${wsOriVal === "auto" ? "selected" : ""}>Auto (Cartridge Header)</option>
+                <option value="horizontal" ${wsOriVal === "horizontal" ? "selected" : ""}>Horizontal (224×144 · 14:9)</option>
+                <option value="vertical" ${wsOriVal === "vertical" ? "selected" : ""}>Vertical TATE 90° CCW (144×224 · 9:14)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${wsFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="ws-hle-badge" role="status">
+              ${escapeHtml(wsFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(wsFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Cartridge SRAM, EEPROM &amp; Seiko S-3511A RTC persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
+    const ngpModelVal = this.state.ngpConfig?.model ?? "auto";
+    const ngpLangVal = this.state.ngpConfig?.language ?? "en";
+    const ngpConfigHtml =
+      isNgp && ngpFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="ngp-config-card">
+            <h4>SNK Neo Geo Pocket / Color Model, BIOS &amp; Flash Save</h4>
+            <div class="wmul-field">
+              <label for="wmul-ngp-storage-model">Hardware Model</label>
+              <select id="wmul-ngp-storage-model" class="wmul-select" data-el="ngp-storage-model">
+                <option value="auto" ${ngpModelVal === "auto" ? "selected" : ""}>Auto (Cartridge Header)</option>
+                <option value="mono" ${ngpModelVal === "mono" ? "selected" : ""}>NGP Mono (K1GE)</option>
+                <option value="color" ${ngpModelVal === "color" ? "selected" : ""}>NGP Color (K2GE)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-ngp-storage-language">Language</label>
+              <select id="wmul-ngp-storage-language" class="wmul-select" data-el="ngp-storage-language">
+                <option value="en" ${ngpLangVal === "en" ? "selected" : ""}>English (EN)</option>
+                <option value="jp" ${ngpLangVal === "jp" ? "selected" : ""}>Japanese (JP)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${ngpFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="ngp-hle-badge" role="status">
+              ${escapeHtml(ngpFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(ngpFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Modified Toshiba/AMD Flash blocks persist cleanly as sparse <code>.ngf</code> diffs in OPFS without duplicating the cartridge ROM.</p>
+          </div>
+        `
+        : "";
+
+    const vbStereoVal = this.state.vbConfig?.stereoMode ?? "anaglyph-red-cyan";
+    const vbConfigHtml = isVb
+      ? `
+          <div class="wmul-port-card" data-el="vb-config-card">
+            <h4>Nintendo Virtual Boy Stereoscopic 3D &amp; Battery SRAM</h4>
+            <div class="wmul-field">
+              <label for="wmul-vb-storage-stereo">Stereo Mode</label>
+              <select id="wmul-vb-storage-stereo" class="wmul-select" data-el="vb-storage-stereo">
+                <option value="anaglyph-red-cyan" ${vbStereoVal === "anaglyph-red-cyan" ? "selected" : ""}>Anaglyph 3D (Red / Cyan · 384×224)</option>
+                <option value="anaglyph-red-blue" ${vbStereoVal === "anaglyph-red-blue" ? "selected" : ""}>Anaglyph 3D (Red / Blue · 384×224)</option>
+                <option value="sbs-3d" ${vbStereoVal === "sbs-3d" ? "selected" : ""}>Side-by-Side 3D (768×224)</option>
+                <option value="2d-red" ${vbStereoVal === "2d-red" ? "selected" : ""}>2D Monochrome Red (384×224)</option>
+                <option value="2d-grayscale" ${vbStereoVal === "2d-grayscale" ? "selected" : ""}>2D Grayscale (384×224)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--hle" data-el="vb-direct-badge" role="status">
+              ${escapeHtml(VB_DIRECT_BOOT_BADGE)}
+            </div>
+            <p class="wmul-hint">Cartridge <code>.vb</code> / <code>.vboy</code> battery SRAM (8 KiB–64 KiB) persists automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+      : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -965,7 +1078,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isNeoGeo &&
                     (slot.slotId === NEOGEO_MEDIA_SLOT.MEMCARD ||
                       slot.slotId === NEOGEO_MEDIA_SLOT.NVRAM)) ||
-                  (isCps && slot.slotId === CPS_MEDIA_SLOT.EEPROM && Boolean(this.state.mediaName)));
+                  (isCps && slot.slotId === CPS_MEDIA_SLOT.EEPROM && Boolean(this.state.mediaName)) ||
+                  (isWs && slot.slotId === WS_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
+                  (isNgp && slot.slotId === NGP_MEDIA_SLOT.FLASH && Boolean(this.state.mediaName)) ||
+                  (isVb && slot.slotId === VB_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -1020,6 +1136,18 @@ export class WmulStoragePanelElement extends HTMLElement {
                                                       slot.slotId === CPS_MEDIA_SLOT.EEPROM &&
                                                       this.state.mediaName
                                                     ? `Auto OPFS 93C46 Serial EEPROM / Board NVRAM (${slot.extensions.join(", ")})`
+                                                    : isWs &&
+                                                        slot.slotId === WS_MEDIA_SLOT.SRAM &&
+                                                        this.state.mediaName
+                                                      ? `Auto OPFS WonderSwan SRAM / EEPROM (${slot.extensions.join(", ")})`
+                                                      : isNgp &&
+                                                          slot.slotId === NGP_MEDIA_SLOT.FLASH &&
+                                                          this.state.mediaName
+                                                        ? `Auto OPFS Sparse NGP Flash Save (${slot.extensions.join(", ")})`
+                                                        : isVb &&
+                                                            slot.slotId === VB_MEDIA_SLOT.SRAM &&
+                                                            this.state.mediaName
+                                                          ? `Auto OPFS Virtual Boy Battery SRAM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1340,6 +1468,26 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const wsFwNoticeHtml =
+      isWs && wsFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${wsFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="ws-fw-hle-notice" role="status">
+            ${escapeHtml(wsFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(wsFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const ngpFwNoticeHtml =
+      isNgp && ngpFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${ngpFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="ngp-fw-hle-notice" role="status">
+            ${escapeHtml(ngpFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(ngpFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1398,6 +1546,9 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${sega32xConfigHtml}
         ${neogeoConfigHtml}
         ${cpsConfigHtml}
+        ${wsConfigHtml}
+        ${ngpConfigHtml}
+        ${vbConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1443,6 +1594,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${saturnFwNoticeHtml}
         ${sega32xFwNoticeHtml}
         ${neogeoFwNoticeHtml}
+        ${wsFwNoticeHtml}
+        ${ngpFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -1645,6 +1798,31 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="cps-storage-region"]')?.addEventListener("change", (ev) => {
       const region = (ev.target as HTMLSelectElement).value as CpsRegion;
       this.emit("wmul:cps-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ws-storage-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as WsModel;
+      this.emit("wmul:ws-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ws-storage-orientation"]')?.addEventListener("change", (ev) => {
+      const orientation = (ev.target as HTMLSelectElement).value as WsOrientation;
+      this.emit("wmul:ws-orientation-change", { orientation });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-storage-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as NgpModel;
+      this.emit("wmul:ngp-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="ngp-storage-language"]')?.addEventListener("change", (ev) => {
+      const language = (ev.target as HTMLSelectElement).value as NgpLanguage;
+      this.emit("wmul:ngp-language-change", { language });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="vb-storage-stereo"]')?.addEventListener("change", (ev) => {
+      const stereoMode = (ev.target as HTMLSelectElement).value as VbStereoMode;
+      this.emit("wmul:vb-stereo-mode-change", { stereoMode });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

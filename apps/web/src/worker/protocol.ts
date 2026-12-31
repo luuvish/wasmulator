@@ -47,6 +47,11 @@ import type {
   NeoGeoMachineMode,
   NeoGeoRegion,
   NeoGeoRuntimeConfig,
+  NgpBiosMode,
+  NgpLanguage,
+  NgpModel,
+  NgpMonoPalette,
+  NgpRuntimeConfig,
   Pc88BootMode,
   Pc88DiskSlotInfo,
   Pc88MachineProfile,
@@ -97,6 +102,13 @@ import type {
   SystemDescriptor,
   SystemSlug,
   TransportMode,
+  VbEyeSelect,
+  VbRuntimeConfig,
+  VbStereoMode,
+  WsModel,
+  WsMonoPalette,
+  WsOrientation,
+  WsRuntimeConfig,
   X68kCowOverlayStats,
   X68kMachineProfile,
   X68kRuntimeConfig,
@@ -263,6 +275,21 @@ export type MainToWorkerMessage =
   | { type: "set-cps-region"; region: CpsRegion }
   | { type: "set-cps-qsound-echo"; enabled: boolean }
   | { type: "set-cps-dips"; dipA: number; dipB: number; dipC: number }
+  | { type: "set-ws-config"; config: WsRuntimeConfig }
+  | { type: "set-ws-model"; model: WsModel }
+  | { type: "set-ws-orientation"; orientation: WsOrientation; autoRotateControls?: boolean }
+  | { type: "set-ws-video-options"; lcdColorCorrection: boolean; lcdPersistence: boolean }
+  | { type: "set-ws-mono-palette"; monoPalette: WsMonoPalette }
+  | { type: "set-ngp-config"; config: NgpRuntimeConfig }
+  | { type: "set-ngp-model"; model: NgpModel }
+  | { type: "set-ngp-language"; language: NgpLanguage }
+  | { type: "set-ngp-video-options"; lcdColorCorrection: boolean; monoPalette: NgpMonoPalette }
+  | { type: "set-ngp-bios-mode"; biosMode: NgpBiosMode }
+  | { type: "set-vb-config"; config: VbRuntimeConfig }
+  | { type: "set-vb-stereo-mode"; stereoMode: VbStereoMode }
+  | { type: "set-vb-eye-select"; eyeSelect: VbEyeSelect }
+  | { type: "set-vb-anaglyph-ghosting"; anaglyphGhosting: number }
+  | { type: "set-vb-parallax-scale"; parallaxScale: number }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -343,6 +370,9 @@ export type WorkerToMainMessage =
       sega32xConfig?: Sega32xRuntimeConfig;
       neogeoConfig?: NeoGeoRuntimeConfig;
       cpsConfig?: CpsRuntimeConfig;
+      wsConfig?: WsRuntimeConfig;
+      ngpConfig?: NgpRuntimeConfig;
+      vbConfig?: VbRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -752,6 +782,78 @@ export type WorkerToMainMessage =
       dipA: number;
       dipB: number;
       dipC: number;
+    }
+  | {
+      type: "ws-config-updated";
+      config: WsRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "ws-model-updated";
+      model: WsModel;
+    }
+  | {
+      type: "ws-orientation-updated";
+      orientation: WsOrientation;
+      autoRotateControls: boolean;
+    }
+  | {
+      type: "ws-video-options-updated";
+      lcdColorCorrection: boolean;
+      lcdPersistence: boolean;
+    }
+  | {
+      type: "ws-mono-palette-updated";
+      monoPalette: WsMonoPalette;
+    }
+  | {
+      type: "ngp-config-updated";
+      config: NgpRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "ngp-model-updated";
+      model: NgpModel;
+    }
+  | {
+      type: "ngp-language-updated";
+      language: NgpLanguage;
+    }
+  | {
+      type: "ngp-video-options-updated";
+      lcdColorCorrection: boolean;
+      monoPalette: NgpMonoPalette;
+    }
+  | {
+      type: "ngp-bios-mode-updated";
+      biosMode: NgpBiosMode;
+    }
+  | {
+      type: "vb-config-updated";
+      config: VbRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "vb-stereo-mode-updated";
+      stereoMode: VbStereoMode;
+    }
+  | {
+      type: "vb-eye-select-updated";
+      eyeSelect: VbEyeSelect;
+    }
+  | {
+      type: "vb-anaglyph-ghosting-updated";
+      anaglyphGhosting: number;
+    }
+  | {
+      type: "vb-parallax-scale-updated";
+      parallaxScale: number;
     }
   | {
       type: "psp-utility-dialog";

@@ -13,6 +13,7 @@ import {
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_MEMCARD_SIZE_BYTES,
   NEOGEO_MVS_NVRAM_SIZE_BYTES,
+  NGP_BIOS_SIZE_BYTES,
   PC98_FIRMWARE_SIZES,
   PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
@@ -22,6 +23,10 @@ import {
   SEGA32X_BOOT_G_SIZE_BYTES,
   SEGA32X_BOOT_M_SIZE_BYTES,
   SEGA32X_BOOT_S_SIZE_BYTES,
+  VB_SRAM_DEFAULT_SIZE_BYTES,
+  WS_BOOT_COLOR_SIZE_BYTES,
+  WS_BOOT_MONO_SIZE_BYTES,
+  WS_SRAM_DEFAULT_SIZE_BYTES,
   X68K_CGROM_SIZE_BYTES,
   X68K_IPL_ROM_SIZE_BYTES,
   X68K_SCSI_ROM_SIZE_BYTES,
@@ -2236,4 +2241,224 @@ export function inspectCpsMediaHeader(
     return { format: "rom", suggestedBoard: "auto" };
   }
   return { format: "unknown", suggestedBoard: "auto" };
+}
+
+/** Returns a concise clean-room size hint for Bandai WonderSwan optional BYO boot ROM slot. */
+export function getWsFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "ws-boot") {
+    return "4 KiB (Mono) or 8 KiB (Color / SwanCrystal), optional BYO override";
+  }
+  return undefined;
+}
+
+/**
+ * Validates optional local BYO WonderSwan Boot ROM slot (`ws-boot`: 4 KiB Mono or 8 KiB Color).
+ */
+export function validateWsFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (
+    slotKey === "ws-boot" &&
+    bytes.byteLength !== WS_BOOT_MONO_SIZE_BYTES &&
+    bytes.byteLength !== WS_BOOT_COLOR_SIZE_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `Invalid WonderSwan Boot ROM size (${bytes.byteLength} B). Expected ${WS_BOOT_MONO_SIZE_BYTES} B (4 KiB Mono) or ${WS_BOOT_COLOR_SIZE_BYTES} B (8 KiB Color).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for SNK Neo Geo Pocket optional BYO BIOS slot. */
+export function getNgpFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "ngp-bios") {
+    return "64 KiB (System BIOS ROM, optional BYO override for Clean-Room HLE)";
+  }
+  return undefined;
+}
+
+/**
+ * Validates optional local BYO SNK Neo Geo Pocket BIOS image size (`ngp-bios`: exact 64 KiB).
+ */
+export function validateNgpFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "ngp-bios" && bytes.byteLength !== NGP_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Neo Geo Pocket BIOS ROM size (${bytes.byteLength} B). Expected exactly ${NGP_BIOS_SIZE_BYTES} B (64 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Creates a clean-room blank WonderSwan battery SRAM buffer (default 32 KiB). */
+export function createFormattedWsSram(
+  sizeBytes = WS_SRAM_DEFAULT_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(128, sizeBytes | 0);
+  return new Uint8Array(len);
+}
+
+/** Creates a clean-room empty Neo Geo Pocket sparse Flash save buffer. */
+export function createFormattedNgpFlashSave(sizeBytes = 0): Uint8Array {
+  const len = Math.max(0, sizeBytes | 0);
+  return new Uint8Array(len);
+}
+
+/** Creates a clean-room blank Virtual Boy battery SRAM buffer (default 8 KiB). */
+export function createFormattedVbSram(
+  sizeBytes = VB_SRAM_DEFAULT_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(1024, sizeBytes | 0);
+  return new Uint8Array(len);
+}
+
+export interface WsCartridgeHeaderInspection {
+  readonly format: "ws" | "wsc" | "unknown";
+  readonly colorSupported: boolean;
+  readonly isVertical: boolean;
+  readonly hasRtc: boolean;
+  readonly saveTypeCode: number;
+  readonly sramBytes: number;
+  readonly eepromBytes: number;
+}
+
+/**
+ * Clean-room inspector for Bandai WonderSwan / Color cartridges (`.ws`, `.wsc`), parsing the
+ * standard 10-byte ROM footer at `bytes.length - 10` (color flag, orientation bit 0, save type,
+ * and Seiko S-3511A RTC flag).
+ */
+export function inspectWsCartridgeHeader(
+  filename: string,
+  bytes: Uint8Array,
+): WsCartridgeHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasFooter = bytes.byteLength >= 16;
+  const footerBase = bytes.byteLength - 10;
+  const colorFlag = hasFooter ? bytes[footerBase + 1]! : 0;
+  const saveTypeCode = hasFooter ? bytes[footerBase + 5]! : 0;
+  const flags = hasFooter ? bytes[footerBase + 6]! : 0;
+  const rtcFlag = hasFooter ? bytes[footerBase + 7]! : 0;
+
+  const colorSupported = colorFlag === 0x01 || lower.endsWith(".wsc");
+  const isVertical = (flags & 0x01) !== 0;
+  const hasRtc = (rtcFlag & 0x01) !== 0;
+
+  let sramBytes = 0;
+  let eepromBytes = 0;
+  switch (saveTypeCode) {
+    case 0x01:
+      sramBytes = 8 * 1024;
+      break;
+    case 0x02:
+      sramBytes = 32 * 1024;
+      break;
+    case 0x03:
+      sramBytes = 128 * 1024;
+      break;
+    case 0x04:
+      sramBytes = 256 * 1024;
+      break;
+    case 0x05:
+      sramBytes = 512 * 1024;
+      break;
+    case 0x10:
+      eepromBytes = 128;
+      break;
+    case 0x20:
+      eepromBytes = 2048;
+      break;
+    case 0x50:
+      eepromBytes = 1024;
+      break;
+    default:
+      break;
+  }
+
+  const format: WsCartridgeHeaderInspection["format"] = lower.endsWith(".wsc") || colorFlag === 0x01
+    ? "wsc"
+    : lower.endsWith(".ws")
+      ? "ws"
+      : "unknown";
+
+  return {
+    format,
+    colorSupported,
+    isVertical,
+    hasRtc,
+    saveTypeCode,
+    sramBytes,
+    eepromBytes,
+  };
+}
+
+export interface NgpCartridgeHeaderInspection {
+  readonly format: "ngp" | "ngc" | "unknown";
+  readonly hasSnkHeader: boolean;
+  readonly colorSupported: boolean;
+  readonly systemCode: number;
+}
+
+/**
+ * Clean-room inspector for SNK Neo Geo Pocket / Color cartridges (`.ngp`, `.ngc`, `.npc`),
+ * inspecting the 28-byte license header and system code byte at offset `$23` (`0x10` = Color).
+ */
+export function inspectNgpCartridgeHeader(
+  filename: string,
+  bytes: Uint8Array,
+): NgpCartridgeHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (offset: number, ascii: string): boolean => {
+    if (offset + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  const hasSnkHeader =
+    matchAscii(0, "LICENSED BY SNK CORPORATION") ||
+    matchAscii(0, " COPYRIGHT BY SNK CORPORATION");
+  const systemCode = bytes.byteLength > 0x23 ? bytes[0x23]! : 0;
+  const colorSupported = systemCode === 0x10 || lower.endsWith(".ngc");
+  const format: NgpCartridgeHeaderInspection["format"] = colorSupported
+    ? "ngc"
+    : lower.endsWith(".ngp") || lower.endsWith(".npc") || hasSnkHeader
+      ? "ngp"
+      : "unknown";
+  return {
+    format,
+    hasSnkHeader,
+    colorSupported,
+    systemCode,
+  };
+}
+
+export interface VbCartridgeHeaderInspection {
+  readonly format: "vb" | "unknown";
+  readonly hasHeaderFooter: boolean;
+  readonly byteLength: number;
+}
+
+/**
+ * Clean-room inspector for Nintendo Virtual Boy cartridges (`.vb`, `.vboy`, `.bin`).
+ */
+export function inspectVbCartridgeHeader(
+  filename: string,
+  bytes: Uint8Array,
+): VbCartridgeHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasHeaderFooter = bytes.byteLength >= 0x220;
+  const format: VbCartridgeHeaderInspection["format"] =
+    lower.endsWith(".vb") || lower.endsWith(".vboy") || lower.endsWith(".bin")
+      ? "vb"
+      : "unknown";
+  return {
+    format,
+    hasHeaderFooter,
+    byteLength: bytes.byteLength,
+  };
 }

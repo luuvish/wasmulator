@@ -19,6 +19,7 @@ import {
   N64_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
   NEOGEO_MEDIA_SLOT,
+  NGP_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PC98_DISPLAY_HEIGHT_31K,
   PC98_FPS_24KHZ,
@@ -31,6 +32,8 @@ import {
   SEGA32X_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
+  VB_MEDIA_SLOT,
+  WS_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   type CassetteStatus,
   type CheatEntry,
@@ -71,6 +74,11 @@ import {
   type NeoGeoMachineMode,
   type NeoGeoRegion,
   type NeoGeoRuntimeConfig,
+  type NgpBiosMode,
+  type NgpLanguage,
+  type NgpModel,
+  type NgpMonoPalette,
+  type NgpRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -112,6 +120,13 @@ import {
   type SystemDescriptor,
   type SystemSlug,
   type TransportMode,
+  type VbEyeSelect,
+  type VbRuntimeConfig,
+  type VbStereoMode,
+  type WsModel,
+  type WsMonoPalette,
+  type WsOrientation,
+  type WsRuntimeConfig,
   type X68kCowOverlayStats,
   type X68kJoypadMode,
   type X68kMachineProfile,
@@ -208,10 +223,13 @@ import {
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
   buildNeoGeoServerConfigPayload,
+  buildNgpServerConfigPayload,
   buildSaturnServerConfigPayload,
   buildSaturnVideoOptionsServerPatch,
   buildSega32xServerConfigPayload,
   buildSega32xVideoOptionsServerPatch,
+  buildVbServerConfigPayload,
+  buildWsServerConfigPayload,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
@@ -227,6 +245,7 @@ import {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
+  formatNgpFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
   formatPc98CowStatsSummary,
@@ -239,6 +258,7 @@ import {
   formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatWsFirmwareStatus,
   formatX68kFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -265,6 +285,9 @@ import {
   NEOGEO_HLE_BIOS_BADGE,
   neogeoMemcardFilename,
   neogeoNvramFilename,
+  NGP_CONFIG_STORAGE_KEY,
+  NGP_HLE_BIOS_BADGE,
+  ngpFlashFilename,
   readPersistedNeoGeoNvram,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
@@ -290,6 +313,7 @@ import {
   resolveN64RuntimeConfig,
   resolveNdsRuntimeConfig,
   resolveNeoGeoRuntimeConfig,
+  resolveNgpRuntimeConfig,
   resolvePc88RuntimeConfig,
   resolvePc98RuntimeConfig,
   resolvePceRuntimeConfig,
@@ -300,6 +324,8 @@ import {
   resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveVbRuntimeConfig,
+  resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
   SATURN_CONFIG_STORAGE_KEY,
   SATURN_HLE_BIOS_BADGE,
@@ -325,6 +351,12 @@ import {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   SystemInitBarrier,
+  VB_CONFIG_STORAGE_KEY,
+  VB_DIRECT_BOOT_BADGE,
+  vbSramFilename,
+  WS_CONFIG_STORAGE_KEY,
+  WS_DIRECT_BOOT_BADGE,
+  wsSramFilename,
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
@@ -335,6 +367,8 @@ import {
   type N64ServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
   type NeoGeoServerConfigPatch,
+  type NgpFirmwareStatusSummary,
+  type NgpServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
@@ -343,6 +377,9 @@ import {
   type Sega32xFirmwareStatusSummary,
   type Sega32xServerConfigPatch,
   type SmsFirmwareStatusSummary,
+  type VbServerConfigPatch,
+  type WsFirmwareStatusSummary,
+  type WsServerConfigPatch,
   type X68kFirmwareStatusSummary,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
@@ -354,10 +391,13 @@ export {
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
   buildNeoGeoServerConfigPayload,
+  buildNgpServerConfigPayload,
   buildSaturnServerConfigPayload,
   buildSaturnVideoOptionsServerPatch,
   buildSega32xServerConfigPayload,
   buildSega32xVideoOptionsServerPatch,
+  buildVbServerConfigPayload,
+  buildWsServerConfigPayload,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
@@ -373,6 +413,7 @@ export {
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
+  formatNgpFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
   formatPc98CowStatsSummary,
@@ -385,6 +426,7 @@ export {
   formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
+  formatWsFirmwareStatus,
   formatX68kFirmwareStatus,
   GB_CONFIG_STORAGE_KEY,
   GB_FAST_BOOT_DEFAULT_BADGE,
@@ -411,6 +453,9 @@ export {
   NEOGEO_HLE_BIOS_BADGE,
   neogeoMemcardFilename,
   neogeoNvramFilename,
+  NGP_CONFIG_STORAGE_KEY,
+  NGP_HLE_BIOS_BADGE,
+  ngpFlashFilename,
   readPersistedNeoGeoNvram,
   PC88_CONFIG_STORAGE_KEY,
   PC88_HLE_DEFAULT_BADGE,
@@ -436,6 +481,7 @@ export {
   resolveN64RuntimeConfig,
   resolveNdsRuntimeConfig,
   resolveNeoGeoRuntimeConfig,
+  resolveNgpRuntimeConfig,
   resolvePc88RuntimeConfig,
   resolvePc98RuntimeConfig,
   resolvePceRuntimeConfig,
@@ -446,6 +492,8 @@ export {
   resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveVbRuntimeConfig,
+  resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
   SATURN_CONFIG_STORAGE_KEY,
   SATURN_HLE_BIOS_BADGE,
@@ -471,6 +519,12 @@ export {
   SNES_CONFIG_STORAGE_KEY,
   SNES_HLE_DEFAULT_BADGE,
   SystemInitBarrier,
+  VB_CONFIG_STORAGE_KEY,
+  VB_DIRECT_BOOT_BADGE,
+  vbSramFilename,
+  WS_CONFIG_STORAGE_KEY,
+  WS_DIRECT_BOOT_BADGE,
+  wsSramFilename,
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
@@ -481,6 +535,8 @@ export {
   type N64ServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
   type NeoGeoServerConfigPatch,
+  type NgpFirmwareStatusSummary,
+  type NgpServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
@@ -489,6 +545,9 @@ export {
   type Sega32xFirmwareStatusSummary,
   type Sega32xServerConfigPatch,
   type SmsFirmwareStatusSummary,
+  type VbServerConfigPatch,
+  type WsFirmwareStatusSummary,
+  type WsServerConfigPatch,
   type X68kFirmwareStatusSummary,
 };
 
@@ -584,6 +643,10 @@ export class WasmulatorApp {
   private sega32xConfig: Sega32xRuntimeConfig = resolveSega32xRuntimeConfig(null);
   private neogeoConfig: NeoGeoRuntimeConfig = resolveNeoGeoRuntimeConfig(null);
   private cpsConfig: CpsRuntimeConfig = resolveCpsRuntimeConfig(null);
+  private wsConfig: WsRuntimeConfig = resolveWsRuntimeConfig(null);
+  private wsActiveVertical = false;
+  private ngpConfig: NgpRuntimeConfig = resolveNgpRuntimeConfig(null);
+  private vbConfig: VbRuntimeConfig = resolveVbRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -776,6 +839,24 @@ export class WasmulatorApp {
     if (savedCpsConfig) {
       this.cpsConfig = resolveCpsRuntimeConfig(savedCpsConfig);
     }
+    const savedWsConfig = await this.opfs.loadJson<WsRuntimeConfig>(
+      WS_CONFIG_STORAGE_KEY,
+    );
+    if (savedWsConfig) {
+      this.wsConfig = resolveWsRuntimeConfig(savedWsConfig);
+    }
+    const savedNgpConfig = await this.opfs.loadJson<NgpRuntimeConfig>(
+      NGP_CONFIG_STORAGE_KEY,
+    );
+    if (savedNgpConfig) {
+      this.ngpConfig = resolveNgpRuntimeConfig(savedNgpConfig);
+    }
+    const savedVbConfig = await this.opfs.loadJson<VbRuntimeConfig>(
+      VB_CONFIG_STORAGE_KEY,
+    );
+    if (savedVbConfig) {
+      this.vbConfig = resolveVbRuntimeConfig(savedVbConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -892,6 +973,15 @@ export class WasmulatorApp {
         }
         if (ev.cpsConfig && this.systemSlug !== "cps") {
           this.cpsConfig = resolveCpsRuntimeConfig(ev.cpsConfig);
+        }
+        if (ev.wsConfig && this.systemSlug !== "ws") {
+          this.wsConfig = resolveWsRuntimeConfig(ev.wsConfig);
+        }
+        if (ev.ngpConfig && this.systemSlug !== "ngp") {
+          this.ngpConfig = resolveNgpRuntimeConfig(ev.ngpConfig);
+        }
+        if (ev.vbConfig && this.systemSlug !== "vb") {
+          this.vbConfig = resolveVbRuntimeConfig(ev.vbConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -1715,6 +1805,179 @@ export class WasmulatorApp {
           cpsConfig: this.cpsConfig,
         });
       },
+      onWsConfigUpdated: (ev) => {
+        this.wsConfig = resolveWsRuntimeConfig(ev.config);
+        if (this.wsConfig.orientation === "vertical") {
+          this.wsActiveVertical = true;
+        } else if (this.wsConfig.orientation === "horizontal") {
+          this.wsActiveVertical = false;
+        }
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          wsConfig: this.wsConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onWsModelUpdated: (model) => {
+        this.wsConfig = { ...this.wsConfig, model };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          wsConfig: this.wsConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onWsOrientationUpdated: (ev) => {
+        this.wsConfig = {
+          ...this.wsConfig,
+          orientation: ev.orientation,
+          autoRotateControls: ev.autoRotateControls,
+        };
+        if (ev.orientation === "vertical") {
+          this.wsActiveVertical = true;
+        } else if (ev.orientation === "horizontal") {
+          this.wsActiveVertical = false;
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          wsConfig: this.wsConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onWsVideoOptionsUpdated: (ev) => {
+        this.wsConfig = {
+          ...this.wsConfig,
+          lcdColorCorrection: ev.lcdColorCorrection,
+          lcdPersistence: ev.lcdPersistence,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          wsConfig: this.wsConfig,
+        });
+      },
+      onWsMonoPaletteUpdated: (monoPalette) => {
+        this.wsConfig = { ...this.wsConfig, monoPalette };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          wsConfig: this.wsConfig,
+        });
+      },
+      onNgpConfigUpdated: (ev) => {
+        this.ngpConfig = resolveNgpRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          ngpConfig: this.ngpConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onNgpModelUpdated: (model) => {
+        this.ngpConfig = { ...this.ngpConfig, model };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          ngpConfig: this.ngpConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onNgpLanguageUpdated: (language) => {
+        this.ngpConfig = { ...this.ngpConfig, language };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          ngpConfig: this.ngpConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onNgpVideoOptionsUpdated: (ev) => {
+        this.ngpConfig = {
+          ...this.ngpConfig,
+          lcdColorCorrection: ev.lcdColorCorrection,
+          monoPalette: ev.monoPalette,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          ngpConfig: this.ngpConfig,
+        });
+      },
+      onNgpBiosModeUpdated: (biosMode) => {
+        this.ngpConfig = { ...this.ngpConfig, biosMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          ngpConfig: this.ngpConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onVbConfigUpdated: (ev) => {
+        this.vbConfig = resolveVbRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          vbConfig: this.vbConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onVbStereoModeUpdated: (stereoMode) => {
+        this.vbConfig = { ...this.vbConfig, stereoMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          vbConfig: this.vbConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onVbEyeSelectUpdated: (eyeSelect) => {
+        this.vbConfig = { ...this.vbConfig, eyeSelect };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          vbConfig: this.vbConfig,
+        });
+      },
+      onVbAnaglyphGhostingUpdated: (anaglyphGhosting) => {
+        this.vbConfig = { ...this.vbConfig, anaglyphGhosting };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          vbConfig: this.vbConfig,
+        });
+      },
+      onVbParallaxScaleUpdated: (parallaxScale) => {
+        this.vbConfig = { ...this.vbConfig, parallaxScale };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          vbConfig: this.vbConfig,
+        });
+      },
       onPsxDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -1883,7 +2146,11 @@ export class WasmulatorApp {
                     ? `BYO System Card '${uploadedFilename}' stored — click Reset to reboot with System Card.`
                     : this.systemSlug === "x68k"
                       ? `BYO X68000 ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
-                      : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                      : this.systemSlug === "ws"
+                        ? `BYO WonderSwan Boot ROM '${uploadedFilename}' stored — click Reset to reboot with Boot ROM.`
+                        : this.systemSlug === "ngp"
+                          ? `BYO Neo Geo Pocket BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
+                          : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -1972,6 +2239,13 @@ export class WasmulatorApp {
         },
         onVideoFrame: (pkt) => {
           if (pkt.displayId === 0) {
+            if (this.systemSlug === "ws" && pkt.width > 0 && pkt.height > 0) {
+              const isVert = pkt.height > pkt.width;
+              if (isVert !== this.wsActiveVertical) {
+                this.wsActiveVertical = isVert;
+                this.rebuildVirtualPad();
+              }
+            }
             this.syncServerDisplayCalibration();
           }
           if (shouldUpdateServerHudRuntimeModeForDisplay(pkt.displayId)) {
@@ -2094,10 +2368,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -3539,6 +3813,205 @@ export class WasmulatorApp {
         cpsConfig: this.cpsConfig,
       });
     });
+    this.root.addEventListener("wmul:ws-model-change", (ev) => {
+      const { model } = (ev as CustomEvent<{ model: WsModel }>).detail;
+      this.wsConfig = resolveWsRuntimeConfig({ ...this.wsConfig, model });
+      void this.opfs.saveJson(WS_CONFIG_STORAGE_KEY, this.wsConfig);
+      this.workerClient?.setWsModel(this.wsConfig.model);
+      this.forwardServerConfig({ wsModel: this.wsConfig.model });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        wsConfig: this.wsConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`WonderSwan model set to ${this.wsConfig.model}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:ws-orientation-change", (ev) => {
+      const { orientation, autoRotateControls } = (
+        ev as CustomEvent<{ orientation: WsOrientation; autoRotateControls?: boolean }>
+      ).detail;
+      const nextAutoRotate =
+        typeof autoRotateControls === "boolean"
+          ? autoRotateControls
+          : this.wsConfig.autoRotateControls;
+      this.wsConfig = resolveWsRuntimeConfig({
+        ...this.wsConfig,
+        orientation,
+        autoRotateControls: nextAutoRotate,
+      });
+      if (this.wsConfig.orientation === "vertical") {
+        this.wsActiveVertical = true;
+      } else if (this.wsConfig.orientation === "horizontal") {
+        this.wsActiveVertical = false;
+      }
+      void this.opfs.saveJson(WS_CONFIG_STORAGE_KEY, this.wsConfig);
+      this.workerClient?.setWsOrientation(
+        this.wsConfig.orientation,
+        this.wsConfig.autoRotateControls,
+      );
+      this.syncServerDisplayCalibration();
+      this.forwardServerConfig({
+        wsOrientation: this.wsConfig.orientation,
+        wsAutoRotateControls: this.wsConfig.autoRotateControls,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        wsConfig: this.wsConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:ws-video-options-change", (ev) => {
+      const { lcdColorCorrection, lcdPersistence } = (
+        ev as CustomEvent<{ lcdColorCorrection: boolean; lcdPersistence: boolean }>
+      ).detail;
+      this.wsConfig = resolveWsRuntimeConfig({
+        ...this.wsConfig,
+        lcdColorCorrection,
+        lcdPersistence,
+      });
+      void this.opfs.saveJson(WS_CONFIG_STORAGE_KEY, this.wsConfig);
+      this.workerClient?.setWsVideoOptions(
+        this.wsConfig.lcdColorCorrection,
+        this.wsConfig.lcdPersistence,
+      );
+      this.forwardServerConfig({
+        wsLcdColorCorrection: this.wsConfig.lcdColorCorrection,
+        wsLcdPersistence: this.wsConfig.lcdPersistence,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        wsConfig: this.wsConfig,
+      });
+    });
+    this.root.addEventListener("wmul:ws-mono-palette-change", (ev) => {
+      const { monoPalette } = (ev as CustomEvent<{ monoPalette: WsMonoPalette }>).detail;
+      this.wsConfig = resolveWsRuntimeConfig({ ...this.wsConfig, monoPalette });
+      void this.opfs.saveJson(WS_CONFIG_STORAGE_KEY, this.wsConfig);
+      this.workerClient?.setWsMonoPalette(this.wsConfig.monoPalette);
+      this.forwardServerConfig({ wsMonoPalette: this.wsConfig.monoPalette });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        wsConfig: this.wsConfig,
+      });
+    });
+    this.root.addEventListener("wmul:ngp-model-change", (ev) => {
+      const { model } = (ev as CustomEvent<{ model: NgpModel }>).detail;
+      this.ngpConfig = resolveNgpRuntimeConfig({ ...this.ngpConfig, model });
+      void this.opfs.saveJson(NGP_CONFIG_STORAGE_KEY, this.ngpConfig);
+      this.workerClient?.setNgpModel(this.ngpConfig.model);
+      this.forwardServerConfig({ ngpModel: this.ngpConfig.model });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        ngpConfig: this.ngpConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Neo Geo Pocket model set to ${this.ngpConfig.model}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:ngp-language-change", (ev) => {
+      const { language } = (ev as CustomEvent<{ language: NgpLanguage }>).detail;
+      this.ngpConfig = resolveNgpRuntimeConfig({ ...this.ngpConfig, language });
+      void this.opfs.saveJson(NGP_CONFIG_STORAGE_KEY, this.ngpConfig);
+      this.workerClient?.setNgpLanguage(this.ngpConfig.language);
+      this.forwardServerConfig({ ngpLanguage: this.ngpConfig.language });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        ngpConfig: this.ngpConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Neo Geo Pocket language set to ${this.ngpConfig.language.toUpperCase()}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:ngp-video-options-change", (ev) => {
+      const { lcdColorCorrection, monoPalette } = (
+        ev as CustomEvent<{ lcdColorCorrection: boolean; monoPalette: NgpMonoPalette }>
+      ).detail;
+      this.ngpConfig = resolveNgpRuntimeConfig({
+        ...this.ngpConfig,
+        lcdColorCorrection,
+        monoPalette,
+      });
+      void this.opfs.saveJson(NGP_CONFIG_STORAGE_KEY, this.ngpConfig);
+      this.workerClient?.setNgpVideoOptions(
+        this.ngpConfig.lcdColorCorrection,
+        this.ngpConfig.monoPalette,
+      );
+      this.forwardServerConfig({
+        ngpLcdColorCorrection: this.ngpConfig.lcdColorCorrection,
+        ngpMonoPalette: this.ngpConfig.monoPalette,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        ngpConfig: this.ngpConfig,
+      });
+    });
+    this.root.addEventListener("wmul:ngp-bios-mode-change", (ev) => {
+      const { biosMode } = (ev as CustomEvent<{ biosMode: NgpBiosMode }>).detail;
+      this.ngpConfig = resolveNgpRuntimeConfig({ ...this.ngpConfig, biosMode });
+      void this.opfs.saveJson(NGP_CONFIG_STORAGE_KEY, this.ngpConfig);
+      this.workerClient?.setNgpBiosMode(this.ngpConfig.biosMode);
+      this.forwardServerConfig({ ngpBiosMode: this.ngpConfig.biosMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        ngpConfig: this.ngpConfig,
+      });
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:vb-stereo-mode-change", (ev) => {
+      const { stereoMode } = (ev as CustomEvent<{ stereoMode: VbStereoMode }>).detail;
+      this.vbConfig = resolveVbRuntimeConfig({ ...this.vbConfig, stereoMode });
+      void this.opfs.saveJson(VB_CONFIG_STORAGE_KEY, this.vbConfig);
+      this.workerClient?.setVbStereoMode(this.vbConfig.stereoMode);
+      this.syncServerDisplayCalibration();
+      this.forwardServerConfig({ vbStereoMode: this.vbConfig.stereoMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        vbConfig: this.vbConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Virtual Boy stereo mode set to ${this.vbConfig.stereoMode}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:vb-eye-select-change", (ev) => {
+      const { eyeSelect } = (ev as CustomEvent<{ eyeSelect: VbEyeSelect }>).detail;
+      this.vbConfig = resolveVbRuntimeConfig({ ...this.vbConfig, eyeSelect });
+      void this.opfs.saveJson(VB_CONFIG_STORAGE_KEY, this.vbConfig);
+      this.workerClient?.setVbEyeSelect(this.vbConfig.eyeSelect);
+      this.forwardServerConfig({ vbEyeSelect: this.vbConfig.eyeSelect });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        vbConfig: this.vbConfig,
+      });
+    });
+    this.root.addEventListener("wmul:vb-anaglyph-ghosting-change", (ev) => {
+      const { anaglyphGhosting } = (ev as CustomEvent<{ anaglyphGhosting: number }>).detail;
+      this.vbConfig = resolveVbRuntimeConfig({ ...this.vbConfig, anaglyphGhosting });
+      void this.opfs.saveJson(VB_CONFIG_STORAGE_KEY, this.vbConfig);
+      this.workerClient?.setVbAnaglyphGhosting(this.vbConfig.anaglyphGhosting);
+      this.forwardServerConfig({ vbAnaglyphGhosting: this.vbConfig.anaglyphGhosting });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        vbConfig: this.vbConfig,
+      });
+    });
+    this.root.addEventListener("wmul:vb-parallax-scale-change", (ev) => {
+      const { parallaxScale } = (ev as CustomEvent<{ parallaxScale: number }>).detail;
+      this.vbConfig = resolveVbRuntimeConfig({ ...this.vbConfig, parallaxScale });
+      void this.opfs.saveJson(VB_CONFIG_STORAGE_KEY, this.vbConfig);
+      this.workerClient?.setVbParallaxScale(this.vbConfig.parallaxScale);
+      this.forwardServerConfig({ vbParallaxScale: this.vbConfig.parallaxScale });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        vbConfig: this.vbConfig,
+      });
+    });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
       this.toast.show(
@@ -4103,6 +4576,7 @@ export class WasmulatorApp {
     this.pc98CowStats = null;
     this.pc98JitStats = null;
     this.pc98LastVideoHeight = 0;
+    this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
@@ -4143,6 +4617,9 @@ export class WasmulatorApp {
       this.systemSlug === "neogeo" &&
       (slotId === NEOGEO_MEDIA_SLOT.MEMCARD || slotId === NEOGEO_MEDIA_SLOT.NVRAM);
     const isCpsEeprom = this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM;
+    const isWsSram = this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.SRAM;
+    const isNgpFlash = this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH;
+    const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
@@ -4165,6 +4642,9 @@ export class WasmulatorApp {
       isSmsSave ||
       isN64Save ||
       isCpsEeprom ||
+      isWsSram ||
+      isNgpFlash ||
+      isVbSram ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
       (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
@@ -4176,6 +4656,9 @@ export class WasmulatorApp {
       (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "neogeo" && slotId === NEOGEO_MEDIA_SLOT.CART) ||
       (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) ||
+      (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) ||
+      (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) ||
+      (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) ||
       (this.systemSlug === "pce" &&
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
@@ -4236,6 +4719,18 @@ export class WasmulatorApp {
     if (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) {
       this.mountedSlots.delete(CPS_MEDIA_SLOT.EEPROM);
       this.dirtyFloppySlots.delete(CPS_MEDIA_SLOT.EEPROM);
+    }
+    if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(WS_MEDIA_SLOT.SRAM);
+      this.dirtyFloppySlots.delete(WS_MEDIA_SLOT.SRAM);
+    }
+    if (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(NGP_MEDIA_SLOT.FLASH);
+      this.dirtyFloppySlots.delete(NGP_MEDIA_SLOT.FLASH);
+    }
+    if (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(VB_MEDIA_SLOT.SRAM);
+      this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
     }
     if (
       this.systemSlug === "pce" &&
@@ -4316,6 +4811,9 @@ export class WasmulatorApp {
     const isNeoGeoMemcard = this.systemSlug === "neogeo" && slotId === NEOGEO_MEDIA_SLOT.MEMCARD;
     const isNeoGeoNvram = this.systemSlug === "neogeo" && slotId === NEOGEO_MEDIA_SLOT.NVRAM;
     const isCpsEeprom = this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM;
+    const isWsSram = this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.SRAM;
+    const isNgpFlash = this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH;
+    const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -4334,7 +4832,10 @@ export class WasmulatorApp {
         isSmsSave ||
         isN64Save ||
         isNeoGeoMemcard ||
-        isCpsEeprom)
+        isCpsEeprom ||
+        isWsSram ||
+        isNgpFlash ||
+        isVbSram)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
@@ -4374,9 +4875,15 @@ export class WasmulatorApp {
                                         ? "No Neo Geo MVS NVRAM data available to export."
                                         : isCpsEeprom
                                           ? "No CPS 93C46 EEPROM / NVRAM data available to export."
-                                          : isPc98Hdd
-                                            ? "No PC-98 CoW HDD overlay data available to export."
-                                            : "No disk image data available to export.",
+                                          : isWsSram
+                                            ? "No WonderSwan SRAM / EEPROM save data available to export."
+                                            : isNgpFlash
+                                              ? "No Neo Geo Pocket Flash save data available to export."
+                                              : isVbSram
+                                                ? "No Virtual Boy SRAM save data available to export."
+                                                : isPc98Hdd
+                                                  ? "No PC-98 CoW HDD overlay data available to export."
+                                                  : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -4404,10 +4911,16 @@ export class WasmulatorApp {
                         ? "n64-save"
                         : isCpsEeprom
                           ? "cps-eeprom"
-                          : isPc98Hdd
-                            ? "pc98-hdd0"
-                            : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom)$/i, "");
+                          : isWsSram
+                            ? "ws-save"
+                            : isNgpFlash
+                              ? "ngp-flash"
+                              : isVbSram
+                                ? "vb-save"
+                                : isPc98Hdd
+                                  ? "pc98-hdd0"
+                                  : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy)$/i, "");
     const name = isPc98Hdd
       ? `${baseStem}.wcov`
       : (slotInfo?.name ??
@@ -4417,12 +4930,14 @@ export class WasmulatorApp {
             ? `${baseStem}.brm`
             : isCpsEeprom
               ? `${baseStem}.eep`
-              : isNeoGeoMemcard
-                ? neogeoMemcardFilename()
-                : isNeoGeoNvram
-                  ? neogeoNvramFilename()
-                  : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save
-                    ? `${baseStem}.sav`
+              : isNgpFlash
+                ? `${baseStem}.ngf`
+                : isNeoGeoMemcard
+                  ? neogeoMemcardFilename()
+                  : isNeoGeoNvram
+                    ? neogeoNvramFilename()
+                    : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save || isWsSram || isVbSram
+                      ? `${baseStem}.sav`
                     : isN64Mempak
                       ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
                       : isDcVmu
@@ -4468,6 +4983,7 @@ export class WasmulatorApp {
     this.pc98CowStats = null;
     this.pc98JitStats = null;
     this.pc98LastVideoHeight = 0;
+    this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
     this.currentFile = null;
@@ -4505,6 +5021,14 @@ export class WasmulatorApp {
           this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
         } else if (slug === "cps") {
           this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
+        } else if (slug === "ws") {
+          await this.syncServerOpfsFirmware("ws");
+          this.forwardServerConfig(buildWsServerConfigPayload(this.wsConfig));
+        } else if (slug === "ngp") {
+          await this.syncServerOpfsFirmware("ngp");
+          this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
+        } else if (slug === "vb") {
+          this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
         }
         this.syncServerDisplayCalibration();
         this.pacer.resetClock();
@@ -4674,6 +5198,9 @@ export class WasmulatorApp {
       this.systemSlug === "neogeo" &&
       (slotId === NEOGEO_MEDIA_SLOT.MEMCARD || slotId === NEOGEO_MEDIA_SLOT.NVRAM);
     const isCpsEeprom = this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM;
+    const isWsSram = this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.SRAM;
+    const isNgpFlash = this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH;
+    const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
@@ -4903,7 +5430,10 @@ export class WasmulatorApp {
       is32xSave ||
       isSmsSave ||
       isN64Save ||
-      isCpsEeprom
+      isCpsEeprom ||
+      isWsSram ||
+      isNgpFlash ||
+      isVbSram
     ) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
@@ -4927,9 +5457,15 @@ export class WasmulatorApp {
                         ? n64SaveFilename(this.currentMediaKey)
                         : isCpsEeprom
                           ? cpsEepromFilename(this.currentMediaKey)
-                          : isGbRtcFile
-                            ? gbRtcSaveFilename(this.currentMediaKey)
-                            : gbBatterySaveFilename(this.currentMediaKey);
+                          : isWsSram
+                            ? wsSramFilename(this.currentMediaKey)
+                            : isNgpFlash
+                              ? ngpFlashFilename(this.currentMediaKey)
+                              : isVbSram
+                                ? vbSramFilename(this.currentMediaKey)
+                                : isGbRtcFile
+                                  ? gbRtcSaveFilename(this.currentMediaKey)
+                                  : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -4966,7 +5502,13 @@ export class WasmulatorApp {
                           ? `Loaded N64 Cartridge Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
                           : isCpsEeprom
                             ? `Loaded CPS 93C46 EEPROM / NVRAM '${file.name}' (${bytes.byteLength} B).`
-                            : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+                            : isWsSram
+                              ? `Loaded WonderSwan SRAM / EEPROM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                              : isNgpFlash
+                                ? `Loaded Neo Geo Pocket Flash Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                                : isVbSram
+                                  ? `Loaded Virtual Boy Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                                  : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -5084,7 +5626,22 @@ export class WasmulatorApp {
                       "saves",
                       cpsEepromFilename(this.currentMediaKey),
                     )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
-                  : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+                  : this.systemSlug === "ws"
+                    ? ((await this.opfs.readBytes(
+                        "saves",
+                        wsSramFilename(this.currentMediaKey),
+                      )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                    : this.systemSlug === "ngp"
+                      ? ((await this.opfs.readBytes(
+                          "saves",
+                          ngpFlashFilename(this.currentMediaKey),
+                        )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                      : this.systemSlug === "vb"
+                        ? ((await this.opfs.readBytes(
+                            "saves",
+                            vbSramFilename(this.currentMediaKey),
+                          )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                        : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
       if (savedBattery) {
         this.workerClient?.loadBattery(savedBattery);
         if (this.systemSlug === "snes") {
@@ -5199,6 +5756,36 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: eepEntry.opfsKey,
+          });
+        } else if (this.systemSlug === "ws") {
+          const savName = `${file.name.replace(/\.(ws|wsc)$/i, "")}.sav`;
+          this.mountedSlots.set(WS_MEDIA_SLOT.SRAM, {
+            slotId: WS_MEDIA_SLOT.SRAM,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: wsSramFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "ngp") {
+          const ngfName = `${file.name.replace(/\.(ngp|ngc|npc)$/i, "")}.ngf`;
+          this.mountedSlots.set(NGP_MEDIA_SLOT.FLASH, {
+            slotId: NGP_MEDIA_SLOT.FLASH,
+            name: ngfName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: ngpFlashFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "vb") {
+          const savName = `${file.name.replace(/\.(vb|vboy|bin)$/i, "")}.sav`;
+          this.mountedSlots.set(VB_MEDIA_SLOT.SRAM, {
+            slotId: VB_MEDIA_SLOT.SRAM,
+            name: savName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: vbSramFilename(this.currentMediaKey),
           });
         }
       } else if (this.systemSlug === "cps") {
@@ -5610,6 +6197,18 @@ export class WasmulatorApp {
           this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
         } else if (this.systemSlug === "cps") {
           this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
+        } else if (this.systemSlug === "ws") {
+          if (targetSlot === WS_MEDIA_SLOT.CART) {
+            await this.syncServerOpfsFirmware("ws");
+          }
+          this.forwardServerConfig(buildWsServerConfigPayload(this.wsConfig));
+        } else if (this.systemSlug === "ngp") {
+          if (targetSlot === NGP_MEDIA_SLOT.CART) {
+            await this.syncServerOpfsFirmware("ngp");
+          }
+          this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
+        } else if (this.systemSlug === "vb") {
+          this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
         }
         this.syncServerDisplayCalibration();
         this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
@@ -5839,6 +6438,27 @@ export class WasmulatorApp {
             saveInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
+        } else if (this.systemSlug === "ws") {
+          const saveInfo = this.mountedSlots.get(WS_MEDIA_SLOT.SRAM);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(WS_MEDIA_SLOT.SRAM);
+        } else if (this.systemSlug === "ngp") {
+          const saveInfo = this.mountedSlots.get(NGP_MEDIA_SLOT.FLASH);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(NGP_MEDIA_SLOT.FLASH);
+        } else if (this.systemSlug === "vb") {
+          const saveInfo = this.mountedSlots.get(VB_MEDIA_SLOT.SRAM);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -6023,6 +6643,13 @@ export class WasmulatorApp {
         tateRotation: this.cpsConfig.rotation,
         parMode: this.cpsConfig.rotation === "normal" ? "4:3" : "3:4",
       };
+    } else if (descriptor.slug === "ws" || descriptor.slug === "ngp") {
+      // WonderSwan Color & Neo Geo Pocket Color execute reflective LCD color correction natively
+      // inside their 2D PPU/K2GE cores; keep shader uLcdGamma disabled to avoid double-correction.
+      this.calibration = {
+        ...this.calibration,
+        lcdColorCorrection: false,
+      };
     }
     this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
@@ -6051,6 +6678,9 @@ export class WasmulatorApp {
       sega32xConfig: this.sega32xConfig,
       neogeoConfig: this.neogeoConfig,
       cpsConfig: this.cpsConfig,
+      wsConfig: this.wsConfig,
+      ngpConfig: this.ngpConfig,
+      vbConfig: this.vbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -6331,6 +6961,20 @@ export class WasmulatorApp {
     } else if (descriptor.slug === "cps") {
       this.workerClient?.setCpsConfig(this.cpsConfig);
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "ws") {
+      if (this.wsConfig.orientation === "vertical") {
+        this.wsActiveVertical = true;
+      } else if (this.wsConfig.orientation === "horizontal") {
+        this.wsActiveVertical = false;
+      }
+      this.workerClient?.setWsConfig(this.wsConfig);
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "ngp") {
+      this.workerClient?.setNgpConfig(this.ngpConfig);
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "vb") {
+      this.workerClient?.setVbConfig(this.vbConfig);
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -6422,6 +7066,9 @@ export class WasmulatorApp {
       smsProfile: this.smsConfig.profile,
       x68kJoypadMode: this.x68kConfig.joypadMode,
       neogeoMachineMode: this.neogeoConfig.machineMode,
+      wsVertical:
+        this.wsConfig.orientation === "vertical" ||
+        (this.wsConfig.orientation === "auto" && this.wsActiveVertical),
     });
     this.unbindVpad = bindVirtualPadPointerEvents(
       this.vpadEl,
@@ -6468,6 +7115,9 @@ export class WasmulatorApp {
       sega32xConfig: this.sega32xConfig,
       neogeoConfig: this.neogeoConfig,
       cpsConfig: this.cpsConfig,
+      wsConfig: this.wsConfig,
+      ngpConfig: this.ngpConfig,
+      vbConfig: this.vbConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.syncServerCanvases();
@@ -6502,6 +7152,8 @@ export class WasmulatorApp {
         cpsPlayers: this.cpsConfig.players,
         cpsRotation: this.cpsConfig.rotation,
         cpsTateRotateControls: this.cpsConfig.tateRotateControls,
+        wsOrientation: this.wsConfig.orientation,
+        wsAutoRotateControls: this.wsConfig.autoRotateControls,
       },
     );
   }
@@ -6598,6 +7250,9 @@ export class WasmulatorApp {
       sega32xConfig: this.systemSlug === "32x" ? this.sega32xConfig : null,
       neogeoConfig: this.systemSlug === "neogeo" ? this.neogeoConfig : null,
       cpsConfig: this.systemSlug === "cps" ? this.cpsConfig : null,
+      wsConfig: this.systemSlug === "ws" ? this.wsConfig : null,
+      ngpConfig: this.systemSlug === "ngp" ? this.ngpConfig : null,
+      vbConfig: this.systemSlug === "vb" ? this.vbConfig : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -6628,16 +7283,30 @@ export class WasmulatorApp {
 
   private async syncServerOpfsFirmware(slug: SystemSlug): Promise<void> {
     if (!this.serverConnected || !this.serverCore) return;
-    if (slug !== "neogeo") return;
+    const slotKey =
+      slug === "neogeo"
+        ? "neogeo-bios"
+        : slug === "ws"
+          ? "ws-boot"
+          : slug === "ngp"
+            ? "ngp-bios"
+            : null;
+    if (!slotKey) return;
     const bytes =
-      (await this.opfs.readFirmware("neogeo", "neogeo-bios")) ??
-      (await this.opfs.readBytes("bios", "neogeo-bios"));
+      (await this.opfs.readFirmware(slug, slotKey)) ??
+      (await this.opfs.readBytes("bios", slotKey));
     if (!bytes) return;
     try {
-      await this.serverCore.mountFirmware("neogeo-bios", bytes);
+      await this.serverCore.mountFirmware(slotKey, bytes);
     } catch (err) {
+      const label =
+        slug === "neogeo"
+          ? "Neo Geo BIOS"
+          : slug === "ws"
+            ? "WonderSwan Boot ROM"
+            : "Neo Geo Pocket BIOS";
       this.toast.show(
-        `Server Neo Geo BIOS auto-mount failed: ${err instanceof Error ? err.message : String(err)}`,
+        `Server ${label} auto-mount failed: ${err instanceof Error ? err.message : String(err)}`,
         "warn",
       );
     }
@@ -6680,6 +7349,19 @@ export class WasmulatorApp {
     }
     if (ev.cassetteStatus) {
       this.cassetteStatus = ev.cassetteStatus;
+    }
+    if (
+      this.systemSlug === "ws" &&
+      typeof ev.videoWidth === "number" &&
+      typeof ev.videoHeight === "number" &&
+      ev.videoWidth > 0 &&
+      ev.videoHeight > 0
+    ) {
+      const isVert = ev.videoHeight > ev.videoWidth;
+      if (isVert !== this.wsActiveVertical) {
+        this.wsActiveVertical = isVert;
+        this.rebuildVirtualPad();
+      }
     }
     if (this.systemSlug === "pc98") {
       const prevCow = this.pc98CowStats;
@@ -7055,6 +7737,14 @@ export class WasmulatorApp {
         this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
       } else if (desc.slug === "cps") {
         this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
+      } else if (desc.slug === "ws") {
+        await this.syncServerOpfsFirmware("ws");
+        this.forwardServerConfig(buildWsServerConfigPayload(this.wsConfig));
+      } else if (desc.slug === "ngp") {
+        await this.syncServerOpfsFirmware("ngp");
+        this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
+      } else if (desc.slug === "vb") {
+        this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({

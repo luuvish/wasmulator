@@ -8,6 +8,8 @@ import {
   DC_FLASH_SIZE_BYTES,
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_FIRMWARE_KEYS,
+  NGP_BIOS_SIZE_BYTES,
+  NGP_FIRMWARE_KEYS,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
   SATURN_BIOS_SIZE_BYTES,
@@ -16,6 +18,9 @@ import {
   SEGA32X_BOOT_M_SIZE_BYTES,
   SEGA32X_BOOT_S_SIZE_BYTES,
   SEGA32X_FIRMWARE_KEYS,
+  WS_BOOT_COLOR_SIZE_BYTES,
+  WS_BOOT_MONO_SIZE_BYTES,
+  WS_FIRMWARE_KEYS,
   type FirmwareSlotDescriptor,
   type SystemSlug,
 } from "../abi/types.js";
@@ -23,16 +28,20 @@ import {
   classifyFirmwareSlotStatus,
   getDcFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
+  getNgpFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
+  getWsFirmwareSlotHint,
   validateDcFirmwareBytes,
   validateNeoGeoFirmwareBytes,
+  validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validateSaturnFirmwareBytes,
   validateSega32xFirmwareBytes,
+  validateWsFirmwareBytes,
 } from "../storage/opfs-store.js";
 
 export {
@@ -42,12 +51,16 @@ export {
   DC_FLASH_SIZE_BYTES,
   getDcFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
+  getNgpFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
+  getWsFirmwareSlotHint,
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_FIRMWARE_KEYS,
+  NGP_BIOS_SIZE_BYTES,
+  NGP_FIRMWARE_KEYS,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
   SATURN_BIOS_SIZE_BYTES,
@@ -58,10 +71,15 @@ export {
   SEGA32X_FIRMWARE_KEYS,
   validateDcFirmwareBytes,
   validateNeoGeoFirmwareBytes,
+  validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validateSaturnFirmwareBytes,
   validateSega32xFirmwareBytes,
+  validateWsFirmwareBytes,
+  WS_BOOT_COLOR_SIZE_BYTES,
+  WS_BOOT_MONO_SIZE_BYTES,
+  WS_FIRMWARE_KEYS,
 };
 
 export const PC98_HLE_DEFAULT_BADGE =
@@ -143,6 +161,12 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "neogeo") {
     return getNeoGeoFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "ws") {
+    return getWsFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "ngp") {
+    return getNgpFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -411,6 +435,98 @@ export function formatNeoGeoFirmwareStatus(
     badgeText: NEOGEO_HLE_BIOS_BADGE,
     noticeText:
       "Clean-Room HLE Neo Geo BIOS boots unencrypted .neo cartridges and P/C/S/M/V ROM sets out of the box with AES Memory Card & MVS Soft-DIP/NVRAM support (zero proprietary BIOS bytes or encryption keys). Optional local 128 KiB neogeo-bios stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+export const WS_DIRECT_BOOT_BADGE =
+  "Clean-Room Direct Boot Active (Zero Proprietary Boot ROM)";
+
+export interface WsFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getWsFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "ws-boot",
+      label: "WonderSwan Boot ROM (4 KiB Mono / 8 KiB Color, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: WS_BOOT_COLOR_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatWsFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): WsFirmwareStatusSummary {
+  const loadedKeys = WS_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO WonderSwan Boot ROM Loaded (ws-boot)",
+      noticeText:
+        "Local BYO WonderSwan Boot ROM (4 KiB Mono or 8 KiB Color) is active in OPFS (strictly local, never uploaded). Clear ws-boot below to return to Clean-Room Direct Boot.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: WS_DIRECT_BOOT_BADGE,
+    noticeText:
+      "Clean-Room Direct Boot initializes post-boot V30MZ, PPU, and internal EEPROM state out of the box (zero proprietary boot ROMs shipped). Optional local BYO ws-boot (4 KiB Mono / 8 KiB Color) stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+export const NGP_HLE_BIOS_BADGE =
+  "Clean-Room HLE NGP BIOS Active (System Vectors / Flash / RTC / Font)";
+
+export interface NgpFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getNgpFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "ngp-bios",
+      label: "Neo Geo Pocket BIOS ROM (64 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: NGP_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatNgpFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): NgpFirmwareStatusSummary {
+  const loadedKeys = NGP_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Neo Geo Pocket BIOS Loaded (64 KiB)",
+      noticeText:
+        "Local BYO Neo Geo Pocket BIOS (64 KiB) is active in OPFS (strictly local, never uploaded). Clear ngp-bios below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: NGP_HLE_BIOS_BADGE,
+    noticeText:
+      "Clean-Room HLE NGP BIOS implements System Vector Table syscalls, Flash write/erase, RTC, and embedded 8×8 font out of the box (zero proprietary BIOS shipped). Optional local 64 KiB ngp-bios stays strictly in OPFS.",
     loadedKeys,
   };
 }

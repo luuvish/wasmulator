@@ -24,6 +24,7 @@ import {
   type Sega32xPadMode,
   type SnesMousePort,
   type SystemDescriptor,
+  type WsOrientation,
   type X68kJoypadMode,
 } from "../../abi/types.js";
 import {
@@ -60,6 +61,8 @@ export interface InputMapperExtraState {
   readonly cpsPlayers?: CpsPlayers;
   readonly cpsRotation?: CpsRotation;
   readonly cpsTateRotateControls?: boolean;
+  readonly wsOrientation?: WsOrientation;
+  readonly wsAutoRotateControls?: boolean;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -90,6 +93,8 @@ export class WmulInputMapperElement extends HTMLElement {
   private cpsPlayers: CpsPlayers = 2;
   private cpsRotation: CpsRotation = "normal";
   private cpsTateRotateControls = true;
+  private wsOrientation: WsOrientation = "auto";
+  private wsAutoRotateControls = true;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -139,6 +144,12 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.cpsTateRotateControls !== undefined) {
         this.cpsTateRotateControls = extra.cpsTateRotateControls;
+      }
+      if (extra.wsOrientation !== undefined) {
+        this.wsOrientation = extra.wsOrientation;
+      }
+      if (extra.wsAutoRotateControls !== undefined) {
+        this.wsAutoRotateControls = extra.wsAutoRotateControls;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -581,6 +592,40 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isWs = this.descriptor?.slug === "ws";
+    const wsControlsHtml = isWs
+      ? `
+          <div class="wmul-port-card" data-el="ws-controls-card">
+            <h4>Bandai WonderSwan Dual-D-Pad Controls (${this.wsOrientation})</h4>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="ws-input-auto-rotate-controls" ${this.wsAutoRotateControls ? "checked" : ""} />
+              <span>Auto-Rotate X1–X4 / Y1–Y4 in Vertical TATE 90° CCW Mode</span>
+            </label>
+            <p class="wmul-hint">1P Dual-D-Pad (X1–X4, Y1–Y4, A, B, Start) mapped over 128B InputFrame. Gamepad Left Stick drives X1–X4 and Right Stick drives Y1–Y4; adaptive neutral MIT SVG touch overlay updates on orientation changes.</p>
+          </div>
+        `
+      : "";
+
+    const isNgp = this.descriptor?.slug === "ngp";
+    const ngpControlsHtml = isNgp
+      ? `
+          <div class="wmul-port-card" data-el="ngp-controls-card">
+            <h4>SNK Neo Geo Pocket 8-Way Thumbstick Controls</h4>
+            <p class="wmul-hint">1P 8-way thumbstick D-Pad + A, B &amp; Option mapped over 128B InputFrame with neutral MIT SVG touch overlay.</p>
+          </div>
+        `
+      : "";
+
+    const isVb = this.descriptor?.slug === "vb";
+    const vbControlsHtml = isVb
+      ? `
+          <div class="wmul-port-card" data-el="vb-controls-card">
+            <h4>Nintendo Virtual Boy Dual-D-Pad Controls (L-Pad + R-Pad)</h4>
+            <p class="wmul-hint">1P Dual-D-Pad (L-Pad + R-Pad, A, B, L, R, Start, Select) mapped over 128B InputFrame. Modern W3C Gamepad Right Analog Stick automatically drives R-Pad (R_UP/R_DOWN/R_LEFT/R_RIGHT).</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -648,6 +693,9 @@ export class WmulInputMapperElement extends HTMLElement {
         ${sega32xControlsHtml}
         ${neogeoControlsHtml}
         ${cpsControlsHtml}
+        ${wsControlsHtml}
+        ${ngpControlsHtml}
+        ${vbControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -773,6 +821,15 @@ export class WmulInputMapperElement extends HTMLElement {
       this.emit("wmul:cps-rotation-change", {
         rotation: this.cpsRotation,
         tateRotateControls,
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="ws-input-auto-rotate-controls"]')?.addEventListener("change", (ev) => {
+      const autoRotateControls = (ev.target as HTMLInputElement).checked;
+      this.wsAutoRotateControls = autoRotateControls;
+      this.emit("wmul:ws-orientation-change", {
+        orientation: this.wsOrientation,
+        autoRotateControls,
       });
     });
 
