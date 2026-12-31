@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 18-25 requires adding only one entry here.
+          # Adding Phases 19-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -890,6 +890,111 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "ws",
+                  "label": "WonderSwan / Color",
+                  "crate": "wasmulator-ws",
+                  "crate_path": "crates/systems/sys-ws",
+                  "feature": "sys-ws",
+                  "wasm_name": "wasmulator-ws.wasm",
+                  "wasm_artifact": "wasmulator-ws-wasm",
+                  "max_gzip_bytes": 358400,
+                  "suite_manifest": "tests/suites/ws.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 75.4717,
+                  "min_realtime_x": 25,
+                  # External permissive WonderSwan suites (`WonderfulToolchain` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/ws.toml run offline via clean-room synthetic ROM workloads.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-x86",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-x86",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-ws",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "ngp",
+                  "label": "Neo Geo Pocket / Color",
+                  "crate": "wasmulator-ngp",
+                  "crate_path": "crates/systems/sys-ngp",
+                  "feature": "sys-ngp",
+                  "wasm_name": "wasmulator-ngp.wasm",
+                  "wasm_artifact": "wasmulator-ngp-wasm",
+                  "max_gzip_bytes": 409600,
+                  "suite_manifest": "tests/suites/ngp.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.9502,
+                  "min_realtime_x": 20,
+                  # External permissive Neo Geo Pocket suites (`NgpCraft_Toolchain` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/ngp.toml run offline via clean-room HLE BIOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-tlcs900h",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-sn76489",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-tlcs900h",
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-sn76489",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-tlcs900h",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-ngp",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "vb",
+                  "label": "Virtual Boy",
+                  "crate": "wasmulator-vb",
+                  "crate_path": "crates/systems/sys-vb",
+                  "feature": "sys-vb",
+                  "wasm_name": "wasmulator-vb.wasm",
+                  "wasm_artifact": "wasmulator-vb-wasm",
+                  "max_gzip_bytes": 409600,
+                  "suite_manifest": "tests/suites/vb.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 50.2715,
+                  "min_realtime_x": 15,
+                  # External permissive Virtual Boy suites (`libgccvb` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/vb.toml run offline via built-in synthetic ROM workloads.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-v810",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-v810",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-v810",
+                      "wasmulator-vb",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -916,6 +1021,15 @@ jobs:
               ),
               "cps": (
                   "apps/web/src/worker/cps-control.ts",
+              ),
+              "ws": (
+                  "apps/web/src/worker/ws-control.ts",
+              ),
+              "ngp": (
+                  "apps/web/src/worker/ngp-control.ts",
+              ),
+              "vb": (
+                  "apps/web/src/worker/vb-control.ts",
               ),
           }
 
@@ -1453,7 +1567,7 @@ jobs:
               return float(ms), float(fps)
 
           cur_ms, cur_fps = extract_ms_and_fps(current)
-          min_cli_fps = 60.0 * min_realtime_x
+          min_cli_fps = native_fps * min_realtime_x
           realtime_x = cur_fps / native_fps
           print(
               f"{sys_label} CLI benchmark: {cur_ms:.4f} ms/frame "
