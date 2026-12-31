@@ -5,7 +5,8 @@
 //! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), N64 GameShark / Pro Action Replay
 //! (`N64GameSharkDecoder`), Dreamcast CodeBreaker / Action Replay (`DcCodeBreakerDecoder`),
 //! Sega Saturn Action Replay (`SaturnActionReplayDecoder`), Sega 32X Action Replay
-//! (`Sega32xActionReplayDecoder`), PSP CWCheat (`CwCheatDecoder`),
+//! (`Sega32xActionReplayDecoder`), SNK Neo Geo (`NeoGeoCheatDecoder`), Capcom CPS-1 / CPS-2
+//! (`CpsCheatDecoder`), PSP CWCheat (`CwCheatDecoder`),
 //! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
 //! interactive RAM Searcher.
 
@@ -5616,6 +5617,587 @@ impl CheatCodeDecoder for SmsParDecoder {
     }
 }
 
+/// SNK Neo Geo 64 KiB 68000 Work RAM (`0x100000..=0x10FFFF`) cheat region (`region_id = 0`).
+pub const NEOGEO_CHEAT_REGION_M68K_WRAM: u8 = 0;
+
+/// SNK Neo Geo 2 KiB Z80 Sound RAM (`0xF800..=0xFFFF`) cheat region (`region_id = 1`).
+pub const NEOGEO_CHEAT_REGION_Z80_RAM: u8 = 1;
+
+/// Base 24-bit 68000 bus address of Neo Geo 64 KiB Work RAM (`0x100000..=0x10FFFF`).
+pub const NEOGEO_WORK_RAM_BASE: u32 = 0x0010_0000;
+
+/// Upper inclusive 24-bit 68000 bus address of Neo Geo 64 KiB Work RAM (`0x10FFFF`).
+pub const NEOGEO_WORK_RAM_END: u32 = 0x0010_FFFF;
+
+/// Mask converting Neo Geo 68000 Work RAM addresses (`0x100000..=0x10FFFF`) into 64 KiB offsets.
+pub const NEOGEO_WORK_RAM_MASK: u32 = 0x0000_FFFF;
+
+/// Base 16-bit Z80 bus address of Neo Geo 2 KiB Sound RAM (`0xF800..=0xFFFF`).
+pub const NEOGEO_Z80_RAM_BASE: u32 = 0x0000_F800;
+
+/// Upper inclusive 16-bit Z80 bus address of Neo Geo 2 KiB Sound RAM (`0xFFFF`).
+pub const NEOGEO_Z80_RAM_END: u32 = 0x0000_FFFF;
+
+/// Mask converting Neo Geo Z80 Sound RAM addresses (`0xF800..=0xFFFF`) into 2 KiB offsets.
+pub const NEOGEO_Z80_RAM_MASK: u32 = 0x0000_07FF;
+
+/// Capcom CPS-1 / CPS-2 64 KiB 68000 Work RAM (`0xFF0000..=0xFFFFFF`) cheat region (`region_id = 0`).
+pub const CPS_CHEAT_REGION_M68K_WRAM: u8 = 0;
+
+/// Capcom CPS-1 / CPS-2 Z80 Sound RAM (`region_id = 1`: CPS-1 2 KiB `$D000..=$D7FF`,
+/// CPS-1 QSound / CPS-2 4 KiB `$C000..=$CFFF` / `$F000..=$FFFF`, or 0-based `$0000..=$0FFF`).
+pub const CPS_CHEAT_REGION_Z80_RAM: u8 = 1;
+
+/// Base 24-bit 68000 bus address of CPS-1 / CPS-2 64 KiB Work RAM (`0xFF0000..=0xFFFFFF`).
+pub const CPS_WORK_RAM_BASE: u32 = 0x00FF_0000;
+
+/// Upper inclusive 24-bit 68000 bus address of CPS-1 / CPS-2 64 KiB Work RAM (`0xFFFFFF`).
+pub const CPS_WORK_RAM_END: u32 = 0x00FF_FFFF;
+
+/// Mask converting CPS-1 / CPS-2 68000 Work RAM addresses (`0xFF0000..=0xFFFFFF`) into 64 KiB offsets.
+pub const CPS_WORK_RAM_MASK: u32 = 0x0000_FFFF;
+
+/// Mask converting CPS-1 / CPS-2 Z80 Sound RAM addresses into 4 KiB offsets (`0x0000..=0x0FFF`).
+pub const CPS_Z80_RAM_MASK: u32 = 0x0000_0FFF;
+
+fn parse_m68k_z80_hex(s: &str) -> Result<(u32, usize), CheatDecodeError> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return Err(CheatDecodeError::InvalidSyntax(format!(
+            "empty hex value '{s}'"
+        )));
+    }
+    if let Some(bad) = hex.chars().find(|c| !c.is_ascii_hexdigit()) {
+        return Err(CheatDecodeError::InvalidCharacter(bad));
+    }
+    if hex.len() > 8 {
+        return Err(CheatDecodeError::InvalidLength {
+            expected: "1..=8 hex digits",
+            actual: hex.len(),
+        });
+    }
+    let val = u32::from_str_radix(hex, 16)
+        .map_err(|_| CheatDecodeError::InvalidSyntax(format!("invalid hex '{s}'")))?;
+    Ok((val, hex.len()))
+}
+
+fn parse_explicit_cheat_width(s: &str) -> Option<CheatWidth> {
+    match s.trim() {
+        "1" | "8" | "u8" | "U8" => Some(CheatWidth::U8),
+        "2" | "16" | "u16" | "U16" => Some(CheatWidth::U16),
+        "4" | "32" | "u32" | "U32" => Some(CheatWidth::U32),
+        _ => None,
+    }
+}
+
+fn infer_width_from_hex_len(len: usize) -> Result<CheatWidth, CheatDecodeError> {
+    match len {
+        1..=2 => Ok(CheatWidth::U8),
+        3..=4 => Ok(CheatWidth::U16),
+        5..=8 => Ok(CheatWidth::U32),
+        other => Err(CheatDecodeError::InvalidLength {
+            expected: "1..=8 hex digits",
+            actual: other,
+        }),
+    }
+}
+
+fn validate_value_for_width(
+    val: u32,
+    width: CheatWidth,
+    label: &str,
+) -> Result<(), CheatDecodeError> {
+    match width {
+        CheatWidth::U8 if val > u32::from(u8::MAX) => Err(CheatDecodeError::InvalidSyntax(
+            format!("{label} 0x{val:X} exceeds 8-bit width (0x00..=0xFF)"),
+        )),
+        CheatWidth::U16 if val > u32::from(u16::MAX) => Err(CheatDecodeError::InvalidSyntax(
+            format!("{label} 0x{val:X} exceeds 16-bit width (0x0000..=0xFFFF)"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn decode_m68k_z80_raw_cheat(
+    code: &str,
+    system_name: &'static str,
+    m68k_range_desc: &'static str,
+    z80_range_desc: &'static str,
+    resolve_m68k: fn(u32) -> Option<(u8, u32)>,
+    resolve_z80: fn(u32) -> Option<u32>,
+) -> Result<CheatKind, CheatDecodeError> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err(CheatDecodeError::EmptyCode);
+    }
+
+    if !trimmed.contains(':') {
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if rhs.contains('=') {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "invalid {system_name} cheat '{code}': unexpected multiple '=' separators"
+                )));
+            }
+            let (raw_addr, _) = parse_m68k_z80_hex(lhs)?;
+            let (value, v_len) = parse_m68k_z80_hex(rhs)?;
+            let width = infer_width_from_hex_len(v_len)?;
+            let Some((region_id, addr)) = resolve_m68k(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                )));
+            };
+            return Ok(CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width,
+                compare: None,
+            });
+        }
+
+        if let Some((lhs, rhs)) = trimmed.split_once('-') {
+            if rhs.contains('-') {
+                return Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()));
+            }
+            let (raw_addr, _) = parse_m68k_z80_hex(lhs)?;
+            let (value, v_len) = parse_m68k_z80_hex(rhs)?;
+            let width = infer_width_from_hex_len(v_len)?;
+            let Some((region_id, addr)) = resolve_m68k(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                )));
+            };
+            return Ok(CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width,
+                compare: None,
+            });
+        }
+
+        // Contiguous 8-hex `AAAAAAVV` shorthand (e.g. `10010099` / `FF010099`).
+        if trimmed.len() == 8 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            let raw = u32::from_str_radix(trimmed, 16).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(format!("invalid {system_name} hex '{code}'"))
+            })?;
+            let raw_addr = (raw >> 8) & 0x00FF_FFFF;
+            let value = raw & 0xFF;
+            let Some((region_id, addr)) = resolve_m68k(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                )));
+            };
+            return Ok(CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width: CheatWidth::U8,
+                compare: None,
+            });
+        }
+
+        return Err(CheatDecodeError::UnsupportedFormat(trimmed.to_string()));
+    }
+
+    let (main_part, eq_compare) = if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        if rhs.contains('=') || rhs.contains(':') {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "invalid compare suffix in {system_name} cheat '{code}'"
+            )));
+        }
+        (lhs, Some(parse_m68k_z80_hex(rhs)?))
+    } else {
+        (trimmed, None)
+    };
+
+    let parts: Vec<&str> = main_part.split(':').map(str::trim).collect();
+    match parts.as_slice() {
+        [tag, a, v] if tag.eq_ignore_ascii_case("rom") => {
+            let (addr, _) = parse_m68k_z80_hex(a)?;
+            let (val_u32, _) = parse_m68k_z80_hex(v)?;
+            let value = u8::try_from(val_u32).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(String::from(
+                    "ROM cheat replacement value must fit in u8 (00..=FF)",
+                ))
+            })?;
+            let compare = match eq_compare {
+                Some((c, _)) => Some(u8::try_from(c).map_err(|_| {
+                    CheatDecodeError::InvalidSyntax(String::from(
+                        "ROM cheat compare value must fit in u8 (00..=FF)",
+                    ))
+                })?),
+                None => None,
+            };
+            Ok(CheatKind::RomCompareReplace {
+                addr,
+                value,
+                compare,
+            })
+        }
+        [tag, a, sz, v] if tag.eq_ignore_ascii_case("rom") => {
+            if parse_explicit_cheat_width(sz) != Some(CheatWidth::U8) {
+                return Err(CheatDecodeError::InvalidSyntax(String::from(
+                    "ROM compare-and-replace cheat width must be 8-bit (1/8/u8)",
+                )));
+            }
+            let (addr, _) = parse_m68k_z80_hex(a)?;
+            let (val_u32, _) = parse_m68k_z80_hex(v)?;
+            let value = u8::try_from(val_u32).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(String::from(
+                    "ROM cheat replacement value must fit in u8 (00..=FF)",
+                ))
+            })?;
+            let compare = match eq_compare {
+                Some((c, _)) => Some(u8::try_from(c).map_err(|_| {
+                    CheatDecodeError::InvalidSyntax(String::from(
+                        "ROM cheat compare value must fit in u8 (00..=FF)",
+                    ))
+                })?),
+                None => None,
+            };
+            Ok(CheatKind::RomCompareReplace {
+                addr,
+                value,
+                compare,
+            })
+        }
+        [tag, a] if tag.eq_ignore_ascii_case("z80") => {
+            let Some((value, v_len)) = eq_compare else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "missing value in {system_name} Z80 cheat '{code}'"
+                )));
+            };
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let Some(addr) = resolve_z80(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} Z80 RAM address 0x{raw_addr:04X} out of range ({z80_range_desc})"
+                )));
+            };
+            let width = infer_width_from_hex_len(v_len)?;
+            Ok(CheatKind::RamWrite {
+                region_id: 1,
+                addr,
+                value,
+                width,
+                compare: None,
+            })
+        }
+        [tag, a, v] if tag.eq_ignore_ascii_case("z80") => {
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let Some(addr) = resolve_z80(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} Z80 RAM address 0x{raw_addr:04X} out of range ({z80_range_desc})"
+                )));
+            };
+            let (value, v_len) = parse_m68k_z80_hex(v)?;
+            let (width, compare) = match eq_compare {
+                Some((cmp, c_len)) => (infer_width_from_hex_len(v_len.max(c_len))?, Some(cmp)),
+                None => (infer_width_from_hex_len(v_len)?, None),
+            };
+            Ok(CheatKind::RamWrite {
+                region_id: 1,
+                addr,
+                value,
+                width,
+                compare,
+            })
+        }
+        [tag, a, mid, last] if tag.eq_ignore_ascii_case("z80") => {
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let Some(addr) = resolve_z80(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} Z80 RAM address 0x{raw_addr:04X} out of range ({z80_range_desc})"
+                )));
+            };
+            if let Some(width) = parse_explicit_cheat_width(mid) {
+                let (value, _) = parse_m68k_z80_hex(last)?;
+                validate_value_for_width(value, width, "value")?;
+                let compare = match eq_compare {
+                    Some((c, _)) => {
+                        validate_value_for_width(c, width, "compare")?;
+                        Some(c)
+                    }
+                    None => None,
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id: 1,
+                    addr,
+                    value,
+                    width,
+                    compare,
+                })
+            } else if eq_compare.is_none() {
+                let (value, v_len) = parse_m68k_z80_hex(mid)?;
+                let (cmp, c_len) = parse_m68k_z80_hex(last)?;
+                let width = infer_width_from_hex_len(v_len.max(c_len))?;
+                Ok(CheatKind::RamWrite {
+                    region_id: 1,
+                    addr,
+                    value,
+                    width,
+                    compare: Some(cmp),
+                })
+            } else {
+                Err(CheatDecodeError::InvalidSyntax(format!(
+                    "invalid width '{mid}' (expected 8/16/32 or 1/2/4)"
+                )))
+            }
+        }
+        [a, v] => {
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let Some((region_id, addr)) = resolve_m68k(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                )));
+            };
+            let (value, v_len) = parse_m68k_z80_hex(v)?;
+            let (width, compare) = match eq_compare {
+                Some((cmp, c_len)) => (infer_width_from_hex_len(v_len.max(c_len))?, Some(cmp)),
+                None => (infer_width_from_hex_len(v_len)?, None),
+            };
+            Ok(CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width,
+                compare,
+            })
+        }
+        [a, mid, last] => {
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let Some((region_id, addr)) = resolve_m68k(raw_addr) else {
+                return Err(CheatDecodeError::InvalidSyntax(format!(
+                    "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                )));
+            };
+            if let Some(width) = parse_explicit_cheat_width(mid) {
+                let (value, _) = parse_m68k_z80_hex(last)?;
+                validate_value_for_width(value, width, "value")?;
+                let compare = match eq_compare {
+                    Some((c, _)) => {
+                        validate_value_for_width(c, width, "compare")?;
+                        Some(c)
+                    }
+                    None => None,
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare,
+                })
+            } else if eq_compare.is_none() {
+                let (value, v_len) = parse_m68k_z80_hex(mid)?;
+                let (cmp, c_len) = parse_m68k_z80_hex(last)?;
+                let width = infer_width_from_hex_len(v_len.max(c_len))?;
+                Ok(CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare: Some(cmp),
+                })
+            } else {
+                Err(CheatDecodeError::InvalidSyntax(format!(
+                    "invalid width '{mid}' (expected 8/16/32 or 1/2/4)"
+                )))
+            }
+        }
+        [r, a, mid, last] => {
+            let (reg_u32, _) = parse_m68k_z80_hex(r)?;
+            let region_id = u8::try_from(reg_u32).map_err(|_| {
+                CheatDecodeError::InvalidSyntax(String::from("region_id must fit in u8"))
+            })?;
+            let (raw_addr, _) = parse_m68k_z80_hex(a)?;
+            let addr = match region_id {
+                0 => resolve_m68k(raw_addr).map(|(_, off)| off).ok_or_else(|| {
+                    CheatDecodeError::InvalidSyntax(format!(
+                        "{system_name} 68k WRAM address 0x{raw_addr:06X} out of range ({m68k_range_desc})"
+                    ))
+                })?,
+                1 => resolve_z80(raw_addr).ok_or_else(|| {
+                    CheatDecodeError::InvalidSyntax(format!(
+                        "{system_name} Z80 RAM address 0x{raw_addr:04X} out of range ({z80_range_desc})"
+                    ))
+                })?,
+                other => {
+                    return Err(CheatDecodeError::InvalidSyntax(format!(
+                        "unsupported {system_name} cheat region {other} (expected 0 = 68k WRAM or 1 = Z80 RAM)"
+                    )));
+                }
+            };
+            if let Some(width) = parse_explicit_cheat_width(mid) {
+                let (value, _) = parse_m68k_z80_hex(last)?;
+                validate_value_for_width(value, width, "value")?;
+                let compare = match eq_compare {
+                    Some((c, _)) => {
+                        validate_value_for_width(c, width, "compare")?;
+                        Some(c)
+                    }
+                    None => None,
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare,
+                })
+            } else if eq_compare.is_none() {
+                let (value, v_len) = parse_m68k_z80_hex(mid)?;
+                let (cmp, c_len) = parse_m68k_z80_hex(last)?;
+                let width = infer_width_from_hex_len(v_len.max(c_len))?;
+                Ok(CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare: Some(cmp),
+                })
+            } else {
+                Err(CheatDecodeError::InvalidSyntax(format!(
+                    "invalid width '{mid}' (expected 8/16/32 or 1/2/4)"
+                )))
+            }
+        }
+        _ => Err(CheatDecodeError::InvalidSyntax(format!(
+            "invalid {system_name} cheat syntax '{code}' (expected ADDR:VAL, ADDR=VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], or ROM:ADDR:VAL[=CMP])"
+        ))),
+    }
+}
+
+/// Clean-room SNK Neo Geo (AES / MVS) cheat decoder for 68000 Work RAM and Z80 Sound RAM.
+///
+/// Supported address ranges & normalization:
+/// - **68000 Work RAM** (`region_id = 0`, 64 KiB): `$100000..=$10FFFF` or 16-bit offset
+///   `$0000..=$FFFF` -> normalized to `$0000..=$FFFF`.
+/// - **Z80 Sound RAM** (`region_id = 1`, 2 KiB): `$F800..=$FFFF` or 11-bit offset
+///   `$0000..=$07FF` -> normalized to `$0000..=$07FF` (via `1:ADDR:SIZE:VAL[=CMP]`,
+///   `1:ADDR:VAL:CMP`, or `Z80:ADDR:VAL[=CMP]`).
+/// - **Raw syntax**: `ADDR:VAL`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, `ADDR:VAL=CMP`,
+///   `ADDR:SIZE:VAL[=CMP]`, `REGION:ADDR:SIZE:VAL[=CMP]`, `8-hex AAAAAAVV`, and `ROM:ADDR:VAL[=CMP]`
+///   supporting 8/16/32-bit writes (`U8` / `U16` / `U32`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NeoGeoCheatDecoder;
+
+impl NeoGeoCheatDecoder {
+    /// Resolves a Neo Geo 68000 Work RAM bus address (`0x100000..=0x10FFFF`) or 16-bit offset
+    /// (`0x0000..=0xFFFF`) into `(NEOGEO_CHEAT_REGION_M68K_WRAM, offset_16bit)`.
+    #[inline]
+    pub const fn resolve_ram_address(raw_addr: u32) -> Option<(u8, u32)> {
+        if raw_addr >= NEOGEO_WORK_RAM_BASE && raw_addr <= NEOGEO_WORK_RAM_END {
+            Some((
+                NEOGEO_CHEAT_REGION_M68K_WRAM,
+                raw_addr & NEOGEO_WORK_RAM_MASK,
+            ))
+        } else if raw_addr <= NEOGEO_WORK_RAM_MASK {
+            Some((NEOGEO_CHEAT_REGION_M68K_WRAM, raw_addr))
+        } else {
+            None
+        }
+    }
+
+    /// Resolves a Neo Geo Z80 Sound RAM bus address (`0xF800..=0xFFFF`) or 11-bit offset
+    /// (`0x0000..=0x07FF`) into a 2 KiB bank offset (`0x0000..=0x07FF`).
+    #[inline]
+    pub const fn resolve_z80_ram_address(raw_addr: u32) -> Option<u32> {
+        if raw_addr >= NEOGEO_Z80_RAM_BASE && raw_addr <= NEOGEO_Z80_RAM_END {
+            Some(raw_addr & NEOGEO_Z80_RAM_MASK)
+        } else if raw_addr <= NEOGEO_Z80_RAM_MASK {
+            Some(raw_addr)
+        } else {
+            None
+        }
+    }
+}
+
+impl CheatCodeDecoder for NeoGeoCheatDecoder {
+    fn format_name(&self) -> &'static str {
+        "Neo Geo Raw RAM"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        decode_m68k_z80_raw_cheat(
+            code,
+            "Neo Geo",
+            "0x100000..=0x10FFFF or 0x0000..=0xFFFF",
+            "0xF800..=0xFFFF or 0x0000..=0x07FF",
+            Self::resolve_ram_address,
+            Self::resolve_z80_ram_address,
+        )
+    }
+}
+
+/// Clean-room Capcom CPS-1 / CPS-2 cheat decoder for 68000 Work RAM and Z80 Sound RAM.
+///
+/// Supported address ranges & normalization:
+/// - **68000 Work RAM** (`region_id = 0`, 64 KiB): `$FF0000..=$FFFFFF` or 16-bit offset
+///   `$0000..=$FFFF` -> normalized to `$0000..=$FFFF`.
+/// - **Z80 Sound RAM** (`region_id = 1`): CPS-1 2 KiB `$D000..=$D7FF` -> `$0000..=$07FF`,
+///   CPS-1 QSound / CPS-2 4 KiB `$C000..=$CFFF` / `$F000..=$FFFF` -> `$0000..=$0FFF`, or direct
+///   0-based `$0000..=$0FFF` (via `1:ADDR:SIZE:VAL[=CMP]`, `1:ADDR:VAL:CMP`, or `Z80:ADDR:VAL[=CMP]`).
+/// - **Raw syntax**: `ADDR:VAL`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, `ADDR:VAL=CMP`,
+///   `ADDR:SIZE:VAL[=CMP]`, `REGION:ADDR:SIZE:VAL[=CMP]`, `8-hex AAAAAAVV`, and `ROM:ADDR:VAL[=CMP]`
+///   supporting 8/16/32-bit writes (`U8` / `U16` / `U32`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CpsCheatDecoder;
+
+impl CpsCheatDecoder {
+    /// Resolves a CPS-1 / CPS-2 68000 Work RAM bus address (`0xFF0000..=0xFFFFFF`) or 16-bit
+    /// offset (`0x0000..=0xFFFF`) into `(CPS_CHEAT_REGION_M68K_WRAM, offset_16bit)`.
+    #[inline]
+    pub const fn resolve_ram_address(raw_addr: u32) -> Option<(u8, u32)> {
+        if raw_addr >= CPS_WORK_RAM_BASE && raw_addr <= CPS_WORK_RAM_END {
+            Some((CPS_CHEAT_REGION_M68K_WRAM, raw_addr & CPS_WORK_RAM_MASK))
+        } else if raw_addr <= CPS_WORK_RAM_MASK {
+            Some((CPS_CHEAT_REGION_M68K_WRAM, raw_addr))
+        } else {
+            None
+        }
+    }
+
+    /// Resolves a CPS-1 / CPS-2 Z80 Sound RAM bus address (`0xD000..=0xD7FF`, `0xC000..=0xCFFF`,
+    /// `0xF000..=0xFFFF`) or 12-bit offset (`0x0000..=0x0FFF`) into a Sound RAM offset.
+    #[inline]
+    pub const fn resolve_z80_ram_address(raw_addr: u32) -> Option<u32> {
+        if raw_addr >= 0x0000_D000 && raw_addr <= 0x0000_D7FF {
+            Some(raw_addr & 0x0000_07FF)
+        } else if (raw_addr >= 0x0000_C000 && raw_addr <= 0x0000_CFFF)
+            || (raw_addr >= 0x0000_F000 && raw_addr <= 0x0000_FFFF)
+        {
+            Some(raw_addr & CPS_Z80_RAM_MASK)
+        } else if raw_addr <= CPS_Z80_RAM_MASK {
+            Some(raw_addr)
+        } else {
+            None
+        }
+    }
+}
+
+impl CheatCodeDecoder for CpsCheatDecoder {
+    fn format_name(&self) -> &'static str {
+        "CPS Raw RAM"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        decode_m68k_z80_raw_cheat(
+            code,
+            "CPS",
+            "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF",
+            "0xD000..=0xD7FF, 0xC000..=0xCFFF, 0xF000..=0xFFFF, or 0x0000..=0x0FFF",
+            Self::resolve_ram_address,
+            Self::resolve_z80_ram_address,
+        )
+    }
+}
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -6328,6 +6910,14 @@ impl CheatEngine {
             return SaturnActionReplayDecoder.decode(trimmed);
         }
 
+        if system == SystemId::NeoGeo {
+            return NeoGeoCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Cps {
+            return CpsCheatDecoder.decode(trimmed);
+        }
+
         if system == SystemId::Sega32x {
             if trimmed.contains(':')
                 || MdParDecoder::looks_like_md_par(trimmed)
@@ -6412,6 +7002,8 @@ impl CheatEngine {
             SystemId::N64 => N64GameSharkDecoder.decode(trimmed),
             SystemId::Dc => DcCodeBreakerDecoder.decode(trimmed),
             SystemId::Saturn => SaturnActionReplayDecoder.decode(trimmed),
+            SystemId::NeoGeo => NeoGeoCheatDecoder.decode(trimmed),
+            SystemId::Cps => CpsCheatDecoder.decode(trimmed),
             SystemId::Sega32x => Sega32xActionReplayDecoder.decode(trimmed),
             SystemId::Pce => {
                 if !trimmed.contains('-')
@@ -10223,5 +10815,612 @@ mod tests {
         assert!(Sega32xActionReplayDecoder.decode("400000:00").is_err());
         assert!(Sega32xActionReplayDecoder::parse_program("D0000010 1234").is_err());
         assert!(Sega32xActionReplayDecoder::parse_program("FF000010 1234").is_err());
+    }
+
+    #[test]
+    fn neogeo_cheat_decoder_and_engine_round_trip() {
+        assert_eq!(NeoGeoCheatDecoder.format_name(), "Neo Geo Raw RAM");
+
+        // 1. 68000 Work RAM (`$100000..=$10FFFF` & normalized `$0000..=$FFFF`), 8/16/32-bit
+        //    across `ADDR:VAL`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, `ADDR:SIZE:VAL[=CMP]`,
+        //    `REGION:ADDR:SIZE:VAL[=CMP]`, and 8-hex `AAAAAAVV`.
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:99").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("$10FFFF=$AB").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0xFFFF,
+                value: 0xAB,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("0x100200=0x03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0200,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100300=DEADBEEF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0300,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("0100:0099").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x0099,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:12345678").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x1234_5678,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100120-5A").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0120,
+                value: 0x5A,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("10012299").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0122,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // 2. Compare forms: `ADDR:VAL:CMP` (8/16/32-bit), `ADDR:VAL=CMP`, and `ADDR:SIZE:VAL[=CMP]`.
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:99:01").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: Some(0x01),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:08:01").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x08,
+                width: CheatWidth::U8,
+                compare: Some(0x01),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:03E7:0001").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(0x0001),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder
+                .decode("100100:DEADBEEF:CAFEBABE")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: Some(0xCAFE_BABE),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("100100:2:03E7=0005").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(0x0005),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder
+                .decode("0:100400:32:00010203=00000000")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0400,
+                value: 0x0001_0203,
+                width: CheatWidth::U32,
+                compare: Some(0),
+            }
+        );
+
+        // 3. Z80 Sound RAM (`region_id = 1`, 2 KiB `$F800..=$FFFF` / `$0000..=$07FF`) & ROM patch.
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("1:F810:8:55").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_Z80_RAM,
+                addr: 0x0010,
+                value: 0x55,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("1:07FF:8:AA=11").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_Z80_RAM,
+                addr: 0x07FF,
+                value: 0xAA,
+                width: CheatWidth::U8,
+                compare: Some(0x11),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("1:F820:77:00").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_Z80_RAM,
+                addr: 0x0020,
+                value: 0x77,
+                width: CheatWidth::U8,
+                compare: Some(0x00),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("Z80:F830=42").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_Z80_RAM,
+                addr: 0x0030,
+                value: 0x42,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("Z80:F832:AB:CD").unwrap(),
+            CheatKind::RamWrite {
+                region_id: NEOGEO_CHEAT_REGION_Z80_RAM,
+                addr: 0x0032,
+                value: 0xAB,
+                width: CheatWidth::U8,
+                compare: Some(0xCD),
+            }
+        );
+        assert_eq!(
+            NeoGeoCheatDecoder.decode("ROM:000100:4E=71").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x000100,
+                value: 0x4E,
+                compare: Some(0x71),
+            }
+        );
+
+        // 4. CheatEngine routing, deterministic hashing, and per-frame 68k BE + Z80 LE application.
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::NeoGeo, "Credits8", "100010:99")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::NeoGeo, "Timer16", "100012=03E7")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::NeoGeo, "Score32Cmp", "100014:12345678:00000001")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::NeoGeo, "Z80Track", "1:F808:8:33=00")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::NeoGeo, "RomNop", "ROM:000200:4E")
+            .unwrap();
+        assert_eq!(engine.table().active_ram_cheats().count(), 4);
+        assert_eq!(engine.table().active_rom_cheats().count(), 1);
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+
+        struct MockNeoGeoRam {
+            m68k_wram: Vec<u8>,
+            z80_ram: Vec<u8>,
+        }
+        let mut mem = MockNeoGeoRam {
+            m68k_wram: vec![0u8; 0x100],
+            z80_ram: vec![0u8; 0x100],
+        };
+        // Score32 compare (0x00000001) does not match yet -> 3 writes applied.
+        let applied_before = engine2.apply_frame_ram_cheats(
+            &mut mem,
+            |m, reg, addr, width| match reg {
+                NEOGEO_CHEAT_REGION_M68K_WRAM => read_slice_be(&m.m68k_wram, addr, width),
+                NEOGEO_CHEAT_REGION_Z80_RAM => {
+                    let a = addr as usize;
+                    match width {
+                        CheatWidth::U8 => m.z80_ram.get(a).copied().map(u32::from),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            |m, reg, addr, val, width| match reg {
+                NEOGEO_CHEAT_REGION_M68K_WRAM => {
+                    let _ = write_slice_be(&mut m.m68k_wram, addr, val, width);
+                }
+                NEOGEO_CHEAT_REGION_Z80_RAM => {
+                    if let Some(slot) = m.z80_ram.get_mut(addr as usize) {
+                        *slot = val as u8;
+                    }
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(applied_before, 3);
+        assert_eq!(mem.m68k_wram[0x10], 0x99);
+        assert_eq!(&mem.m68k_wram[0x12..0x14], &[0x03, 0xE7]);
+        assert_eq!(&mem.m68k_wram[0x14..0x18], &[0, 0, 0, 0]);
+        assert_eq!(mem.z80_ram[0x08], 0x33);
+
+        // Now satisfy Score32 compare (0x00000001 in BE); Z80 compare (0x00) no longer matches.
+        mem.m68k_wram[0x14..0x18].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+        let applied_after = engine2.apply_frame_ram_cheats(
+            &mut mem,
+            |m, reg, addr, width| match reg {
+                NEOGEO_CHEAT_REGION_M68K_WRAM => read_slice_be(&m.m68k_wram, addr, width),
+                NEOGEO_CHEAT_REGION_Z80_RAM => m.z80_ram.get(addr as usize).copied().map(u32::from),
+                _ => None,
+            },
+            |m, reg, addr, val, width| match reg {
+                NEOGEO_CHEAT_REGION_M68K_WRAM => {
+                    let _ = write_slice_be(&mut m.m68k_wram, addr, val, width);
+                }
+                NEOGEO_CHEAT_REGION_Z80_RAM => {
+                    if let Some(slot) = m.z80_ram.get_mut(addr as usize) {
+                        *slot = val as u8;
+                    }
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(applied_after, 3);
+        assert_eq!(&mem.m68k_wram[0x14..0x18], &[0x12, 0x34, 0x56, 0x78]);
+
+        // 5. Validation & error cases: empty, out-of-range 68k WRAM (including CPS $FF0000),
+        //    out-of-range Z80 RAM, invalid region, value width overflow, bad syntax.
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::NeoGeo, "   "),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "110000:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "FF0100:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "010000:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "FF010099").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "1:0800:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "1:F7FF:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "2:0010:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "100100:8:100").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "100100:16:10000").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "100100=1=2").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "INVALID").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::NeoGeo, "REBT-A6XJ").is_err());
+    }
+
+    #[test]
+    fn cps_cheat_decoder_and_engine_round_trip() {
+        assert_eq!(CpsCheatDecoder.format_name(), "CPS Raw RAM");
+
+        // 1. 68000 Work RAM (`$FF0000..=$FFFFFF` & normalized `$0000..=$FFFF`), 8/16/32-bit
+        //    across `ADDR:VAL`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, `ADDR:SIZE:VAL[=CMP]`,
+        //    `REGION:ADDR:SIZE:VAL[=CMP]`, and 8-hex `AAAAAAVV`.
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:99").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("$FFFFFF=$7F").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0xFFFF,
+                value: 0x7F,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("0xFF0200=0x03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0200,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0300=CAFEBABE").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0300,
+                value: 0xCAFE_BABE,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("0100:0063").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x0063,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:DEADBEEF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0120-5A").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0120,
+                value: 0x5A,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF012299").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0122,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // 2. Compare forms: `ADDR:VAL:CMP` (8/16/32-bit), `ADDR:VAL=CMP`, and `ADDR:SIZE:VAL[=CMP]`.
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:99:01").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: Some(0x01),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:03E7:0001").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(0x0001),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:DEADBEEF:12345678").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: Some(0x1234_5678),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("FF0100:2:03E7=0005").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0100,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(0x0005),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder
+                .decode("0:FF0400:32:01020304=00000000")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0400,
+                value: 0x0102_0304,
+                width: CheatWidth::U32,
+                compare: Some(0),
+            }
+        );
+
+        // 3. Z80 Sound RAM (`region_id = 1`: CPS-1 `$D000..=$D7FF`, QSound/CPS-2 `$C000..=$CFFF`
+        //    & `$F000..=$FFFF`, direct `$0000..=$0FFF`) & ROM patch.
+        assert_eq!(
+            CpsCheatDecoder.decode("1:D010:8:55").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_Z80_RAM,
+                addr: 0x0010,
+                value: 0x55,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("1:C040:16:1234").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_Z80_RAM,
+                addr: 0x0040,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("1:F120:8:AB=CD").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_Z80_RAM,
+                addr: 0x0120,
+                value: 0xAB,
+                width: CheatWidth::U8,
+                compare: Some(0xCD),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("1:0FFF:8:EE").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_Z80_RAM,
+                addr: 0x0FFF,
+                value: 0xEE,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("Z80:D020:77:00").unwrap(),
+            CheatKind::RamWrite {
+                region_id: CPS_CHEAT_REGION_Z80_RAM,
+                addr: 0x0020,
+                value: 0x77,
+                width: CheatWidth::U8,
+                compare: Some(0x00),
+            }
+        );
+        assert_eq!(
+            CpsCheatDecoder.decode("ROM:000400:4E=71").unwrap(),
+            CheatKind::RomCompareReplace {
+                addr: 0x000400,
+                value: 0x4E,
+                compare: Some(0x71),
+            }
+        );
+
+        // 4. CheatEngine routing, deterministic hashing, and per-frame 68k BE + Z80 application.
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Cps, "P1Health8", "FF0020:90")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Cps, "P1Energy16", "FF0022=0080")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Cps, "Score32Cmp", "FF0024:87654321:00000002")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Cps, "Z80Bgm", "1:D004:8:2A=00")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Cps, "RomPatch", "ROM:000800:60")
+            .unwrap();
+        assert_eq!(engine.table().active_ram_cheats().count(), 4);
+        assert_eq!(engine.table().active_rom_cheats().count(), 1);
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+
+        struct MockCpsRam {
+            m68k_wram: Vec<u8>,
+            z80_ram: Vec<u8>,
+        }
+        let mut mem = MockCpsRam {
+            m68k_wram: vec![0u8; 0x100],
+            z80_ram: vec![0u8; 0x100],
+        };
+        mem.m68k_wram[0x24..0x28].copy_from_slice(&0x0000_0002u32.to_be_bytes());
+        let applied = engine2.apply_frame_ram_cheats(
+            &mut mem,
+            |m, reg, addr, width| match reg {
+                CPS_CHEAT_REGION_M68K_WRAM => read_slice_be(&m.m68k_wram, addr, width),
+                CPS_CHEAT_REGION_Z80_RAM => m.z80_ram.get(addr as usize).copied().map(u32::from),
+                _ => None,
+            },
+            |m, reg, addr, val, width| match reg {
+                CPS_CHEAT_REGION_M68K_WRAM => {
+                    let _ = write_slice_be(&mut m.m68k_wram, addr, val, width);
+                }
+                CPS_CHEAT_REGION_Z80_RAM => {
+                    if let Some(slot) = m.z80_ram.get_mut(addr as usize) {
+                        *slot = val as u8;
+                    }
+                }
+                _ => {}
+            },
+        );
+        assert_eq!(applied, 4);
+        assert_eq!(mem.m68k_wram[0x20], 0x90);
+        assert_eq!(&mem.m68k_wram[0x22..0x24], &[0x00, 0x80]);
+        assert_eq!(&mem.m68k_wram[0x24..0x28], &[0x87, 0x65, 0x43, 0x21]);
+        assert_eq!(mem.z80_ram[0x04], 0x2A);
+
+        // 5. Validation & error cases: empty, out-of-range 68k WRAM (including Neo Geo $100000),
+        //    out-of-range Z80 RAM, invalid region, width overflow, bad syntax.
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Cps, ""),
+            Err(CheatDecodeError::EmptyCode)
+        );
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "100100:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "FEFFFF:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "010000:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "10010099").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "1:1000:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "1:D800:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "2:0010:8:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "FF0100:8:100").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "FF0100:16:10000").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "FF0100=1=2").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "INVALID").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Cps, "REBT-A6XJ").is_err());
     }
 }
