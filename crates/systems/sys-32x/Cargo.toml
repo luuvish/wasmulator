@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-32x"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega 32X (MARS) system engine composing wasmulator-md (68000, Z80, YM7101 VDP, YM2612, SN76489, 3/6-button 2P/4P pads, SRAM/EEPROM) with Dual Hitachi SH-2 (wasmulator-cpu-sh2 @ 23.01 MHz NTSC / 22.80 MHz PAL), 256 KiB SDRAM, COMM0-7, 68k->SH-2 DREQ FIFO DMA, 32X SuperVDP (Blank/Packed/Direct/RLE + Line Table + Auto-Fill + PRI/Through-bit MD mixing), Dual-Channel 12-bit PWM audio, clean-room HLE MARS boot + optional BYO 32x-g/32x-m/32x-s, and Wasmulator32x WASM export."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-jit"]
+wasm-jit = ["wasmulator-cpu-sh2/wasm-jit"]
+native-jit = ["wasm-jit", "wasmulator-cpu-sh2/native-jit"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true }
+wasmulator-md = { path = "../sys-md", default-features = false }
+wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
+wasmulator-cpu-sh2 = { workspace = true, features = ["serde", "std"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
