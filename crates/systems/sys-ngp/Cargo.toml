@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-ngp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room SNK Neo Geo Pocket / Color system engine (TLCS-900/H TMP95C061 @ 6.144 MHz, Z80A @ 3.072 MHz, T6W28 stereo PSG + Dual 8-bit PCM DACs, K1GE/K2GE 160x152 scanline PPU with HBlank MicroDMA & chained sprites, Toshiba/AMD Flash sparse saves, and Clean-Room HLE BIOS + optional BYO ngp-bios) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen", "dep:js-sys"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+wasmulator-cpu-tlcs900h = { workspace = true, features = ["alloc", "serde"] }
+wasmulator-cpu-z80 = { workspace = true, features = ["alloc", "serde"] }
+wasmulator-sound-sn76489 = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
