@@ -56,6 +56,7 @@ members = [
     "crates/systems/sys-32x",
     "crates/systems/sys-sms",
     "crates/systems/sys-x68k",
+    "crates/systems/sys-cps",
     "crates/systems/sys-pc98",
     "crates/systems/sys-n64",
     "crates/systems/sys-dc",
@@ -139,6 +140,7 @@ wasmulator-md = { path = "crates/systems/sys-md" }
 wasmulator-32x = { path = "crates/systems/sys-32x" }
 wasmulator-sms = { path = "crates/systems/sys-sms" }
 wasmulator-x68k = { path = "crates/systems/sys-x68k" }
+wasmulator-cps = { path = "crates/systems/sys-cps" }
 wasmulator-pc98 = { path = "crates/systems/sys-pc98" }
 wasmulator-n64 = { path = "crates/systems/sys-n64" }
 wasmulator-dc = { path = "crates/systems/sys-dc" }

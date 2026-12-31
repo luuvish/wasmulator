@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-cps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Capcom CPS-1 / CPS-2 arcade system engine for wasmulator (strictly unencrypted ROM sets only)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen", "dep:js-sys"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
+wasmulator-sound-opm = { workspace = true, features = ["serde"] }
+wasmulator-sound-okim6295 = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
