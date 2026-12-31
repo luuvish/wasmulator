@@ -32,12 +32,12 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{GpuCommandBuffer, ShaderPipelineId};
 
 use crate::util::{
-    clamp_i32, clamp_internal_scale, decode_gouraud_5bit, decode_gouraud_tint,
-    decode_saturn_rgb555, sqrt_f32, xxhash64,
+    clamp_i32, clamp_internal_scale, decode_gouraud_5bit, decode_gouraud_tint, sqrt_f32, xxhash64,
 };
 use crate::vdp1::{Vdp1CapturedFrame, Vdp1CapturedPrimitive, Vdp1ClipMode, Vdp1PrimKind};
+use crate::vdp1_raster::compute_distorted_quad_q;
 use crate::vdp2::{vdp2_reg, DeinterlaceMode, Vdp2};
-use crate::vdp2_render::{decode_vdp1_texel_rgba8888, SaturnCompositeOutput};
+use crate::vdp2_render::{SaturnCompositeOutput, SpriteDecoder};
 
 /// Reserved `ShaderPipelineId` raw value for `SHADER_SATURN_VDP1` (`docs/systems/saturn.md`).
 pub const SATURN_VDP1_PIPELINE_RAW: u16 = 6;
@@ -60,8 +60,10 @@ pub const TEX_FORMAT_RGBA8888: u16 = 0;
 pub const CAPTURE_RTT_FLAG_ASYNC_CPU_READBACK: u16 = 0x0100;
 /// Unclipped sentinel `clip_rect` (`[-1.0, -1.0, 4096.0, 4096.0]`).
 pub const UNCLIPPED_RECT: [f32; 4] = [-1.0, -1.0, 4096.0, 4096.0];
-/// Maximum cached GPU texture hashes retained before pruning.
-const MAX_UPLOADED_TEX_HASHES: usize = 512;
+/// Maximum cached GPU texture hashes retained before pruning (kept safely below
+/// `HostWgpuRenderer`'s `256`-entry LRU texture cache cap so evicted host textures
+/// are always re-uploaded).
+pub const MAX_UPLOADED_TEX_HASHES: usize = 224;
 
 /// `uv_tex.z` (`tex_mode_f`) mode constants.
 pub mod tex_mode {
@@ -255,11 +257,12 @@ pub struct SaturnWgp1Emitter {
     batches: Vec<PassBatch>,
     scratch_vtx: Vec<u8>,
     scratch_idx: Vec<u8>,
-    scratch_tex_hashes: Vec<u64>,
+    scratch_tex_hashes: Vec<Option<u64>>,
     scratch_tex_rgba: Vec<u8>,
     /// Cache mapping `(raw_hash, cram_epoch, sp_decode_key)` -> decoded RGBA8888 content hash
-    /// so unchanged VDP1 textures skip per-texel CRAM decoding and hashing on subsequent frames.
-    tex_hash_cache: BTreeMap<(u64, u64, u16), u64>,
+    /// (`None` when all texels are transparent or hidden by `SPCTL` / priority 0) so unchanged
+    /// VDP1 textures skip per-texel CRAM decoding and hashing on subsequent frames.
+    tex_hash_cache: BTreeMap<(u64, u64, u32), Option<u64>>,
     uploaded_hashes: BTreeSet<u64>,
 }
 
@@ -319,46 +322,53 @@ impl SaturnWgp1Emitter {
             0
         };
 
-        // 1. Resolve all captured VDP1 sprite textures through VDP2 CRAM and emit any new
-        //    UploadTexture commands directly BEFORE BeginPass (zero per-frame heap allocations).
+        // 1. Resolve all captured VDP1 sprite textures through VDP2 SPCTL (`SPCLMD`, `SPTYPE`,
+        //    `SPWINEN`), `PRISA..PRISD` (priority 0 = hidden), `CRAOFB`, and CRAM, emitting any
+        //    new UploadTexture commands directly BEFORE BeginPass (zero per-frame heap allocations).
         self.scratch_tex_hashes.clear();
-        let sp_type = (vdp2.reg(vdp2_reg::SPCTL) & 0x7) as u8;
-        let col_mask: usize = match sp_type {
-            4 | 6 => 0x3FF,
-            7 => 0x1FF,
-            _ => 0x7FF,
-        };
-        let cram_bank = (((vdp2.reg(vdp2_reg::CRAOFB) >> 4) & 7) as usize) << 8;
-        let sp_decode_key = u16::from(sp_type) | (((cram_bank >> 8) as u16) << 3);
+        let is_8bpp = (vdp1_frame.tvmr & 7) == 1 || (vdp1_frame.tvmr & 7) == 3;
+        let sp_dec = SpriteDecoder::from_vdp2(vdp2, is_8bpp);
+        let sp_decode_key = sp_dec.decode_cache_key();
         let cram_lut = vdp2.cram_rgba_lut_if_fresh();
 
         for tex in &vdp1_frame.textures {
             let cache_key = (tex.raw_hash, vdp2.cram_epoch, sp_decode_key);
-            if let Some(&cached_hash) = self.tex_hash_cache.get(&cache_key) {
-                if self.uploaded_hashes.contains(&cached_hash) {
-                    self.scratch_tex_hashes.push(cached_hash);
-                    continue;
+            if let Some(&cached_opt) = self.tex_hash_cache.get(&cache_key) {
+                match cached_opt {
+                    None => {
+                        self.scratch_tex_hashes.push(None);
+                        continue;
+                    }
+                    Some(cached_hash) if self.uploaded_hashes.contains(&cached_hash) => {
+                        self.scratch_tex_hashes.push(Some(cached_hash));
+                        continue;
+                    }
+                    Some(_) => {}
                 }
             }
 
             let byte_len = tex.width as usize * tex.height as usize * 4;
             self.scratch_tex_rgba.resize(byte_len, 0);
-            let spd = tex.transparent_pixel_disable;
+            let mut any_visible = false;
             for (i, &raw) in tex.raw_pixels.iter().enumerate() {
-                let c = if raw == 0 && !spd {
+                let c = if raw == 0 {
                     [0, 0, 0, 0]
-                } else if (raw & 0x8000) != 0 {
-                    decode_saturn_rgb555(raw, 255)
                 } else {
-                    let col_idx = (raw as usize) & col_mask;
-                    if let Some(lut) = cram_lut {
-                        lut[(cram_bank + col_idx) & 0x7FF].to_ne_bytes()
+                    let sp = sp_dec.decode_opt_lut(raw, vdp2, cram_lut);
+                    if sp.visible && sp.priority > 0 {
+                        any_visible = true;
+                        [sp.rgb[0], sp.rgb[1], sp.rgb[2], 255]
                     } else {
-                        vdp2.cram_color_rgba(cram_bank + col_idx)
+                        [0, 0, 0, 0]
                     }
                 };
                 let o = i * 4;
                 self.scratch_tex_rgba[o..o + 4].copy_from_slice(&c);
+            }
+            if !any_visible {
+                self.scratch_tex_hashes.push(None);
+                self.tex_hash_cache.insert(cache_key, None);
+                continue;
             }
             let hash = hash_rgba_texture(
                 tex.width,
@@ -366,8 +376,8 @@ impl SaturnWgp1Emitter {
                 &self.scratch_tex_rgba[..byte_len],
                 0x5644_5031_5350_5201,
             );
-            self.scratch_tex_hashes.push(hash);
-            self.tex_hash_cache.insert(cache_key, hash);
+            self.scratch_tex_hashes.push(Some(hash));
+            self.tex_hash_cache.insert(cache_key, Some(hash));
             if self.uploaded_hashes.insert(hash) {
                 out.push_upload_texture(
                     hash,
@@ -440,15 +450,20 @@ impl SaturnWgp1Emitter {
                 smooth_flag,
                 cfg.mesh_smooth_alpha,
                 &tex_hashes,
+                &sp_dec,
                 vdp2,
+                cram_lut,
             );
         }
         self.scratch_tex_hashes = tex_hashes;
 
-        let vdp1_clear_rgba = if (vdp1_frame.ewdr & 0x8000) != 0 {
-            u32::from_le_bytes(decode_saturn_rgb555(vdp1_frame.ewdr, 255))
-        } else {
-            0x0000_0000
+        let vdp1_clear_rgba = {
+            let sp = sp_dec.decode_opt_lut(vdp1_frame.ewdr, vdp2, cram_lut);
+            if sp.visible && sp.priority > 0 {
+                u32::from_le_bytes([sp.rgb[0], sp.rgb[1], sp.rgb[2], 255])
+            } else {
+                0x0000_0000
+            }
         };
 
         out.push_begin_pass(VDP1_VIRTUAL_RTT_ID, 3, vdp1_clear_rgba, 1.0);
@@ -671,8 +686,10 @@ impl SaturnWgp1Emitter {
         smooth_f: f32,
         smooth_flag: u32,
         mesh_smooth_alpha: bool,
-        tex_hashes: &[u64],
+        tex_hashes: &[Option<u64>],
+        sp_dec: &SpriteDecoder,
         vdp2: &Vdp2,
+        cram_lut: Option<&[u32; 2048]>,
     ) {
         let base_w = base_w_u16 as f32;
         let base_h = base_h_u16 as f32;
@@ -750,7 +767,9 @@ impl SaturnWgp1Emitter {
         }
         .to_le_bytes();
 
-        let texture_hash = prim.texture_idx.and_then(|ti| tex_hashes.get(ti).copied());
+        let texture_hash = prim
+            .texture_idx
+            .and_then(|ti| tex_hashes.get(ti).copied().flatten());
         let first_index = self.indices.len() as u32;
         let to_ndc = |xy: [f32; 2]| -> [f32; 2] {
             [(xy[0] / base_w) * 2.0 - 1.0, 1.0 - (xy[1] / base_h) * 2.0]
@@ -758,10 +777,19 @@ impl SaturnWgp1Emitter {
 
         match prim.kind {
             Vdp1PrimKind::TexturedQuad => {
+                if texture_hash.is_none() {
+                    return;
+                }
+                let expanded = expand_inclusive_quad(prim.verts);
+                let q_persp = if prim.q_persp == [1.0, 1.0, 1.0, 1.0] {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    compute_distorted_quad_q(expanded)
+                };
                 let base_v = self.vertices.len() as u32;
                 for i in 0..4 {
-                    let ndc = to_ndc(prim.verts[i]);
-                    let q = prim.q_persp[i].max(1e-4);
+                    let ndc = to_ndc(expanded[i]);
+                    let q = q_persp[i].max(1e-4);
                     let uq = prim.uvs[i][0] * q;
                     let vq = prim.uvs[i][1] * q;
                     let gc = if let Some(g) = prim.gouraud {
@@ -786,11 +814,30 @@ impl SaturnWgp1Emitter {
                 ]);
             }
             Vdp1PrimKind::UntexturedQuad => {
+                let (base_rgba, is_rgb_col) = if is_shadow {
+                    if !sp_dec.any_priority_nonzero() {
+                        return;
+                    }
+                    ([0.0, 0.0, 0.0, 1.0], false)
+                } else {
+                    let Some(resolved) =
+                        resolve_untextured_cmdcolr(prim.cmdcolr, sp_dec, vdp2, cram_lut)
+                    else {
+                        return;
+                    };
+                    resolved
+                };
+                let expanded = expand_inclusive_quad(prim.verts);
                 let base_v = self.vertices.len() as u32;
-                let base_rgba = untextured_cmdcolr_rgba(prim.cmdcolr, vdp2);
-                for i in 0..4 {
-                    let ndc = to_ndc(prim.verts[i]);
-                    let gc = untextured_corner_color(base_rgba, prim.cmdcolr, prim.gouraud, i);
+                for (i, &vert) in expanded.iter().enumerate() {
+                    let ndc = to_ndc(vert);
+                    let gc = untextured_corner_color(
+                        base_rgba,
+                        prim.cmdcolr,
+                        is_rgb_col,
+                        prim.gouraud,
+                        i,
+                    );
                     self.vertices.push(SaturnVdp1Vertex {
                         pos: [ndc[0], ndc[1], depth_z, 1.0],
                         uv_tex: [
@@ -812,11 +859,35 @@ impl SaturnWgp1Emitter {
                 ]);
             }
             Vdp1PrimKind::Polyline => {
-                let base_rgba = untextured_cmdcolr_rgba(prim.cmdcolr, vdp2);
+                let (base_rgba, is_rgb_col) = if is_shadow {
+                    if !sp_dec.any_priority_nonzero() {
+                        return;
+                    }
+                    ([0.0, 0.0, 0.0, 1.0], false)
+                } else {
+                    let Some(resolved) =
+                        resolve_untextured_cmdcolr(prim.cmdcolr, sp_dec, vdp2, cram_lut)
+                    else {
+                        return;
+                    };
+                    resolved
+                };
                 let edges = [(0usize, 1usize), (1, 2), (2, 3), (3, 0)];
                 for (i0, i1) in edges {
-                    let c0 = untextured_corner_color(base_rgba, prim.cmdcolr, prim.gouraud, i0);
-                    let c1 = untextured_corner_color(base_rgba, prim.cmdcolr, prim.gouraud, i1);
+                    let c0 = untextured_corner_color(
+                        base_rgba,
+                        prim.cmdcolr,
+                        is_rgb_col,
+                        prim.gouraud,
+                        i0,
+                    );
+                    let c1 = untextured_corner_color(
+                        base_rgba,
+                        prim.cmdcolr,
+                        is_rgb_col,
+                        prim.gouraud,
+                        i1,
+                    );
                     self.push_line_quad(
                         prim.verts[i0],
                         prim.verts[i1],
@@ -830,9 +901,33 @@ impl SaturnWgp1Emitter {
                 }
             }
             Vdp1PrimKind::Line => {
-                let base_rgba = untextured_cmdcolr_rgba(prim.cmdcolr, vdp2);
-                let c0 = untextured_corner_color(base_rgba, prim.cmdcolr, prim.gouraud, 0);
-                let c1 = untextured_corner_color(base_rgba, prim.cmdcolr, prim.gouraud, 1);
+                let (base_rgba, is_rgb_col) = if is_shadow {
+                    if !sp_dec.any_priority_nonzero() {
+                        return;
+                    }
+                    ([0.0, 0.0, 0.0, 1.0], false)
+                } else {
+                    let Some(resolved) =
+                        resolve_untextured_cmdcolr(prim.cmdcolr, sp_dec, vdp2, cram_lut)
+                    else {
+                        return;
+                    };
+                    resolved
+                };
+                let c0 = untextured_corner_color(
+                    base_rgba,
+                    prim.cmdcolr,
+                    is_rgb_col,
+                    prim.gouraud,
+                    0,
+                );
+                let c1 = untextured_corner_color(
+                    base_rgba,
+                    prim.cmdcolr,
+                    is_rgb_col,
+                    prim.gouraud,
+                    1,
+                );
                 self.push_line_quad(
                     prim.verts[0],
                     prim.verts[1],
@@ -984,32 +1079,253 @@ impl SaturnWgp1Emitter {
     }
 }
 
+/// Converts a Saturn VDP1 quad's 4 inclusive integer pixel coordinates `[A, B, C, D]`
+/// into continuous GPU pixel-boundary coordinates suitable for top-left fill rasterization:
+/// - Axis-aligned quads (including 1px strips and 1×1 dots, in any winding or flip) map
+///   `[min_x..=max_x] × [min_y..=max_y]` cleanly to `[min_x, max_x + 1.0] × [min_y, max_y + 1.0]`.
+/// - General distorted/rotated/perspective quads shift to pixel centers `(+0.5, +0.5)` and
+///   expand edges outward by `0.5` pixel (clamped miter) so inclusive Saturn perimeter pixels
+///   are covered cleanly without right/bottom 1px shrinkage.
+pub(crate) fn expand_inclusive_quad(verts: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
+    let min_x = verts[0][0].min(verts[1][0]).min(verts[2][0]).min(verts[3][0]);
+    let max_x = verts[0][0].max(verts[1][0]).max(verts[2][0]).max(verts[3][0]);
+    let min_y = verts[0][1].min(verts[1][1]).min(verts[2][1]).min(verts[3][1]);
+    let max_y = verts[0][1].max(verts[1][1]).max(verts[2][1]).max(verts[3][1]);
+
+    const EPS: f32 = 1e-4;
+    let is_axis_aligned = verts.iter().all(|v| {
+        ((v[0] - min_x).abs() < EPS || (v[0] - max_x).abs() < EPS)
+            && ((v[1] - min_y).abs() < EPS || (v[1] - max_y).abs() < EPS)
+    }) && (0..4).all(|i| {
+        let a = verts[i];
+        let b = verts[(i + 1) & 3];
+        (b[0] - a[0]).abs() < EPS || (b[1] - a[1]).abs() < EPS
+    });
+
+    if is_axis_aligned {
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        if span_x > EPS && span_y > EPS {
+            let mut out = verts;
+            for v in &mut out {
+                v[0] = if (v[0] - max_x).abs() < EPS {
+                    max_x + 1.0
+                } else {
+                    min_x
+                };
+                v[1] = if (v[1] - max_y).abs() < EPS {
+                    max_y + 1.0
+                } else {
+                    min_y
+                };
+            }
+            return out;
+        }
+        if span_x <= EPS && span_y <= EPS {
+            return [
+                [min_x, min_y],
+                [min_x + 1.0, min_y],
+                [min_x + 1.0, min_y + 1.0],
+                [min_x, min_y + 1.0],
+            ];
+        }
+        if span_y <= EPS {
+            let e01_spans_x = (verts[1][0] - verts[0][0]).abs() > EPS;
+            let mut out = verts;
+            for (i, v) in out.iter_mut().enumerate() {
+                v[0] = if (v[0] - max_x).abs() < EPS {
+                    max_x + 1.0
+                } else {
+                    min_x
+                };
+                let is_bottom = if e01_spans_x {
+                    i == 2 || i == 3
+                } else {
+                    i == 1 || i == 2
+                };
+                v[1] = if is_bottom { min_y + 1.0 } else { min_y };
+            }
+            return out;
+        }
+        let e01_spans_y = (verts[1][1] - verts[0][1]).abs() > EPS;
+        let mut out = verts;
+        for (i, v) in out.iter_mut().enumerate() {
+            v[1] = if (v[1] - max_y).abs() < EPS {
+                max_y + 1.0
+            } else {
+                min_y
+            };
+            let is_right = if e01_spans_y {
+                i == 2 || i == 3
+            } else {
+                i == 1 || i == 2
+            };
+            v[0] = if is_right { min_x + 1.0 } else { min_x };
+        }
+        return out;
+    }
+
+    // General distorted / rotated / perspective quad: determine screen-space winding (+X right, +Y down).
+    let mut signed_area2 = 0.0f32;
+    for i in 0..4 {
+        let a = verts[i];
+        let b = verts[(i + 1) & 3];
+        signed_area2 += a[0] * b[1] - b[0] * a[1];
+    }
+
+    if signed_area2.abs() < 1e-3 {
+        let mut best_d2 = 0.0f32;
+        let mut p0 = verts[0];
+        let mut p1 = verts[1];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let dx = verts[j][0] - verts[i][0];
+                let dy = verts[j][1] - verts[i][1];
+                let d2 = dx * dx + dy * dy;
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    p0 = verts[i];
+                    p1 = verts[j];
+                }
+            }
+        }
+        if best_d2 < 1e-6 {
+            return [
+                [min_x, min_y],
+                [min_x + 1.0, min_y],
+                [min_x + 1.0, min_y + 1.0],
+                [min_x, min_y + 1.0],
+            ];
+        }
+        let len = sqrt_f32(best_d2);
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        // Distinguish truly collinear degenerate quads from zero-net-area self-intersecting (bowtie) quads.
+        let mut max_perp = 0.0f32;
+        for v in verts {
+            let cross = ((v[0] - p0[0]) * dy - (v[1] - p0[1]) * dx).abs();
+            if cross > max_perp {
+                max_perp = cross;
+            }
+        }
+        if max_perp > 0.05 * len {
+            return [
+                [verts[0][0] + 0.5, verts[0][1] + 0.5],
+                [verts[1][0] + 0.5, verts[1][1] + 0.5],
+                [verts[2][0] + 0.5, verts[2][1] + 0.5],
+                [verts[3][0] + 0.5, verts[3][1] + 0.5],
+            ];
+        }
+        let inv = 0.5 / len;
+        let nx = -dy * inv;
+        let ny = dx * inv;
+        let ex0 = p0[0] + 0.5 - dx * inv;
+        let ey0 = p0[1] + 0.5 - dy * inv;
+        let ex1 = p1[0] + 0.5 + dx * inv;
+        let ey1 = p1[1] + 0.5 + dy * inv;
+        return [
+            [ex0 - nx, ey0 - ny],
+            [ex1 - nx, ey1 - ny],
+            [ex1 + nx, ey1 + ny],
+            [ex0 + nx, ey0 + ny],
+        ];
+    }
+
+    let sign = if signed_area2 > 0.0 { 1.0f32 } else { -1.0f32 };
+    let mut edge_normals: [Option<[f32; 2]>; 4] = [None; 4];
+    for i in 0..4 {
+        let a = verts[i];
+        let b = verts[(i + 1) & 3];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        if len2 > 1e-6 {
+            let inv_len = sign / sqrt_f32(len2);
+            edge_normals[i] = Some([dy * inv_len, -dx * inv_len]);
+        }
+    }
+
+    let mut out = verts;
+    for i in 0..4 {
+        let mut prev_n = None;
+        for step in 1..=4 {
+            let e = (i + 4 - step) & 3;
+            if let Some(n) = edge_normals[e] {
+                prev_n = Some(n);
+                break;
+            }
+        }
+        let mut next_n = None;
+        for step in 0..4 {
+            let e = (i + step) & 3;
+            if let Some(n) = edge_normals[e] {
+                next_n = Some(n);
+                break;
+            }
+        }
+        let [ox, oy] = match (prev_n, next_n) {
+            (Some(np), Some(nn)) => {
+                let sx = np[0] + nn[0];
+                let sy = np[1] + nn[1];
+                let dot = np[0] * nn[0] + np[1] * nn[1];
+                let denom = 1.0 + dot;
+                if denom > 0.25 {
+                    let scale = 0.5 / denom;
+                    let mut mx = sx * scale;
+                    let mut my = sy * scale;
+                    let mlen2 = mx * mx + my * my;
+                    if mlen2 > 1.0 {
+                        let clamp_s = 1.0 / sqrt_f32(mlen2);
+                        mx *= clamp_s;
+                        my *= clamp_s;
+                    }
+                    [mx, my]
+                } else {
+                    [nn[0] * 0.5, nn[1] * 0.5]
+                }
+            }
+            (Some(n), None) | (None, Some(n)) => [n[0] * 0.5, n[1] * 0.5],
+            (None, None) => [0.0, 0.0],
+        };
+        out[i] = [verts[i][0] + 0.5 + ox, verts[i][1] + 0.5 + oy];
+    }
+    out
+}
+
 #[inline]
-fn untextured_cmdcolr_rgba(cmdcolr: u16, vdp2: &Vdp2) -> [f32; 4] {
-    let rgba = if (cmdcolr & 0x8000) != 0 {
-        decode_saturn_rgb555(cmdcolr, 255)
-    } else {
-        decode_vdp1_texel_rgba8888(vdp2, cmdcolr, true)
-    };
-    [
-        rgba[0] as f32 / 255.0,
-        rgba[1] as f32 / 255.0,
-        rgba[2] as f32 / 255.0,
-        1.0,
-    ]
+fn resolve_untextured_cmdcolr(
+    cmdcolr: u16,
+    sp_dec: &SpriteDecoder,
+    vdp2: &Vdp2,
+    cram_lut: Option<&[u32; 2048]>,
+) -> Option<([f32; 4], bool)> {
+    let sp = sp_dec.decode_opt_lut(cmdcolr, vdp2, cram_lut);
+    if !sp.visible || sp.priority == 0 {
+        return None;
+    }
+    Some((
+        [
+            sp.rgb[0] as f32 / 255.0,
+            sp.rgb[1] as f32 / 255.0,
+            sp.rgb[2] as f32 / 255.0,
+            1.0,
+        ],
+        sp.is_rgb,
+    ))
 }
 
 #[inline]
 fn untextured_corner_color(
     base_rgba: [f32; 4],
     cmdcolr: u16,
+    is_rgb: bool,
     gouraud: Option<[u16; 4]>,
     corner: usize,
 ) -> [f32; 4] {
     let Some(g) = gouraud else {
         return base_rgba;
     };
-    if (cmdcolr & 0x8000) != 0 {
+    if is_rgb && (cmdcolr & 0x8000) != 0 {
         let [gr, gg, gb] = decode_gouraud_5bit(g[corner]);
         let r = clamp_i32((cmdcolr & 0x1F) as i32 + gr - 16, 0, 31) as f32 / 31.0;
         let g_ch = clamp_i32(((cmdcolr >> 5) & 0x1F) as i32 + gg - 16, 0, 31) as f32 / 31.0;

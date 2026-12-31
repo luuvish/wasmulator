@@ -536,8 +536,8 @@ impl Vdp1 {
         let tex_idx = self.intern_captured_texture(tex);
         let fx0 = x0 as f32;
         let fy0 = y0 as f32;
-        let fx1 = (x0 + w) as f32;
-        let fy1 = (y0 + h) as f32;
+        let fx1 = (x0 + w - 1) as f32;
+        let fy1 = (y0 + h - 1) as f32;
         self.captured_draw.primitives.push(Vdp1CapturedPrimitive {
             kind: Vdp1PrimKind::TexturedQuad,
             verts: [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]],
@@ -654,8 +654,8 @@ impl Vdp1 {
         let tex_idx = self.intern_captured_texture(tex);
         let fx0 = min_x as f32;
         let fy0 = min_y as f32;
-        let fx1 = (max_x + 1) as f32;
-        let fy1 = (max_y + 1) as f32;
+        let fx1 = max_x as f32;
+        let fy1 = max_y as f32;
         self.captured_draw.primitives.push(Vdp1CapturedPrimitive {
             kind: Vdp1PrimKind::TexturedQuad,
             verts: [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]],
@@ -869,9 +869,13 @@ impl Vdp1 {
         });
     }
 
-    /// Saturn-authentic quad rasterizer: steps along left edge `A->D` and right edge `B->C`
-    /// and connects each pair of edge points with a Bresenham span (interpolating texture UVs
-    /// and Gouraud colors cleanly with zero gaps across distorted quads).
+    /// Gap-free Saturn VDP1 quad rasterizer:
+    /// - Fast direct scanline path for axis-aligned rectangles (`[min_x..=max_x] × [min_y..=max_y]`).
+    /// - Exact integer edge-equation scanline 2-triangle rasterization (with projective homography
+    ///   UV interpolation `q_persp` and interior-diagonal selection for concave quads) plus
+    ///   Bresenham perimeter reinforcement for 1px slivers/degenerate quads, backed by a reusable
+    ///   visited-pixel bitset so half-transparent, shadow, and smooth-mesh pixels are never
+    ///   double-blended and distorted perspective quads have zero 1px diagonal holes.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_quad_sw(
         &mut self,
@@ -885,10 +889,22 @@ impl Vdp1 {
         flip_y: bool,
         mesh_smooth_alpha: bool,
     ) {
-        let [a, b, c, d] = pts;
-        let left_steps = (d[0] - a[0]).abs().max((d[1] - a[1]).abs());
-        let right_steps = (c[0] - b[0]).abs().max((c[1] - b[1]).abs());
-        let v_steps = left_steps.max(right_steps).clamp(0, 1024);
+        let max_x_fb = self.sys_clip[0].min(self.regs.fb_stride_pixels() as i32 - 1);
+        let max_y_fb = self.sys_clip[1].min(self.regs.fb_max_height() as i32 - 1);
+        if max_x_fb < 0 || max_y_fb < 0 {
+            return;
+        }
+        let raw_min_x = pts[0][0].min(pts[1][0]).min(pts[2][0]).min(pts[3][0]);
+        let raw_max_x = pts[0][0].max(pts[1][0]).max(pts[2][0]).max(pts[3][0]);
+        let raw_min_y = pts[0][1].min(pts[1][1]).min(pts[2][1]).min(pts[3][1]);
+        let raw_max_y = pts[0][1].max(pts[1][1]).max(pts[2][1]).max(pts[3][1]);
+        if raw_max_x < 0 || raw_min_x > max_x_fb || raw_max_y < 0 || raw_min_y > max_y_fb {
+            return;
+        }
+        let bb_min_x = raw_min_x.max(0);
+        let bb_max_x = raw_max_x.min(max_x_fb);
+        let bb_min_y = raw_min_y.max(0);
+        let bb_max_y = raw_max_y.min(max_y_fb);
 
         let g_corners = gouraud.map(|g| {
             [
@@ -900,100 +916,400 @@ impl Vdp1 {
         });
         let spd = cmd.transparent_pixel_disable();
 
-        // Track visited pixels inside the clipped quad bounding box so 2× oversampling never
-        // double-blends half-transparent, shadow, or smooth-mesh pixels.
-        let max_x_fb = self.sys_clip[0].min(self.regs.fb_stride_pixels() as i32 - 1);
-        let max_y_fb = self.sys_clip[1].min(self.regs.fb_max_height() as i32 - 1);
-        let bb_min_x = pts[0][0]
-            .min(pts[1][0])
-            .min(pts[2][0])
-            .min(pts[3][0])
-            .clamp(0, max_x_fb.max(0));
-        let bb_max_x = pts[0][0]
-            .max(pts[1][0])
-            .max(pts[2][0])
-            .max(pts[3][0])
-            .clamp(0, max_x_fb.max(0));
-        let bb_min_y = pts[0][1]
-            .min(pts[1][1])
-            .min(pts[2][1])
-            .min(pts[3][1])
-            .clamp(0, max_y_fb.max(0));
-        let bb_max_y = pts[0][1]
-            .max(pts[1][1])
-            .max(pts[2][1])
-            .max(pts[3][1])
-            .clamp(0, max_y_fb.max(0));
-        let bb_w = (bb_max_x - bb_min_x + 1).max(0) as usize;
-        let bb_h = (bb_max_y - bb_min_y + 1).max(0) as usize;
+        // Fast path: axis-aligned rectangle (`A-B` and `D-C` horizontal, `A-D` and `B-C` vertical).
+        let [a, b, c, d] = pts;
+        if a[1] == b[1] && d[1] == c[1] && a[0] == d[0] && b[0] == c[0] {
+            if tex.is_none() && g_corners.is_none() {
+                for py in bb_min_y..=bb_max_y {
+                    for px in bb_min_x..=bb_max_x {
+                        self.plot_pixel(px, py, solid_color, cmd, None, clip_mode, mesh_smooth_alpha);
+                    }
+                }
+                return;
+            }
+            let dx = b[0] - a[0];
+            let dy = d[1] - a[1];
+            let inv_dx = if dx != 0 { 1.0 / dx as f32 } else { 0.0 };
+            let inv_dy = if dy != 0 { 1.0 / dy as f32 } else { 0.0 };
+            for py in bb_min_y..=bb_max_y {
+                let v_frac = if dy != 0 {
+                    (py - a[1]) as f32 * inv_dy
+                } else {
+                    0.0
+                };
+                for px in bb_min_x..=bb_max_x {
+                    let u_frac = if dx != 0 {
+                        (px - a[0]) as f32 * inv_dx
+                    } else {
+                        0.0
+                    };
+                    let px_val = match tex {
+                        Some(t) => {
+                            let s = sample_tex(t, u_frac, v_frac, flip_x, flip_y);
+                            if !spd && s == 0 {
+                                continue;
+                            }
+                            s
+                        }
+                        None => solid_color,
+                    };
+                    let g_val = g_corners.map(|gc| bilerp_gouraud(&gc, u_frac, v_frac));
+                    self.plot_pixel(px, py, px_val, cmd, g_val, clip_mode, mesh_smooth_alpha);
+                }
+            }
+            return;
+        }
+
+        // Reusable visited-pixel bitset across the clipped bounding box prevents any double-blending
+        // along the shared triangle diagonal or perimeter reinforcement edges.
+        let bb_w = (bb_max_x - bb_min_x + 1) as usize;
+        let bb_h = (bb_max_y - bb_min_y + 1) as usize;
         let vis_bytes = (bb_w * bb_h).div_ceil(8);
         let mut visited = core::mem::take(&mut self.raster_visited);
         visited.clear();
         visited.resize(vis_bytes, 0);
-        let mark_new = |vis: &mut [u8], x: i32, y: i32| -> bool {
-            if x < bb_min_x || x > bb_max_x || y < bb_min_y || y > bb_max_y {
-                return false;
-            }
-            let bit_idx = (y - bb_min_y) as usize * bb_w + (x - bb_min_x) as usize;
-            let byte = &mut vis[bit_idx >> 3];
-            let mask = 1u8 << (bit_idx & 7);
-            if (*byte & mask) != 0 {
-                false
-            } else {
-                *byte |= mask;
-                true
-            }
+
+        let fverts = [
+            [a[0] as f32, a[1] as f32],
+            [b[0] as f32, b[1] as f32],
+            [c[0] as f32, c[1] as f32],
+            [d[0] as f32, d[1] as f32],
+        ];
+        let q_persp = if tex.is_some() {
+            compute_distorted_quad_q(fverts)
+        } else {
+            [1.0; 4]
+        };
+        let uvs = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let g_arr = g_corners.unwrap_or([[16, 16, 16]; 4]);
+        let has_gouraud = g_corners.is_some();
+
+        let verts = [
+            QuadRasterVert::new(a, uvs[0], q_persp[0], g_arr[0]),
+            QuadRasterVert::new(b, uvs[1], q_persp[1], g_arr[1]),
+            QuadRasterVert::new(c, uvs[2], q_persp[2], g_arr[2]),
+            QuadRasterVert::new(d, uvs[3], q_persp[3], g_arr[3]),
+        ];
+
+        // Choose interior diagonal: split along B-D when concave specifically at B or D, else A-C.
+        let cross = |p: [i32; 2], q_pt: [i32; 2], r: [i32; 2]| -> i64 {
+            (q_pt[0] - p[0]) as i64 * (r[1] - q_pt[1]) as i64
+                - (q_pt[1] - p[1]) as i64 * (r[0] - q_pt[0]) as i64
+        };
+        let c0 = cross(d, a, b);
+        let c1 = cross(a, b, c);
+        let c2 = cross(b, c, d);
+        let c3 = cross(c, d, a);
+        let split_bd = (c0 > 0 && c2 > 0 && ((c1 < 0 && c3 >= 0) || (c3 < 0 && c1 >= 0)))
+            || (c0 < 0 && c2 < 0 && ((c1 > 0 && c3 <= 0) || (c3 > 0 && c1 <= 0)));
+        let tris: [(usize, usize, usize); 2] = if split_bd {
+            [(0, 1, 3), (1, 2, 3)]
+        } else {
+            [(0, 1, 2), (0, 2, 3)]
         };
 
-        // Double the edge stepping resolution (2×) to guarantee zero cracks on sheared/rotated quads.
-        let total_v = (v_steps * 2).max(1);
-        for sv in 0..=total_v {
-            let v_frac = sv as f32 / total_v as f32;
-            let lx = a[0] + div_round((d[0] - a[0]) * sv, total_v);
-            let ly = a[1] + div_round((d[1] - a[1]) * sv, total_v);
-            let rx = b[0] + div_round((c[0] - b[0]) * sv, total_v);
-            let ry = b[1] + div_round((c[1] - b[1]) * sv, total_v);
+        for (i0, i1, i2) in tris {
+            self.rasterize_quad_triangle_sw(
+                verts[i0],
+                verts[i1],
+                verts[i2],
+                bb_min_x,
+                bb_max_x,
+                bb_min_y,
+                bb_max_y,
+                bb_w,
+                &mut visited,
+                tex,
+                solid_color,
+                cmd,
+                has_gouraud,
+                clip_mode,
+                flip_x,
+                flip_y,
+                mesh_smooth_alpha,
+            );
+        }
 
-            let dx = rx - lx;
-            let dy = ry - ly;
-            let h_steps = dx.abs().max(dy.abs()).clamp(0, 1024);
+        // Reinforce the 4 inclusive perimeter edges via Bresenham so thin 1px slivers, acute tips,
+        // and degenerate zero-area polygons remain continuous with zero double-blending.
+        for (i0, i1) in [(0usize, 1usize), (1, 2), (2, 3), (3, 0)] {
+            self.rasterize_quad_edge_sw(
+                verts[i0],
+                verts[i1],
+                bb_min_x,
+                bb_max_x,
+                bb_min_y,
+                bb_max_y,
+                bb_w,
+                &mut visited,
+                tex,
+                solid_color,
+                cmd,
+                has_gouraud,
+                clip_mode,
+                flip_x,
+                flip_y,
+                mesh_smooth_alpha,
+            );
+        }
 
-            if h_steps == 0 {
-                if !mark_new(&mut visited, lx, ly) {
-                    continue;
+        self.raster_visited = visited;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_quad_triangle_sw(
+        &mut self,
+        v0: QuadRasterVert,
+        mut v1: QuadRasterVert,
+        mut v2: QuadRasterVert,
+        bb_min_x: i32,
+        bb_max_x: i32,
+        bb_min_y: i32,
+        bb_max_y: i32,
+        bb_w: usize,
+        visited: &mut [u8],
+        tex: Option<&Vdp1CapturedTexture>,
+        solid_color: u16,
+        cmd: &Vdp1Command,
+        has_gouraud: bool,
+        clip_mode: Vdp1ClipMode,
+        flip_x: bool,
+        flip_y: bool,
+        mesh_smooth_alpha: bool,
+    ) {
+        let mut area2 = (v1.x - v0.x) as i64 * (v2.y - v0.y) as i64
+            - (v1.y - v0.y) as i64 * (v2.x - v0.x) as i64;
+        if area2 == 0 {
+            return;
+        }
+        if area2 < 0 {
+            core::mem::swap(&mut v1, &mut v2);
+            area2 = -area2;
+        }
+
+        let ty_min = v0.y.min(v1.y).min(v2.y).max(bb_min_y);
+        let ty_max = v0.y.max(v1.y).max(v2.y).min(bb_max_y);
+        let tx_min = v0.x.min(v1.x).min(v2.x).max(bb_min_x) as i64;
+        let tx_max = v0.x.max(v1.x).max(v2.x).min(bb_max_x) as i64;
+        if ty_min > ty_max || tx_min > tx_max {
+            return;
+        }
+
+        // Exact integer edge equations: `e_k(px, py) = a_k * px + b_k * py + c_k >= 0`.
+        let a0 = (v1.y - v2.y) as i64;
+        let b0 = (v2.x - v1.x) as i64;
+        let c0 = v1.x as i64 * v2.y as i64 - v1.y as i64 * v2.x as i64;
+
+        let a1 = (v2.y - v0.y) as i64;
+        let b1 = (v0.x - v2.x) as i64;
+        let c1 = v2.x as i64 * v0.y as i64 - v2.y as i64 * v0.x as i64;
+
+        let a2 = (v0.y - v1.y) as i64;
+        let b2 = (v1.x - v0.x) as i64;
+        let c2 = v0.x as i64 * v1.y as i64 - v0.y as i64 * v1.x as i64;
+
+        let inv_area2 = 1.0 / area2 as f32;
+        let spd = cmd.transparent_pixel_disable();
+
+        for py in ty_min..=ty_max {
+            let py64 = py as i64;
+            let r0 = b0 * py64 + c0;
+            let r1 = b1 * py64 + c1;
+            let r2 = b2 * py64 + c2;
+
+            let mut sx_min = tx_min;
+            let mut sx_max = tx_max;
+            for (a, r) in [(a0, r0), (a1, r1), (a2, r2)] {
+                if a == 0 {
+                    if r < 0 {
+                        sx_min = 1;
+                        sx_max = 0;
+                        break;
+                    }
+                } else if a > 0 {
+                    let lo = -r.div_euclid(a);
+                    if lo > sx_min {
+                        sx_min = lo;
+                    }
+                } else {
+                    let hi = r.div_euclid(-a);
+                    if hi < sx_max {
+                        sx_max = hi;
+                    }
                 }
-                let px = match tex {
-                    Some(t) => sample_tex(t, 0.0, v_frac, flip_x, flip_y),
-                    None => solid_color,
-                };
-                if tex.is_some() && !spd && px == 0 {
-                    continue;
-                }
-                let g_val = g_corners.map(|gc| bilerp_gouraud(&gc, 0.0, v_frac));
-                self.plot_pixel(lx, ly, px, cmd, g_val, clip_mode, mesh_smooth_alpha);
+            }
+            if sx_min > sx_max {
                 continue;
             }
 
-            for su in 0..=h_steps {
-                let u_frac = su as f32 / h_steps as f32;
-                let px_x = lx + div_round(dx * su, h_steps);
-                let px_y = ly + div_round(dy * su, h_steps);
-                if !mark_new(&mut visited, px_x, px_y) {
-                    continue;
-                }
+            let mut e0 = a0 * sx_min + r0;
+            let mut e1 = a1 * sx_min + r1;
+            let mut e2 = a2 * sx_min + r2;
+            let row_vis_base = (py - bb_min_y) as usize * bb_w;
 
-                let px = match tex {
-                    Some(t) => sample_tex(t, u_frac, v_frac, flip_x, flip_y),
-                    None => solid_color,
-                };
-                if tex.is_some() && !spd && px == 0 {
-                    continue;
+            for px in (sx_min as i32)..=(sx_max as i32) {
+                let bit_idx = row_vis_base + (px - bb_min_x) as usize;
+                let byte = &mut visited[bit_idx >> 3];
+                let mask = 1u8 << (bit_idx & 7);
+                if (*byte & mask) == 0 {
+                    *byte |= mask;
+                    let px_val = if let Some(t) = tex {
+                        let f0 = e0 as f32;
+                        let f1 = e1 as f32;
+                        let f2 = e2 as f32;
+                        let q_sum = f0 * v0.q + f1 * v1.q + f2 * v2.q;
+                        let inv_q = if q_sum > 1e-6 { 1.0 / q_sum } else { 0.0 };
+                        let u = (f0 * v0.uq + f1 * v1.uq + f2 * v2.uq) * inv_q;
+                        let v = (f0 * v0.vq + f1 * v1.vq + f2 * v2.vq) * inv_q;
+                        let s = sample_tex(t, u, v, flip_x, flip_y);
+                        if !spd && s == 0 {
+                            e0 += a0;
+                            e1 += a1;
+                            e2 += a2;
+                            continue;
+                        }
+                        s
+                    } else {
+                        solid_color
+                    };
+
+                    let g_val = if has_gouraud {
+                        let w0 = e0 as f32 * inv_area2;
+                        let w1 = e1 as f32 * inv_area2;
+                        let w2 = e2 as f32 * inv_area2;
+                        Some([
+                            clamp_i32(
+                                (w0 * v0.g[0] as f32
+                                    + w1 * v1.g[0] as f32
+                                    + w2 * v2.g[0] as f32
+                                    + 0.5) as i32,
+                                0,
+                                31,
+                            ),
+                            clamp_i32(
+                                (w0 * v0.g[1] as f32
+                                    + w1 * v1.g[1] as f32
+                                    + w2 * v2.g[1] as f32
+                                    + 0.5) as i32,
+                                0,
+                                31,
+                            ),
+                            clamp_i32(
+                                (w0 * v0.g[2] as f32
+                                    + w1 * v1.g[2] as f32
+                                    + w2 * v2.g[2] as f32
+                                    + 0.5) as i32,
+                                0,
+                                31,
+                            ),
+                        ])
+                    } else {
+                        None
+                    };
+                    self.plot_pixel(px, py, px_val, cmd, g_val, clip_mode, mesh_smooth_alpha);
                 }
-                let g_val = g_corners.map(|gc| bilerp_gouraud(&gc, u_frac, v_frac));
-                self.plot_pixel(px_x, px_y, px, cmd, g_val, clip_mode, mesh_smooth_alpha);
+                e0 += a0;
+                e1 += a1;
+                e2 += a2;
             }
         }
-        self.raster_visited = visited;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_quad_edge_sw(
+        &mut self,
+        v0: QuadRasterVert,
+        v1: QuadRasterVert,
+        bb_min_x: i32,
+        bb_max_x: i32,
+        bb_min_y: i32,
+        bb_max_y: i32,
+        bb_w: usize,
+        visited: &mut [u8],
+        tex: Option<&Vdp1CapturedTexture>,
+        solid_color: u16,
+        cmd: &Vdp1Command,
+        has_gouraud: bool,
+        clip_mode: Vdp1ClipMode,
+        flip_x: bool,
+        flip_y: bool,
+        mesh_smooth_alpha: bool,
+    ) {
+        let dx = (v1.x - v0.x).abs();
+        let dy = (v1.y - v0.y).abs();
+        let sx = if v0.x < v1.x { 1 } else { -1 };
+        let sy = if v0.y < v1.y { 1 } else { -1 };
+        let steps = dx.max(dy).clamp(0, 4096);
+        let spd = cmd.transparent_pixel_disable();
+
+        let mut x = v0.x;
+        let mut y = v0.y;
+        let mut err = dx - dy;
+
+        for i in 0..=steps {
+            if x >= bb_min_x && x <= bb_max_x && y >= bb_min_y && y <= bb_max_y {
+                let bit_idx = (y - bb_min_y) as usize * bb_w + (x - bb_min_x) as usize;
+                let byte = &mut visited[bit_idx >> 3];
+                let mask = 1u8 << (bit_idx & 7);
+                if (*byte & mask) == 0 {
+                    *byte |= mask;
+                    let t = if steps > 0 {
+                        i as f32 / steps as f32
+                    } else {
+                        0.0
+                    };
+                    let t0 = 1.0 - t;
+                    let px_val = if let Some(tex_ref) = tex {
+                        let q_sum = t0 * v0.q + t * v1.q;
+                        let inv_q = if q_sum > 1e-6 { 1.0 / q_sum } else { 0.0 };
+                        let u = (t0 * v0.uq + t * v1.uq) * inv_q;
+                        let v = (t0 * v0.vq + t * v1.vq) * inv_q;
+                        let s = sample_tex(tex_ref, u, v, flip_x, flip_y);
+                        if !spd && s == 0 {
+                            if x == v1.x && y == v1.y {
+                                break;
+                            }
+                            let e2 = err * 2;
+                            if e2 > -dy {
+                                err -= dy;
+                                x += sx;
+                            }
+                            if e2 < dx {
+                                err += dx;
+                                y += sy;
+                            }
+                            continue;
+                        }
+                        s
+                    } else {
+                        solid_color
+                    };
+
+                    let g_val = if has_gouraud {
+                        Some([
+                            clamp_i32((t0 * v0.g[0] as f32 + t * v1.g[0] as f32 + 0.5) as i32, 0, 31),
+                            clamp_i32((t0 * v0.g[1] as f32 + t * v1.g[1] as f32 + 0.5) as i32, 0, 31),
+                            clamp_i32((t0 * v0.g[2] as f32 + t * v1.g[2] as f32 + 0.5) as i32, 0, 31),
+                        ])
+                    } else {
+                        None
+                    };
+                    self.plot_pixel(x, y, px_val, cmd, g_val, clip_mode, mesh_smooth_alpha);
+                }
+            }
+            if x == v1.x && y == v1.y {
+                break;
+            }
+            let e2 = err * 2;
+            if e2 > -dy {
+                err -= dy;
+                x += sx;
+            }
+            if e2 < dx {
+                err += dx;
+                y += sy;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,12 +1365,27 @@ impl Vdp1 {
     }
 }
 
-#[inline]
-const fn div_round(num: i32, den: i32) -> i32 {
-    if num >= 0 {
-        (num + den / 2) / den
-    } else {
-        (num - den / 2) / den
+#[derive(Copy, Clone)]
+struct QuadRasterVert {
+    x: i32,
+    y: i32,
+    uq: f32,
+    vq: f32,
+    q: f32,
+    g: [i32; 3],
+}
+
+impl QuadRasterVert {
+    #[inline]
+    fn new(pt: [i32; 2], uv: [f32; 2], q: f32, g: [i32; 3]) -> Self {
+        Self {
+            x: pt[0],
+            y: pt[1],
+            uq: uv[0] * q,
+            vq: uv[1] * q,
+            q,
+            g,
+        }
     }
 }
 

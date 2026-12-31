@@ -1294,3 +1294,497 @@ fn vdp2_fast_paths_match_general_paths_bit_exact_for_nbg_and_rbg() {
         "NBG0/RBG0 8bpp+CNSM fast paths must match general paths 100% bit-for-bit"
     );
 }
+
+/// Helper: extracts all Pass 0 (`rt = 1`) `SaturnVdp1Vertex` records emitted by `emit_gpu_commands`.
+fn extract_pass0_vertices(cmd_buf: &GpuCommandBuffer) -> Vec<SaturnVdp1Vertex> {
+    let mut in_pass0 = false;
+    let mut verts = Vec::new();
+    for cmd in cmd_buf.iter() {
+        match cmd.opcode {
+            GpuCommandOpcode::BeginPass => {
+                let rt = u32::from_le_bytes([
+                    cmd.payload[0],
+                    cmd.payload[1],
+                    cmd.payload[2],
+                    cmd.payload[3],
+                ]);
+                in_pass0 = rt == VDP1_VIRTUAL_RTT_ID;
+            }
+            GpuCommandOpcode::EndPass => {
+                in_pass0 = false;
+            }
+            GpuCommandOpcode::UploadVertices if in_pass0 => {
+                let count = u32::from_le_bytes([
+                    cmd.payload[4],
+                    cmd.payload[5],
+                    cmd.payload[6],
+                    cmd.payload[7],
+                ]) as usize;
+                for i in 0..count {
+                    let off = 8 + i * SHADER_SATURN_VDP1_VERTEX_STRIDE as usize;
+                    verts.push(
+                        SaturnVdp1Vertex::from_le_bytes(
+                            &cmd.payload[off..off + SHADER_SATURN_VDP1_VERTEX_STRIDE as usize],
+                        )
+                        .expect("valid 48-byte SaturnVdp1Vertex"),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    verts
+}
+
+/// Helper: counts Pass 0 (`rt = 1`) `DrawIndexed` commands and total indices emitted.
+fn count_pass0_draws(cmd_buf: &GpuCommandBuffer) -> (usize, u32) {
+    let mut in_pass0 = false;
+    let mut draws = 0usize;
+    let mut indices = 0u32;
+    for cmd in cmd_buf.iter() {
+        match cmd.opcode {
+            GpuCommandOpcode::BeginPass => {
+                let rt = u32::from_le_bytes([
+                    cmd.payload[0],
+                    cmd.payload[1],
+                    cmd.payload[2],
+                    cmd.payload[3],
+                ]);
+                in_pass0 = rt == VDP1_VIRTUAL_RTT_ID;
+            }
+            GpuCommandOpcode::EndPass => {
+                in_pass0 = false;
+            }
+            GpuCommandOpcode::DrawIndexed if in_pass0 => {
+                draws += 1;
+                indices += u32::from_le_bytes([
+                    cmd.payload[4],
+                    cmd.payload[5],
+                    cmd.payload[6],
+                    cmd.payload[7],
+                ]);
+            }
+            _ => {}
+        }
+    }
+    (draws, indices)
+}
+
+#[test]
+fn wgp1_inclusive_quad_extent_ndc_bounds_and_sprite_parity() {
+    let mut vdp = SaturnVdp::new();
+    // 320x240 progressive (matching `joengine/minimal`), RGB+Palette sprites enabled, prio 5.
+    vdp.vdp2.reg_write_u16(vdp2_reg::TVMD, 0x8010);
+    vdp.vdp2.reg_write_u16(vdp2_reg::SPCTL, 0x0020);
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRISA, 0x0505);
+    vdp.vdp1.regs.ewrr = (40 << 9) | 239;
+
+    let white = encode_saturn_rgb555(31, 31, 31, true);
+    let red = encode_saturn_rgb555(31, 0, 0, true);
+    // 8x8 solid red RGB555 texture at VRAM 0x1000.
+    for i in 0..64u32 {
+        vdp.vdp1.vram_write_u16(0x1000 + i * 2, red);
+    }
+
+    // 1. Axis-aligned untextured quad `(4,4)..(315,235)` (inclusive) + Normal 8x8 sprite at (16,16)
+    //    + Scaled sprite (12..=27, 18..=21) + 1x1 polygon at (10,10).
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 239));
+    // Cmd 1: Polygon (COMM=4) `(4,4)..(315,235)`
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [0x0004, 0, 0x0000, white, 0, 0, 4, 4, 315, 4, 315, 235, 4, 235, 0, 0],
+    );
+    // Cmd 2: Normal Sprite (COMM=0) 8x8 at (16, 16) -> inclusive 16..=23, 16..=23
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0040,
+        [0x0000, 0, 0x0028, 0, 0x1000 >> 3, (1 << 8) | 8, 16, 16, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    // Cmd 3: Scaled Sprite (COMM=1, ZP=0 2-point) `(12,18)..(27,21)`
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0060,
+        [0x0001, 0, 0x0028, 0, 0x1000 >> 3, (1 << 8) | 8, 12, 18, 0, 0, 27, 21, 0, 0, 0, 0],
+    );
+    // Cmd 4: Degenerate 1x1 polygon at (10, 10)
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0080,
+        [0x0004, 0, 0x0000, white, 0, 0, 10, 10, 10, 10, 10, 10, 10, 10, 0, 0],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x00A0, vdp1_cmd_end());
+
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+
+    // SW rasterizer draws inclusive pixels 4..=315 and 4..=235, leaving 3 and 316 / 236 untouched.
+    assert_eq!(vdp.vdp1.read_draw_pixel(4, 4), white);
+    assert_eq!(vdp.vdp1.read_draw_pixel(315, 235), white);
+    assert_eq!(vdp.vdp1.read_draw_pixel(3, 4), 0);
+    assert_eq!(vdp.vdp1.read_draw_pixel(316, 235), 0);
+    assert_eq!(vdp.vdp1.read_draw_pixel(315, 236), 0);
+
+    let mut cmd_buf = GpuCommandBuffer::with_capacity(4096);
+    vdp.emit_gpu_commands(&mut cmd_buf, ShaderPipelineId::SaturnVdp1);
+    let verts = extract_pass0_vertices(&cmd_buf);
+    assert_eq!(verts.len(), 16, "expected 4 quads = 16 vertices in Pass 0");
+
+    let ndc_x = |px: f32| (px / 320.0) * 2.0 - 1.0;
+    let ndc_y = |py: f32| 1.0 - (py / 240.0) * 2.0;
+
+    // Quad 0: `(4,4)..(315,235)` MUST expand cleanly to `(4,4)..(316,236)`!
+    let q0 = &verts[0..4];
+    assert!((q0[0].pos[0] - ndc_x(4.0)).abs() < 1e-5);
+    assert!((q0[0].pos[1] - ndc_y(4.0)).abs() < 1e-5);
+    assert!((q0[1].pos[0] - ndc_x(316.0)).abs() < 1e-5);
+    assert!((q0[1].pos[1] - ndc_y(4.0)).abs() < 1e-5);
+    assert!((q0[2].pos[0] - ndc_x(316.0)).abs() < 1e-5);
+    assert!((q0[2].pos[1] - ndc_y(236.0)).abs() < 1e-5);
+    assert!((q0[3].pos[0] - ndc_x(4.0)).abs() < 1e-5);
+    assert!((q0[3].pos[1] - ndc_y(236.0)).abs() < 1e-5);
+
+    // Quad 1: Normal 8x8 sprite at (16,16) MUST span exactly `(16,16)..(24,24)` (not double-expanded!).
+    let q1 = &verts[4..8];
+    assert!((q1[0].pos[0] - ndc_x(16.0)).abs() < 1e-5);
+    assert!((q1[0].pos[1] - ndc_y(16.0)).abs() < 1e-5);
+    assert!((q1[2].pos[0] - ndc_x(24.0)).abs() < 1e-5);
+    assert!((q1[2].pos[1] - ndc_y(24.0)).abs() < 1e-5);
+
+    // Quad 2: Scaled sprite `(12,18)..(27,21)` MUST span exactly `(12,18)..(28,22)`!
+    let q2 = &verts[8..12];
+    assert!((q2[0].pos[0] - ndc_x(12.0)).abs() < 1e-5);
+    assert!((q2[0].pos[1] - ndc_y(18.0)).abs() < 1e-5);
+    assert!((q2[2].pos[0] - ndc_x(28.0)).abs() < 1e-5);
+    assert!((q2[2].pos[1] - ndc_y(22.0)).abs() < 1e-5);
+
+    // Quad 3: 1x1 polygon at (10,10) MUST span `(10,10)..(11,11)`!
+    let q3 = &verts[12..16];
+    assert!((q3[0].pos[0] - ndc_x(10.0)).abs() < 1e-5);
+    assert!((q3[0].pos[1] - ndc_y(10.0)).abs() < 1e-5);
+    assert!((q3[2].pos[0] - ndc_x(11.0)).abs() < 1e-5);
+    assert!((q3[2].pos[1] - ndc_y(11.0)).abs() < 1e-5);
+
+    // General distorted trapezoid `(40,20)-(60,20)-(80,60)-(20,60)` expands outward to cover
+    // top row `y = 20.0`, bottom row `y = 61.0`, and right corner `x > 80.5`.
+    let trap = emitter::expand_inclusive_quad([[40.0, 20.0], [60.0, 20.0], [80.0, 60.0], [20.0, 60.0]]);
+    assert!((trap[0][1] - 20.0).abs() < 1e-4, "top edge must stay at y=20.0: {trap:?}");
+    assert!((trap[1][1] - 20.0).abs() < 1e-4, "top edge must stay at y=20.0: {trap:?}");
+    assert!((trap[2][1] - 61.0).abs() < 1e-4, "bottom edge must expand to y=61.0: {trap:?}");
+    assert!((trap[3][1] - 61.0).abs() < 1e-4, "bottom edge must expand to y=61.0: {trap:?}");
+    assert!(trap[2][0] > 80.5, "bottom-right corner must enclose pixel center 80.5: {trap:?}");
+    assert!(trap[3][0] < 20.5, "bottom-left corner must enclose pixel center 20.5: {trap:?}");
+}
+
+#[test]
+fn vdp1_distorted_perspective_quad_has_zero_interior_diagonal_holes() {
+    let mut vdp = SaturnVdp::new();
+    setup_basic_vdp2(&mut vdp, 5);
+
+    let solid_tex_px = encode_saturn_rgb555(18, 24, 30, true);
+    let bg_px = encode_saturn_rgb555(20, 20, 20, true);
+    let fg_px = encode_saturn_rgb555(0, 30, 10, true);
+    for i in 0..64u32 {
+        vdp.vdp1.vram_write_u16(0x1000 + i * 2, solid_tex_px);
+    }
+
+    // 1. 45-degree rotated square (worst case for diagonal 8-connected line stepping cracks!):
+    //    Center (60, 60), radius 40 -> A=(60,20), B=(100,60), C=(60,100), D=(20,60).
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 223));
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [
+            0x0002,       // Distorted sprite (textured)
+            0,
+            0x0028,       // CM=5 (RGB555)
+            0,
+            0x1000 >> 3,
+            (1 << 8) | 8, // 8x8
+            60,
+            20,
+            100,
+            60,
+            60,
+            100,
+            20,
+            60,
+            0,
+            0,
+        ],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0040, vdp1_cmd_end());
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+
+    let mut holes_diamond = 0usize;
+    let mut interior_checked = 0usize;
+    for y in 20..=100i32 {
+        for x in 20..=100i32 {
+            let manhattan = (x - 60).abs() + (y - 60).abs();
+            let px = vdp.vdp1.read_draw_pixel(x as usize, y as usize);
+            if manhattan <= 40 {
+                interior_checked += 1;
+                if px != solid_tex_px {
+                    holes_diamond += 1;
+                }
+            } else if manhattan > 41 {
+                assert_eq!(px, 0, "exterior pixel ({x},{y}) leaked outside diamond");
+            }
+        }
+    }
+    assert!(interior_checked > 3000);
+    assert_eq!(
+        holes_diamond, 0,
+        "45-degree distorted quad had {holes_diamond} interior black holes!"
+    );
+
+    // 2. Tilted perspective floor tile (as in `jo_transparency`):
+    //    A=(180, 30), B=(270, 58), C=(225, 165), D=(115, 122).
+    let pts = [[180i32, 30], [270, 58], [225, 165], [115, 122]];
+    vdp.vdp1.erase_draw_fb();
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 223));
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [
+            0x0002,
+            0,
+            0x0028,
+            0,
+            0x1000 >> 3,
+            (1 << 8) | 8,
+            pts[0][0] as u16,
+            pts[0][1] as u16,
+            pts[1][0] as u16,
+            pts[1][1] as u16,
+            pts[2][0] as u16,
+            pts[2][1] as u16,
+            pts[3][0] as u16,
+            pts[3][1] as u16,
+            0,
+            0,
+        ],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0040, vdp1_cmd_end());
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+
+    let edge_fn = |p: [i32; 2], q: [i32; 2], x: i32, y: i32| -> i64 {
+        (q[0] - p[0]) as i64 * (y - p[1]) as i64 - (q[1] - p[1]) as i64 * (x - p[0]) as i64
+    };
+    let mut holes_persp = 0usize;
+    let mut persp_checked = 0usize;
+    for y in 30..=165i32 {
+        for x in 115..=270i32 {
+            let inside = edge_fn(pts[0], pts[1], x, y) >= 0
+                && edge_fn(pts[1], pts[2], x, y) >= 0
+                && edge_fn(pts[2], pts[3], x, y) >= 0
+                && edge_fn(pts[3], pts[0], x, y) >= 0;
+            if inside {
+                persp_checked += 1;
+                if vdp.vdp1.read_draw_pixel(x as usize, y as usize) != solid_tex_px {
+                    holes_persp += 1;
+                }
+            }
+        }
+    }
+    assert!(persp_checked > 8000);
+    assert_eq!(
+        holes_persp, 0,
+        "perspective floor quad had {holes_persp} interior diagonal holes!"
+    );
+
+    // 3. Half-transparent distorted quad over solid background MUST NOT double-blend along
+    //    the shared triangle diagonal or perimeter edges!
+    vdp.vdp1.erase_draw_fb();
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 223));
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [0x0004, 0, 0x0000, bg_px, 0, 0, 10, 10, 120, 10, 120, 120, 10, 120, 0, 0],
+    );
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0040,
+        [0x0004, 0, 0x0003, fg_px, 0, 0, 60, 20, 100, 60, 60, 100, 20, 60, 0, 0],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0060, vdp1_cmd_end());
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+
+    let expected_half = rgb555_half_blend(fg_px, bg_px);
+    for y in 20..=100i32 {
+        for x in 20..=100i32 {
+            if (x - 60).abs() + (y - 60).abs() <= 40 {
+                assert_eq!(
+                    vdp.vdp1.read_draw_pixel(x as usize, y as usize),
+                    expected_half,
+                    "pixel ({x},{y}) was missed or double-blended on half-transparent distorted quad"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn spctl_spclmd_and_priority_zero_parity_between_vdp2_render_and_emitter() {
+    let mut vdp = SaturnVdp::new();
+    vdp.vdp2.reg_write_u16(vdp2_reg::TVMD, 0x8000); // 320x224 progressive
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRISA, 0x0606); // pri[0]=6, pri[1]=6
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRISB, 0x0000); // pri[2]=0, pri[3]=0
+    vdp.vdp2.cram_write_u16(2, encode_saturn_rgb555(0, 31, 0, false)); // CRAM[1] = green
+    vdp.vdp1.regs.ewrr = (40 << 9) | 223;
+
+    let rgb_red = encode_saturn_rgb555(31, 0, 0, true); // 0x801F (MSB=1)
+    let rgb_blue = encode_saturn_rgb555(0, 0, 31, true); // 0xFC00 (MSB=1)
+    let pal_green: u16 = 0x0001; // palette index 1, pri_idx=0 in SPTYPE 0
+
+    // 8x8 RGB555 red texture at VRAM 0x1000
+    for i in 0..64u32 {
+        vdp.vdp1.vram_write_u16(0x1000 + i * 2, rgb_red);
+    }
+
+    // Draw 3 non-overlapping VDP1 primitives:
+    //   1) Textured RGB555 red sprite at (10..=17, 10..=17)
+    //   2) Untextured RGB555 blue polygon at (40..=55, 10..=25)
+    //   3) Untextured palette green polygon at (80..=95, 10..=25)
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 223));
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [0x0000, 0, 0x0028, 0, 0x1000 >> 3, (1 << 8) | 8, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0040,
+        [0x0004, 0, 0x0000, rgb_blue, 0, 0, 40, 10, 55, 10, 55, 25, 40, 25, 0, 0],
+    );
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0060,
+        [0x0004, 0, 0x0000, pal_green, 0, 0, 80, 10, 95, 10, 95, 25, 80, 25, 0, 0],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0080, vdp1_cmd_end());
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+
+    let px_at = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let o = (y * 320 + x) * 4;
+        [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+    };
+
+    // Case A: `SPCTL = 0x0000` (`SPCLMD = 0`, palette-only mode, `PRISB = 0`):
+    //   RGB555 sprites decode as pri_idx 2/3 -> priority 0 (hidden), while palette green (pri 6) is visible!
+    vdp.vdp2.reg_write_u16(vdp2_reg::SPCTL, 0x0000);
+    assert_eq!(decode_vdp1_texel_rgba8888(&vdp.vdp2, rgb_red, false), [0, 0, 0, 0]);
+    assert_eq!(decode_vdp1_texel_rgba8888(&vdp.vdp2, pal_green, false), [0, 255, 0, 255]);
+    {
+        let sw = vdp.render_frame();
+        assert_eq!(px_at(&sw.rgba, 12, 12), [0, 0, 0, 255]); // RGB555 red hidden
+        assert_eq!(px_at(&sw.rgba, 45, 15), [0, 0, 0, 255]); // RGB555 blue hidden
+        assert_eq!(px_at(&sw.rgba, 85, 15), [0, 255, 0, 255]); // palette green visible
+    }
+    let mut gpu = GpuCommandBuffer::with_capacity(4096);
+    vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+    let (draws_a, indices_a) = count_pass0_draws(&gpu);
+    assert_eq!(draws_a, 1, "only palette green quad should draw when SPCLMD=0");
+    assert_eq!(indices_a, 6);
+
+    // Case B: `SPCTL = 0x0020` (`SPCLMD = 1`, RGB + Palette mixed):
+    //   ALL 3 quads MUST render in BOTH SW FB and WGP1 Pass 0!
+    vdp.vdp2.reg_write_u16(vdp2_reg::SPCTL, 0x0020);
+    assert_eq!(decode_vdp1_texel_rgba8888(&vdp.vdp2, rgb_red, false), [255, 0, 0, 255]);
+    {
+        let sw = vdp.render_frame();
+        assert_eq!(px_at(&sw.rgba, 12, 12), [255, 0, 0, 255]);
+        assert_eq!(px_at(&sw.rgba, 45, 15), [0, 0, 255, 255]);
+        assert_eq!(px_at(&sw.rgba, 85, 15), [0, 255, 0, 255]);
+    }
+    vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+    let (_draws_b, indices_b) = count_pass0_draws(&gpu);
+    assert_eq!(indices_b, 18, "all 3 quads (18 indices) must draw when SPCLMD=1");
+
+    // Case C: `PRISA = 0x0000` (all sprite priorities 0):
+    //   ALL 3 quads MUST be hidden in BOTH SW FB and WGP1 Pass 0!
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRISA, 0x0000);
+    assert_eq!(decode_vdp1_texel_rgba8888(&vdp.vdp2, rgb_red, false), [0, 0, 0, 0]);
+    assert_eq!(decode_vdp1_texel_rgba8888(&vdp.vdp2, pal_green, false), [0, 0, 0, 0]);
+    {
+        let sw = vdp.render_frame();
+        assert_eq!(px_at(&sw.rgba, 12, 12), [0, 0, 0, 255]);
+        assert_eq!(px_at(&sw.rgba, 45, 15), [0, 0, 0, 255]);
+        assert_eq!(px_at(&sw.rgba, 85, 15), [0, 0, 0, 255]);
+    }
+    vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+    let (draws_c, indices_c) = count_pass0_draws(&gpu);
+    assert_eq!(draws_c, 0, "priority-0 sprites must emit 0 Pass 0 draws");
+    assert_eq!(indices_c, 0);
+}
+
+#[test]
+fn wgp1_emitter_texture_cache_cap_below_host_lru_limit() {
+    // Cap must stay strictly below HostWgpuRenderer's 256-entry LRU limit.
+    const HOST_LRU_CAP: usize = 256;
+    const {
+        assert!(MAX_UPLOADED_TEX_HASHES < HOST_LRU_CAP);
+    }
+    assert_eq!(MAX_UPLOADED_TEX_HASHES, 224);
+
+    let mut vdp = SaturnVdp::new();
+    setup_basic_vdp2(&mut vdp, 5);
+
+    // Sentinel sprite texture at VRAM 0x1000 (unchanged across all frames) + changing sprite at 0x1100.
+    let sentinel_px = encode_saturn_rgb555(31, 31, 0, true);
+    for i in 0..64u32 {
+        vdp.vdp1.vram_write_u16(0x1000 + i * 2, sentinel_px);
+    }
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0000, vdp1_cmd_system_clip(319, 223));
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0020,
+        [0x0000, 0, 0x0028, 0, 0x1000 >> 3, (1 << 8) | 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    write_vdp1_cmd(
+        &mut vdp.vdp1,
+        0x0040,
+        [0x0000, 0, 0x0028, 0, 0x1100 >> 3, (1 << 8) | 8, 32, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    write_vdp1_cmd(&mut vdp.vdp1, 0x0060, vdp1_cmd_end());
+
+    let mut gpu = GpuCommandBuffer::with_capacity(8192);
+    let count_uploads = |buf: &GpuCommandBuffer| -> usize {
+        buf.iter()
+            .filter(|c| c.opcode == GpuCommandOpcode::UploadTexture)
+            .count()
+    };
+
+    // Frame 0 uploads sentinel + dynamic sprite + VDP2 back = 3 textures.
+    vdp.vdp1.vram_write_u16(0x1100, encode_saturn_rgb555(1, 0, 0, true));
+    vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+    vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+    assert_eq!(count_uploads(&gpu), 3);
+
+    // Repeating the identical frame emits 0 texture uploads (cache hit).
+    vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+    assert_eq!(count_uploads(&gpu), 0);
+
+    // Cycle > MAX_UPLOADED_TEX_HASHES unique textures (still < 256 host LRU cap) and verify
+    // the emitter prunes and re-uploads all 3 active textures (including sentinel) before 256!
+    let mut saw_prune_reupload = false;
+    for step in 1..=(HOST_LRU_CAP - 10) {
+        let r = (step & 31) as u8;
+        let g = ((step >> 5) & 31) as u8;
+        let b = (1 + ((step >> 10) & 15)) as u8;
+        vdp.vdp1.vram_write_u16(0x1100, encode_saturn_rgb555(r, g, b, true));
+        vdp.vdp1_reg_write_u16(vdp1_reg::PTMR, 1);
+        vdp.emit_gpu_commands(&mut gpu, ShaderPipelineId::SaturnVdp1);
+        if count_uploads(&gpu) >= 3 {
+            saw_prune_reupload = true;
+            assert!(
+                step <= MAX_UPLOADED_TEX_HASHES + 2,
+                "pruning occurred too late at step {step}"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_prune_reupload,
+        "emitter must prune and re-upload sentinel texture before reaching host 256-entry LRU cap"
+    );
+}

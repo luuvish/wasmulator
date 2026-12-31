@@ -465,7 +465,7 @@ pub struct Vdp1CapturedTexture {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Vdp1CapturedPrimitive {
     pub kind: Vdp1PrimKind,
-    /// 4 corners `[A, B, C, D]` in VDP1 screen coordinates (after local coordinate offset).
+    /// 4 corners `[A, B, C, D]` in inclusive VDP1 screen pixel coordinates (after local coordinate offset).
     pub verts: [[f32; 2]; 4],
     /// Normalized UVs `[A, B, C, D]` (with H/V flip already applied).
     pub uvs: [[f32; 2]; 4],

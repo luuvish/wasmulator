@@ -157,7 +157,7 @@ fn sprite_cc_condition_met(cond: u8, num: u8, pri: u8, msb: bool) -> bool {
 }
 
 /// Precomputed per-frame VDP1 sprite pixel decoder hoisted out of the pixel inner loop.
-struct SpriteDecoder {
+pub(crate) struct SpriteDecoder {
     sp_type: u8,
     sp_win_en: bool,
     sp_clmd: bool,
@@ -173,7 +173,7 @@ struct SpriteDecoder {
 }
 
 impl SpriteDecoder {
-    fn from_vdp2(vdp2: &Vdp2, is_8bpp: bool) -> Self {
+    pub(crate) fn from_vdp2(vdp2: &Vdp2, is_8bpp: bool) -> Self {
         let spctl = vdp2.reg(vdp2_reg::SPCTL);
         let sp_type = (spctl & 0xF) as u8;
         let sp_win_en = (spctl & 0x10) != 0;
@@ -211,9 +211,48 @@ impl SpriteDecoder {
         }
     }
 
+    /// Packs all VDP2 sprite-decoding state that affects pixel visibility/color into a
+    /// compact `u32` key for `SaturnWgp1Emitter`'s decoded-texture hash cache.
+    #[inline]
+    pub(crate) fn decode_cache_key(&self) -> u32 {
+        let mut pri_mask = 0u32;
+        for (i, &p) in self.pri.iter().enumerate() {
+            if p > 0 {
+                pri_mask |= 1u32 << i;
+            }
+        }
+        u32::from(self.sp_type & 0xF)
+            | (u32::from(self.sp_win_en) << 4)
+            | (u32::from(self.sp_clmd) << 5)
+            | (u32::from(self.is_8bpp) << 6)
+            | ((((self.cram_bank >> 8) as u32) & 0x7) << 7)
+            | (pri_mask << 10)
+    }
+
+    /// Returns `true` if at least one of the 8 sprite priority registers (`PRISA..PRISD`) is non-zero.
+    #[inline]
+    pub(crate) fn any_priority_nonzero(&self) -> bool {
+        self.pri.iter().any(|&p| p > 0)
+    }
+
+    /// Decodes a raw VDP1 pixel using the cached CRAM LUT when fresh, or direct CRAM fallback otherwise.
+    #[inline]
+    pub(crate) fn decode_opt_lut(
+        &self,
+        raw: u16,
+        vdp2: &Vdp2,
+        cram_lut: Option<&[u32; 2048]>,
+    ) -> DecodedSpritePixel {
+        if let Some(lut) = cram_lut {
+            self.decode_fast(raw, lut)
+        } else {
+            decode_sprite_pixel(vdp2, raw, self.is_8bpp)
+        }
+    }
+
     /// Fast per-pixel decode using hoisted registers and the cached 2048-entry CRAM LUT.
     #[inline(always)]
-    fn decode_fast(&self, raw: u16, cram_lut: &[u32; 2048]) -> DecodedSpritePixel {
+    pub(crate) fn decode_fast(&self, raw: u16, cram_lut: &[u32; 2048]) -> DecodedSpritePixel {
         if raw == 0 {
             return DecodedSpritePixel::default();
         }
@@ -398,25 +437,16 @@ pub fn decode_sprite_pixel(vdp2: &Vdp2, raw: u16, is_8bpp: bool) -> DecodedSprit
 }
 
 /// Decodes a single VDP1 raw pixel (from a captured sprite texture) into RGBA8888 for GPU
-/// `UploadTexture` using VDP2 `SPCTL`/`CRAOFB`/CRAM.
+/// `UploadTexture` using VDP2 `SPCTL` (`SPTYPE`, `SPCLMD`), `PRISA..PRISD`, `CRAOFB`, and CRAM.
 pub fn decode_vdp1_texel_rgba8888(vdp2: &Vdp2, raw: u16, spd: bool) -> [u8; 4] {
     if raw == 0 && !spd {
         return [0, 0, 0, 0];
     }
-    if (raw & 0x8000) != 0 {
-        return decode_saturn_rgb555(raw, 255);
+    let sp = decode_sprite_pixel(vdp2, raw, false);
+    if !sp.visible || sp.priority == 0 {
+        return [0, 0, 0, 0];
     }
-    // Palette / color-bank pixel: look up through VDP2 CRAM using sprite CRAM bank offset.
-    let spctl = vdp2.reg(vdp2_reg::SPCTL);
-    let sp_type = (spctl & 0x7) as u8;
-    let col_mask: usize = match sp_type {
-        4 | 6 => 0x3FF,
-        7 => 0x1FF,
-        _ => 0x7FF,
-    };
-    let cram_bank = (((vdp2.reg(vdp2_reg::CRAOFB) >> 4) & 7) as usize) << 8;
-    let col_idx = (raw as usize) & col_mask;
-    vdp2.cram_color_rgba(cram_bank + col_idx)
+    [sp.rgb[0], sp.rgb[1], sp.rgb[2], 255]
 }
 
 /// Precomputed per-frame state for one Normal Scroll Background (`NBG0`..`NBG3`).
