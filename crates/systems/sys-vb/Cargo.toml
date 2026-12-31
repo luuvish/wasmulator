@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-vb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Nintendo Virtual Boy (NEC V810 + VIP Stereoscopic 32-World + VSU 6-ch) system engine for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen", "dep:js-sys"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+wasmulator-cpu-v810 = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
