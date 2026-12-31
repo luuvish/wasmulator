@@ -1218,7 +1218,7 @@ fn p0_vip_column_table_velocity_curve_does_not_darken_center() {
     vip.brt2 = 64;
     vip.brt3 = 32; // shade 3 = 255
 
-    // Load commercial Nintendo velocity curve: 0xFE at outer edges, 0x4E in center, plus 0x00 edge case.
+    // Load standard velocity curve: 0xFE at outer edges, 0x4E in center, plus 0x00 edge case.
     vip.coltable_l_written = true;
     vip.coltable_r_written = true;
     for g in 0..96usize {

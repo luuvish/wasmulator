@@ -963,8 +963,8 @@ impl NgpCartridge {
         Ok(())
     }
 
-    /// Flushes dirty sparse Flash modifications to writable Slot 1 storage, auto-growing
-    /// growable host files (falling back to clamped writes on fixed-size buffers).
+    /// Flushes dirty sparse Flash modifications to writable Slot 1 storage, auto-growing and
+    /// truncating growable host files (falling back to clamped writes on fixed-size buffers).
     pub fn flush_storage(&mut self, storage: &mut dyn BlockStorage) -> Result<(), CoreError> {
         if !self.is_dirty() || !storage.is_writable() {
             return Ok(());
@@ -1001,6 +1001,7 @@ impl NgpCartridge {
                 Err(err) => return Err(CoreError::from(err)),
             }
         }
+        storage.truncate(written as u64)?;
         storage.flush()?;
         self.clear_dirty();
         Ok(())
@@ -1016,5 +1017,146 @@ impl NgpCartridge {
     pub fn load_state(&mut self, st: &NgpFlashSaveState) {
         self.cs0.load_state(&st.cs0);
         self.cs1.load_state(&st.cs1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TruncatingMockStorage {
+        data: Vec<u8>,
+        truncate_calls: Vec<u64>,
+        flush_calls: usize,
+    }
+
+    impl TruncatingMockStorage {
+        fn new() -> Self {
+            Self {
+                data: Vec::new(),
+                truncate_calls: Vec::new(),
+                flush_calls: 0,
+            }
+        }
+    }
+
+    impl BlockStorage for TruncatingMockStorage {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
+            let total = self.data.len() as u64;
+            if offset > total {
+                return Err(StorageError::OutOfBounds {
+                    offset,
+                    len: out.len(),
+                    capacity: total,
+                });
+            }
+            let start = offset as usize;
+            let to_read = out.len().min(self.data.len() - start);
+            out[..to_read].copy_from_slice(&self.data[start..start + to_read]);
+            Ok(to_read)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
+            let start = offset as usize;
+            let end = start + data.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[start..end].copy_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+            self.truncate_calls.push(new_len);
+            self.data.resize(new_len as usize, 0);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), StorageError> {
+            self.flush_calls += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flush_storage_truncates_growable_storage_on_shrink_and_clear() {
+        let base_rom = vec![0xFFu8; 512 * 1024];
+        let mut cart = NgpCartridge::from_bytes(base_rom.clone()).unwrap();
+        let state_empty = cart.save_state();
+
+        // Modify block 0 (64 KiB) and capture 1-block state.
+        assert!(cart.cs0.program_byte(0x0000_0040, 0x5A));
+        let state_one_block = cart.save_state();
+        let one_block_bytes = cart.export_sparse_flash();
+        assert!(one_block_bytes.len() > NGF1_HEADER_LEN);
+
+        // Also modify block 1 (64 KiB) and flush -> storage holds 2 blocks.
+        assert!(cart.cs0.program_byte(0x0001_0080, 0xA5));
+        let two_block_bytes = cart.export_sparse_flash();
+        assert!(two_block_bytes.len() > one_block_bytes.len());
+
+        let mut storage = TruncatingMockStorage::new();
+        cart.flush_storage(&mut storage).unwrap();
+        assert!(!cart.is_dirty());
+        assert_eq!(storage.data, two_block_bytes);
+        assert_eq!(storage.truncate_calls, vec![two_block_bytes.len() as u64]);
+        assert_eq!(storage.flush_calls, 1);
+
+        // Shrink back to 1 modified block and flush -> truncate(one_block_len) reclaims stale bytes.
+        cart.load_state(&state_one_block);
+        assert!(cart.is_dirty());
+        cart.flush_storage(&mut storage).unwrap();
+        assert!(!cart.is_dirty());
+        assert_eq!(storage.data, one_block_bytes);
+        assert_eq!(
+            storage.truncate_calls,
+            vec![two_block_bytes.len() as u64, one_block_bytes.len() as u64]
+        );
+        assert_eq!(storage.flush_calls, 2);
+
+        let mut reloaded_one = NgpCartridge::from_bytes(base_rom.clone()).unwrap();
+        reloaded_one.import_sparse_flash(&storage.data).unwrap();
+        assert_eq!(reloaded_one.modified_block_count(), 1);
+        assert_eq!(reloaded_one.cs0.read_raw(0x0000_0040), 0x5A);
+        assert_eq!(reloaded_one.cs0.read_raw(0x0001_0080), 0xFF);
+
+        // Clear all modified blocks and flush -> writes 16-byte 0-record NGF1 header + truncate(16).
+        cart.load_state(&state_empty);
+        assert!(cart.is_dirty());
+        cart.flush_storage(&mut storage).unwrap();
+        assert!(!cart.is_dirty());
+        assert_eq!(storage.data.len(), NGF1_HEADER_LEN);
+        assert_eq!(&storage.data[0..4], &NGF1_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes([
+                storage.data[8],
+                storage.data[9],
+                storage.data[10],
+                storage.data[11],
+            ]),
+            0
+        );
+        assert_eq!(
+            storage.truncate_calls,
+            vec![
+                two_block_bytes.len() as u64,
+                one_block_bytes.len() as u64,
+                NGF1_HEADER_LEN as u64,
+            ]
+        );
+        assert_eq!(storage.flush_calls, 3);
+
+        // Reloading the 16-byte clear header clears prior modified blocks cleanly.
+        reloaded_one.import_sparse_flash(&storage.data).unwrap();
+        assert_eq!(reloaded_one.modified_block_count(), 0);
+        assert_eq!(reloaded_one.cs0.read_raw(0x0000_0040), 0xFF);
     }
 }
