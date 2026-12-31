@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source SNK Neo Geo (`SystemId = 18`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/neogeo.toml [--filter <name>]
+#
+# Policy (docs/systems/neogeo.md, docs/architecture/04-verification-and-oracle.md):
+# - Zero proprietary Neo Geo BIOS (`neogeo-bios`), proprietary decryption keys
+#   (CMC42/CMC50/PCM2/PVC/SMA), commercial game titles, or commercial ROM hashes
+#   are committed to Git.
+# - Section 1 (`neogeo-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-neogeo's built-in clean-room HLE BIOS + synthetic M68000 /
+#   Z80 / LSPC2 (`320x224` & `304x224` overscan crop, 96-sprite/line limit,
+#   sticky-chained strips, X/Y shrink tables, Fix layer, auto-animation, scanline
+#   raster IRQ) / YM2610 (4-ch FM + 3-ch SSG + 6-ch ADPCM-A + 1-ch ADPCM-B) smoke
+#   workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT) source-built
+#   open Neo Geo hardware verification ROMs targeting git-ignored
+#   `local/test-suites/neogeo/` (documented in `tests/fetch-suites.toml`).
+#
+# Full Tier 1 hardware & subsystem suites (reused `cpu-m68k` @ 12.0 MHz, `cpu-z80`
+# @ 4.0 MHz, extended `sound-opn` YM2610 OPNB with zero-copy `AdpcmRomRead` V-ROM
+# streaming, LSPC2 sprite engine, AES Memory Card & MVS 64 KiB Backup NVRAM /
+# uPD4990A RTC / DIP switches, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-m68k --release
+#   cargo test -p wasmulator-cpu-z80 --release
+#   cargo test -p wasmulator-sound-opn --release
+#   cargo test -p wasmulator-neogeo --release
+
+schema_version = 1
+system = "neogeo"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying M68000 + Z80 + LSPC2 RGBA8888 framebuffer, YM2610 48 kHz DRC audio,
+#   and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4 over 64 KiB
+#   68k WRAM + LSPC2 VRAM/Palette + Z80 RAM): run(N), rewind(K), replay(K) ==
+#   bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/neogeo-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 13 locked Neo Geo arcade buttons on P1 (`0x1FFF`: Up/Down/Left/
+#   Right, A/B/C/D, Start, Select, Coin, Service, Test) and all 11 P2 buttons
+#   (`0x07FF`: Up/Down/Left/Right, A/B/C/D, Start, Select, Coin).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/neogeo-smoke.wmov.jsonl"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS & Synthetic M68000 / Z80 / LSPC2 / YM2610 Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "neogeo-boot-hle-aes-us-120f"
+suite = "neogeo-clean-room"
+category = "boot"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS boot on AES US (59.60 Hz, 320x224, 96-sprite/line limit) + M68000 12 MHz + Z80 4 MHz + LSPC2 + YM2610 48 kHz DRC + AES Memory Card 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-mvs-jp-crop-nvram-dips-120f"
+suite = "neogeo-clean-room"
+category = "mvs"
+profile = "mvs"
+region = "jp"
+neogeo_crop_overscan = true
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+neogeo_dip_switches = 0
+frames = 120
+required = true
+description = "Clean-room MVS JP (59.19 Hz, 304x224 overscan crop, 96-sprite/line limit) + 64 KiB MVS Backup NVRAM + uPD4990A RTC + hardware DIPs & Coin/Service/Test switch 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-aes-eu-unlimited-sprites-120f"
+suite = "neogeo-clean-room"
+category = "lspc2"
+profile = "aes"
+region = "eu"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = false
+neogeo_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room AES EU profile with LSPC2 96-sprite/line limit disabled (neogeo_sprite_limit = false) + Fix layer & YM2610 stereo mixing 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-lspc2-shrink-ym2610-adpcm-180f"
+suite = "neogeo-clean-room"
+category = "lspc2-ym2610"
+profile = "mvs"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = true
+description = "Sustained 180-frame MVS US workload exercising LSPC2 sticky-chained sprite strips, X/Y shrink tables, 4/8-frame auto-animation, dual-bank Palette RAM, scanline raster IRQ1 & YM2610 FM/SSG/ADPCM-A/ADPCM-B streaming"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Neo Geo Hardware Verification ROMs (MIT Source-Built)
+# Populated on demand in git-ignored `local/test-suites/neogeo/open-tests/` via
+# local/CI permissive upstream source builds (`eaglesoftware777/neogeosdk`, MIT;
+# see `tests/fetch-suites.toml`). Strictly unencrypted `.neo` sets only.
+# =============================================================================
+
+[[cases]]
+name = "neogeo-open-lspc2-sprite-limit"
+suite = "neogeo-open-tests"
+category = "lspc2"
+rom = "neogeo/open-tests/lspc2_sprite_limit.neo"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: LSPC2 380 sprites/frame & 96 sprites/scanline evaluation limit + sticky-bit horizontal chaining"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-open-lspc2-shrink-autoanim"
+suite = "neogeo-open-tests"
+category = "lspc2"
+rom = "neogeo/open-tests/lspc2_shrink_autoanim.neo"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: LSPC2 horizontal/vertical shrink tables (1-16px X, 1-256px Y) & 4/8-frame sprite tile auto-animation"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-open-lspc2-fix-raster-irq"
+suite = "neogeo-open-tests"
+category = "lspc2-irq"
+rom = "neogeo/open-tests/lspc2_fix_raster_irq.neo"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: Fix layer 40x32 overlay, dual-bank RGB555 dark/shadow Palette RAM & scanline raster IRQ1 reload timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-open-ym2610-fm-ssg-adpcm"
+suite = "neogeo-open-tests"
+category = "audio-ym2610"
+rom = "neogeo/open-tests/ym2610_fm_ssg_adpcm.neo"
+profile = "mvs"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: Z80 68k-NMI latch + YM2610 4-ch FM, 3-ch SSG, 6-ch 18.5 kHz ADPCM-A & variable-rate Delta-T ADPCM-B V-ROM streaming"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-open-prom-z80-banking"
+suite = "neogeo-open-tests"
+category = "banking"
+rom = "neogeo/open-tests/prom_z80_banking.neo"
+profile = "aes"
+region = "us"
+neogeo_crop_overscan = false
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: P-ROM $2FFFF0 bank switching (>1 MiB) & Z80 4-window M-ROM bank switching (2/4/8/16 KiB)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "neogeo-open-mvs-nvram-memcard"
+suite = "neogeo-open-tests"
+category = "save"
+rom = "neogeo/open-tests/mvs_nvram_memcard.neo"
+profile = "mvs"
+region = "jp"
+neogeo_crop_overscan = true
+neogeo_sprite_limit = true
+neogeo_bios_mode = "hle"
+neogeo_dip_switches = 0
+frames = 180
+required = false
+description = "Open MIT Neo Geo hardware test: MVS 64 KiB Backup NVRAM, AES 2 KiB Memory Card, uPD4990A calendar RTC & soft-DIP persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

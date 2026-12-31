@@ -1,0 +1,13 @@
+{"type":"header","version":2,"system":"cps","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":10}
+{"frame":10,"repeat":10,"pad0":2048,"pad1":2048,"pad2":2048,"pad3":2048}
+{"frame":20,"repeat":10,"pad0":1024,"pad1":1024,"pad2":1024,"pad3":1024}
+{"frame":30,"repeat":10,"pad0":25,"pad1":38,"pad2":53,"pad3":202}
+{"frame":40,"repeat":10,"pad0":38,"pad1":25,"pad2":202,"pad3":53}
+{"frame":50,"repeat":10,"pad0":200,"pad1":772,"pad2":264,"pad3":516}
+{"frame":60,"repeat":10,"pad0":772,"pad1":200,"pad2":516,"pad3":264}
+{"frame":70,"repeat":10,"pad0":122,"pad1":902,"pad2":81,"pad3":162}
+{"frame":80,"repeat":10,"pad0":897,"pad1":113,"pad2":546,"pad3":273}
+{"frame":90,"repeat":10,"pad0":4120,"pad1":580,"pad2":136,"pad3":68}
+{"frame":100,"repeat":10,"pad0":9248,"pad1":1280,"pad2":1040,"pad3":1152}
+{"frame":110,"repeat":10}

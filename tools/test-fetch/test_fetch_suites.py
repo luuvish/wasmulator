@@ -1216,6 +1216,216 @@ class FetchSuitesTests(unittest.TestCase):
                 f"(0x{expected_32x_buttons:08X}), got 0x{s32x_pad_unions[port_idx]:08X}",
             )
 
+        # Verify Phase 17 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 asset entries.
+        self.assertIn("Phase 17", fetch_manifest_text)
+        self.assertIn("eaglesoftware777/neogeosdk", fetch_manifest_text)
+        self.assertIn("fabiensanglard/ccps", fetch_manifest_text)
+        self.assertNotIn(f'"{fetch_suites.UNVERIFIED_SENTINEL}"', fetch_manifest_text)
+
+        # Cross-validate Phase 17 tests/suites/neogeo.toml and WMOV v2 2P arcade smoke movie.
+        neogeo_suite_path = repo_root / "tests" / "suites" / "neogeo.toml"
+        self.assertTrue(neogeo_suite_path.is_file())
+        neogeo_suite_text = neogeo_suite_path.read_text(encoding="utf-8")
+        neogeo_suite = fetch_suites.loads_toml(neogeo_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(neogeo_suite_text), neogeo_suite)
+        self.assertEqual(neogeo_suite["schema_version"], 1)
+        self.assertEqual(neogeo_suite["system"], "neogeo")
+        self.assertEqual(neogeo_suite["asset_root"], "local/test-suites")
+        self.assertEqual(neogeo_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_neogeo_profiles = {"aes", "mvs"}
+        valid_neogeo_regions = {"us", "jp", "eu"}
+        valid_neogeo_bios_modes = {"auto", "hle", "bios"}
+        neogeo_det = neogeo_suite["determinism"]
+        self.assertEqual(neogeo_det["smoke_rom"], "")
+        self.assertEqual(neogeo_det["smoke_movie"], "tests/movies/neogeo-smoke.wmov.jsonl")
+        self.assertIn(neogeo_det["profile"], valid_neogeo_profiles)
+        self.assertIn(neogeo_det["region"], valid_neogeo_regions)
+        self.assertEqual(neogeo_det["total_frames"], 120)
+        self.assertEqual(neogeo_det["save_state_split_frame"], 60)
+        self.assertEqual(neogeo_det["rewind_frames"], 30)
+
+        seen_neogeo_cases: set[str] = set()
+        required_neogeo_cases = 0
+        required_neogeo_profiles: set[str] = set()
+        required_neogeo_regions: set[str] = set()
+        required_neogeo_crop: set[bool] = set()
+        required_neogeo_sprite_limit: set[bool] = set()
+        optional_neogeo_cases = 0
+        for case in neogeo_suite["cases"]:
+            self.assertNotIn(case["name"], seen_neogeo_cases)
+            seen_neogeo_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_neogeo_profiles)
+            self.assertIn(case.get("region", ""), valid_neogeo_regions)
+            if "neogeo_bios_mode" in case:
+                self.assertIn(case["neogeo_bios_mode"], valid_neogeo_bios_modes)
+            if "neogeo_dip_switches" in case:
+                dip = case["neogeo_dip_switches"]
+                self.assertIsInstance(dip, int)
+                self.assertGreaterEqual(dip, 0)
+                self.assertLessEqual(dip, 255)
+            if case.get("required", True):
+                required_neogeo_cases += 1
+                required_neogeo_profiles.add(case["profile"])
+                required_neogeo_regions.add(case["region"])
+                required_neogeo_crop.add(bool(case.get("neogeo_crop_overscan", False)))
+                required_neogeo_sprite_limit.add(bool(case.get("neogeo_sprite_limit", True)))
+            else:
+                optional_neogeo_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("neogeo/"),
+                    f"Optional Neo Geo case {case['name']} must target neogeo/ subpath, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_neogeo_cases, 3)
+        self.assertEqual(required_neogeo_profiles, {"aes", "mvs"})
+        self.assertEqual(required_neogeo_regions, {"us", "jp", "eu"})
+        self.assertEqual(required_neogeo_crop, {False, True})
+        self.assertEqual(required_neogeo_sprite_limit, {False, True})
+        self.assertGreaterEqual(optional_neogeo_cases, 6)
+
+        neogeo_movie_path = repo_root / neogeo_det["smoke_movie"]
+        self.assertTrue(neogeo_movie_path.is_file())
+        neogeo_movie_lines = [
+            json.loads(line)
+            for line in neogeo_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        neogeo_hdr = neogeo_movie_lines[0]
+        self.assertEqual(neogeo_hdr["type"], "header")
+        self.assertEqual(neogeo_hdr["version"], 2)
+        self.assertEqual(neogeo_hdr["system"], "neogeo")
+        self.assertEqual(neogeo_hdr["total_frames"], neogeo_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(neogeo_hdr[fp_key]))
+
+        neogeo_cursor = 0
+        neogeo_pad_unions = [0, 0]
+        for entry in neogeo_movie_lines[1:]:
+            self.assertEqual(entry["frame"], neogeo_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            neogeo_cursor += rep
+            for port_idx in range(2):
+                neogeo_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+        self.assertEqual(neogeo_cursor, neogeo_hdr["total_frames"])
+        # Locked Neo Geo button_bits:
+        # P1 bits 0..12 (0x1FFF): up/down/left/right/a/b/c/d/start/select/coin/service/test
+        # P2 bits 0..10 (0x07FF): up/down/left/right/a/b/c/d/start/select/coin
+        self.assertEqual(
+            neogeo_pad_unions[0],
+            0x1FFF,
+            f"Neo Geo smoke movie P1 must exercise exact bits 0..12 (0x1FFF), got 0x{neogeo_pad_unions[0]:04X}",
+        )
+        self.assertEqual(
+            neogeo_pad_unions[1],
+            0x07FF,
+            f"Neo Geo smoke movie P2 must exercise exact bits 0..10 (0x07FF), got 0x{neogeo_pad_unions[1]:04X}",
+        )
+
+        # Cross-validate Phase 17 tests/suites/cps.toml and WMOV v2 4P 6-button arcade smoke movie.
+        cps_suite_path = repo_root / "tests" / "suites" / "cps.toml"
+        self.assertTrue(cps_suite_path.is_file())
+        cps_suite_text = cps_suite_path.read_text(encoding="utf-8")
+        cps_suite = fetch_suites.loads_toml(cps_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(cps_suite_text), cps_suite)
+        self.assertEqual(cps_suite["schema_version"], 1)
+        self.assertEqual(cps_suite["system"], "cps")
+        self.assertEqual(cps_suite["asset_root"], "local/test-suites")
+        self.assertEqual(cps_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_cps_profiles = {"cps1", "cps1-qsound", "cps2"}
+        valid_cps_rotations = {"normal", "tate-cw", "tate-ccw"}
+        valid_cps_regions = {"us", "jp", "eu"}
+        cps_det = cps_suite["determinism"]
+        self.assertEqual(cps_det["smoke_rom"], "")
+        self.assertEqual(cps_det["smoke_movie"], "tests/movies/cps-smoke.wmov.jsonl")
+        self.assertIn(cps_det["profile"], valid_cps_profiles)
+        self.assertIn(cps_det["region"], valid_cps_regions)
+        self.assertEqual(cps_det["cps_rotation"], "normal")
+        self.assertEqual(cps_det["total_frames"], 120)
+        self.assertEqual(cps_det["save_state_split_frame"], 60)
+        self.assertEqual(cps_det["rewind_frames"], 30)
+
+        seen_cps_cases: set[str] = set()
+        required_cps_cases = 0
+        required_cps_profiles: set[str] = set()
+        required_cps_rotations: set[str] = set()
+        required_cps_players: set[int] = set()
+        required_cps_regions: set[str] = set()
+        optional_cps_cases = 0
+        for case in cps_suite["cases"]:
+            self.assertNotIn(case["name"], seen_cps_cases)
+            seen_cps_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_cps_profiles)
+            self.assertIn(case.get("region", ""), valid_cps_regions)
+            self.assertIn(case.get("cps_rotation", "normal"), valid_cps_rotations)
+            self.assertIn(case.get("cps_players", 2), (2, 4))
+            if case.get("required", True):
+                required_cps_cases += 1
+                required_cps_profiles.add(case["profile"])
+                required_cps_rotations.add(case.get("cps_rotation", "normal"))
+                required_cps_players.add(int(case.get("cps_players", 2)))
+                required_cps_regions.add(case["region"])
+            else:
+                optional_cps_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("cps/"),
+                    f"Optional CPS case {case['name']} must target cps/ subpath, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_cps_cases, 5)
+        self.assertEqual(required_cps_profiles, {"cps1", "cps1-qsound", "cps2"})
+        self.assertEqual(required_cps_rotations, {"normal", "tate-cw", "tate-ccw"})
+        self.assertEqual(required_cps_players, {2, 4})
+        self.assertEqual(required_cps_regions, {"us", "jp", "eu"})
+        self.assertGreaterEqual(optional_cps_cases, 6)
+
+        cps_movie_path = repo_root / cps_det["smoke_movie"]
+        self.assertTrue(cps_movie_path.is_file())
+        cps_movie_lines = [
+            json.loads(line)
+            for line in cps_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        cps_hdr = cps_movie_lines[0]
+        self.assertEqual(cps_hdr["type"], "header")
+        self.assertEqual(cps_hdr["version"], 2)
+        self.assertEqual(cps_hdr["system"], "cps")
+        self.assertEqual(cps_hdr["total_frames"], cps_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(cps_hdr[fp_key]))
+
+        cps_cursor = 0
+        cps_pad_unions = [0, 0, 0, 0]
+        for entry in cps_movie_lines[1:]:
+            self.assertEqual(entry["frame"], cps_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            cps_cursor += rep
+            for port_idx in range(4):
+                cps_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+        self.assertEqual(cps_cursor, cps_hdr["total_frames"])
+        # Locked CPS button_bits:
+        # P1 bits 0..13 (0x3FFF): up/down/left/right/lp/mp/hp/lk/mk/hk/start/coin/service/test
+        # P2..P4 bits 0..11 (0x0FFF): up/down/left/right/lp/mp/hp/lk/mk/hk/start/coin
+        self.assertEqual(
+            cps_pad_unions[0],
+            0x3FFF,
+            f"CPS smoke movie P1 must exercise exact bits 0..13 (0x3FFF), got 0x{cps_pad_unions[0]:04X}",
+        )
+        for port_idx in (1, 2, 3):
+            self.assertEqual(
+                cps_pad_unions[port_idx],
+                0x0FFF,
+                f"CPS smoke movie P{port_idx + 1} must exercise exact bits 0..11 (0x0FFF), got 0x{cps_pad_unions[port_idx]:04X}",
+            )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

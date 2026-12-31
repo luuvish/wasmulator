@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Capcom CPS-1 / CPS-2 (`SystemId = 19`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/cps.toml [--filter <name>]
+#
+# Policy (docs/systems/cps.md, docs/architecture/04-verification-and-oracle.md):
+# - Direct unencrypted arcade ROM execution (no BIOS required).
+# - Strictly ZERO Kabuki Z80 decryption keys, ZERO CPS-2 XOR / Phoenix encryption
+#   keys, ZERO proprietary QSound DSP ROMs, ZERO commercial game titles, and ZERO
+#   commercial ROM hashes are committed to Git.
+# - Section 1 (`cps-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-cps's built-in clean-room synthetic CPS-1 / CPS-1 QSound /
+#   CPS-2 smoke workload (Scroll 1/2/3, Rowscroll, Object sprites, Starfield,
+#   CPS-B priority masks, CPS-2 raster IRQs & banked Objects, YM2151 + OKI MSM6295,
+#   clean-room HLE QSound DSP, 93C46 EEPROM, and Normal 0 / TATE CW 90 / TATE CCW
+#   270 screen rotation) with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT) source-built
+#   open CPS-1 / CPS-2 hardware verification ROMs targeting git-ignored
+#   `local/test-suites/cps/` (documented in `tests/fetch-suites.toml`).
+#
+# Full Tier 1 hardware & subsystem suites (reused `cpu-m68k` @ 10/12/16 MHz,
+# `cpu-z80` @ 3.58/8.0 MHz, `sound-opm` YM2151, new `sound-okim6295` 4-ch 4-bit
+# ADPCM, clean-room HLE QSound 16-ch PCM + 3-ch ADPCM + spatial echo DSP, CPS-A/
+# CPS-B/CPS-2 PPU + TATE rotation, 93C46 EEPROM, 2P 6-button / 4P arcade inputs,
+# Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-m68k --release
+#   cargo test -p wasmulator-cpu-z80 --release
+#   cargo test -p wasmulator-sound-opm --release
+#   cargo test -p wasmulator-sound-okim6295 --release
+#   cargo test -p wasmulator-cps --release
+
+schema_version = 1
+system = "cps"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying M68000 + Z80 + CPS PPU RGBA8888 framebuffer, YM2151/OKI6295 or HLE
+#   QSound 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4 over 64 KiB
+#   68k WRAM + 192 KiB GFX RAM + Object/Z80/QSound RAM): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/cps-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 14 locked CPS arcade buttons on P1 (`0x3FFF`: Up/Down/Left/Right,
+#   LP/MP/HP/LK/MK/HK, Start, Coin, Service, Test) and all 12 per-player buttons
+#   (`0x0FFF`) across P2, P3, and P4 ports.
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/cps-smoke.wmov.jsonl"
+profile = "cps1"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room Synthetic CPS-1 / CPS-1 QSound / CPS-2 / TATE Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "cps-smoke-cps1-2p-normal-120f"
+suite = "cps-clean-room"
+category = "cps1"
+profile = "cps1"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+frames = 120
+required = true
+description = "Clean-room CPS-1 (10 MHz M68000, 3.58 MHz Z80, YM2151 OPM + OKI MSM6295 4-ch ADPCM, 2P 6-button, normal 0 deg 384x224 59.64 Hz) Scroll 1-3/Rowscroll/Objects/Starfield smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-smoke-cps1-qsound-4p-120f"
+suite = "cps-clean-room"
+category = "cps1-qsound"
+profile = "cps1-qsound"
+region = "us"
+cps_rotation = "normal"
+cps_players = 4
+cps_qsound_echo = true
+frames = 120
+required = true
+description = "Clean-room CPS-1 QSound (12 MHz M68000, 8 MHz Z80, clean-room HLE QSound 16-ch PCM + 3-ch ADPCM + echo DSP, 4P arcade layout, normal 0 deg 384x224) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-smoke-cps2-raster-objects-180f"
+suite = "cps-clean-room"
+category = "cps2"
+profile = "cps2"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+cps_qsound_echo = true
+frames = 180
+required = true
+description = "Sustained 180-frame clean-room CPS-2 (16 MHz M68000, 8 MHz Z80, clean-room HLE QSound, 1024 banked Objects with 8-level priority, dual scanline raster IRQs & 93C46 EEPROM) smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-smoke-tate-cw-90-120f"
+suite = "cps-clean-room"
+category = "tate"
+profile = "cps2"
+region = "jp"
+cps_rotation = "tate-cw"
+cps_tate_rotate_controls = true
+cps_players = 2
+cps_qsound_echo = true
+frames = 120
+required = true
+description = "Clean-room CPS TATE 90 deg CW vertical rotation (224x384, 3:4 DAR) with rotated D-pad control axes & 59.64 Hz frame pacing 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-smoke-tate-ccw-270-120f"
+suite = "cps-clean-room"
+category = "tate"
+profile = "cps1"
+region = "eu"
+cps_rotation = "tate-ccw"
+cps_tate_rotate_controls = true
+cps_players = 2
+frames = 120
+required = true
+description = "Clean-room CPS TATE 270 deg CCW vertical rotation (224x384, 3:4 DAR) with rotated D-pad control axes & YM2151 + OKI MSM6295 audio mixing 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive CPS-1 / CPS-2 Hardware Verification ROMs (MIT)
+# Populated on demand in git-ignored `local/test-suites/cps/open-tests/` via
+# local/CI permissive upstream source builds (`fabiensanglard/ccps`, MIT &
+# bare-metal `m68k-elf`; see `tests/fetch-suites.toml`). Strictly unencrypted
+# ROM sets only (zero Kabuki / CPS-2 XOR keys, zero proprietary QSound ROMs).
+# =============================================================================
+
+[[cases]]
+name = "cps-open-scroll-rowscroll"
+suite = "cps-open-tests"
+category = "ppu-scroll"
+rom = "cps/open-tests/scroll_rowscroll.cps"
+profile = "cps1"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+frames = 180
+required = false
+description = "Open MIT CPS-1 hardware test: Scroll 1 (8x8), Scroll 2 (16x16) per-scanline Rowscroll perspective floor & Scroll 3 (32x32) layers"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-open-objects-starfield-prio"
+suite = "cps-open-tests"
+category = "ppu-objects"
+rom = "cps/open-tests/objects_starfield_prio.cps"
+profile = "cps1"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+frames = 180
+required = false
+description = "Open MIT CPS-1 hardware test: 256 multi-tile grouped Objects, H/V flip, dual Starfield planes & CPS-B 4-bit priority mask evaluation"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-open-ym2151-oki6295"
+suite = "cps-open-tests"
+category = "audio-cps1"
+rom = "cps/open-tests/ym2151_oki6295.cps"
+profile = "cps1"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+frames = 180
+required = false
+description = "Open MIT CPS-1 hardware test: Z80 3.58 MHz command latch + YM2151 OPM 8-ch FM + OKI MSM6295 4-ch ADPCM Pin 7 rate/phrase/banking mix"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-open-qsound-4p"
+suite = "cps-open-tests"
+category = "audio-qsound"
+rom = "cps/open-tests/qsound_4p.cps"
+profile = "cps1-qsound"
+region = "us"
+cps_rotation = "normal"
+cps_players = 4
+cps_qsound_echo = true
+frames = 180
+required = false
+description = "Open MIT CPS-1 QSound hardware test: Z80 8 MHz shared-RAM clean-room HLE QSound 16-ch PCM + 3-ch ADPCM spatial echo & 4P arcade inputs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-open-cps2-raster-eeprom"
+suite = "cps-open-tests"
+category = "cps2"
+rom = "cps/open-tests/cps2_raster_eeprom.cps"
+profile = "cps2"
+region = "us"
+cps_rotation = "normal"
+cps_players = 2
+cps_qsound_echo = true
+frames = 180
+required = false
+description = "Open MIT CPS-2 hardware test: 16 MHz M68k, 1024 banked Objects with 8-level per-sprite priority, dual scanline raster IRQs & 93C46 EEPROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "cps-open-tate-vertical"
+suite = "cps-open-tests"
+category = "tate"
+rom = "cps/open-tests/tate_vertical.cps"
+profile = "cps2"
+region = "jp"
+cps_rotation = "tate-cw"
+cps_tate_rotate_controls = true
+cps_players = 2
+cps_qsound_echo = true
+frames = 180
+required = false
+description = "Open MIT CPS TATE hardware test: 90 deg CW vertical viewport (224x384, 3:4 DAR), rotated D-pad axes & dense vertical sprite patterns"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

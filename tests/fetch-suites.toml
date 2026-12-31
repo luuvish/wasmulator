@@ -5893,3 +5893,56 @@ expected_files = [
   "TidelineGT v0.2.0.32x",
 ]
 sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"
+
+# =============================================================================
+# Phase 17 — SNK Neo Geo (`neogeo`, SystemId = 18) & Capcom CPS-1 / CPS-2 (`cps`, SystemId = 19)
+# Open-Source Hardware Test & Homebrew Suite Metadata (Source-Built Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/neogeo.md, docs/systems/cps.md,
+# docs/compliance/trademark-and-assets.md):
+# - Tier 1 CPU instruction vectors for BOTH systems are already pinned above:
+#   - Motorola 68000: `x68k-single-step-m68000` (`SingleStepTests/m68000`, MIT)
+#   - Zilog Z80A: `single-step-z80` (`SingleStepTests/z80`, MIT) and `z80test`
+#     (`raxoft/z80test`, MIT)
+# - ZERO proprietary Neo Geo BIOS (`neogeo-bios`), proprietary QSound DSP ROMs,
+#   commercial game titles, commercial ROM hashes, or proprietary decryption keys
+#   (strictly zero CMC42/CMC50/PCM2/PVC/SMA, Kabuki, or CPS-2 XOR keys) are
+#   committed to Git or fetched by this manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL-2.0 / GPL-3.0 / LGPL-3.0): `dciabrin/ngdevkit` (LGPL-3.0),
+#     `jotego/jtcps` (GPL-3.0), MAME / FBNeo / GnGeo, ArtemioUrbina/240pTestSuite
+#     (GPL-2.0), and any GPL/LGPL-licensed Neo Geo or CPS homebrew/test suites.
+#   - Unlicensed (no explicit permissive LICENSE file): e.g. `jwestfall69/neogeo-diag-bios`,
+#     or commercial-IP fan ports.
+#
+# Verified permissive upstream source-built Neo Geo SDK (build locally/in CI into
+# git-ignored `local/test-suites/neogeo/open-tests/` as unencrypted `.neo` sets
+# for optional Tier 2 cases declared in `tests/suites/neogeo.toml`):
+# - eaglesoftware777/neogeosdk (MIT, Eagle Software & neogeosdk contributors):
+#   https://github.com/eaglesoftware777/neogeosdk
+#   Open-source Neo Geo MVS/AES SDK & hardware validation pipelines targeting:
+#   - `local/test-suites/neogeo/open-tests/lspc2_sprite_limit.neo`
+#   - `local/test-suites/neogeo/open-tests/lspc2_shrink_autoanim.neo`
+#   - `local/test-suites/neogeo/open-tests/lspc2_fix_raster_irq.neo`
+#   - `local/test-suites/neogeo/open-tests/ym2610_fm_ssg_adpcm.neo`
+#   - `local/test-suites/neogeo/open-tests/prom_z80_banking.neo`
+#   - `local/test-suites/neogeo/open-tests/mvs_nvram_memcard.neo`
+#
+# Verified permissive upstream source-built CPS-1 / CPS-2 SDK (build locally/in CI
+# into git-ignored `local/test-suites/cps/open-tests/` as unencrypted `.cps` sets
+# for optional Tier 2 cases declared in `tests/suites/cps.toml`):
+# - fabiensanglard/ccps (MIT, Fabien Sanglard & ccps contributors):
+#   https://github.com/fabiensanglard/ccps
+#   Open-source CPS-1 SDK & tile/ROM build tooling paired with bare-metal `m68k-elf`
+#   clean-room CPS-1/CPS-2 hardware verification ROMs targeting:
+#   - `local/test-suites/cps/open-tests/scroll_rowscroll.cps`
+#   - `local/test-suites/cps/open-tests/objects_starfield_prio.cps`
+#   - `local/test-suites/cps/open-tests/ym2151_oki6295.cps`
+#   - `local/test-suites/cps/open-tests/qsound_4p.cps`
+#   - `local/test-suites/cps/open-tests/cps2_raster_eeprom.cps`
+#   - `local/test-suites/cps/open-tests/tate_vertical.cps`

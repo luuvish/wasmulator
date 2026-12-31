@@ -1,0 +1,13 @@
+{"type":"header","version":2,"system":"neogeo","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":10}
+{"frame":10,"repeat":10,"pad0":1536,"pad1":1024}
+{"frame":20,"repeat":10,"pad0":256,"pad1":768}
+{"frame":30,"repeat":10,"pad0":25,"pad1":38}
+{"frame":40,"repeat":10,"pad0":38,"pad1":25}
+{"frame":50,"repeat":10,"pad0":72,"pad1":132}
+{"frame":60,"repeat":10,"pad0":132,"pad1":72}
+{"frame":70,"repeat":10,"pad0":49,"pad1":194}
+{"frame":80,"repeat":10,"pad0":240,"pad1":49}
+{"frame":90,"repeat":10,"pad0":2072,"pad1":98}
+{"frame":100,"repeat":10,"pad0":4480,"pad1":400}
+{"frame":110,"repeat":10}
