@@ -2572,6 +2572,7 @@ name = "wasmulator-cps"
 version = "0.1.0"
 dependencies = [
  "js-sys",
+ "miniz_oxide 0.8.9",
  "postcard",
  "serde",
  "serde_json",
@@ -2917,6 +2918,7 @@ name = "wasmulator-neogeo"
 version = "0.1.0"
 dependencies = [
  "js-sys",
+ "miniz_oxide 0.8.9",
  "postcard",
  "serde",
  "serde_json",
