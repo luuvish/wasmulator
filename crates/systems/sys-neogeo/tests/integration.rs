@@ -9,12 +9,12 @@ use wasmulator_core_api::{
 use wasmulator_cpu_m68k::BusM68k;
 use wasmulator_cpu_z80::BusZ80;
 use wasmulator_neogeo::{
-    build_clean_room_hle_bios, build_clean_room_sfix_rom, encode_crom_tile, firmware_ids,
-    map_y_shrink, media_slots, neogeo_button_bits, neogeo_color_to_rgba_u32,
-    pack_unencrypted_neo_container, smoke_addrs, NeoGeoBiosMode, NeoGeoConfig, NeoGeoMachine,
-    NeoGeoMachineMode, NeoGeoRegion, Z80BusView, LSPC2_SCANLINE_SPRITE_LIMIT, NEOGEO_MEMCARD_BYTES,
-    NEOGEO_NVRAM_BYTES, NEOGEO_SCHEMA_VERSION, NEOGEO_WATCHDOG_TIMEOUT_CYCLES, NEO_HEADER_BYTES,
-    X_SHRINK_TABLE,
+    bios_entries, bios_ram, build_clean_room_hle_bios, build_clean_room_sfix_rom, encode_crom_tile,
+    firmware_ids, lspc_irq, map_y_shrink, media_slots, neogeo_button_bits,
+    neogeo_color_to_rgba_u32, pack_unencrypted_neo_container, smoke_addrs, NeoGeoBiosMode,
+    NeoGeoConfig, NeoGeoMachine, NeoGeoMachineMode, NeoGeoRegion, Z80BusView,
+    LSPC2_SCANLINE_SPRITE_LIMIT, NEOGEO_MEMCARD_BYTES, NEOGEO_NVRAM_BYTES, NEOGEO_SCHEMA_VERSION,
+    NEOGEO_VBLANK_IRQ_LINE, NEOGEO_WATCHDOG_TIMEOUT_CYCLES, NEO_HEADER_BYTES, X_SHRINK_TABLE,
 };
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, sha256, CheatEngine, RewindBuffer, RewindConfig,
@@ -309,12 +309,13 @@ fn smoke_rom_boots_renders_sprites_fix_raster_split_audio_and_persistence() {
     assert!(machine.bus().cart.v1_cache_stats().hits > 0);
     assert!(machine.bus().cart.v2_cache_stats().hits > 0);
 
-    // Verify AES Memory Card and MVS Backup NVRAM writes persisted by smoke ROM
+    // Verify AES Memory Card writes persisted by smoke ROM (and MVS-only $D00000 NVRAM is unmapped on AES!)
     assert_eq!(machine.bus().memcard[0], 0xA5);
     assert!(machine.bus().memcard[1] >= 10);
     assert_eq!(
         u16::from_be_bytes([machine.bus().nvram[0], machine.bus().nvram[1]]),
-        0x5AA5
+        0x0000,
+        "MVS-only $D00000 NVRAM must not be writable on AES hardware"
     );
     assert!(machine.bus().persistent_dirty());
 }
@@ -387,10 +388,22 @@ fn inputs_move_p1_and_p2_sprites_and_mvs_switches_work() {
 
     let dipsw = machine.bus().peek8(0x30_0001);
     assert_eq!(
-        dipsw,
-        !(0b0101_0010u8 | 0x01),
-        "DIP switches + Test bit 0 active-LOW"
+        dipsw, !0b0101_0010u8,
+        "DIP switches active-LOW (without TEST)"
     );
+    let systype_pressed = machine.bus().peek8(0x30_0081);
+    assert_eq!(
+        systype_pressed, 0x3F,
+        "REG_SYSTYPE ($300081) bit 7 must be 0 (!TEST) when Test is pressed"
+    );
+    // Verify REG_SYSTYPE returns 0xBF when Test is released (even with DIP 8 / 0x80 enabled)
+    machine.set_dip_switches(0x80);
+    let mut no_test = InputFrame::neutral();
+    no_test.set_button(0, neogeo_button_bits::TEST, false);
+    let mut ctx2 = FrameContext::new(&no_test, &mut video, &mut audio);
+    machine.run_frame(&mut ctx2).unwrap();
+    assert_eq!(machine.bus().peek8(0x30_0001), !0x80u8);
+    assert_eq!(machine.bus().peek8(0x30_0081), 0xBF);
 }
 
 #[test]
@@ -660,12 +673,14 @@ fn large_over_64mib_neo_streams_via_64kib_lru_without_heap_copy() {
     assert_eq!(machine.bus().cart.meta.v1_size, V1_LEN);
     assert_eq!(machine.bus().cart.c_cache_stats().capacity_bytes, 64 * 1024);
 
-    // Stream tile #600_000 (~76.8 MiB into C-ROM, well past 64 MiB!) and verify exact bitplanes!
+    // Stream tile #600_000 (~76.8 MiB into C-ROM, well past 64 MiB!) and verify exact authentic
+    // `.neo` `[bp0, bp2, bp1, bp3]` -> `[bp0, bp1, bp2, bp3]` reordering!
     let tile_id: u64 = 600_000;
     let tile_off = tile_id * 128;
     let quad1 = machine.bus_mut().cart.read_c_bitplanes(tile_off + 64);
+    const NEO_BP_ORDER: [u64; 4] = [0, 2, 1, 3];
     for (k, &b) in quad1.iter().enumerate() {
-        let in_tile = 64 + k as u64;
+        let in_tile = 64 + NEO_BP_ORDER[k];
         let expected = ((tile_id ^ (tile_id >> 8) ^ in_tile ^ 0x55) & 0xFF) as u8;
         assert_eq!(b, expected);
     }
@@ -805,6 +820,9 @@ fn p_rom_banking_and_z80_four_window_banking() {
     assert_eq!(machine.bus().peek8(0x20_0000), 0x33); // switched to bank 1
     machine.bus_mut().write8(0x2F_FFF0, 0);
     assert_eq!(machine.bus().peek8(0x20_0000), 0x22);
+
+    // Switch from board SM1 (`use_bios_fix = true`) to cartridge M1 via `REG_CRTFIX` ($3A001B)
+    machine.bus_mut().write8(0x3A_001B, 0);
 
     // Test all 4 Z80 M-ROM bank windows via IN ports $08..$0B (bank in upper port byte!)
     let mut zbus = Z80BusView {
@@ -1043,34 +1061,51 @@ fn neogeo_cheat_decoder_wram_z80_and_cow_prom() {
 
 #[test]
 fn persistent_memcard_and_nvram_save_reload() {
-    let mut m1 = NeoGeoMachine::new();
-    m1.mount_media(
-        media_slots::MEMCARD,
-        Box::new(MemoryBlockStorage::new_zeroed(NEOGEO_MEMCARD_BYTES, true)),
-    )
-    .unwrap();
-    m1.mount_media(
-        media_slots::NVRAM,
-        Box::new(MemoryBlockStorage::new_zeroed(NEOGEO_NVRAM_BYTES, true)),
-    )
-    .unwrap();
+    // 1. AES mode: Memory Card ($800001) persists; MVS-only $D00000 NVRAM stays unmapped
+    let mut m_aes = NeoGeoMachine::new();
+    m_aes
+        .mount_media(
+            media_slots::MEMCARD,
+            Box::new(MemoryBlockStorage::new_zeroed(NEOGEO_MEMCARD_BYTES, true)),
+        )
+        .unwrap();
 
     let input = InputFrame::neutral();
     let mut v = NullVideoSink;
     let mut a = NullAudioSink::new();
     for _ in 0..5 {
         let mut ctx = FrameContext::new(&input, &mut v, &mut a);
-        m1.run_frame(&mut ctx).unwrap();
+        m_aes.run_frame(&mut ctx).unwrap();
     }
-    assert!(m1.bus().persistent_dirty());
-    m1.flush_persistent_storage().unwrap();
-    assert!(!m1.bus().persistent_dirty());
+    assert!(m_aes.bus().persistent_dirty());
+    m_aes.flush_persistent_storage().unwrap();
+    assert!(!m_aes.bus().persistent_dirty());
 
-    let exported_mc = m1.export_media_bytes(media_slots::MEMCARD);
-    let exported_nv = m1.export_media_bytes(media_slots::NVRAM);
+    let exported_mc = m_aes.export_media_bytes(media_slots::MEMCARD);
     assert_eq!(exported_mc.len(), NEOGEO_MEMCARD_BYTES);
-    assert_eq!(exported_nv.len(), NEOGEO_NVRAM_BYTES);
     assert_eq!(exported_mc[0], 0xA5);
+
+    // 2. MVS mode: 64 KiB Backup NVRAM ($D00000) persists cleanly
+    let mut m_mvs = NeoGeoMachine::with_config(NeoGeoConfig {
+        machine_mode: NeoGeoMachineMode::Mvs,
+        ..NeoGeoConfig::default()
+    });
+    m_mvs
+        .mount_media(
+            media_slots::NVRAM,
+            Box::new(MemoryBlockStorage::new_zeroed(NEOGEO_NVRAM_BYTES, true)),
+        )
+        .unwrap();
+    for _ in 0..5 {
+        let mut ctx = FrameContext::new(&input, &mut v, &mut a);
+        m_mvs.run_frame(&mut ctx).unwrap();
+    }
+    assert!(m_mvs.bus().persistent_dirty());
+    m_mvs.flush_persistent_storage().unwrap();
+    assert!(!m_mvs.bus().persistent_dirty());
+
+    let exported_nv = m_mvs.export_media_bytes(media_slots::NVRAM);
+    assert_eq!(exported_nv.len(), NEOGEO_NVRAM_BYTES);
     assert_eq!(&exported_nv[0..2], &[0x5A, 0xA5]);
 
     // Mount persisted images into a fresh machine and verify reload
@@ -1202,15 +1237,16 @@ fn encode_crom_tile_roundtrip_matches_lspc2_decoder() {
     }
     let tile = encode_crom_tile(&px);
     assert_eq!(tile.len(), 128);
-    // Verify row 0 right half (x=8..15) is at bytes 0..4 and left half (x=0..7) is at 64..68
+    // Verify row 0 authentic `.neo` `[bp0, bp2, bp1, bp3]` interleave:
+    // right half (x=8..15) is at bytes 0..4 and left half (x=0..7) is at 64..68.
     for bit in 0..8usize {
         let l = ((tile[64] >> bit) & 1)
-            | (((tile[65] >> bit) & 1) << 1)
-            | (((tile[66] >> bit) & 1) << 2)
+            | (((tile[66] >> bit) & 1) << 1)
+            | (((tile[65] >> bit) & 1) << 2)
             | (((tile[67] >> bit) & 1) << 3);
         let r = ((tile[0] >> bit) & 1)
-            | (((tile[1] >> bit) & 1) << 1)
-            | (((tile[2] >> bit) & 1) << 2)
+            | (((tile[2] >> bit) & 1) << 1)
+            | (((tile[1] >> bit) & 1) << 2)
             | (((tile[3] >> bit) & 1) << 3);
         assert_eq!(l, px[0][bit]);
         assert_eq!(r, px[0][8 + bit]);
@@ -1297,4 +1333,1218 @@ fn smoke_rom_release_throughput_exceeds_900_fps() {
         fps >= 900.0,
         "release throughput must exceed 900 FPS (got {fps:.1} FPS / {ms_per_frame:.3} ms/frame)"
     );
+}
+
+// ============================================================================
+// Phase 17 Real-Hardware QA Regression Tests (P0-1..6, P1-7..11, P2-13..16, P3-17..19)
+// ============================================================================
+
+/// Helper building a ZIP with per-entry compression method (0=STORE, 8=DEFLATE).
+fn build_zip_mixed(entries: &[(&str, &[u8], u16)], flags: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut meta: Vec<(&str, u16, u32, u32, u32)> = Vec::with_capacity(entries.len());
+
+    for &(name, raw, method) in entries {
+        let comp = if method == 8 {
+            miniz_oxide::deflate::compress_to_vec(raw, 6)
+        } else {
+            raw.to_vec()
+        };
+        let off = out.len() as u32;
+        let nb = name.as_bytes();
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&comp);
+        meta.push((name, method, off, comp.len() as u32, raw.len() as u32));
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_start = out.len();
+    for &(name, method, off, comp_len, uncomp_len) in &meta {
+        let nb = name.as_bytes();
+        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(nb);
+    }
+    let cd_size = (out.len() - cd_start) as u32;
+
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn p0_1_neo_crom_interleave_matches_physical_c1_c2_and_lspc2_rendering() {
+    // Build a 16x16 sprite tile where row 0 left half has exact single-bit colors:
+    // x=0: color 1 (bp0), x=1: color 2 (bp1), x=2: color 4 (bp2), x=3: color 8 (bp3),
+    // x=4: color 6 (bp1|bp2), x=5: color 10 (bp1|bp3), x=6: color 12 (bp2|bp3), x=7: color 15.
+    let mut px = [[0u8; 16]; 16];
+    let pattern = [1u8, 2, 4, 8, 6, 10, 12, 15];
+    for (x, &c) in pattern.iter().enumerate() {
+        px[0][x] = c;
+        px[0][8 + x] = c;
+    }
+
+    // Physical odd C1 holds [bp0, bp1], even C2 holds [bp2, bp3].
+    let mut c1 = vec![0u8; 128]; // 2 tiles -> 64B each chip; put at tile 1 (offset 64)
+    let mut c2 = vec![0u8; 128];
+    let mut bp = [0u8; 4];
+    for (bit, &c) in pattern.iter().enumerate() {
+        for (p, plane) in bp.iter_mut().enumerate() {
+            if (c & (1 << p)) != 0 {
+                *plane |= 1 << bit;
+            }
+        }
+    }
+    // Tile 1 right half (row 0 -> chip offset 64 + 0) & left half (row 0 -> chip offset 64 + 32)
+    c1[64] = bp[0];
+    c1[65] = bp[1];
+    c2[64] = bp[2];
+    c2[65] = bp[3];
+    c1[64 + 32] = bp[0];
+    c1[64 + 33] = bp[1];
+    c2[64 + 32] = bp[2];
+    c2[64 + 33] = bp[3];
+
+    // Authentic `.neo` byte-interleaves c1 (even bytes) and c2 (odd bytes): [bp0, bp2, bp1, bp3].
+    let mut neo_crom = vec![0u8; 256];
+    for i in 0..128usize {
+        neo_crom[i * 2] = c1[i];
+        neo_crom[i * 2 + 1] = c2[i];
+    }
+    // Verify encode_crom_tile emits exact authentic `.neo` interleave!
+    assert_eq!(&neo_crom[128..256], &encode_crom_tile(&px));
+
+    let prom = vec![0u8; 4096];
+    let neo =
+        pack_unencrypted_neo_container("CROMTEST", "TEST", 1, &prom, &[], &[], &[], &[], &neo_crom);
+    let zip = build_zip(&[("t.p1", &prom), ("t.c1", &c1), ("t.c2", &c2)], 0, 0);
+
+    let mut m_neo = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_neo.load_cartridge_bytes(neo).unwrap();
+    let mut m_zip = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_zip.load_cartridge_bytes(zip).unwrap();
+
+    // Both `.neo` and paired `c1`/`c2` ZIP must return identical `[bp0, bp1, bp2, bp3]`!
+    assert_eq!(m_neo.bus_mut().cart.read_c_bitplanes(128 + 64), bp);
+    assert_eq!(m_zip.bus_mut().cart.read_c_bitplanes(128 + 64), bp);
+
+    // Render tile 1 on LSPC2 scanline 0 at x=16 with distinct palette colors for each index 1..15.
+    for m in [&mut m_neo, &mut m_zip] {
+        let bus = m.bus_mut();
+        bus.lspc2.vram_low.fill(0);
+        bus.lspc2.vram_high.fill(0);
+        bus.lspc2.write_palette_word(4095, 0x8000);
+        for ci in 1..16u16 {
+            bus.lspc2.write_palette_word(usize::from(ci), ci * 0x0111);
+        }
+        bus.lspc2.vram_low[64] = 1; // Sprite 1 tile 1
+        bus.lspc2.vram_low[65] = 0; // Pal 0
+        bus.lspc2.vram_high[1] = 0x0FFF;
+        bus.lspc2.vram_high[0x201] = (496 << 7) | 1; // y=0, height=1
+        bus.lspc2.vram_high[0x401] = 16 << 7; // x=16
+        bus.lspc2
+            .render_scanline(0, &mut bus.cart, &bus.bios_sfix, true);
+    }
+
+    assert_eq!(m_neo.bus().lspc2.framebuffer, m_zip.bus().lspc2.framebuffer);
+    for (x, &ci) in pattern.iter().enumerate() {
+        let expected = neogeo_color_to_rgba_u32(u16::from(ci) * 0x0111, false).to_le_bytes();
+        let off_l = (16 + x) * 4;
+        let off_r = (16 + 8 + x) * 4;
+        assert_eq!(
+            &m_neo.bus().lspc2.framebuffer[off_l..off_l + 4],
+            &expected,
+            "bp1/bp2 must not be swapped at left px {x} (color {ci})"
+        );
+        assert_eq!(&m_neo.bus().lspc2.framebuffer[off_r..off_r + 4], &expected);
+    }
+}
+
+#[test]
+fn p0_2_and_p1_8_lspc2_timer_reload_bits_and_ntsc_timerstop() {
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    let lspc = &mut m.bus_mut().lspc2;
+
+    // 1. Bit 5 (0x0020) = immediate reload on REG_TIMERLOW write; Bit 7 = 0 -> one-shot!
+    lspc.write_reg16(0x06, 0x0030); // bit 5 (reload on write) | bit 4 (IRQ en)
+    lspc.write_reg16(0x08, 0x0000);
+    lspc.write_reg16(0x0A, 100);
+    assert_eq!(
+        lspc.timer_counter, 100,
+        "bit 5 must reload on TIMERLOW write"
+    );
+    lspc.step_timer_pixels(100);
+    assert_eq!(lspc.irq_pending & lspc_irq::TIMER, 0);
+    lspc.step_timer_pixels(1);
+    assert_ne!(lspc.irq_pending & lspc_irq::TIMER, 0);
+    assert_eq!(
+        lspc.timer_counter,
+        u32::MAX,
+        "without bit 7, timer must halt at u32::MAX after underflow"
+    );
+
+    // 2. Bit 7 (0x0080) = auto-reload on zero underflow (repetitive mode)!
+    lspc.write_reg16(0x0C, 0x0007); // Ack all IRQs
+    lspc.raster_irqs_this_frame = 0;
+    lspc.write_reg16(0x06, 0x00B0); // bit 7 (auto-reload) | bit 5 (reload on write) | bit 4 (IRQ)
+    lspc.write_reg16(0x08, 0x0000);
+    lspc.write_reg16(0x0A, 49); // 50-pixel period
+    assert_eq!(lspc.timer_counter, 49);
+    lspc.step_timer_pixels(150); // Exact 3 periods
+    assert_eq!(lspc.raster_irqs_this_frame, 3);
+    assert_eq!(lspc.timer_counter, 49);
+
+    // 3. Bit 7 alone (without bit 5) does NOT reload immediately on REG_TIMERLOW write
+    lspc.write_reg16(0x06, 0x0090); // bit 7 | bit 4 (bit 5 = 0)
+    lspc.timer_counter = 10;
+    lspc.write_reg16(0x0A, 200);
+    assert_eq!(
+        lspc.timer_counter, 10,
+        "bit 7 must not trigger write reload"
+    );
+    lspc.step_timer_pixels(11);
+    assert_eq!(
+        lspc.timer_counter, 200,
+        "bit 7 must reload on zero underflow"
+    );
+
+    // 4. P1-8: REG_TIMERSTOP ($3C000E = 1) must be ignored in NTSC mode
+    lspc.write_reg16(0x0C, 0x0007);
+    lspc.write_reg16(0x06, 0x00B0);
+    lspc.write_reg16(0x0A, 29);
+    lspc.write_reg16(0x0E, 0x0001); // Write TIMERSTOP = 1
+    assert!(lspc.timer_stopped);
+    lspc.step_timer_pixels(30);
+    assert_ne!(
+        lspc.irq_pending & lspc_irq::TIMER,
+        0,
+        "REG_TIMERSTOP must not halt raster timer in NTSC 60 Hz mode"
+    );
+}
+
+/// Minimal big-endian 68k writer for clean-room integration test ROMs.
+struct TestAsm<'a> {
+    buf: &'a mut [u8],
+    cur: usize,
+}
+
+impl<'a> TestAsm<'a> {
+    fn new(buf: &'a mut [u8], start: usize) -> Self {
+        Self { buf, cur: start }
+    }
+    fn w16(&mut self, v: u16) {
+        self.buf[self.cur..self.cur + 2].copy_from_slice(&v.to_be_bytes());
+        self.cur += 2;
+    }
+    fn w32(&mut self, v: u32) {
+        self.buf[self.cur..self.cur + 4].copy_from_slice(&v.to_be_bytes());
+        self.cur += 4;
+    }
+}
+
+/// Builds a clean-room test P-ROM exercising HLE BIOS `SYSTEM_RETURN`, Soft-DIP loading,
+/// `BIOS_FRAME_COUNTER`, `COIN_SOUND`, `PLAYER_START`, `CREDIT_CHECK`, `CREDIT_DOWN`,
+/// `P1_REPEAT`, `MESS_OUT`, and `READ_CALENDAR`.
+fn build_hle_abi_test_prom(eyecatcher_flag: u8) -> Vec<u8> {
+    let mut prom = vec![0u8; 64 * 1024];
+    let (user_pc, coin_sound_pc, player_start_pc) = {
+        let mut a = TestAsm::new(&mut prom, 0x0200);
+
+        // ---- USER ($000200) ----
+        // Log each (USER_REQUEST, USER_MODE) transition into WRAM $100200 (count at $1001FE):
+        let user_pc = a.cur as u32;
+        a.w16(0x7000); // MOVEQ #0, D0
+        a.w16(0x3039); // MOVE.W $1001FE, D0
+        a.w32(0x0010_01FE);
+        a.w16(0x5279); // ADDQ.W #1, $1001FE
+        a.w32(0x0010_01FE);
+        a.w16(0xE348); // LSL.W #1, D0
+        a.w16(0x207C); // MOVEA.L #$100200, A0
+        a.w32(0x0010_0200);
+        a.w16(0xD1C0); // ADDA.L D0, A0
+        a.w16(0x10F9); // MOVE.B BIOS_USER_REQUEST, (A0)+
+        a.w32(bios_ram::USER_REQUEST);
+        a.w16(0x10F9); // MOVE.B BIOS_USER_MODE, (A0)+
+        a.w32(bios_ram::USER_MODE);
+        // If USER_REQUEST < 2 -> JMP SYSTEM_RETURN ($C00444)
+        a.w16(0x0C39); // CMPI.B #$02, USER_REQUEST
+        a.w16(0x0002);
+        a.w32(bios_ram::USER_REQUEST);
+        a.w16(0x6400); // BCC.W main_title
+        let bcc_main = a.cur;
+        a.w16(0);
+        a.w16(0x4EF9); // JMP SYSTEM_RETURN
+        a.w32(bios_entries::SYSTEM_RETURN);
+
+        // Main title loop (USER_REQUEST == 2, USER_MODE == 1):
+        let main_title_pc = a.cur as u32;
+        let disp = (main_title_pc as i32 - bcc_main as i32) as i16;
+        a.buf[bcc_main..bcc_main + 2].copy_from_slice(&(disp as u16).to_be_bytes());
+        a.w16(0x46FC); // MOVE #$2000, SR
+        a.w16(0x2000);
+        let stop_loop = a.cur as u32;
+        a.w16(0x4E72); // STOP #$2000
+        a.w16(0x2000);
+        a.w16(0x4EF9); // JMP stop_loop
+        a.w32(stop_loop);
+
+        // ---- COIN_SOUND handler ----
+        let coin_sound_pc = a.cur as u32;
+        a.w16(0x5279); // ADDQ.W #1, $100100
+        a.w32(0x0010_0100);
+        a.w16(0x4E75); // RTS
+
+        // ---- PLAYER_START handler ----
+        let player_start_pc = a.cur as u32;
+        a.w16(0x13F9); // MOVE.B BIOS_START_FLAG, $100102
+        a.w32(bios_ram::START_FLAG);
+        a.w32(0x0010_0102);
+        a.w16(0x5279); // ADDQ.W #1, $100104
+        a.w32(0x0010_0104);
+        a.w16(0x13FC); // MOVE.B #$01, CREDIT_DEC1
+        a.w16(0x0001);
+        a.w32(bios_ram::CREDIT_DEC1);
+        a.w16(0x4EB9); // JSR CREDIT_CHECK
+        a.w32(bios_entries::CREDIT_CHECK);
+        a.w16(0x13F9); // MOVE.B CREDIT_DEC1, $100106
+        a.w32(bios_ram::CREDIT_DEC1);
+        a.w32(0x0010_0106);
+        a.w16(0x4EB9); // JSR CREDIT_DOWN
+        a.w32(bios_entries::CREDIT_DOWN);
+        a.w16(0x13FC); // MOVE.B #$02, USER_MODE
+        a.w16(0x0002);
+        a.w32(bios_ram::USER_MODE);
+        a.w16(0x4E75); // RTS
+
+        (user_pc, coin_sound_pc, player_start_pc)
+    };
+
+    // ---- Cart Vectors ($000000..$0000FF): delegate IPL1/IPL2 to BIOS SYSTEM_INT1/INT2! ----
+    let put_u32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+    };
+    put_u32(&mut prom, 0x00, bios_ram::INITIAL_SSP);
+    put_u32(&mut prom, 0x04, user_pc);
+    put_u32(&mut prom, 0x64, bios_entries::SYSTEM_INT1);
+    put_u32(&mut prom, 0x68, bios_entries::SYSTEM_INT2);
+
+    // ---- Cart Header ($000100..$000140) ----
+    prom[0x0100..0x0108].copy_from_slice(b"NEO-GEO\0");
+    prom[0x0114] = eyecatcher_flag;
+    // Soft-DIP tables at $000800 (JP), $000900 (US), $000A00 (EU)
+    put_u32(&mut prom, 0x0116, 0x0000_0800);
+    put_u32(&mut prom, 0x011A, 0x0000_0900);
+    put_u32(&mut prom, 0x011E, 0x0000_0A00);
+    // US Soft-DIP table at $000900: 16-byte title + 6 special bytes + 10 option bytes
+    prom[0x0900..0x0910].copy_from_slice(b"HLE TEST CART   ");
+    prom[0x0910..0x0916].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    prom[0x0916..0x0920]
+        .copy_from_slice(&[0x24, 0x35, 0x00, 0x79, 0x12, 0x45, 0x56, 0x89, 0x9A, 0x33]);
+
+    // Entrypoints: $0122 USER, $0128 PLAYER_START, $012E DEMO_END (RTS), $0134 COIN_SOUND
+    prom[0x0122..0x0124].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    put_u32(&mut prom, 0x0124, user_pc);
+    prom[0x0128..0x012A].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    put_u32(&mut prom, 0x012A, player_start_pc);
+    prom[0x012E..0x0130].copy_from_slice(&0x4E75u16.to_be_bytes());
+    prom[0x0134..0x0136].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    put_u32(&mut prom, 0x0136, coin_sound_pc);
+
+    prom
+}
+
+#[test]
+fn p0_3_p0_4_p1_9_hle_bios_state_machine_ram_map_soft_dips_coins_start_repeat_fix_clear() {
+    // Case A: `$000114 == 1` (custom eye-catcher) -> `0 -> 1 -> 2` with `USER_MODE == 1`!
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig {
+        machine_mode: NeoGeoMachineMode::Mvs,
+        region: NeoGeoRegion::Us,
+        ..NeoGeoConfig::default()
+    });
+    m.load_cartridge_bytes(build_hle_abi_test_prom(1)).unwrap();
+
+    let neutral = InputFrame::neutral();
+    let mut v = NullVideoSink;
+    let mut a = NullAudioSink::new();
+    for _ in 0..4 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    // 1. Verify SYSTEM_RETURN state transitions `0 -> 1 -> 2` (NOT infinite loop on 1!)
+    assert_eq!(read_wram_u16(&m, 0x0010_01FE), 3);
+    assert_eq!(read_wram_u8(&m, 0x0010_0200), 0); // req 0
+    assert_eq!(read_wram_u8(&m, 0x0010_0201), 0); // mode 0
+    assert_eq!(read_wram_u8(&m, 0x0010_0202), 1); // req 1 (eye-catcher)
+    assert_eq!(read_wram_u8(&m, 0x0010_0203), 0); // mode 0
+    assert_eq!(read_wram_u8(&m, 0x0010_0204), 2); // req 2 (title/attract)
+    assert_eq!(read_wram_u8(&m, 0x0010_0205), 1); // mode 1
+    assert_eq!(read_wram_u8(&m, bios_ram::USER_REQUEST), 2);
+    assert_eq!(read_wram_u8(&m, bios_ram::USER_MODE), 1);
+
+    // 2. Verify P0-4: FRAME_COUNTER at $10FE88 increments & BIOS_GAME_DIP ($10FD84..$10FD93)
+    //    holds exact US Soft-DIP defaults without corruption!
+    let fc_off = (bios_ram::FRAME_COUNTER & 0xFFFF) as usize;
+    let frame_counter = u32::from_be_bytes([
+        m.bus().wram[fc_off],
+        m.bus().wram[fc_off + 1],
+        m.bus().wram[fc_off + 2],
+        m.bus().wram[fc_off + 3],
+    ]);
+    assert!(
+        frame_counter >= 3,
+        "BIOS_FRAME_COUNTER ($10FE88) must increment every VBlank (got {frame_counter})"
+    );
+    let dip_off = (bios_ram::GAME_DIP_BASE & 0xFFFF) as usize;
+    assert_eq!(
+        &m.bus().wram[dip_off..dip_off + 16],
+        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 2, 3, 0, 7, 1, 4, 5, 8, 9, 3],
+        "BIOS_GAME_DIP ($10FD84..$10FD93) must hold intact region Soft-DIP defaults"
+    );
+    assert_eq!(read_wram_u8(&m, bios_ram::P1_STATUS), 0x01);
+    assert_eq!(read_wram_u8(&m, bios_ram::P2_STATUS), 0x01);
+
+    // 3. Verify P1-9 FIX_CLEAR: col 0 = $0020, visible cols 1..=38 = $00FF, col 39 = $0020
+    for row in 0..32usize {
+        assert_eq!(m.bus().lspc2.vram_low[0x7000 + row], 0x0020);
+        assert_eq!(m.bus().lspc2.vram_low[0x7000 + 39 * 32 + row], 0x0020);
+        assert_eq!(m.bus().lspc2.vram_low[0x7000 + 32 + row], 0x00FF);
+        assert_eq!(m.bus().lspc2.vram_low[0x7000 + 38 * 32 + row], 0x00FF);
+    }
+
+    // 4. Verify P1-9 P1_REPEAT auto-repeat in SYSTEM_IO (initial press, delay, then repeat!)
+    let mut hold_right = InputFrame::neutral();
+    hold_right.set_button(0, neogeo_button_bits::RIGHT, true);
+    let mut repeat_hits = Vec::new();
+    for step in 0..24usize {
+        let mut ctx = FrameContext::new(&hold_right, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+        if (read_wram_u8(&m, bios_ram::P1_REPEAT) & 0x08) != 0 {
+            repeat_hits.push(step);
+        }
+    }
+    assert_eq!(repeat_hits[0], 0, "P1_REPEAT must fire on initial press");
+    assert!(
+        repeat_hits.len() >= 3,
+        "P1_REPEAT must pulse repeatedly while held (hits={repeat_hits:?})"
+    );
+    // Release before coin/start test
+    let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+    m.run_frame(&mut ctx).unwrap();
+
+    // 5. Verify MVS Start with 0 credits does NOT call PLAYER_START
+    let mut p1_start = InputFrame::neutral();
+    p1_start.set_button(0, neogeo_button_bits::START, true);
+    {
+        let mut ctx = FrameContext::new(&p1_start, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+    assert_eq!(read_wram_u16(&m, 0x0010_0104), 0);
+    {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    // 6. Verify MVS Coin 1 edges: 10 coin pulses -> COIN_SOUND called 10x & BCD $D00034 == 0x10!
+    let mut coin1 = InputFrame::neutral();
+    coin1.set_button(0, neogeo_button_bits::COIN, true);
+    for _ in 0..10 {
+        let mut c1 = FrameContext::new(&coin1, &mut v, &mut a);
+        m.run_frame(&mut c1).unwrap();
+        let mut c0 = FrameContext::new(&neutral, &mut v, &mut a);
+        m.run_frame(&mut c0).unwrap();
+    }
+    assert_eq!(
+        read_wram_u16(&m, 0x0010_0100),
+        10,
+        "COIN_SOUND must fire 10 times"
+    );
+    assert_eq!(
+        m.bus().nvram[0x34],
+        0x10,
+        "MVS P1 credits ($D00034) must increment in BCD (9 -> 0x10)"
+    );
+
+    // 7. Verify MVS P1 Start while USER_MODE == 1 dispatches PLAYER_START ($128), sets
+    //    BIOS_START_FLAG ($10FDB4 = 0x01), CREDIT_CHECK passes, CREDIT_DOWN decrements 0x10 -> 0x09!
+    {
+        let mut ctx = FrameContext::new(&p1_start, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+    assert_eq!(read_wram_u16(&m, 0x0010_0104), 1);
+    assert_eq!(read_wram_u8(&m, 0x0010_0102), 0x01, "BIOS_START_FLAG = P1");
+    assert_eq!(read_wram_u8(&m, 0x0010_0106), 0x01, "CREDIT_CHECK passed");
+    assert_eq!(
+        m.bus().nvram[0x34],
+        0x09,
+        "CREDIT_DOWN BCD 0x10 - 0x01 = 0x09"
+    );
+    assert_eq!(read_wram_u8(&m, bios_ram::CREDIT_DEC1), 0x00);
+    assert_eq!(read_wram_u8(&m, bios_ram::USER_MODE), 2);
+
+    // Case B: `$000114 == 0` (no custom eye-catcher) -> `0 -> 2` directly!
+    let mut m_no_eye = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_no_eye
+        .load_cartridge_bytes(build_hle_abi_test_prom(0))
+        .unwrap();
+    for _ in 0..3 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m_no_eye.run_frame(&mut ctx).unwrap();
+    }
+    assert_eq!(read_wram_u16(&m_no_eye, 0x0010_01FE), 2);
+    assert_eq!(read_wram_u8(&m_no_eye, 0x0010_0200), 0);
+    assert_eq!(read_wram_u8(&m_no_eye, 0x0010_0202), 2);
+    assert_eq!(read_wram_u8(&m_no_eye, 0x0010_0203), 1);
+}
+
+#[test]
+fn p1_9_mess_out_interpreter_and_p2_15_hle_read_calendar() {
+    let mut prom = vec![0u8; 64 * 1024];
+
+    // Place ASCII strings at $000500 ("HI\xFFOK\xFF") and sub-command-list at $000520
+    prom[0x0500..0x0506].copy_from_slice(&[b'H', b'I', 0xFF, b'O', b'K', 0xFF]);
+    // Sub-list at $000520: $0007 (newline), $0009 (inline), "SUB\xFF", $0000 (return)
+    let sub_list: &[u8] = &[0x00, 0x07, 0x00, 0x09, b'S', b'U', b'B', 0xFF, 0x00, 0x00];
+    prom[0x0520..0x0520 + sub_list.len()].copy_from_slice(sub_list);
+
+    // Main command list at $000540
+    let mut cmd = Vec::new();
+    for &w in &[
+        0x0001u16, 0x2000, 0x0002, 0x00FF, 0x0005, 0x0020, 0x0003, 0x7044, 0x0004,
+    ] {
+        cmd.extend_from_slice(&w.to_be_bytes());
+    }
+    cmd.extend_from_slice(&0x0000_0500u32.to_be_bytes());
+    for &w in &[0x0007u16, 0x0006, 0x0008] {
+        cmd.extend_from_slice(&w.to_be_bytes());
+    }
+    cmd.extend_from_slice(&0x0000_0520u32.to_be_bytes());
+    cmd.extend_from_slice(&0x0000u16.to_be_bytes());
+    prom[0x0540..0x0540 + cmd.len()].copy_from_slice(&cmd);
+
+    // USER at $000200: queue $00000540 in BIOS_MESS_BUFFER, call MESS_OUT, then loop calling READ_CALENDAR
+    let user_pc = {
+        let mut a = TestAsm::new(&mut prom, 0x0200);
+        let user_pc = a.cur as u32;
+        a.w16(0x23FC); // MOVE.L #$00000540, $0010FE00
+        a.w32(0x0000_0540);
+        a.w32(bios_ram::MESS_BUFFER);
+        a.w16(0x23FC); // MOVE.L #$0010FE04, BIOS_MESS_POINT
+        a.w32(bios_ram::MESS_BUFFER + 4);
+        a.w32(bios_ram::MESS_POINT);
+        a.w16(0x4EB9); // JSR MESS_OUT
+        a.w32(bios_entries::MESS_OUT);
+        a.w16(0x46FC); // MOVE #$2000, SR
+        a.w16(0x2000);
+        let loop_pc = a.cur as u32;
+        a.w16(0x4EB9); // JSR READ_CALENDAR
+        a.w32(bios_entries::READ_CALENDAR);
+        a.w16(0x13FC); // Kick watchdog
+        a.w16(0x0000);
+        a.w32(0x0030_0001);
+        a.w16(0x4E72); // STOP #$2000
+        a.w16(0x2000);
+        a.w16(0x4EF9); // JMP loop_pc
+        a.w32(loop_pc);
+        user_pc
+    };
+
+    prom[0x0100..0x0108].copy_from_slice(b"NEO-GEO\0");
+    prom[0x0122..0x0124].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    prom[0x0124..0x0128].copy_from_slice(&user_pc.to_be_bytes());
+    prom[0x0064..0x0068].copy_from_slice(&bios_entries::SYSTEM_INT1.to_be_bytes());
+
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m.load_cartridge_bytes(prom).unwrap();
+    // Advance emulated RTC by 2 minutes 5 seconds (125 s) before booting!
+    m.bus_mut().rtc.tick_m68k_cycles(125 * 12_000_000);
+
+    let neutral = InputFrame::neutral();
+    let mut v = NullVideoSink;
+    let mut a = NullAudioSink::new();
+    for _ in 0..3 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    // Verify MESS_OUT wrote exact Fix VRAM tiles with palette 2 ($2000 | ascii)!
+    assert_eq!(m.bus().lspc2.vram_low[0x7044], 0x2000 | u16::from(b'H'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7064], 0x2000 | u16::from(b'I'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7045], 0x2000 | u16::from(b'O'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7065], 0x2000 | u16::from(b'K'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7046], 0x2000 | u16::from(b'S'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7066], 0x2000 | u16::from(b'U'));
+    assert_eq!(m.bus().lspc2.vram_low[0x7086], 0x2000 | u16::from(b'B'));
+    // Verify BIOS_MESS_POINT reset to BIOS_MESS_BUFFER ($10FE00)
+    let mp_off = (bios_ram::MESS_POINT & 0xFFFF) as usize;
+    assert_eq!(
+        u32::from_be_bytes([
+            m.bus().wram[mp_off],
+            m.bus().wram[mp_off + 1],
+            m.bus().wram[mp_off + 2],
+            m.bus().wram[mp_off + 3],
+        ]),
+        bios_ram::MESS_BUFFER
+    );
+
+    // Verify HLE READ_CALENDAR read live μPD4990A RTC hardware (2026-01-01 00:02:05)!
+    assert_eq!(read_wram_u8(&m, bios_ram::YEAR), 0x26);
+    assert_eq!(read_wram_u8(&m, bios_ram::MONTH), 0x01);
+    assert_eq!(read_wram_u8(&m, bios_ram::DAY), 0x01);
+    assert_eq!(read_wram_u8(&m, bios_ram::WEEKDAY), 0x04);
+    assert_eq!(read_wram_u8(&m, bios_ram::HOUR), 0x00);
+    assert_eq!(read_wram_u8(&m, bios_ram::MINUTE), 0x02);
+    assert_eq!(read_wram_u8(&m, bios_ram::SECOND), 0x05);
+}
+
+#[test]
+fn p0_5_byo_bios_byte_swap_systype_and_sm1_handshake() {
+    // Build a clean-room 128 KiB synthetic BYO BIOS that:
+    //  1. Asserts REG_BRDFIX ($3A000B) (maps board SM1 on Z80)
+    //  2. Sends $01 to $320000 and polls $320000 until == $01 -> writes $01 to WRAM $100000
+    //  3. Sends $03 to $320000 and polls $320000 until == $00 -> writes $AA to WRAM $100001
+    //  4. Reads REG_SYSTYPE ($300081) -> WRAM $100002 and REG_DIPSW ($300001) -> WRAM $100003
+    let mut bios = vec![0x4Eu8; 128 * 1024];
+    for c in bios.chunks_exact_mut(2) {
+        c[0] = 0x4E;
+        c[1] = 0x71; // NOP
+    }
+    bios[0..4].copy_from_slice(&0x0010_F300u32.to_be_bytes());
+    bios[4..8].copy_from_slice(&0x00C0_0500u32.to_be_bytes());
+    bios[0x0402..0x0404].copy_from_slice(&0x4EF9u16.to_be_bytes());
+
+    {
+        let mut a = TestAsm::new(&mut bios, 0x0500);
+        // MOVE #$2700, SR ; REG_BRDFIX ($3A000B) ; kick watchdog
+        a.w16(0x46FC);
+        a.w16(0x2700);
+        a.w16(0x13FC);
+        a.w16(0x0000);
+        a.w32(0x003A_000B);
+        // Send $01 -> $320000
+        a.w16(0x13FC);
+        a.w16(0x0001);
+        a.w32(0x0032_0000);
+        // Poll $320000 == $01
+        let poll1 = a.cur;
+        a.w16(0x13FC);
+        a.w16(0x0000);
+        a.w32(0x0030_0001);
+        a.w16(0x0C39);
+        a.w16(0x0001);
+        a.w32(0x0032_0000);
+        a.w16(0x6600);
+        let d1 = (poll1 as i32 - a.cur as i32) as i16;
+        a.w16(d1 as u16);
+        a.w16(0x13FC);
+        a.w16(0x0001);
+        a.w32(0x0010_0000);
+        // Send $03 -> $320000
+        a.w16(0x13FC);
+        a.w16(0x0003);
+        a.w32(0x0032_0000);
+        // Poll $320000 == $00
+        let poll2 = a.cur;
+        a.w16(0x13FC);
+        a.w16(0x0000);
+        a.w32(0x0030_0001);
+        a.w16(0x4A39); // TST.B $320000
+        a.w32(0x0032_0000);
+        a.w16(0x6600);
+        let d2 = (poll2 as i32 - a.cur as i32) as i16;
+        a.w16(d2 as u16);
+        a.w16(0x13FC);
+        a.w16(0x00AA);
+        a.w32(0x0010_0001);
+        // Capture REG_SYSTYPE ($300081) and REG_DIPSW ($300001)
+        a.w16(0x13F9);
+        a.w32(0x0030_0081);
+        a.w32(0x0010_0002);
+        a.w16(0x13F9);
+        a.w32(0x0030_0001);
+        a.w32(0x0010_0003);
+        // Safe idle loop kicking watchdog
+        let idle = a.cur;
+        a.w16(0x13FC);
+        a.w16(0x0000);
+        a.w32(0x0030_0001);
+        a.w16(0x6000);
+        let d3 = (idle as i32 - a.cur as i32) as i16;
+        a.w16(d3 as u16);
+    }
+
+    // Byte-swap into MAME little-endian `ROM_LOAD16_WORD_SWAP` order!
+    for pair in bios.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    assert_eq!(&bios[0..2], &[0x10, 0x00]);
+
+    // Mount on MVS machine with EMPTY M-ROM and DIP 8 (0x80) enabled!
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig {
+        machine_mode: NeoGeoMachineMode::Mvs,
+        dip_switches: 0x80,
+        ..NeoGeoConfig::default()
+    });
+    m.mount_firmware(firmware_ids::NEOGEO_BIOS, bios).unwrap();
+    assert!(m.bus().using_byo_bios());
+    assert!(m.bus().cart.m_rom.is_empty());
+
+    let neutral = InputFrame::neutral();
+    let mut v = NullVideoSink;
+    let mut a = NullAudioSink::new();
+    for _ in 0..2 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m.run_frame(&mut ctx).unwrap();
+    }
+
+    assert_eq!(
+        read_wram_u8(&m, 0x0010_0000),
+        0x01,
+        "SM1 must ack $01 with $01"
+    );
+    assert_eq!(
+        read_wram_u8(&m, 0x0010_0001),
+        0xAA,
+        "SM1 must ack $03 with $00"
+    );
+    assert_eq!(
+        read_wram_u8(&m, 0x0010_0002),
+        0xBF,
+        "REG_SYSTYPE ($300081) must stay 0xBF even when DIP 8 (0x80) is ON"
+    );
+    assert_eq!(read_wram_u8(&m, 0x0010_0003), !0x80u8);
+}
+
+#[test]
+fn p0_6_prom_half_swap_512k_pad_1_5mib_wrap_and_full_bankswitch_decode() {
+    // 1. Half-swapped + byte-swapped 2 MiB P-ROM (`"EN-OEG"` at 0x100100, bank 0 at 0x000000)
+    let mut half_swapped = vec![0u8; 0x20_0000];
+    half_swapped[0x00_0080] = 0xB0; // Bank 0 marker (will swap to 0x10_0080)
+    half_swapped[0x00_0081] = 0xB1;
+    half_swapped[0x10_0080] = 0xF0; // Fixed bank marker (will swap to 0x00_0080)
+    half_swapped[0x10_0081] = 0xF1;
+    half_swapped[0x10_0100..0x10_0108].copy_from_slice(b"NEO-GEO\0");
+    for pair in half_swapped.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    let mut m1 = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m1.load_cartridge_bytes(half_swapped).unwrap();
+    assert_eq!(&m1.bus().cart.p_rom[0x100..0x107], b"NEO-GEO");
+    assert_eq!(m1.bus().peek8(0x00_0080), 0xF0);
+    assert_eq!(m1.bus().peek8(0x00_0081), 0xF1);
+    assert_eq!(m1.bus().peek8(0x20_0080), 0xB0);
+    assert_eq!(m1.bus().peek8(0x20_0081), 0xB1);
+
+    // 2. ZIP with 512 KiB p1 + 512 KiB p2 -> p1 mirror-padded to 1 MiB, total 1.5 MiB,
+    //    and `$280000..$2FFFFF` mirrors p2 (NOT wrapping back into p1!)
+    let mut p1 = vec![0x11u8; 0x08_0000];
+    p1[0x100..0x108].copy_from_slice(b"NEO-GEO\0");
+    p1[0x80] = 0xAA;
+    let mut p2 = vec![0x22u8; 0x08_0000];
+    p2[0x00] = 0x77;
+    let zip = build_zip(&[("g-p1.p1", &p1), ("g-p2.sp2", &p2)], 0, 0);
+    let mut m2 = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m2.load_cartridge_bytes(zip).unwrap();
+    assert_eq!(m2.bus().cart.p_rom.len(), 0x18_0000);
+    assert_eq!(m2.bus().peek8(0x00_0080), 0xAA);
+    assert_eq!(
+        m2.bus().peek8(0x08_0080),
+        0xAA,
+        "p1 must mirror into 0x080000..0x0FFFFF"
+    );
+    assert_eq!(m2.bus().peek8(0x20_0000), 0x77);
+    assert_eq!(
+        m2.bus().peek8(0x28_0000),
+        0x77,
+        "1.5 MiB banked $280000 must mirror p2, never wrap into p1"
+    );
+
+    // 3. Bankswitch writes across ALL of $200000..=$2FFFFF latch p_bank
+    let mut p3m = vec![0u8; 0x30_0000];
+    p3m[0x100..0x108].copy_from_slice(b"NEO-GEO\0");
+    p3m[0x10_0000] = 0x10;
+    p3m[0x20_0000] = 0x20;
+    let mut m3 = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m3.load_cartridge_bytes(p3m).unwrap();
+    assert_eq!(m3.bus().peek8(0x20_0000), 0x10);
+    m3.bus_mut().write8(0x20_0000, 1);
+    assert_eq!(m3.bus().peek8(0x20_0000), 0x20);
+    m3.bus_mut().write16(0x25_4320, 0);
+    assert_eq!(m3.bus().peek8(0x20_0000), 0x10);
+    m3.bus_mut().write8(0x2A_BCDE, 1);
+    assert_eq!(m3.bus().peek8(0x20_0000), 0x20);
+}
+
+#[test]
+fn p1_7_p2_13_p3_18_lspc2_x_shrink_y_shrink_mirror_and_palette_0000() {
+    // 1. P1-7: Exact LSPC2 silicon X_SHRINK_TABLE activation order
+    const EXPECTED_ACTIVATION: [u8; 16] = [8, 4, 12, 2, 14, 6, 10, 0, 9, 3, 15, 7, 13, 1, 5, 11];
+    let mut active = [false; 16];
+    for (h, &col) in EXPECTED_ACTIVATION.iter().enumerate() {
+        active[usize::from(col)] = true;
+        let expected_row: Vec<u8> = (0..16u8).filter(|&c| active[usize::from(c)]).collect();
+        assert_eq!(
+            &X_SHRINK_TABLE[h][..=h],
+            expected_row.as_slice(),
+            "X_SHRINK_TABLE mismatch at h_shrink={h}"
+        );
+    }
+
+    // 2. P2-13: Exact symmetric 000-lo.lo bottom-half mirroring (tile = 31 - t, row = 15 - r)
+    for v_shrink in 0..=255u8 {
+        let zoom_y = u16::from(v_shrink) + 1;
+        let full = zoom_y * 2;
+        for dy in 0..zoom_y {
+            let (t_top, r_top) = map_y_shrink(v_shrink, dy, 32).unwrap();
+            let (t_bot, r_bot) = map_y_shrink(v_shrink, full - 1 - dy, 32).unwrap();
+            assert_eq!(
+                (t_bot, r_bot),
+                (31 - t_top, 15 - r_top),
+                "bottom half must mirror top half at v_shrink={v_shrink}, dy={dy}"
+            );
+        }
+        // height = 33 wrapping strip must wrap seamlessly with mirrored bottom half
+        let (tw, rw) = map_y_shrink(v_shrink, full, 33).unwrap();
+        assert_eq!((tw, rw), map_y_shrink(v_shrink, 0, 32).unwrap());
+    }
+    // Concrete check at 50% scale (v_shrink = 0x7F, zoom_y = 128):
+    // Top half picks even rows (0,2..14), bottom half mirrors to odd rows (1,3..15)!
+    assert_eq!(map_y_shrink(0x7F, 0, 32), Some((0, 0)));
+    assert_eq!(map_y_shrink(0x7F, 127, 32), Some((15, 14)));
+    assert_eq!(map_y_shrink(0x7F, 128, 32), Some((16, 1)));
+    assert_eq!(map_y_shrink(0x7F, 255, 32), Some((31, 15)));
+
+    // 3. P3-18: Palette $0000 DAC level 1/63 vs $8000 true black 0/63
+    let c0000 = neogeo_color_to_rgba_u32(0x0000, false).to_le_bytes();
+    let c8000 = neogeo_color_to_rgba_u32(0x8000, false).to_le_bytes();
+    assert_eq!(c8000, [0, 0, 0, 255]);
+    assert_eq!(c0000, [4, 4, 4, 255], "$0000 must map to DAC level 1/63");
+    assert_ne!(c0000, c8000);
+}
+
+#[test]
+fn p1_10_zip_natural_sort_deflate_sp_ep_and_darksoft_bundles() {
+    // 1. DEFLATE (method = 8) MAME-style ZIP with scrambled c1..c10 and .ep1 / .sp2 P-ROMs!
+    let mut p1 = vec![0x00u8; 4096];
+    p1[0x100..0x108].copy_from_slice(b"NEO-GEO\0");
+    p1[0x080] = 0xE1;
+    let mut p2 = vec![0x00u8; 4096];
+    p2[0x000] = 0x52;
+
+    // 10 C-ROM chips (c1..c10), each 128 bytes, tagged with chip number `(i + 1)`
+    let c_chips: Vec<Vec<u8>> = (1..=10u8).map(|i| vec![i; 128]).collect();
+    let s1 = vec![0x51u8; 256];
+    let m1 = vec![0x61u8; 256];
+    let v1 = vec![0x71u8; 256];
+
+    // Insert c10 BEFORE c2 deliberately to prove natural sorting!
+    let entries: Vec<(&str, &[u8], u16)> = vec![
+        ("set-p2.sp2", &p2, 8),
+        ("set-p1.ep1", &p1, 8),
+        ("set-c10.c10", &c_chips[9], 8),
+        ("set-c2.c2", &c_chips[1], 8),
+        ("set-c9.c9", &c_chips[8], 8),
+        ("set-c1.c1", &c_chips[0], 8),
+        ("set-c8.c8", &c_chips[7], 8),
+        ("set-c3.c3", &c_chips[2], 8),
+        ("set-c7.c7", &c_chips[6], 8),
+        ("set-c4.c4", &c_chips[3], 8),
+        ("set-c6.c6", &c_chips[5], 8),
+        ("set-c5.c5", &c_chips[4], 8),
+        ("set-s1.s1", &s1, 8),
+        ("set-m1.m1", &m1, 8),
+        ("set-v1.v1", &v1, 8),
+    ];
+    let deflate_zip = build_zip_mixed(&entries, 0);
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m.load_cartridge_bytes(deflate_zip).unwrap();
+
+    // P-ROM: p1 (.ep1) mirror-padded to 1 MiB, followed by p2 (.sp2) at 0x10_0000
+    assert_eq!(m.bus().cart.p_rom.len(), 0x10_0000 + 4096);
+    assert_eq!(m.bus().peek8(0x00_0080), 0xE1);
+    assert_eq!(m.bus().peek8(0x20_0000), 0x52);
+    assert_eq!(m.bus().cart.s_rom.len(), 256);
+    assert_eq!(m.bus().cart.m_rom.len(), 256);
+    // Natural sort pairs: pair 0=(c1,c2) at offset 0, ..., pair 4=(c9,c10) at offset 4*256=1024!
+    assert_eq!(m.bus_mut().cart.read_c_bitplanes(0), [1, 1, 2, 2]);
+    assert_eq!(m.bus_mut().cart.read_c_bitplanes(256), [3, 3, 4, 4]);
+    assert_eq!(m.bus_mut().cart.read_c_bitplanes(1024), [9, 9, 10, 10]);
+
+    // 2. Encrypted DEFLATE ZIP must still be rejected cleanly with EncryptedMediaUnsupported
+    let enc_deflate = build_zip_mixed(&[("set-p1.ep1", &p1, 8)], 0x0001);
+    assert!(matches!(
+        m.load_cartridge_bytes(enc_deflate),
+        Err(CoreError::EncryptedMediaUnsupported(_))
+    ));
+
+    // 3. Extensionless Darksoft bundle (`prom`, `crom0`, `srom`, `m1rom`, `vroma0`, `vromb0`)
+    let mut ds_crom = vec![0u8; 256];
+    ds_crom[0..4].copy_from_slice(&[0x10, 0x30, 0x20, 0x40]); // [bp0, bp2, bp1, bp3]
+    let ds_vroma = vec![0xAAu8; 256];
+    let ds_vromb = vec![0xBBu8; 256];
+    let ds_zip = build_zip_mixed(
+        &[
+            ("prom", &p1, 8),
+            ("crom0", &ds_crom, 8),
+            ("srom", &s1, 8),
+            ("m1rom", &m1, 8),
+            ("vroma0", &ds_vroma, 8),
+            ("vromb0", &ds_vromb, 8),
+        ],
+        0,
+    );
+    let mut m_ds = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_ds.load_cartridge_bytes(ds_zip).unwrap();
+    assert_eq!(m_ds.bus().cart.meta.v1_size, 256);
+    assert_eq!(m_ds.bus().cart.meta.v2_size, 256);
+    assert_eq!(
+        m_ds.bus_mut().cart.read_c_bitplanes(0),
+        [0x10, 0x20, 0x30, 0x40]
+    );
+    {
+        use wasmulator_sound_opn::AdpcmRomRead;
+        let (mut ra, mut rb) = m_ds.bus_mut().cart.vrom_readers();
+        assert_eq!(ra.read_byte(0), 0xAA, "vroma0 must map to ADPCM-A");
+        assert_eq!(
+            rb.read_byte(0),
+            0xBB,
+            "vromb0 must stay distinct on ADPCM-B"
+        );
+    }
+}
+
+#[test]
+fn p1_11_z80_io_mirroring_nmi_ack_and_prompt_68k_z80_sync() {
+    // 1. Direct Z80 I/O port & 0x0C decoding + IN ($00) NMI ack + IN ($0C) -> 0x00
+    let mut m = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m.bus_mut().write8(0x32_0000, 0x42);
+    assert!(m.bus().z80_nmi_pending);
+    {
+        let mut zbus = Z80BusView { bus: m.bus_mut() };
+        // Mirrored port $11 (0x11 & 0x0C == 0x00) reads cmd & clears NMI latch!
+        assert_eq!(zbus.read_io(0x0011), 0x42);
+        assert!(!zbus.bus.z80_nmi_pending);
+        // Mirrored port $1D (0x1D & 0x0C == 0x0C) returns 0x00 on IN
+        assert_eq!(zbus.read_io(0x001D), 0x00);
+        // Mirrored port $09 enables NMI (!(0x09 & 0x10)), $19 disables NMI (!(0x19 & 0x10))
+        zbus.write_io(0x0009, 0);
+        assert!(zbus.bus.z80_nmi_enable);
+        zbus.write_io(0x0019, 0);
+        assert!(!zbus.bus.z80_nmi_enable);
+        // Mirrored port $0F writes reply latch; mirrored $02 clears cmd & NMI latch
+        zbus.write_io(0x000F, 0x99);
+        assert_eq!(zbus.bus.sound_reply, 0x99);
+        zbus.bus.z80_nmi_pending = true;
+        zbus.write_io(0x0002, 0);
+        assert_eq!(zbus.bus.sound_cmd, 0x00);
+        assert!(!zbus.bus.z80_nmi_pending);
+    }
+
+    // 2. Back-to-back tight 68k <-> Z80 handshakes (4 commands in rapid succession)
+    let mut mrom = vec![0u8; 4096];
+    // Z80: $0000 -> DI; LD SP,$FFFC; XOR A; OUT ($0C),A; OUT ($08),A; EI; loop: JR loop
+    mrom[0..12].copy_from_slice(&[
+        0xF3, 0x31, 0xFC, 0xFF, 0xAF, 0xD3, 0x0C, 0xD3, 0x08, 0xFB, 0x18, 0xFE,
+    ]);
+    // Z80 NMI ($0066): PUSH AF; IN A,($00); OR $80; OUT ($0C),A; POP AF; RETN
+    mrom[0x66..0x70].copy_from_slice(&[0xF5, 0xDB, 0x00, 0xF6, 0x80, 0xD3, 0x0C, 0xF1, 0xED, 0x45]);
+
+    // 68k P-ROM: sends 4 commands ($11, $22, $33, $44), polling $320000 for ($cmd | $80) each time,
+    // storing replies in WRAM $100010..$100013 and completion marker $5A in $100014!
+    let mut prom = vec![0u8; 64 * 1024];
+    let user_pc = {
+        let mut a = TestAsm::new(&mut prom, 0x0200);
+        let user_pc = a.cur as u32;
+        a.w16(0x46FC);
+        a.w16(0x2700);
+        for (i, &cmd) in [0x11u8, 0x22, 0x33, 0x44].iter().enumerate() {
+            let expect = cmd | 0x80;
+            a.w16(0x13FC);
+            a.w16(u16::from(cmd));
+            a.w32(0x0032_0000);
+            let poll = a.cur;
+            a.w16(0x13FC);
+            a.w16(0x0000);
+            a.w32(0x0030_0001);
+            a.w16(0x0C39);
+            a.w16(u16::from(expect));
+            a.w32(0x0032_0000);
+            a.w16(0x6600);
+            let disp = (poll as i32 - a.cur as i32) as i16;
+            a.w16(disp as u16);
+            a.w16(0x13F9);
+            a.w32(0x0032_0000);
+            a.w32(0x0010_0010 + i as u32);
+        }
+        a.w16(0x13FC);
+        a.w16(0x005A);
+        a.w32(0x0010_0014);
+        let done_spin = a.cur;
+        a.w16(0x13FC);
+        a.w16(0x0000);
+        a.w32(0x0030_0001);
+        a.w16(0x6000);
+        let d_spin = (done_spin as i32 - a.cur as i32) as i16;
+        a.w16(d_spin as u16);
+        user_pc
+    };
+
+    prom[0x0100..0x0108].copy_from_slice(b"NEO-GEO\0");
+    prom[0x0122..0x0124].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    prom[0x0124..0x0128].copy_from_slice(&user_pc.to_be_bytes());
+
+    let neo =
+        pack_unencrypted_neo_container("Z80SYNC", "TEST", 1, &prom, &[], &mrom, &[], &[], &[]);
+    let mut m2 = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m2.load_cartridge_bytes(neo).unwrap();
+
+    let neutral = InputFrame::neutral();
+    let mut v = NullVideoSink;
+    let mut a = NullAudioSink::new();
+    let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+    m2.run_frame(&mut ctx).unwrap();
+
+    assert_eq!(read_wram_u8(&m2, 0x0010_0014), 0x5A);
+    assert_eq!(
+        &m2.bus().wram[0x10..0x14],
+        &[0x91, 0xA2, 0xB3, 0xC4],
+        "all 4 rapid 68k->Z80 handshakes must complete within a single frame"
+    );
+}
+
+#[test]
+fn p2_14_15_16_and_p3_17_19_vblank_1f0_rtc_tp_watchdog_debug_step_lds_memcard() {
+    // 1. P2-14 & P2-16: step_cycles advances scanlines, asserts VBlank IRQ at line 248 ($1F0),
+    //    and completes a full frame; step_instruction steps Z80, LSPC2 timer, and watchdog.
+    let mut m = NeoGeoMachine::new();
+    let neutral = InputFrame::neutral();
+    let mut v = NullVideoSink;
+    let mut a = NullAudioSink::new();
+
+    // step_instruction steps Z80, LSPC2 timer, and watchdog
+    m.bus_mut().lspc2.write_reg16(0x06, 0x0030);
+    m.bus_mut().lspc2.write_reg16(0x0A, 1000);
+    let t0 = m.bus().lspc2.timer_counter;
+    let wd0 = m.bus().watchdog_cycles;
+    let z0 = m.z80().cycles;
+    for _ in 0..4 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert!(
+        m.bus().lspc2.timer_counter < t0,
+        "step_instruction must step LSPC2 timer"
+    );
+    assert!(m.z80().cycles > z0, "step_instruction must step Z80");
+    assert!(m.bus().watchdog_cycles > wd0 || m.bus().watchdog_kicks > 0);
+
+    // Verify VBlank IRQ fires at NEOGEO_VBLANK_IRQ_LINE (248 = $1F0), NOT line 0 ($0F8)!
+    let mut m_vb = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    // Minimal infinite loop that never acks VBlank
+    let mut prom = vec![0u8; 4096];
+    prom[0..4].copy_from_slice(&0x0010_F000u32.to_be_bytes());
+    prom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    prom[0x200..0x202].copy_from_slice(&0x60FEu16.to_be_bytes()); // BRA.S -2
+    m_vb.load_cartridge_bytes(prom).unwrap();
+
+    let mut saw_vblank_line = None;
+    let mut completed = false;
+    for _ in 0..300 {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        let st = m_vb.step_cycles(768, &mut ctx).unwrap(); // 1 scanline
+        if (m_vb.bus().lspc2.irq_pending & lspc_irq::VBLANK) != 0 && saw_vblank_line.is_none() {
+            saw_vblank_line = Some(m_vb.bus().lspc2.current_line);
+        }
+        if st.frame_completed {
+            completed = true;
+            break;
+        }
+    }
+    assert_eq!(
+        saw_vblank_line,
+        Some(NEOGEO_VBLANK_IRQ_LINE),
+        "VBlank IRQ must assert at line 248 ($1F0), not line 0 ($0F8)"
+    );
+    assert!(
+        completed,
+        "step_cycles must advance through frame completion"
+    );
+
+    // 1b. P2-14 mid-slice timer arming: arming a short 40-dot timer mid-scanline fires
+    //     on the SAME scanline (not delayed until dot 320)!
+    let mut m_mid = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    let mut prom_mid = vec![0u8; 4096];
+    let (user_mid, ipl2_mid) = {
+        let mut a = TestAsm::new(&mut prom_mid, 0x0200);
+        let user_mid = a.cur as u32;
+        // Arm 40-pixel one-shot timer (bit 5 | bit 4 = 0x0030) and record vcounter on entry & IRQ!
+        a.w16(0x46FC); // MOVE #$2000, SR
+        a.w16(0x2000);
+        a.w16(0x33F9); // MOVE.W $3C0006, $100020 (vcounter before arming)
+        a.w32(0x003C_0006);
+        a.w32(0x0010_0020);
+        a.w16(0x33FC); // REG_LSPCMODE = 0x0030 (reload on TIMERLOW + IRQ en)
+        a.w16(0x0030);
+        a.w32(0x003C_0006);
+        a.w16(0x33FC); // REG_TIMERHIGH = 0
+        a.w16(0x0000);
+        a.w32(0x003C_0008);
+        a.w16(0x33FC); // REG_TIMERLOW = 40 (short 40-dot timer!)
+        a.w16(40);
+        a.w32(0x003C_000A);
+        let spin = a.cur as u32;
+        a.w16(0x4E72); // STOP #$2000
+        a.w16(0x2000);
+        a.w16(0x4EF9);
+        a.w32(spin);
+
+        let ipl2_mid = a.cur as u32;
+        a.w16(0x33FC); // Ack timer IRQ
+        a.w16(0x0002);
+        a.w32(0x003C_000C);
+        a.w16(0x33F9); // MOVE.W $3C0006, $100022 (vcounter when timer IRQ fired!)
+        a.w32(0x003C_0006);
+        a.w32(0x0010_0022);
+        a.w16(0x5279); // ADDQ.W #1, $100024
+        a.w32(0x0010_0024);
+        a.w16(0x4E73); // RTE
+        (user_mid, ipl2_mid)
+    };
+    prom_mid[0x0100..0x0108].copy_from_slice(b"NEO-GEO\0");
+    prom_mid[0x0064..0x0068].copy_from_slice(&bios_entries::SYSTEM_INT1.to_be_bytes());
+    prom_mid[0x0068..0x006C].copy_from_slice(&ipl2_mid.to_be_bytes());
+    prom_mid[0x0122..0x0124].copy_from_slice(&0x4EF9u16.to_be_bytes());
+    prom_mid[0x0124..0x0128].copy_from_slice(&user_mid.to_be_bytes());
+    m_mid.load_cartridge_bytes(prom_mid).unwrap();
+    {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m_mid.run_frame(&mut ctx).unwrap();
+    }
+    assert_eq!(read_wram_u16(&m_mid, 0x0010_0024), 1);
+    let vc_arm = read_wram_u16(&m_mid, 0x0010_0020) >> 7;
+    let vc_fire = read_wram_u16(&m_mid, 0x0010_0022) >> 7;
+    assert!(
+        vc_fire.wrapping_sub(vc_arm) <= 1,
+        "40-dot mid-slice timer must fire promptly (armed vcnt={vc_arm}, fired vcnt={vc_fire})"
+    );
+
+    // 2. P2-15: μPD4990A TP rate commands 4..=11 & Hold-mode 1 Hz DATA_OUT pulse
+    let send_rtc_cmd = |b: &mut wasmulator_neogeo::NeoGeoBus, cmd: u8| {
+        for bit in 0..4u8 {
+            let d = (cmd >> bit) & 1;
+            b.write8(0x38_0051, d);
+            b.write8(0x38_0051, d | 0x02);
+            b.write8(0x38_0051, d);
+        }
+        b.write8(0x38_0051, 0x04);
+        b.write8(0x38_0051, 0x00);
+    };
+    let mut m_rtc = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    let rtc_bus = m_rtc.bus_mut();
+    // Command 7 = 4096 Hz TP (half-period 1465 cycles)
+    send_rtc_cmd(rtc_bus, 7);
+    let tp0 = rtc_bus.rtc.tp_out;
+    rtc_bus.rtc.tick_m68k_cycles(1465);
+    assert_ne!(
+        rtc_bus.rtc.tp_out, tp0,
+        "cmd 7 (4096 Hz) must toggle TP at 1465 cycles"
+    );
+    // Command 8 = 1s TP (half-period 6_000_000 cycles)
+    send_rtc_cmd(rtc_bus, 8);
+    let tp1 = rtc_bus.rtc.tp_out;
+    rtc_bus.rtc.tick_m68k_cycles(200_000);
+    assert_eq!(
+        rtc_bus.rtc.tp_out, tp1,
+        "cmd 8 (1s) must not toggle after 200k cycles"
+    );
+    rtc_bus.rtc.tick_m68k_cycles(5_800_000);
+    assert_ne!(
+        rtc_bus.rtc.tp_out, tp1,
+        "cmd 8 (1s) must toggle at 6M cycles"
+    );
+    // Command 0 (Hold): DATA_OUT outputs 1 Hz pulse (low first 0.5s, high second 0.5s)
+    rtc_bus.rtc.reset();
+    send_rtc_cmd(rtc_bus, 0);
+    rtc_bus.rtc.tick_m68k_cycles(3_000_000);
+    assert!(!rtc_bus.rtc.data_out, "Hold 1 Hz DATA_OUT low at 0.25s");
+    rtc_bus.rtc.tick_m68k_cycles(6_000_000); // 0.75s
+    assert!(rtc_bus.rtc.data_out, "Hold 1 Hz DATA_OUT high at 0.75s");
+    rtc_bus.rtc.tick_m68k_cycles(6_000_000); // 1.25s
+    assert!(!rtc_bus.rtc.data_out, "Hold 1 Hz DATA_OUT low at 1.25s");
+
+    // 3. P2-15: Watchdog full warm reset clears dirty hardware latches
+    let mut m_wd = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_wd.bus_mut().p_bank = 3;
+    m_wd.bus_mut().sram_write_enable = true;
+    m_wd.bus_mut().lspc2.shadow_mode = true;
+    m_wd.bus_mut().lspc2.palette_bank = 1;
+    m_wd.bus_mut()
+        .tick_m68k_peripherals(NEOGEO_WATCHDOG_TIMEOUT_CYCLES);
+    assert!(m_wd.bus().watchdog_reset_pending);
+    {
+        let mut ctx = FrameContext::new(&neutral, &mut v, &mut a);
+        m_wd.step_instruction(&mut ctx, None).unwrap();
+    }
+    assert_eq!(m_wd.bus().watchdog_resets, 1);
+    assert_eq!(m_wd.bus().p_bank, 0);
+    assert!(!m_wd.bus().sram_write_enable);
+    assert!(!m_wd.bus().lspc2.shadow_mode);
+    assert_eq!(m_wd.bus().lspc2.palette_bank, 0);
+    assert!(m_wd.bus().use_bios_vectors);
+
+    // 4. P3-17: System latch write8 gated on odd-byte `/LDS` (`(a & 1) == 1`)
+    let mut m_lds = NeoGeoMachine::new_empty(NeoGeoConfig::default());
+    m_lds.bus_mut().write8(0x3A_0010, 0); // even byte -> ignored
+    assert!(!m_lds.bus().lspc2.shadow_mode);
+    m_lds.bus_mut().write8(0x3A_0011, 0); // odd byte -> latched!
+    assert!(m_lds.bus().lspc2.shadow_mode);
+    m_lds.bus_mut().write8(0x3A_000E, 0); // even byte -> ignored
+    assert_eq!(m_lds.bus().lspc2.palette_bank, 0);
+    m_lds.bus_mut().write8(0x3A_000F, 0); // odd byte -> latched!
+    assert_eq!(m_lds.bus().lspc2.palette_bank, 1);
+
+    // 5. P3-19c: Memory card presence reflects mount/eject in REG_STATUS_B bits 4..5
+    assert_eq!(m_lds.bus().peek8(0x38_0000) & 0x30, 0x00); // inserted
+    m_lds.eject_media(media_slots::MEMCARD).unwrap();
+    assert_eq!(m_lds.bus().peek8(0x38_0000) & 0x30, 0x30); // absent
+    assert_eq!(m_lds.bus().peek8(0x80_0001), 0xFF);
+    m_lds
+        .mount_media(
+            media_slots::MEMCARD,
+            Box::new(MemoryBlockStorage::new_zeroed(NEOGEO_MEMCARD_BYTES, true)),
+        )
+        .unwrap();
+    assert_eq!(m_lds.bus().peek8(0x38_0000) & 0x30, 0x00); // inserted again
 }

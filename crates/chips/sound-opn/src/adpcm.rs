@@ -651,8 +651,8 @@ impl Ym2610AdpcmB {
     pub const fn new() -> Self {
         Self {
             ctrl: 0,
-            pan_left: true,
-            pan_right: true,
+            pan_left: false,
+            pan_right: false,
             start_addr: 0,
             end_addr: 0,
             delta_n: 0,
@@ -719,6 +719,10 @@ impl Ym2610AdpcmB {
                         self.prev_signal = 0;
                         self.step = ADPCM_STEP_MIN;
                         self.busy = true;
+                    } else {
+                        // Clearing START (bit 7 = 0) stops active playback immediately.
+                        self.busy = false;
+                        self.last_output = (0, 0);
                     }
                 }
             }

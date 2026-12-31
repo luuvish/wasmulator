@@ -23,7 +23,9 @@ use wasmulator_runtime::{
 };
 
 use crate::audio::NeoGeoAudio;
-use crate::hle_bios::{build_clean_room_hle_bios, build_clean_room_sfix_rom};
+use crate::hle_bios::{
+    build_clean_room_hle_bios, build_clean_room_sfix_rom, build_clean_room_sm1_rom,
+};
 use crate::input::NeoGeoInput;
 use crate::lspc2::Lspc2;
 use crate::profile::{
@@ -56,7 +58,9 @@ pub struct NeoGeoBus {
     pub memcard: Vec<u8>,
     pub memcard_storage: Option<Box<dyn BlockStorage>>,
     pub memcard_dirty: bool,
-    /// `64 KiB` MVS Backup NVRAM (`$D00000..$D0FFFF`).
+    /// True when an AES/MVS Memory Card is inserted (`REG_STATUS_B` bits `4..5 = 00`).
+    pub memcard_inserted: bool,
+    /// `64 KiB` MVS Backup NVRAM (`$D00000..$D0FFFF`, mapped on MVS mode only).
     pub nvram: Vec<u8>,
     pub nvram_storage: Option<Box<dyn BlockStorage>>,
     pub nvram_dirty: bool,
@@ -67,6 +71,8 @@ pub struct NeoGeoBus {
     pub byo_bios: Option<Vec<u8>>,
     /// Clean-room 128 KiB 8×8 SFIX ASCII font ROM.
     pub bios_sfix: Vec<u8>,
+    /// Clean-room 256 B Z80 `SM1` handshake ROM mapped while `use_bios_fix || m_rom.is_empty()`.
+    pub bios_sm1: Vec<u8>,
 
     /// Mounted cartridge (resident P/S/M + zero-copy `BlockStorage` LRU C/V).
     pub cart: NeoGeoCartridge,
@@ -107,6 +113,16 @@ pub struct NeoGeoBus {
     pub z80_nmi_pending: bool,
     /// Four programmable M-ROM bank registers: `[16K@$8000, 8K@$C000, 4K@$E000, 2K@$F000]`.
     pub z80_banks: [u8; 4],
+    /// Transient scheduler flag: breaks current 68k sub-line slice immediately on `$320000` write,
+    /// LSPC2 timer arming, or `REG_CRTFIX` Z80 ROM switch.
+    pub m68k_slice_break: bool,
+    /// Transient countdown (in 6 MHz pixels) keeping tight 68k↔Z80 sub-slice sync right after a
+    /// `$320000` sound command write until Z80 replies or the window elapses.
+    pub z80_handshake_pixels: u16,
+    /// Transient flag set when `REG_CRTFIX` switches Z80 from board `SM1` to cartridge `M1`.
+    pub z80_reset_pending: bool,
+    /// Transient flag set when Z80 toggles NMI enable while an NMI is already pending.
+    pub z80_nmi_sync_requested: bool,
 
     // ---- Hardware Watchdog ----
     /// Elapsed 68000 cycles since the last `$300001` watchdog kick.
@@ -126,6 +142,7 @@ impl NeoGeoBus {
     pub fn new(config: NeoGeoConfig) -> Self {
         let hle_bios = build_clean_room_hle_bios(config.machine_mode, config.region);
         let bios_sfix = build_clean_room_sfix_rom();
+        let bios_sm1 = build_clean_room_sm1_rom();
         let mut dirty_pages = DirtyPageBitset::for_byte_len(NEOGEO_WRAM_BYTES);
         dirty_pages.mark_all_dirty();
 
@@ -137,12 +154,14 @@ impl NeoGeoBus {
             memcard: vec![0u8; NEOGEO_MEMCARD_BYTES],
             memcard_storage: None,
             memcard_dirty: false,
+            memcard_inserted: true,
             nvram: vec![0u8; NEOGEO_NVRAM_BYTES],
             nvram_storage: None,
             nvram_dirty: false,
             hle_bios,
             byo_bios: None,
             bios_sfix,
+            bios_sm1,
             cart: NeoGeoCartridge::empty(),
             cart_mounted: false,
             lspc2: Lspc2::new(config.sprite_limit),
@@ -161,6 +180,10 @@ impl NeoGeoBus {
             z80_nmi_enable: false,
             z80_nmi_pending: false,
             z80_banks: DEFAULT_Z80_BANKS,
+            m68k_slice_break: false,
+            z80_handshake_pixels: 0,
+            z80_reset_pending: false,
+            z80_nmi_sync_requested: false,
             watchdog_cycles: 0,
             watchdog_reset_pending: false,
             watchdog_kicks: 0,
@@ -218,6 +241,10 @@ impl NeoGeoBus {
         self.z80_nmi_enable = false;
         self.z80_nmi_pending = false;
         self.z80_banks = DEFAULT_Z80_BANKS;
+        self.m68k_slice_break = false;
+        self.z80_handshake_pixels = 0;
+        self.z80_reset_pending = false;
+        self.z80_nmi_sync_requested = false;
         self.watchdog_cycles = 0;
         self.watchdog_reset_pending = false;
         self.step_mem_accesses.clear();
@@ -258,6 +285,7 @@ impl NeoGeoBus {
         }
         self.memcard_storage = Some(storage);
         self.memcard_dirty = false;
+        self.memcard_inserted = true;
         Ok(())
     }
 
@@ -324,7 +352,15 @@ impl NeoGeoBus {
             0x08 | 0x09 => self.memcard_reg_select = true,
             0x18 | 0x19 => self.memcard_reg_select = false,
             0x0A | 0x0B => self.lspc2.use_bios_fix = true,
-            0x1A | 0x1B => self.lspc2.use_bios_fix = false,
+            0x1A | 0x1B => {
+                let was_bios = self.lspc2.use_bios_fix;
+                self.lspc2.use_bios_fix = false;
+                if was_bios && !self.cart.m_rom.is_empty() {
+                    // Switching Z80 from board SM1 to cart M1 boots cart M1 cleanly at $0000.
+                    self.z80_reset_pending = true;
+                    self.m68k_slice_break = true;
+                }
+            }
             0x0C | 0x0D => self.sram_write_enable = false,
             0x1C | 0x1D => self.sram_write_enable = true,
             0x0E | 0x0F => self.lspc2.palette_bank = 1,
@@ -342,8 +378,10 @@ impl NeoGeoBus {
             local
         } else {
             let extra = len - 0x10_0000;
-            let bank_off = (usize::from(self.p_bank) * 0x10_0000) % extra;
-            0x10_0000 + bank_off + local
+            let num_banks = extra.div_ceil(0x10_0000);
+            let bank_off = (usize::from(self.p_bank) % num_banks) * 0x10_0000;
+            let bank_span = (extra - bank_off).min(0x10_0000);
+            0x10_0000 + bank_off + (local % bank_span)
         }
     }
 
@@ -424,8 +462,20 @@ impl NeoGeoBus {
 
     // ---- Z80 Sub-Bus Helpers ----
 
+    /// Returns `true` when the board's clean-room Z80 `SM1` ROM is active (`REG_BRDFIX` or no M1).
+    #[inline]
+    pub fn using_bios_sm1(&self) -> bool {
+        self.lspc2.use_bios_fix || self.cart.m_rom.is_empty()
+    }
+
     #[inline]
     pub fn z80_read_mem(&self, addr: u16) -> u8 {
+        if addr >= 0xF800 {
+            return self.z80_ram[usize::from(addr & 0x07FF)];
+        }
+        if self.using_bios_sm1() {
+            return self.bios_sm1[usize::from(addr) % self.bios_sm1.len()];
+        }
         match addr {
             0x0000..=0x7FFF => self.cart.read_m8(usize::from(addr)),
             0x8000..=0xBFFF => {
@@ -495,8 +545,12 @@ impl BusM68k for NeoGeoBus {
             0x3C_0000..=0x3D_FFFF => self.lspc2.read_reg16(a),
             0x40_0000..=0x7F_FFFF => self.lspc2.read_palette_word(((a & 0x1FFF) >> 1) as usize),
             0x80_0000..=0xBF_FFFF => {
-                let idx = ((a >> 1) as usize) & (NEOGEO_MEMCARD_BYTES - 1);
-                0xFF00 | u16::from(self.memcard[idx])
+                if self.memcard_inserted {
+                    let idx = ((a >> 1) as usize) & (NEOGEO_MEMCARD_BYTES - 1);
+                    0xFF00 | u16::from(self.memcard[idx])
+                } else {
+                    0xFFFF
+                }
             }
             0xC0_0000..=0xCF_FFFF => {
                 let bios = self.active_bios();
@@ -504,11 +558,15 @@ impl BusM68k for NeoGeoBus {
                 u16::from_be_bytes([bios[off], bios[(off + 1) & (NEOGEO_BIOS_BYTES - 1)]])
             }
             0xD0_0000..=0xDF_FFFF => {
-                let off = (a as usize) & (NEOGEO_NVRAM_BYTES - 1);
-                u16::from_be_bytes([
-                    self.nvram[off],
-                    self.nvram[(off + 1) & (NEOGEO_NVRAM_BYTES - 1)],
-                ])
+                if self.config.machine_mode.is_mvs() {
+                    let off = (a as usize) & (NEOGEO_NVRAM_BYTES - 1);
+                    u16::from_be_bytes([
+                        self.nvram[off],
+                        self.nvram[(off + 1) & (NEOGEO_NVRAM_BYTES - 1)],
+                    ])
+                } else {
+                    0xFFFF
+                }
             }
             _ => {
                 let hi = self.peek8(a);
@@ -534,7 +592,8 @@ impl BusM68k for NeoGeoBus {
                 self.wram[off] = val;
                 self.dirty_pages.mark_addr_dirty(off as u32);
             }
-            0x2F_FFF0..=0x2F_FFFF => {
+            0x20_0000..=0x2F_FFFF => {
+                // Standard PROGBK1 carts latch `p_bank` on any write across `$200000..$2FFFFF`.
                 self.p_bank = val;
             }
             0x30_0000..=0x31_FFFF => {
@@ -547,6 +606,8 @@ impl BusM68k for NeoGeoBus {
                     // 68k -> Z80 NMI command latch ($320000)
                     self.sound_cmd = val;
                     self.z80_nmi_pending = true;
+                    self.m68k_slice_break = true;
+                    self.z80_handshake_pixels = 96;
                 }
             }
             0x38_0000..=0x39_FFFF => {
@@ -559,12 +620,19 @@ impl BusM68k for NeoGeoBus {
                 }
             }
             0x3A_0000..=0x3B_FFFF => {
-                self.write_system_latch(a);
+                // 74HC259 system latch is gated by `/LDS` (odd byte or word writes only).
+                if (a & 1) == 1 {
+                    self.write_system_latch(a);
+                }
             }
             0x3C_0000..=0x3D_FFFF => {
                 // Byte write to LSPC2 register replicates byte across word (hardware behavior).
+                let reg = a & 0x0E;
                 let w = u16::from_be_bytes([val, val]);
-                self.lspc2.write_reg16(a & !1, w);
+                self.lspc2.write_reg16(reg, w);
+                if reg == 0x06 || reg == 0x0A {
+                    self.m68k_slice_break = true;
+                }
             }
             0x40_0000..=0x7F_FFFF => {
                 let word_idx = ((a & 0x1FFF) >> 1) as usize;
@@ -577,7 +645,11 @@ impl BusM68k for NeoGeoBus {
                 self.lspc2.write_palette_word(word_idx, next);
             }
             0x80_0000..=0xBF_FFFF => {
-                if (a & 1) == 1 && self.memcard_unlock1 && self.memcard_unlock2 {
+                if self.memcard_inserted
+                    && (a & 1) == 1
+                    && self.memcard_unlock1
+                    && self.memcard_unlock2
+                {
                     if self.memcard_reg_select {
                         self.memcard_bank = val;
                     } else {
@@ -589,7 +661,9 @@ impl BusM68k for NeoGeoBus {
                     }
                 }
             }
-            0xD0_0000..=0xDF_FFFF if self.sram_write_enable => {
+            0xD0_0000..=0xDF_FFFF
+                if self.config.machine_mode.is_mvs() && self.sram_write_enable =>
+            {
                 let off = (a as usize) & (NEOGEO_NVRAM_BYTES - 1);
                 if self.nvram[off] != val {
                     self.nvram[off] = val;
@@ -614,7 +688,7 @@ impl BusM68k for NeoGeoBus {
                 self.wram[(off + 1) & (NEOGEO_WRAM_BYTES - 1)] = lo;
                 self.dirty_pages.mark_addr_dirty(off as u32);
             }
-            0x2F_FFF0..=0x2F_FFFF => {
+            0x20_0000..=0x2F_FFFF => {
                 self.p_bank = (val & 0xFF) as u8;
             }
             0x30_0000..=0x31_FFFF => {
@@ -624,6 +698,8 @@ impl BusM68k for NeoGeoBus {
             0x32_0000..=0x33_FFFF => {
                 self.sound_cmd = (val >> 8) as u8;
                 self.z80_nmi_pending = true;
+                self.m68k_slice_break = true;
+                self.z80_handshake_pixels = 96;
             }
             0x38_0000..=0x39_FFFF => match (a | 1) & 0xFF {
                 0x01 => self.input.poutput = (val & 0xFF) as u8,
@@ -634,14 +710,18 @@ impl BusM68k for NeoGeoBus {
                 self.write_system_latch(a | 1);
             }
             0x3C_0000..=0x3D_FFFF => {
-                self.lspc2.write_reg16(a, val);
+                let reg = a & 0x0E;
+                self.lspc2.write_reg16(reg, val);
+                if reg == 0x06 || reg == 0x0A {
+                    self.m68k_slice_break = true;
+                }
             }
             0x40_0000..=0x7F_FFFF => {
                 self.lspc2
                     .write_palette_word(((a & 0x1FFF) >> 1) as usize, val);
             }
             0x80_0000..=0xBF_FFFF => {
-                if self.memcard_unlock1 && self.memcard_unlock2 {
+                if self.memcard_inserted && self.memcard_unlock1 && self.memcard_unlock2 {
                     let lo = (val & 0xFF) as u8;
                     if self.memcard_reg_select {
                         self.memcard_bank = lo;
@@ -654,7 +734,9 @@ impl BusM68k for NeoGeoBus {
                     }
                 }
             }
-            0xD0_0000..=0xDF_FFFF if self.sram_write_enable => {
+            0xD0_0000..=0xDF_FFFF
+                if self.config.machine_mode.is_mvs() && self.sram_write_enable =>
+            {
                 let off = (a as usize) & (NEOGEO_NVRAM_BYTES - 1);
                 let [hi, lo] = val.to_be_bytes();
                 let next_off = (off + 1) & (NEOGEO_NVRAM_BYTES - 1);
@@ -688,6 +770,8 @@ impl BusM68k for NeoGeoBus {
             0x30_0000..=0x31_FFFF => {
                 if (a & 1) == 0 {
                     self.input.read_p1cnt()
+                } else if (a & 0x81) == 0x81 {
+                    self.input.read_systype(self.config.machine_mode)
                 } else {
                     self.input
                         .read_dipsw(self.config.machine_mode, self.config.dip_switches)
@@ -710,7 +794,8 @@ impl BusM68k for NeoGeoBus {
             }
             0x38_0000..=0x39_FFFF => {
                 if (a & 1) == 0 {
-                    self.input.read_status_b(self.config.machine_mode, true)
+                    self.input
+                        .read_status_b(self.config.machine_mode, self.memcard_inserted)
                 } else {
                     0xFF
                 }
@@ -732,7 +817,7 @@ impl BusM68k for NeoGeoBus {
                 }
             }
             0x80_0000..=0xBF_FFFF => {
-                if (a & 1) == 0 {
+                if (a & 1) == 0 || !self.memcard_inserted {
                     0xFF
                 } else {
                     self.memcard[((a >> 1) as usize) & (NEOGEO_MEMCARD_BYTES - 1)]
@@ -742,7 +827,9 @@ impl BusM68k for NeoGeoBus {
                 let bios = self.active_bios();
                 bios[(a as usize) & (NEOGEO_BIOS_BYTES - 1)]
             }
-            0xD0_0000..=0xDF_FFFF => self.nvram[(a as usize) & (NEOGEO_NVRAM_BYTES - 1)],
+            0xD0_0000..=0xDF_FFFF if self.config.machine_mode.is_mvs() => {
+                self.nvram[(a as usize) & (NEOGEO_NVRAM_BYTES - 1)]
+            }
             _ => 0xFF,
         }
     }
@@ -788,39 +875,48 @@ impl BusZ80 for Z80BusView<'_> {
     #[inline]
     fn read_io(&mut self, port: u16) -> u8 {
         let bank = (port >> 8) as u8;
-        match (port & 0xFF) as u8 {
-            0x00 => self.bus.sound_cmd,
-            0x04..=0x07 => self.bus.audio.read_port(port as u8),
-            // Neo Geo Z80 M-ROM programmable bank windows (bank number in upper address byte!).
+        // NEO-D0 decodes Z80 I/O via `port & 0x0C` (bits 3..2):
+        // 0x00 = cmd latch + NMI ack, 0x04 = YM2610, 0x08 = M-ROM bank windows, 0x0C = returns 0x00.
+        match port & 0x0C {
+            0x00 => {
+                self.bus.z80_nmi_pending = false;
+                self.bus.sound_cmd
+            }
+            0x04 => self.bus.audio.read_port((port & 0x03) as u8),
             0x08 => {
-                self.bus.z80_banks[3] = bank; // $F000..$F7FF (2 KiB)
+                match port & 0x03 {
+                    0 => self.bus.z80_banks[3] = bank, // $F000..$F7FF (2 KiB)
+                    1 => self.bus.z80_banks[2] = bank, // $E000..$EFFF (4 KiB)
+                    2 => self.bus.z80_banks[1] = bank, // $C000..$DFFF (8 KiB)
+                    _ => self.bus.z80_banks[0] = bank, // $8000..$BFFF (16 KiB)
+                }
                 0x00
             }
-            0x09 => {
-                self.bus.z80_banks[2] = bank; // $E000..$EFFF (4 KiB)
-                0x00
-            }
-            0x0A => {
-                self.bus.z80_banks[1] = bank; // $C000..$DFFF (8 KiB)
-                0x00
-            }
-            0x0B => {
-                self.bus.z80_banks[0] = bank; // $8000..$BFFF (16 KiB)
-                0x00
-            }
-            _ => 0xFF,
+            _ => 0x00,
         }
     }
 
     #[inline]
     fn write_io(&mut self, port: u16, val: u8) {
-        match (port & 0xFF) as u8 {
-            0x00 => self.bus.sound_cmd = 0x00,
-            0x04..=0x07 => self.bus.audio.write_port(port as u8, val),
-            0x08 => self.bus.z80_nmi_enable = true,
-            0x0C => self.bus.sound_reply = val,
-            0x18 => self.bus.z80_nmi_enable = false,
-            _ => {}
+        // NEO-D0 decodes Z80 I/O writes via `port & 0x0C`:
+        // 0x00 = clear cmd & NMI latch, 0x04 = YM2610, 0x08 = NMI enable !(port & 0x10), 0x0C = reply.
+        match port & 0x0C {
+            0x00 => {
+                self.bus.sound_cmd = 0x00;
+                self.bus.z80_nmi_pending = false;
+            }
+            0x04 => self.bus.audio.write_port((port & 0x03) as u8, val),
+            0x08 => {
+                let enable = (port & 0x10) == 0;
+                self.bus.z80_nmi_enable = enable;
+                if enable && self.bus.z80_nmi_pending {
+                    self.bus.z80_nmi_sync_requested = true;
+                }
+            }
+            _ => {
+                self.bus.sound_reply = val;
+                self.bus.z80_handshake_pixels = 0;
+            }
         }
     }
 }

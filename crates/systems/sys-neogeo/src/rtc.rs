@@ -25,12 +25,16 @@ pub struct Upd4990aRtc {
     pub shift_reg: u64,
     /// Current serial output bit (`DATA_OUT` on `$320001` bit 7).
     pub data_out: bool,
-    /// Current time-pulse output bit (`TP` on `$320001` bit 6, toggles at nominal 64 Hz).
+    /// Current time-pulse output bit (`TP` on `$320001` bit 6).
     pub tp_out: bool,
     /// Deterministic sub-second cycle accumulator (in 68000 cycles @ `12 MHz`).
     pub cycle_accum: u32,
-    /// Sub-TP cycle accumulator (`12_000_000 / 128 = 93_750` 68k cycles per half-period).
+    /// Sub-TP cycle accumulator (in 68000 cycles @ `12 MHz`).
     pub tp_accum: u32,
+    /// Selected `μPD4990A` TP rate command (`4=64Hz`, `5=256Hz`, `6=2048Hz`, `7=4096Hz`,
+    /// `8=1s`, `9=10s`, `10=30s`, `11=60s`).
+    #[serde(default = "default_tp_mode")]
+    pub tp_mode: u8,
 
     /// BCD-compatible binary calendar fields.
     pub second: u8,
@@ -48,6 +52,10 @@ impl Default for Upd4990aRtc {
     }
 }
 
+const fn default_tp_mode() -> u8 {
+    4
+}
+
 impl Upd4990aRtc {
     pub const fn new() -> Self {
         Self {
@@ -59,6 +67,7 @@ impl Upd4990aRtc {
             tp_out: false,
             cycle_accum: 0,
             tp_accum: 0,
+            tp_mode: 4, // 64 Hz default TP rate
             second: 0,
             minute: 0,
             hour: 0,
@@ -66,6 +75,22 @@ impl Upd4990aRtc {
             month: INITIAL_MONTH,
             weekday: INITIAL_WEEKDAY,
             year: INITIAL_YEAR_2D,
+        }
+    }
+
+    /// Returns the half-period in 68000 cycles (`12 MHz`) for the active `μPD4990A` TP rate.
+    #[inline]
+    pub const fn tp_half_period_cycles(&self) -> u32 {
+        match self.tp_mode {
+            4 => 93_750,       // 64 Hz   (12_000_000 / 128)
+            5 => 23_438,       // 256 Hz  (12_000_000 / 512)
+            6 => 2_930,        // 2048 Hz (12_000_000 / 4096)
+            7 => 1_465,        // 4096 Hz (12_000_000 / 8192)
+            8 => 6_000_000,    // 1 s     (0.5 s half-period)
+            9 => 60_000_000,   // 10 s    (5 s half-period)
+            10 => 180_000_000, // 30 s   (15 s half-period)
+            11 => 360_000_000, // 60 s   (30 s half-period)
+            _ => 93_750,
         }
     }
 
@@ -127,10 +152,11 @@ impl Upd4990aRtc {
     /// Advances the RTC deterministically by `m68k_cycles` (`12.0 MHz` clock).
     #[inline]
     pub fn tick_m68k_cycles(&mut self, m68k_cycles: u32) {
-        // 64 Hz TP pulse half-period = 12_000_000 / 128 = 93_750 cycles.
+        // Configurable TP pulse half-period (commands 4..=11: 64Hz..60s).
+        let half_period = self.tp_half_period_cycles();
         self.tp_accum = self.tp_accum.wrapping_add(m68k_cycles);
-        while self.tp_accum >= 93_750 {
-            self.tp_accum -= 93_750;
+        while self.tp_accum >= half_period {
+            self.tp_accum -= half_period;
             self.tp_out = !self.tp_out;
         }
 
@@ -139,6 +165,11 @@ impl Upd4990aRtc {
         while self.cycle_accum >= 12_000_000 {
             self.cycle_accum -= 12_000_000;
             self.increment_second();
+        }
+
+        // In Register Hold mode (cmd 0), `DATA_OUT` outputs a 1 Hz pulse synced to the 1 Hz clock.
+        if self.active_cmd == 0 {
+            self.data_out = self.cycle_accum >= 6_000_000;
         }
     }
 
@@ -197,26 +228,41 @@ impl Upd4990aRtc {
 
         // Rising edge on STB latches and executes the 4-bit command.
         if stb && !prev_stb {
-            self.active_cmd = self.cmd_reg & 0x0F;
-            match self.active_cmd {
+            let cmd = self.cmd_reg & 0x0F;
+            match cmd {
                 0 => {
-                    // Register Hold
+                    // Register Hold: DATA_OUT outputs 1 Hz pulse.
+                    self.active_cmd = 0;
+                    self.data_out = self.cycle_accum >= 6_000_000;
                 }
                 1 => {
                     // Register Shift mode: present LSB on DATA_OUT.
+                    self.active_cmd = 1;
                     self.data_out = (self.shift_reg & 1) != 0;
                 }
                 2 => {
                     // Time Set & Counter Hold: commit shift register to calendar.
+                    self.active_cmd = 2;
                     self.unpack_bcd_time(self.shift_reg);
                 }
                 3 => {
                     // Time Read: snapshot current BCD calendar into 48-bit shift register.
+                    self.active_cmd = 3;
                     self.shift_reg = self.pack_bcd_time();
                     self.data_out = (self.shift_reg & 1) != 0;
                 }
+                4..=11 => {
+                    // TP rate select: 64Hz / 256Hz / 2048Hz / 4096Hz / 1s / 10s / 30s / 60s.
+                    self.tp_mode = cmd;
+                    self.tp_accum = 0;
+                }
+                12 => {
+                    // Interrupt reset: clear TP output.
+                    self.tp_out = false;
+                    self.tp_accum = 0;
+                }
                 _ => {
-                    // TP rate control / test commands (deterministic 64 Hz TP kept active).
+                    // Interval start/stop/test commands.
                 }
             }
         }

@@ -258,10 +258,11 @@ pub fn encode_crom_tile(pixels: &[[u8; 16]; 16]) -> [u8; 128] {
                 }
             }
         }
+        // Authentic `.neo` / `ROM_LOAD16_BYTE` interleave stores `[bp0, bp2, bp1, bp3]`.
         let r_off = y * 4;
-        tile[r_off..r_off + 4].copy_from_slice(&r_bp);
+        tile[r_off..r_off + 4].copy_from_slice(&[r_bp[0], r_bp[2], r_bp[1], r_bp[3]]);
         let l_off = 64 + y * 4;
-        tile[l_off..l_off + 4].copy_from_slice(&l_bp);
+        tile[l_off..l_off + 4].copy_from_slice(&[l_bp[0], l_bp[2], l_bp[1], l_bp[3]]);
     }
     tile
 }
@@ -484,8 +485,9 @@ fn build_smoke_mrom() -> Vec<u8> {
     emit_p0(&mut c, 0x26, 0xE0);
     emit_p0(&mut c, 0x27, 0x2A);
 
-    // 6. Enable Z80 NMI (`OUT ($08), A`) + reply ready `$55` (`OUT ($0C), A`) + `EI`
-    c.extend_from_slice(&[0x3E, 0x55, 0xD3, 0x08, 0xD3, 0x0C, 0xFB]);
+    // 6. Reply ready `$55` (`OUT ($0C), A`) BEFORE enabling Z80 NMI (`OUT ($08), A`) + `EI`
+    //    so a pending 68k command NMI fires cleanly after ready-reply rather than being overwritten.
+    c.extend_from_slice(&[0x3E, 0x55, 0xD3, 0x0C, 0xD3, 0x08, 0xFB]);
 
     // 7. Heartbeat loop: INC ($F803) forever
     let loop_addr = 0x0100u16 + c.len() as u16;

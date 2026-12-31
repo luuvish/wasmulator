@@ -22,6 +22,7 @@ wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"], opt
 wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
 wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
 wasmulator-sound-opn = { workspace = true, features = ["serde"] }
+miniz_oxide = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

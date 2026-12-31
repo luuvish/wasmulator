@@ -43,8 +43,8 @@ pub use bus::{
 };
 pub use debug::NEOGEO_MEMORY_REGIONS;
 pub use hle_bios::{
-    bios_entries, bios_ram, build_clean_room_hle_bios, build_clean_room_sfix_rom, encode_sfix_tile,
-    NEOGEO_SFIX_BYTES,
+    bios_entries, bios_ram, build_clean_room_hle_bios, build_clean_room_sfix_rom,
+    build_clean_room_sm1_rom, encode_sfix_tile, NEOGEO_SFIX_BYTES, NEOGEO_SM1_BYTES,
 };
 pub use input::NeoGeoInput;
 pub use lspc2::{
@@ -62,8 +62,9 @@ pub use profile::{
     NEOGEO_M68K_CLOCK_HZ, NEOGEO_M68K_CYCLES_PER_LINE, NEOGEO_MEMCARD_BYTES, NEOGEO_MVS_DESCRIPTOR,
     NEOGEO_MVS_FPS_DEN, NEOGEO_MVS_FPS_NUM, NEOGEO_MVS_MASTER_CLOCK_HZ, NEOGEO_MVS_YM2610_CLOCK_HZ,
     NEOGEO_NVRAM_BYTES, NEOGEO_PIXELS_PER_LINE, NEOGEO_TIMER_VBLANK_RELOAD_LINE,
-    NEOGEO_VCOUNTER_START, NEOGEO_WRAM_BYTES, NEOGEO_YM2610_CYCLES_PER_LINE, NEOGEO_Z80_CLOCK_HZ,
-    NEOGEO_Z80_CYCLES_PER_LINE, NEOGEO_Z80_RAM_BYTES,
+    NEOGEO_VBLANK_IRQ_LINE, NEOGEO_VCOUNTER_START, NEOGEO_WRAM_BYTES,
+    NEOGEO_YM2610_CYCLES_PER_LINE, NEOGEO_Z80_CLOCK_HZ, NEOGEO_Z80_CYCLES_PER_LINE,
+    NEOGEO_Z80_RAM_BYTES,
 };
 pub use rtc::Upd4990aRtc;
 pub use smoke_rom::{

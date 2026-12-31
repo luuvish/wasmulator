@@ -43,19 +43,20 @@ pub const ADPCM_A_STEP_INC: [i8; 8] = [-1, -1, -1, -1, 2, 5, 7, 9];
 
 /// Decode a single 4-bit YM2610 ADPCM-A nibble against `(accumulator, step_index)`.
 ///
-/// Updates `accumulator` (clamped to signed 12-bit `-2048..=2047`) and `step_index`
-/// (clamped to `0..=48`) in place, returning the newly decoded 12-bit signed sample.
+/// Updates `accumulator` (wrapping signed 12-bit `-2048..=2047`, matching YM2610 silicon) and
+/// `step_index` (clamped to `0..=48`) in place, returning the newly decoded 12-bit signed sample.
 #[inline]
 pub fn decode_adpcm_a_nibble(nibble: u8, accumulator: &mut i32, step_index: &mut u8) -> i16 {
     let mag = usize::from(nibble & 0x07);
     let idx = usize::from((*step_index).min(48));
     let step = ADPCM_A_STEP_TABLE[idx];
     let delta = ((2 * (mag as i32) + 1) * step) >> 3;
-    if (nibble & 0x08) != 0 {
-        *accumulator = (*accumulator - delta).clamp(ADPCM_A_ACC_MIN, ADPCM_A_ACC_MAX);
+    let next = if (nibble & 0x08) != 0 {
+        accumulator.wrapping_sub(delta)
     } else {
-        *accumulator = (*accumulator + delta).clamp(ADPCM_A_ACC_MIN, ADPCM_A_ACC_MAX);
-    }
+        accumulator.wrapping_add(delta)
+    };
+    *accumulator = (next << 20) >> 20;
     let next_idx = (idx as i32 + i32::from(ADPCM_A_STEP_INC[mag])).clamp(0, 48) as u8;
     *step_index = next_idx;
     *accumulator as i16
@@ -69,7 +70,20 @@ pub fn encode_adpcm_a_sample(input: i16, accumulator: &mut i32, step_index: &mut
     let sign = if diff < 0 { 0x08u8 } else { 0x00u8 };
     let abs_diff = diff.abs();
     let step = ADPCM_A_STEP_TABLE[usize::from((*step_index).min(48))];
-    let mag = ((abs_diff * 4) / step).min(7) as u8;
+    let mut mag = ((abs_diff * 4) / step).min(7) as u8;
+    // Prevent wrapping past the 12-bit signed boundary while encoding.
+    while mag > 0 {
+        let delta = ((2 * i32::from(mag) + 1) * step) >> 3;
+        let cand = if sign != 0 {
+            *accumulator - delta
+        } else {
+            *accumulator + delta
+        };
+        if (ADPCM_A_ACC_MIN..=ADPCM_A_ACC_MAX).contains(&cand) {
+            break;
+        }
+        mag -= 1;
+    }
     let nibble = sign | mag;
     let _ = decode_adpcm_a_nibble(nibble, accumulator, step_index);
     nibble
@@ -98,7 +112,7 @@ pub struct AdpcmAChannel {
     pub byte_latch: u8,
     /// Next nibble selector (`false` = high nibble `7..4`, `true` = low nibble `3..0`).
     pub nibble_low: bool,
-    /// 12-bit signed clamped ADPCM-A accumulator (`-2048..=2047`).
+    /// 12-bit signed wrapping ADPCM-A accumulator (`-2048..=2047`).
     pub accumulator: i32,
     /// 49-entry step-table index (`0..=48`).
     pub step_index: u8,
@@ -116,8 +130,8 @@ impl AdpcmAChannel {
     /// Construct a silent ADPCM-A channel in power-on reset state.
     pub const fn new() -> Self {
         Self {
-            pan_left: true,
-            pan_right: true,
+            pan_left: false,
+            pan_right: false,
             level: 0,
             start_addr: 0,
             end_addr: 0,

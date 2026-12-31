@@ -46,8 +46,11 @@ pub const NEOGEO_LINES_PER_FRAME: u16 = 264;
 pub const NEOGEO_VCOUNTER_START: u16 = 0x0F8;
 /// First active visible scanline index within `0..264` (`$110 - $0F8 = 24`).
 pub const NEOGEO_ACTIVE_LINE_START: u16 = 24;
-/// Exclusive end of active visible scanlines (`24 + 224 = 248`).
+/// Exclusive end of active visible scanlines (`24 + 224 = 248`, hardware vcounter `$1F0`).
 pub const NEOGEO_ACTIVE_LINE_END: u16 = NEOGEO_ACTIVE_LINE_START + NEOGEO_DISPLAY_HEIGHT;
+/// Scanline index where LSPC2 asserts VBlank IRQ (`IPL1`, hardware vcounter `$1F0` = line `248`),
+/// providing the full authentic 40-scanline VBlank budget (`$1F0..$1FF` + `$0F8..$10F`).
+pub const NEOGEO_VBLANK_IRQ_LINE: u16 = NEOGEO_ACTIVE_LINE_END;
 /// Scanline index where `LSPCMODE` bit 6 reloads the raster timer (`$100 - $0F8 = 8`).
 pub const NEOGEO_TIMER_VBLANK_RELOAD_LINE: u16 = 8;
 

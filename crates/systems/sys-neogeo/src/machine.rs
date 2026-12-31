@@ -25,14 +25,15 @@ use wasmulator_cpu_m68k::{CpuM68k, M68kSaveState};
 use wasmulator_cpu_z80::{CpuZ80, CPU_Z80_STATE_BYTES};
 
 use crate::audio::NeoGeoAudioSaveState;
-use crate::bus::{NeoGeoBus, Z80BusView};
+use crate::bus::{NeoGeoBus, Z80BusView, DEFAULT_Z80_BANKS};
 use crate::input::NeoGeoInput;
 use crate::lspc2::{Lspc2, Lspc2SaveState};
 use crate::profile::{
     firmware_ids, media_slots, NeoGeoBiosMode, NeoGeoConfig, NeoGeoMachineMode, NeoGeoRegion,
     NEOGEO_ACTIVE_PIXELS_PER_LINE, NEOGEO_BIOS_BYTES, NEOGEO_DISPLAY_HEIGHT, NEOGEO_DISPLAY_WIDTH,
     NEOGEO_HBLANK_PIXELS_PER_LINE, NEOGEO_LINES_PER_FRAME, NEOGEO_MEMCARD_BYTES,
-    NEOGEO_NVRAM_BYTES, NEOGEO_TIMER_VBLANK_RELOAD_LINE, NEOGEO_WRAM_BYTES, NEOGEO_Z80_RAM_BYTES,
+    NEOGEO_NVRAM_BYTES, NEOGEO_PIXELS_PER_LINE, NEOGEO_TIMER_VBLANK_RELOAD_LINE,
+    NEOGEO_VBLANK_IRQ_LINE, NEOGEO_WRAM_BYTES, NEOGEO_Z80_RAM_BYTES,
 };
 use crate::rtc::Upd4990aRtc;
 use crate::smoke_rom::build_synthetic_smoke_rom;
@@ -262,63 +263,96 @@ impl NeoGeoMachine {
 
     // ---- Dual-CPU + YM2610 + LSPC2 Pixel-Slice Execution ----
 
-    /// Advances 68000 (`2 × pixels`), Z80A (`2/3 × pixels`), YM2610 (`4/3 × pixels`), LSPC2
-    /// 32-bit pixel timer, RTC, and watchdog by `pixels` (`6.0 MHz` pixel clock ticks).
+    /// Performs a full warm reset when the hardware watchdog times out, preserving `watchdog_resets`.
     #[inline]
-    fn run_pixel_slice(&mut self, pixels: u32) -> (u64, u64) {
-        if pixels == 0 {
-            return (0, 0);
-        }
-
-        // 1. Motorola 68000 @ 12.0 MHz (`2` cycles per 6 MHz pixel)
-        let target_68k = (pixels * 2) as i32 - self.m68k_cycle_debt;
-        let mut ran_68k = 0u32;
-        let mut instrs_68k = 0u64;
-        if target_68k > 0 {
-            let budget = target_68k as u32;
-            while ran_68k < budget {
-                let c = self.m68k.step(&mut self.bus);
-                ran_68k = ran_68k.saturating_add(c);
-                instrs_68k += 1;
-            }
-            self.m68k_cycle_debt = (ran_68k as i32) - target_68k;
-        } else {
-            self.m68k_cycle_debt = -target_68k;
-        }
-
-        // 2. Hardware watchdog & μPD4990A RTC (clocked by 68k cycles)
-        self.bus.tick_m68k_peripherals(pixels * 2);
+    fn service_watchdog_reset(&mut self) {
         if self.bus.watchdog_reset_pending {
             self.bus.watchdog_reset_pending = false;
-            self.bus.watchdog_resets = self.bus.watchdog_resets.saturating_add(1);
-            self.bus.use_bios_vectors = true;
-            self.m68k.reset(&mut self.bus);
+            let resets = self.bus.watchdog_resets.saturating_add(1);
+            self.reset(ResetKind::Soft);
+            self.bus.watchdog_resets = resets;
+        }
+    }
+
+    /// Steps Z80A for `z_budget` cycles, handling `REG_CRTFIX` ROM-switch reset and prompt NMI
+    /// delivery whenever `OUT ($08)` enables NMI while a 68k command is pending.
+    #[inline]
+    fn step_z80_cycles(&mut self, z_budget: u32) {
+        if self.bus.z80_reset_pending {
+            self.bus.z80_reset_pending = false;
+            self.z80.reset();
+            self.z80.set_int_line(false);
+            self.z80.set_nmi_line(false);
+            self.bus.z80_banks = DEFAULT_Z80_BANKS;
+            self.bus.z80_nmi_enable = false;
         }
 
-        // 3. Deliver pending 68k -> Z80 NMI & YM2610 IRQ -> Z80 INT
         if self.bus.z80_nmi_pending && self.bus.z80_nmi_enable {
             self.bus.z80_nmi_pending = false;
             self.z80.trigger_nmi();
         }
         self.z80.set_int_line(self.bus.audio.irq_pending());
 
-        // 4. Zilog Z80A @ 4.0 MHz (`2 / 3` cycles per 6 MHz pixel)
-        let z_num = self
-            .z80_pixel_accum
-            .saturating_add(pixels.saturating_mul(2));
-        let z_budget = z_num / 3;
-        self.z80_pixel_accum = z_num % 3;
-        if z_budget > 0 && !self.bus.cart.m_rom.is_empty() {
+        if z_budget == 0 {
+            return;
+        }
+
+        if self.bus.z80_nmi_pending {
+            // Step instruction-by-instruction while an NMI is waiting on NMI enable (`OUT ($08)`)
+            // so the NMI triggers immediately on the next cycle instead of end-of-slice.
+            let mut spent = 0u32;
+            while spent < z_budget {
+                let c = {
+                    let mut zbus = Z80BusView { bus: &mut self.bus };
+                    self.z80.step(&mut zbus)
+                };
+                spent = spent.saturating_add(u32::from(c));
+                if self.bus.z80_nmi_sync_requested
+                    || (self.bus.z80_nmi_pending && self.bus.z80_nmi_enable)
+                {
+                    self.bus.z80_nmi_sync_requested = false;
+                    if self.bus.z80_nmi_pending && self.bus.z80_nmi_enable {
+                        self.bus.z80_nmi_pending = false;
+                        self.z80.trigger_nmi();
+                    }
+                }
+            }
+        } else {
             let mut zbus = Z80BusView { bus: &mut self.bus };
             let _ = self.z80.run_cycles(&mut zbus, z_budget);
-            // Re-check NMI in case Z80 just executed `OUT ($08), A` enabling NMI!
             if self.bus.z80_nmi_pending && self.bus.z80_nmi_enable {
                 self.bus.z80_nmi_pending = false;
                 self.z80.trigger_nmi();
             }
         }
+    }
 
-        // 5. Yamaha YM2610 @ 8.0 MHz (`4 / 3` cycles per 6 MHz pixel) with zero-`dyn` V-ROM LRU
+    /// Advances Z80A, YM2610, LSPC2 pixel timer, RTC, and watchdog for `pixels` (`6.0 MHz` ticks).
+    #[inline]
+    fn advance_peripherals_for_pixels(&mut self, pixels: u32) {
+        if pixels == 0 {
+            return;
+        }
+        // Hardware watchdog & μPD4990A RTC (clocked by 68k cycles = 2 * pixels)
+        self.bus.tick_m68k_peripherals(pixels * 2);
+        self.service_watchdog_reset();
+
+        if self.bus.z80_handshake_pixels > 0 {
+            self.bus.z80_handshake_pixels = self
+                .bus
+                .z80_handshake_pixels
+                .saturating_sub(pixels.min(u32::from(u16::MAX)) as u16);
+        }
+
+        // Zilog Z80A @ 4.0 MHz (`2 / 3` cycles per 6 MHz pixel; SM1 runs when m_rom is empty)
+        let z_num = self
+            .z80_pixel_accum
+            .saturating_add(pixels.saturating_mul(2));
+        let z_budget = z_num / 3;
+        self.z80_pixel_accum = z_num % 3;
+        self.step_z80_cycles(z_budget);
+
+        // Yamaha YM2610 @ 8.0 MHz (`4 / 3` cycles per 6 MHz pixel) with zero-`dyn` V-ROM LRU
         let ym_num = self.ym_pixel_accum.saturating_add(pixels.saturating_mul(4));
         let ym_cycles = ym_num / 3;
         self.ym_pixel_accum = ym_num % 3;
@@ -327,26 +361,133 @@ impl NeoGeoMachine {
             self.z80.set_int_line(self.bus.audio.irq_pending());
         }
 
-        // 6. LSPC2 32-bit reloadable pixel timer (`IPL2` Raster IRQ)
+        // LSPC2 32-bit reloadable pixel timer (`IPL2` Raster IRQ)
         self.bus.lspc2.step_timer_pixels(pixels);
-
-        (u64::from(ran_68k), instrs_68k)
     }
 
-    /// Executes `span_pixels` splitting cleanly at any mid-line LSPC2 timer IRQ event.
+    /// Executes `span_pixels`, splitting cleanly at any mid-line LSPC2 timer IRQ event,
+    /// mid-slice timer arming (`REG_LSPCMODE`/`REG_TIMERLOW`), or 68k↔Z80 `$320000` handshake.
     #[inline]
     fn run_scanline_span(&mut self, mut span_pixels: u32) -> (u64, u64) {
         let mut cyc = 0u64;
         let mut ins = 0u64;
         while span_pixels > 0 {
-            let step = self.bus.lspc2.pixels_until_timer_event(span_pixels).max(1);
-            let (c, i) = self.run_pixel_slice(step);
-            cyc += c;
-            ins += i;
+            let mut max_step = self.bus.lspc2.pixels_until_timer_event(span_pixels).max(1);
+            if self.bus.z80_handshake_pixels > 0 {
+                max_step = max_step.min(16);
+            }
+
+            // 1. Motorola 68000 @ 12.0 MHz (`2` cycles per 6 MHz pixel)
+            let target_68k = (max_step * 2) as i32 - self.m68k_cycle_debt;
+            let mut ran_68k = 0u32;
+            let mut instrs_68k = 0u64;
+            let mut broke_early = false;
+            self.bus.m68k_slice_break = false;
+            if target_68k > 0 {
+                let budget = target_68k as u32;
+                while ran_68k < budget {
+                    let c = self.m68k.step(&mut self.bus);
+                    ran_68k = ran_68k.saturating_add(c);
+                    instrs_68k += 1;
+                    if self.bus.m68k_slice_break {
+                        broke_early = true;
+                        break;
+                    }
+                }
+            }
+
+            let step = if broke_early {
+                self.bus.m68k_slice_break = false;
+                let total_ahead = self.m68k_cycle_debt + (ran_68k as i32);
+                let elapsed = ((total_ahead / 2).max(1) as u32).min(max_step);
+                self.m68k_cycle_debt = total_ahead - (elapsed as i32) * 2;
+                elapsed
+            } else {
+                self.m68k_cycle_debt = if target_68k > 0 {
+                    (ran_68k as i32) - target_68k
+                } else {
+                    -target_68k
+                };
+                max_step
+            };
+
+            self.advance_peripherals_for_pixels(step);
             self.bus.lspc2.line_pixel = self.bus.lspc2.line_pixel.saturating_add(step as u16);
+            cyc += u64::from(ran_68k);
+            ins += instrs_68k;
             span_pixels -= step;
         }
         (cyc, ins)
+    }
+
+    /// Advances peripherals & LSPC2 scanline/VBlank beam during debugger `step_cycles` /
+    /// `step_instruction` calls. Returns `true` when a full frame boundary is crossed.
+    fn advance_debug_step(&mut self, m68k_cycles: u32, ctx: &mut FrameContext<'_>) -> bool {
+        let pixels = (m68k_cycles / 2).max(1);
+        self.bus.tick_m68k_peripherals(m68k_cycles);
+        self.service_watchdog_reset();
+
+        if self.bus.z80_handshake_pixels > 0 {
+            self.bus.z80_handshake_pixels = self
+                .bus
+                .z80_handshake_pixels
+                .saturating_sub(pixels.min(u32::from(u16::MAX)) as u16);
+        }
+
+        let z_num = self
+            .z80_pixel_accum
+            .saturating_add(pixels.saturating_mul(2));
+        let z_budget = z_num / 3;
+        self.z80_pixel_accum = z_num % 3;
+        self.step_z80_cycles(z_budget);
+
+        let ym_num = self.ym_pixel_accum.saturating_add(pixels.saturating_mul(4));
+        let ym_cycles = ym_num / 3;
+        self.ym_pixel_accum = ym_num % 3;
+        if ym_cycles > 0 {
+            self.bus.step_audio(ym_cycles);
+            self.z80.set_int_line(self.bus.audio.irq_pending());
+        }
+
+        self.bus.lspc2.step_timer_pixels(pixels);
+
+        let mut frame_completed = false;
+        let mut rem = pixels;
+        while rem > 0 {
+            let line_rem =
+                NEOGEO_PIXELS_PER_LINE.saturating_sub(u32::from(self.bus.lspc2.line_pixel));
+            if rem < line_rem {
+                self.bus.lspc2.line_pixel = self.bus.lspc2.line_pixel.saturating_add(rem as u16);
+                break;
+            }
+            rem -= line_rem;
+            self.bus.lspc2.line_pixel = 0;
+            let next_line = self.bus.lspc2.current_line.wrapping_add(1);
+            if next_line >= NEOGEO_LINES_PER_FRAME {
+                self.present_frame(ctx);
+                self.frame_number = self.frame_number.wrapping_add(1);
+                self.bus.lspc2.begin_frame();
+                frame_completed = true;
+            } else {
+                self.bus.lspc2.current_line = next_line;
+            }
+            let cur_line = self.bus.lspc2.current_line;
+            if cur_line == NEOGEO_TIMER_VBLANK_RELOAD_LINE {
+                self.bus.lspc2.on_vblank_end_timer_reload();
+            }
+            if cur_line == NEOGEO_VBLANK_IRQ_LINE {
+                self.bus.lspc2.on_vblank_start();
+            }
+            if let Some(screen_y) = Lspc2::visible_y_for_line(cur_line) {
+                self.bus.lspc2.render_scanline(
+                    screen_y,
+                    &mut self.bus.cart,
+                    &self.bus.bios_sfix,
+                    ctx.present_video,
+                );
+            }
+        }
+        frame_completed
     }
 
     /// Presents the rendered Neo Geo framebuffer (`320×224` full or `304×224` overscan crop).
@@ -463,14 +604,13 @@ impl Machine for NeoGeoMachine {
             if line == NEOGEO_TIMER_VBLANK_RELOAD_LINE {
                 self.bus.lspc2.on_vblank_end_timer_reload();
             }
+            if line == NEOGEO_VBLANK_IRQ_LINE {
+                self.bus.lspc2.on_vblank_start();
+            }
 
-            // Phase 1: Active display portion (`320` pixels @ `6 MHz`)
-            let (c1, i1) = self.run_scanline_span(NEOGEO_ACTIVE_PIXELS_PER_LINE);
-            total_m68k_cycles += c1;
-            total_m68k_instrs += i1;
-
-            // Render visible scanline (`y = 0..224`) at HBlank transition so any raster IRQ
-            // palette/sprite writes during the previous line take effect with zero tearing.
+            // Render visible scanline (`y = 0..224`) at dot 0 (immediately after previous line's
+            // HBlank completes) so mid-line palette writes during dots `0..320` cannot
+            // retroactively alter the already-scanned line `screen_y`.
             if let Some(screen_y) = Lspc2::visible_y_for_line(line) {
                 self.bus.lspc2.render_scanline(
                     screen_y,
@@ -479,6 +619,11 @@ impl Machine for NeoGeoMachine {
                     ctx.present_video,
                 );
             }
+
+            // Phase 1: Active display portion (`320` pixels @ `6 MHz`)
+            let (c1, i1) = self.run_scanline_span(NEOGEO_ACTIVE_PIXELS_PER_LINE);
+            total_m68k_cycles += c1;
+            total_m68k_instrs += i1;
 
             // Phase 2: HBlank portion (`64` pixels @ `6 MHz`)
             let (c2, i2) = self.run_scanline_span(NEOGEO_HBLANK_PIXELS_PER_LINE);
@@ -517,6 +662,7 @@ impl Machine for NeoGeoMachine {
         let mut cycles = 0u32;
         let mut instrs = 0u32;
         let mut hit_bp = None;
+        let mut frame_completed = false;
 
         while cycles < max_cycles {
             self.bus.step_mem_accesses.clear();
@@ -524,26 +670,9 @@ impl Machine for NeoGeoMachine {
             cycles = cycles.saturating_add(c);
             instrs = instrs.saturating_add(1);
 
-            let pixels = (c / 2).max(1);
-            self.bus.tick_m68k_peripherals(c);
-            if self.bus.z80_nmi_pending && self.bus.z80_nmi_enable {
-                self.bus.z80_nmi_pending = false;
-                self.z80.trigger_nmi();
+            if self.advance_debug_step(c, ctx) {
+                frame_completed = true;
             }
-            let z_num = self
-                .z80_pixel_accum
-                .saturating_add(pixels.saturating_mul(2));
-            let z_budget = z_num / 3;
-            self.z80_pixel_accum = z_num % 3;
-            if z_budget > 0 && !self.bus.cart.m_rom.is_empty() {
-                let mut zbus = Z80BusView { bus: &mut self.bus };
-                let _ = self.z80.run_cycles(&mut zbus, z_budget);
-            }
-            let ym_num = self.ym_pixel_accum.saturating_add(pixels.saturating_mul(4));
-            let ym_cycles = ym_num / 3;
-            self.ym_pixel_accum = ym_num % 3;
-            self.bus.step_audio(ym_cycles);
-            self.bus.lspc2.step_timer_pixels(pixels);
 
             if has_mem_bp {
                 for &(cpu_id, addr, _, is_write) in &self.bus.step_mem_accesses {
@@ -568,7 +697,7 @@ impl Machine for NeoGeoMachine {
         Ok(StepStats {
             cycles_executed: cycles,
             instructions_executed: instrs,
-            frame_completed: false,
+            frame_completed,
             hit_breakpoint: hit_bp,
         })
     }
@@ -605,6 +734,7 @@ impl Machine for NeoGeoMachine {
         self.bus.step_mem_accesses.clear();
 
         let cycles = self.m68k.step(&mut self.bus);
+        let frame_completed = self.advance_debug_step(cycles, ctx);
         self.bus.track_mem_access = false;
 
         if let Some(p) = probe {
@@ -613,12 +743,6 @@ impl Machine for NeoGeoMachine {
             }
         }
 
-        let pixels = (cycles / 2).max(1);
-        self.bus.tick_m68k_peripherals(cycles);
-        let ym_num = self.ym_pixel_accum.saturating_add(pixels.saturating_mul(4));
-        let ym_cycles = ym_num / 3;
-        self.ym_pixel_accum = ym_num % 3;
-        self.bus.step_audio(ym_cycles);
         let _ = self.bus.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 
         let hit_bp = self
@@ -633,7 +757,7 @@ impl Machine for NeoGeoMachine {
         Ok(StepStats {
             cycles_executed: cycles,
             instructions_executed: 1,
-            frame_completed: false,
+            frame_completed,
             hit_breakpoint: hit_bp,
         })
     }
@@ -675,6 +799,7 @@ impl Machine for NeoGeoMachine {
                 self.bus.memcard_storage = None;
                 self.bus.memcard.fill(0);
                 self.bus.memcard_dirty = false;
+                self.bus.memcard_inserted = false;
                 Ok(())
             }
             media_slots::NVRAM => {
@@ -688,7 +813,7 @@ impl Machine for NeoGeoMachine {
         }
     }
 
-    fn mount_firmware(&mut self, slot_id: &str, data: Vec<u8>) -> Result<(), CoreError> {
+    fn mount_firmware(&mut self, slot_id: &str, mut data: Vec<u8>) -> Result<(), CoreError> {
         if slot_id != firmware_ids::NEOGEO_BIOS {
             return Err(CoreError::InvalidState(format!(
                 "unsupported Neo Geo firmware slot '{slot_id}'"
@@ -699,6 +824,22 @@ impl Machine for NeoGeoMachine {
                 "invalid Neo Geo BIOS size ({} bytes, expected exactly {NEOGEO_BIOS_BYTES} bytes)",
                 data.len()
             )));
+        }
+        // Standard MAME 128 KiB Neo Geo BIOS dumps are stored 16-bit byte-swapped
+        // (`ROM_LOAD16_WORD_SWAP`, e.g. SSP `$0010F300` as `[0x10, 0x00, 0x00, 0xF3]`,
+        // reset PC `$00C0xxxx` as `[0xC0, 0x00, ...]`, or `$C00402` `JMP` as `[0xF9, 0x4E]`).
+        // Normalize little-endian BYO BIOS images into native 68000 big-endian byte order.
+        let already_be = (data[0] == 0x00 && data[1] == 0x10)
+            || (data[4] == 0x00 && (data[5] == 0xC0 || data[5] == 0xC1))
+            || (data[0x0402] == 0x4E && data[0x0403] == 0xF9);
+        let is_byte_swapped = !already_be
+            && ((data[0] == 0x10 && data[1] == 0x00)
+                || ((data[4] == 0xC0 || data[4] == 0xC1) && data[5] == 0x00)
+                || (data[0x0402] == 0xF9 && data[0x0403] == 0x4E));
+        if is_byte_swapped {
+            for pair in data.chunks_exact_mut(2) {
+                pair.swap(0, 1);
+            }
         }
         self.bus.byo_bios = Some(data);
         self.reset(ResetKind::Hard);

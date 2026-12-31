@@ -48,9 +48,8 @@ pub mod lspc_irq {
 /// Compile-time clean-room Neo Geo LSPC2 4-bit horizontal shrink table (`h_shrink = 0..=15` ->
 /// `h_shrink + 1` ascending source pixel columns from `0..=15`).
 const fn build_x_shrink_table() -> [[u8; 16]; 16] {
-    // Symmetric activation priority per column `0..16`:
-    // h=0 -> [8], h=2 -> [4,8,12], h=7 -> [0,2,4,6,8,10,12,14], h=15 -> [0..=15].
-    const COL_PRIORITY: [u8; 16] = [7, 15, 3, 11, 1, 9, 5, 13, 0, 8, 4, 12, 2, 10, 6, 14];
+    // Exact LSPC2 silicon activation order: `8, 4, 12, 2, 14, 6, 10, 0, 9, 3, 15, 7, 13, 1, 5, 11`.
+    const COL_PRIORITY: [u8; 16] = [7, 13, 3, 9, 1, 14, 5, 11, 0, 8, 6, 15, 2, 12, 4, 10];
     let mut table = [[0u8; 16]; 16];
     let mut h = 0usize;
     while h < 16 {
@@ -71,11 +70,62 @@ const fn build_x_shrink_table() -> [[u8; 16]; 16] {
 /// Precomputed LSPC2 horizontal shrink source-column LUT (`X_SHRINK_TABLE[h_shrink][0..=h_shrink]`).
 pub const X_SHRINK_TABLE: [[u8; 16]; 16] = build_x_shrink_table();
 
-/// Clean-room vertical shrink coordinate mapper for Neo Geo LSPC2 sprites.
+/// 4-bit bit-reversal activation priority matching Neo Geo `000-lo.lo` vertical decimation.
+const Y_SHRINK_REV4: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
+/// Clean-room row-selection table for `000-lo.lo` vertical shrinking:
+/// `Y_ROW_LUT[count][k]` gives the `k`-th ascending row (`0..16`) among the `count` (`1..=16`)
+/// rows with lowest `Y_SHRINK_REV4[row]` activation priority.
+const fn build_y_row_lut() -> [[u8; 16]; 17] {
+    let mut lut = [[0u8; 16]; 17];
+    let mut count = 1usize;
+    while count <= 16 {
+        let mut out = 0usize;
+        let mut r = 0usize;
+        while r < 16 {
+            if (Y_SHRINK_REV4[r] as usize) < count {
+                lut[count][out] = r as u8;
+                out += 1;
+            }
+            r += 1;
+        }
+        count += 1;
+    }
+    lut
+}
+
+const Y_ROW_LUT: [[u8; 16]; 17] = build_y_row_lut();
+
+/// Clean-room top-half `000-lo.lo` lookup: maps `(v_shrink, idx)` with `idx <= v_shrink` to
+/// `(tile_in_top_half: 0..16, row_in_tile: 0..16)`.
+#[inline]
+const fn y_shrink_top_entry(v_shrink: u8, idx: u16) -> (u8, u8) {
+    let zoom_y = (v_shrink as u16) + 1;
+    let base_rows = (zoom_y >> 4) as u8;
+    let rem_tiles = (zoom_y & 15) as u8;
+    let mut rem = idx;
+    let mut t = 0usize;
+    while t < 16 {
+        let extra = if Y_SHRINK_REV4[t] < rem_tiles { 1 } else { 0 };
+        let rows_in_t = base_rows + extra;
+        if rem < (rows_in_t as u16) {
+            return (t as u8, Y_ROW_LUT[rows_in_t as usize][rem as usize]);
+        }
+        rem -= rows_in_t as u16;
+        t += 1;
+    }
+    (15, 15)
+}
+
+/// Clean-room vertical shrink coordinate mapper for Neo Geo LSPC2 sprites (`000-lo.lo` semantics).
 ///
 /// Maps vertical offset `dy` (`0..512`, relative to sprite top) under 8-bit `v_shrink` (`0..=255`)
 /// and 6-bit `height` (`0..=63`) to `Some((tile_in_strip: 0..32, row_in_tile: 0..16))`, or `None`
 /// if `dy` falls outside the shrunk sprite's active vertical span.
+///
+/// Top half (`dy < zoom_y`) indexes forward; bottom half (`zoom_y <= dy < 2 * zoom_y`) mirrors
+/// symmetrically from the end and complements `(tile = 31 - t, row = 15 - r)`, matching real LSPC2
+/// `000-lo.lo` hardware.
 #[inline]
 pub const fn map_y_shrink(v_shrink: u8, dy: u16, height: u8) -> Option<(u8, u8)> {
     if height == 0 {
@@ -85,25 +135,23 @@ pub const fn map_y_shrink(v_shrink: u8, dy: u16, height: u8) -> Option<(u8, u8)>
     let full_period = zoom_y * 2; // 2..=512 scanlines per 32-tile strip
 
     if height >= 33 {
-        // Full-height wrapping strip (tiles 0..31 wrap seamlessly across the screen).
+        // Full-height wrapping strip (tiles 0..31 wrap seamlessly with mirrored bottom half).
         let wrapped = dy % full_period;
         if wrapped < zoom_y {
-            let src_y = ((wrapped as u32) * 256) / (zoom_y as u32);
-            Some(((src_y >> 4) as u8, (src_y & 15) as u8))
+            Some(y_shrink_top_entry(v_shrink, wrapped))
         } else {
-            let sub = wrapped - zoom_y;
-            let src_y = ((sub as u32) * 256) / (zoom_y as u32);
-            Some((16 + ((src_y >> 4) as u8), (src_y & 15) as u8))
+            let rev_idx = (full_period - 1) - wrapped;
+            let (t, r) = y_shrink_top_entry(v_shrink, rev_idx);
+            Some((31 - t, 15 - r))
         }
     } else {
         if dy >= full_period {
             return None;
         }
         if dy < zoom_y {
-            let src_y = ((dy as u32) * 256) / (zoom_y as u32);
-            let tile = (src_y >> 4) as u8;
+            let (tile, row) = y_shrink_top_entry(v_shrink, dy);
             if tile < height {
-                Some((tile, (src_y & 15) as u8))
+                Some((tile, row))
             } else {
                 None
             }
@@ -111,11 +159,11 @@ pub const fn map_y_shrink(v_shrink: u8, dy: u16, height: u8) -> Option<(u8, u8)>
             if height <= 16 {
                 return None;
             }
-            let sub = dy - zoom_y;
-            let src_y = ((sub as u32) * 256) / (zoom_y as u32);
-            let tile = 16 + ((src_y >> 4) as u8);
+            let rev_idx = (full_period - 1) - dy;
+            let (t, r) = y_shrink_top_entry(v_shrink, rev_idx);
+            let tile = 31 - t;
             if tile < height {
-                Some((tile, (src_y & 15) as u8))
+                Some((tile, 15 - r))
             } else {
                 None
             }
@@ -127,7 +175,8 @@ pub const fn map_y_shrink(v_shrink: u8, dy: u16, height: u8) -> Option<(u8, u8)>
 /// (`[R, G, B, 0xFF]`).
 ///
 /// Bit layout (`D R0 G0 B0 | R4 R3 R2 R1 | G4 G3 G2 G1 | B4 B3 B2 B1`):
-/// - Bit 15: Dark bit (`D`, subtracts 1 step on the 6-bit resistor DAC when set)
+/// - Bit 15: Dark bit (`D`, subtracts 1 step on the 6-bit resistor DAC when set; `$8000` = `0/63`,
+///   `$0000` = `1/63`)
 /// - Bits 14/13/12: R/G/B LSB (`R0`/`G0`/`B0`)
 /// - Bits `11..8` / `7..4` / `3..0`: R/G/B upper 4 bits (`4..1`)
 /// - When `shadow` (`$3A0011`) is active, output RGB intensity is halved (`>> 1`).
@@ -138,9 +187,9 @@ pub const fn neogeo_color_to_rgba_u32(word: u16, shadow: bool) -> u32 {
     let g5 = (((word >> 3) & 0x1E) | ((word >> 13) & 1)) as u32;
     let b5 = (((word << 1) & 0x1E) | ((word >> 12) & 1)) as u32;
 
-    let r6 = if r5 == 0 { 0 } else { (r5 << 1) | (dark ^ 1) };
-    let g6 = if g5 == 0 { 0 } else { (g5 << 1) | (dark ^ 1) };
-    let b6 = if b5 == 0 { 0 } else { (b5 << 1) | (dark ^ 1) };
+    let r6 = (r5 << 1) | (dark ^ 1);
+    let g6 = (g5 << 1) | (dark ^ 1);
+    let b6 = (b5 << 1) | (dark ^ 1);
 
     let mut r8 = ((r6 * 255 + 31) / 63) as u8;
     let mut g8 = ((g6 * 255 + 31) / 63) as u8;
@@ -419,9 +468,9 @@ impl Lspc2 {
                 self.timer_reload = (self.timer_reload & 0x0000_FFFF) | (u32::from(val) << 16);
             }
             0x0A => {
-                // REG_TIMERLOW: lower 16 bits of 32-bit timer reload; immediate reload if bit 7 set.
+                // REG_TIMERLOW: lower 16 bits of 32-bit timer reload; immediate reload if bit 5 set.
                 self.timer_reload = (self.timer_reload & 0xFFFF_0000) | u32::from(val);
-                if (self.lspc_mode & 0x0080) != 0 {
+                if (self.lspc_mode & 0x0020) != 0 {
                     self.timer_counter = self.timer_reload;
                 }
             }
@@ -430,7 +479,7 @@ impl Lspc2 {
                 self.irq_pending &= !((val as u8) & 0x07);
             }
             0x0E => {
-                // REG_TIMERSTOP: bit 0 halts/resumes timer counter.
+                // REG_TIMERSTOP: bit 0 pauses timer only during PAL extra blanking lines (ignored in NTSC).
                 self.timer_stopped = (val & 0x0001) != 0;
             }
             _ => {}
@@ -459,15 +508,18 @@ impl Lspc2 {
         (self.lspc_mode & 0x0010) != 0
     }
 
-    /// Asserts VBlank IRQ (`IPL1`, acked by `$3C000C` bit 2) and steps auto-animation.
+    /// Resets per-frame raster counters at the start of frame line 0 (`vline = $0F8`).
     pub fn begin_frame(&mut self) {
         self.current_line = 0;
         self.line_pixel = 0;
         self.max_sprites_on_line = 0;
         self.total_sprites_drawn_frame = 0;
         self.raster_irqs_this_frame = 0;
+    }
 
-        // VBlank interrupt triggers at start of vertical blank (`vline = $0F8`).
+    /// Asserts VBlank IRQ (`IPL1`, acked by `$3C000C` bit 2) and steps auto-animation at
+    /// `NEOGEO_VBLANK_IRQ_LINE` (hardware `vline = $1F0`, immediately after active line 223).
+    pub fn on_vblank_start(&mut self) {
         self.irq_pending |= lspc_irq::VBLANK;
 
         // Hardware auto-animation counter ticks every `(aa_speed + 1)` frames when enabled.
@@ -495,8 +547,9 @@ impl Lspc2 {
     /// (or returns `max_pixels` if the timer will not fire during this slice).
     #[inline]
     pub fn pixels_until_timer_event(&self, max_pixels: u32) -> u32 {
-        if self.timer_stopped || max_pixels == 0 {
-            return max_pixels;
+        // REG_TIMERSTOP only affects PAL extra blanking lines; ignored in NTSC 60 Hz mode.
+        if max_pixels == 0 {
+            return 0;
         }
         // Only split scanline if timer IRQ or auto-reload can trigger within `max_pixels`.
         if self.timer_irq_enabled() && self.timer_counter < max_pixels {
@@ -510,7 +563,8 @@ impl Lspc2 {
     /// (`IPL2`) when the counter underflows past zero.
     #[inline]
     pub fn step_timer_pixels(&mut self, pixels: u32) {
-        if self.timer_stopped || pixels == 0 {
+        // REG_TIMERSTOP only pauses during PAL extra blanking lines; ignored in NTSC 60 Hz mode.
+        if pixels == 0 {
             return;
         }
         let mut rem = pixels;
@@ -525,8 +579,8 @@ impl Lspc2 {
                 self.irq_pending |= lspc_irq::TIMER;
                 self.raster_irqs_this_frame = self.raster_irqs_this_frame.saturating_add(1);
             }
-            if (self.lspc_mode & 0x0020) != 0 {
-                // Bit 5: reload timer on zero.
+            if (self.lspc_mode & 0x0080) != 0 {
+                // Bit 7: auto-reload timer when counter reaches zero (repetitive mode).
                 self.timer_counter = self.timer_reload;
                 // Guard against reload == 0 spinning forever inside a single slice.
                 if self.timer_reload == 0 {

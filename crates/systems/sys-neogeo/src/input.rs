@@ -4,7 +4,8 @@
 //! Decodes canonical 128B [`InputFrame::pad_buttons`]`[0..2]` using the locked Phase 17
 //! [`neogeo_button_bits`] bitmask into active-LOW Neo Geo I/O registers:
 //! - `$300000` (`REG_P1CNT`): P1 Up/Down/Left/Right/A/B/C/D
-//! - `$300001` (`REG_DIPSW`): MVS 8-bit DIP switches (+ Test switch on bit 0 in MVS mode)
+//! - `$300001` (`REG_DIPSW`): MVS 8-bit DIP switches
+//! - `$300081` (`REG_SYSTYPE`): Hardware system type & MVS active-LOW Test switch (bit 7 = `!TEST`)
 //! - `$320001` (`REG_STATUS_A`): Coin 1/2, Service, and `μPD4990A` RTC `TP`/`DATA_OUT`
 //! - `$340000` (`REG_P2CNT`): P2 Up/Down/Left/Right/A/B/C/D
 //! - `$380000` (`REG_STATUS_B`): P1/P2 Start/Select, Memory Card presence/WP, AES/MVS flag
@@ -65,17 +66,22 @@ impl NeoGeoInput {
     }
 
     /// `$300001` (`REG_DIPSW`): active-LOW MVS hardware DIP switches (`0xFF` on AES).
-    /// Pressing P1 `TEST` (bit 12) in MVS mode pulls DIP bit 0 (Setting/Test Mode) active-LOW.
     #[inline]
     pub const fn read_dipsw(&self, mode: NeoGeoMachineMode, dip_switches: u8) -> u8 {
         if !mode.is_mvs() {
             return 0xFF;
         }
-        let mut active = dip_switches;
-        if (self.p1_buttons & neogeo_button_bits::TEST) != 0 {
-            active |= 0x01;
+        !dip_switches
+    }
+
+    /// `$300081` (`REG_SYSTYPE`): active-LOW MVS Test button on bit 7, bit 6 = `0`, bits 5..0 = `0x3F`.
+    #[inline]
+    pub const fn read_systype(&self, mode: NeoGeoMachineMode) -> u8 {
+        if mode.is_mvs() && (self.p1_buttons & neogeo_button_bits::TEST) != 0 {
+            0x3F
+        } else {
+            0xBF
         }
-        !active
     }
 
     /// `$320001` (`REG_STATUS_A`): Coin 1/2, Service (active-LOW on MVS), plus RTC `TP`/`DATA_OUT`.

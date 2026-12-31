@@ -3,9 +3,10 @@
 //!
 //! Strictly unencrypted media only (ZERO proprietary decryption keys or CMC42/CMC50/PCM2/PVC/SMA):
 //! - Unencrypted **`.neo`** single-file containers (`NEO\x01` and `NEO\x00`, 4096-byte header)
-//! - Unencrypted **PKZIP STORE (`method = 0`)** multi-file P/C/S/M/V bundles matching
-//!   `apps/web/src/worker/neogeo-control.ts::packUncompressedRomBundleZip`
-//! - Unencrypted raw 68000 P-ROM images (auto-normalizing 16-bit byte-swapped `"EN-OEG"` endianness)
+//! - Unencrypted **PKZIP** (`STORE` method 0 zero-copy streaming and `DEFLATE` method 8 via
+//!   `miniz_oxide`) multi-file P/C/S/M/V MAME & Darksoft bundles
+//! - Unencrypted raw 68000 P-ROM images (auto-normalizing half-swapped `>= 2 MiB` layouts and
+//!   16-bit byte-swapped `"EN-OEG"` endianness)
 //! - Explicitly encrypted containers (encrypted ZIP flags/AES method 99, encrypted `.neo` version,
 //!   or CMC/PCM2/PVC/SMA markers) are cleanly rejected with [`CoreError::EncryptedMediaUnsupported`].
 //!
@@ -43,6 +44,8 @@ const MAX_RESIDENT_P_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESIDENT_S_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum resident M-ROM bytes loaded directly into RAM (`4 MiB`).
 const MAX_RESIDENT_M_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum total inflated bytes allowed for DEFLATE-compressed C/V ROM entries (`128 MiB`).
+const MAX_INFLATED_CV_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Runtime hit/miss/eviction telemetry for [`RomLruCache`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -327,7 +330,9 @@ impl StreamRegion {
 pub enum CromLayout {
     /// No C-ROM mounted.
     Empty,
-    /// Pre-interleaved NeoSD `.neo` or single `.crom` stream (4 bytes = `[bp0, bp1, bp2, bp3]`).
+    /// Pre-interleaved NeoSD `.neo` or Darksoft `.crom`/`crom*` stream where each 4-byte quad is
+    /// stored in authentic byte-interleaved `[c_odd[0], c_even[0], c_odd[1], c_even[1]]` =
+    /// `[bp0, bp2, bp1, bp3]` order.
     LinearInterleaved(StreamRegion),
     /// Paired odd/even Neo Geo C-ROM chips (`(c1, c2)`, `(c3, c4)`, ...) where each pair contributes
     /// `odd[2*k], odd[2*k+1]` (bitplanes 0..1) and `even[2*k], even[2*k+1]` (bitplanes 2..3).
@@ -378,7 +383,9 @@ impl CromLayout {
                         }
                     }
                 }
-                quad
+                // Authentic `.neo` / `ROM_LOAD16_BYTE` interleave stores `[bp0, bp2, bp1, bp3]`;
+                // reorder middle two bytes to `[bp0, bp1, bp2, bp3]` for LSPC2 decoding.
+                [quad[0], quad[2], quad[1], quad[3]]
             }
             Self::PairedChips { pairs, total_len } => {
                 if *total_len == 0 || pairs.is_empty() {
@@ -692,11 +699,12 @@ impl NeoGeoCartridge {
         let mut cd = vec![0u8; cd_size as usize];
         storage.read_exact_at(cd_offset, &mut cd)?;
 
-        let mut p_entries: Vec<(String, RomExtent)> = Vec::new();
-        let mut c_entries: Vec<(String, RomExtent)> = Vec::new();
-        let mut s_entries: Vec<(String, RomExtent)> = Vec::new();
-        let mut m_entries: Vec<(String, RomExtent)> = Vec::new();
-        let mut v_entries: Vec<(String, RomExtent)> = Vec::new();
+        let mut p_entries: Vec<ZipEntry> = Vec::new();
+        let mut c_entries: Vec<ZipEntry> = Vec::new();
+        let mut s_entries: Vec<ZipEntry> = Vec::new();
+        let mut m_entries: Vec<ZipEntry> = Vec::new();
+        let mut v1_entries: Vec<ZipEntry> = Vec::new();
+        let mut v2_entries: Vec<ZipEntry> = Vec::new();
 
         let mut cursor = 0usize;
         for _ in 0..entry_count {
@@ -730,12 +738,12 @@ impl NeoGeoCartridge {
                 ));
             }
             // Skip directory entries.
-            if name.ends_with('/') || uncomp_size == 0 {
+            if name.ends_with('/') || (uncomp_size == 0 && comp_size == 0) {
                 continue;
             }
-            if method != 0 {
+            if method != 0 && method != 8 {
                 return Err(CoreError::UnsupportedFormat(format!(
-                    "ZIP entry '{name}' uses compression method {method}; only uncompressed STORE (method 0) streaming bundles are supported"
+                    "ZIP entry '{name}' uses unsupported compression method {method}; only STORE (0) and DEFLATE (8) are supported"
                 )));
             }
 
@@ -765,23 +773,33 @@ impl NeoGeoCartridge {
                 .and_then(|v| v.checked_add(lfh_name_len))
                 .and_then(|v| v.checked_add(lfh_extra_len))
                 .ok_or_else(overflow_err)?;
-            let data_len = comp_size.min(uncomp_size);
-            if data_off.saturating_add(data_len) > total_len {
+            let stored_len = if method == 0 {
+                comp_size.min(uncomp_size)
+            } else {
+                comp_size
+            };
+            if data_off.saturating_add(stored_len) > total_len {
                 return Err(CoreError::InvalidMedia(format!(
                     "ZIP entry '{name}' payload out of bounds"
                 )));
             }
 
-            let ext = RomExtent {
-                file_offset: data_off,
-                len: data_len,
+            let part_kind = classify_zip_rom_part(&name);
+            let entry = ZipEntry {
+                name,
+                method,
+                comp_offset: data_off,
+                comp_size: stored_len,
+                uncomp_size,
+                pre_interleaved_c: matches!(part_kind, RomPartKind::CPreInterleaved),
             };
-            match classify_zip_rom_part(&name) {
-                RomPartKind::P => p_entries.push((name, ext)),
-                RomPartKind::C => c_entries.push((name, ext)),
-                RomPartKind::S => s_entries.push((name, ext)),
-                RomPartKind::M => m_entries.push((name, ext)),
-                RomPartKind::V => v_entries.push((name, ext)),
+            match part_kind {
+                RomPartKind::P => p_entries.push(entry),
+                RomPartKind::C | RomPartKind::CPreInterleaved => c_entries.push(entry),
+                RomPartKind::S => s_entries.push(entry),
+                RomPartKind::M => m_entries.push(entry),
+                RomPartKind::V1 => v1_entries.push(entry),
+                RomPartKind::V2 => v2_entries.push(entry),
                 RomPartKind::Other => {}
             }
         }
@@ -792,33 +810,135 @@ impl NeoGeoCartridge {
             )));
         }
 
-        p_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        c_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        s_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        m_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        v_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        p_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
+        c_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
+        s_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
+        m_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
+        v1_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
+        v2_entries.sort_by(|a, b| natural_cmp_rom_name(&a.name, &b.name));
 
-        // Load P, S, and M directly into RAM; keep C and V streaming zero-copy via BlockStorage!
-        let mut p_rom = read_extents_vec(&mut *storage, &p_entries, MAX_RESIDENT_P_BYTES)?;
+        // Load resident P, S, and M directly into RAM (inflating DEFLATE entries if needed).
+        // When a multi-chip P-ROM bundle has a `< 1 MiB` first chip (`p1`), mirror-pad `p1` to
+        // `1 MiB` so `p2` lands at `$200000` (offset `0x10_0000`) instead of `0x08_0000`.
+        let mut p_rom = read_zip_prom_entries(&mut *storage, &p_entries, MAX_RESIDENT_P_BYTES)?;
         normalize_prom_endianness(&mut p_rom);
-        let s_rom = read_extents_vec(&mut *storage, &s_entries, MAX_RESIDENT_S_BYTES)?;
-        let m_rom = read_extents_vec(&mut *storage, &m_entries, MAX_RESIDENT_M_BYTES)?;
+        let s_rom = read_zip_entries_vec(&mut *storage, &s_entries, MAX_RESIDENT_S_BYTES)?;
+        let m_rom = read_zip_entries_vec(&mut *storage, &m_entries, MAX_RESIDENT_M_BYTES)?;
 
-        let v1_extents: Vec<RomExtent> = v_entries.iter().map(|(_, e)| *e).collect();
-        let v1_region = StreamRegion::from_extents(v1_extents);
-        let v2_region = v1_region.clone();
+        // Keep STORE C/V streaming zero-copy directly from `BlockStorage`; inflate DEFLATE C/V
+        // entries into a read-only backing buffer when compressed MAME `.zip` sets are mounted.
+        let any_cv_deflated = c_entries
+            .iter()
+            .chain(v1_entries.iter())
+            .chain(v2_entries.iter())
+            .any(|e| e.method == 8);
 
-        let c_layout = if c_entries.is_empty() {
-            CromLayout::Empty
-        } else if c_entries.len() == 1 || !c_entries.len().is_multiple_of(2) {
-            let exts: Vec<RomExtent> = c_entries.iter().map(|(_, e)| *e).collect();
-            CromLayout::LinearInterleaved(StreamRegion::from_extents(exts))
+        let (cv_source, c_extents, v1_extents, v2_extents) = if !any_cv_deflated {
+            let c_exts: Vec<RomExtent> = c_entries
+                .iter()
+                .map(|e| RomExtent {
+                    file_offset: e.comp_offset,
+                    len: e.comp_size,
+                })
+                .collect();
+            let v1_exts: Vec<RomExtent> = v1_entries
+                .iter()
+                .map(|e| RomExtent {
+                    file_offset: e.comp_offset,
+                    len: e.comp_size,
+                })
+                .collect();
+            let v2_exts: Vec<RomExtent> = v2_entries
+                .iter()
+                .map(|e| RomExtent {
+                    file_offset: e.comp_offset,
+                    len: e.comp_size,
+                })
+                .collect();
+            let fp = compute_fast_fingerprint(&mut *storage, &cd, &p_rom, &s_rom, &m_rom);
+            (
+                (SharedBlockSource::new(storage), fp),
+                c_exts,
+                v1_exts,
+                v2_exts,
+            )
         } else {
-            let mut pairs = Vec::with_capacity(c_entries.len() / 2);
+            let fp = compute_fast_fingerprint(&mut *storage, &cd, &p_rom, &s_rom, &m_rom);
+            let mut inflated = Vec::new();
+            let mut c_exts = Vec::with_capacity(c_entries.len());
+            let mut v1_exts = Vec::with_capacity(v1_entries.len());
+            let mut v2_exts = Vec::with_capacity(v2_entries.len());
+            for entry in &c_entries {
+                c_exts.push(append_zip_entry_to_buf(
+                    &mut *storage,
+                    entry,
+                    &mut inflated,
+                    MAX_INFLATED_CV_BYTES,
+                )?);
+            }
+            for entry in &v1_entries {
+                v1_exts.push(append_zip_entry_to_buf(
+                    &mut *storage,
+                    entry,
+                    &mut inflated,
+                    MAX_INFLATED_CV_BYTES,
+                )?);
+            }
+            for entry in &v2_entries {
+                v2_exts.push(append_zip_entry_to_buf(
+                    &mut *storage,
+                    entry,
+                    &mut inflated,
+                    MAX_INFLATED_CV_BYTES,
+                )?);
+            }
+            (
+                (
+                    SharedBlockSource::new(Box::new(MemoryBlockStorage::new_read_only(inflated))),
+                    fp,
+                ),
+                c_exts,
+                v1_exts,
+                v2_exts,
+            )
+        };
+        let (source, fingerprint) = cv_source;
+
+        let v1_raw = StreamRegion::from_extents(v1_extents);
+        let v2_raw = StreamRegion::from_extents(v2_extents);
+        let (v1_region, v2_region, v1_size, v2_size) =
+            match (!v1_raw.is_empty(), !v2_raw.is_empty()) {
+                (true, true) => {
+                    let s1 = v1_raw.total_len;
+                    let s2 = v2_raw.total_len;
+                    (v1_raw, v2_raw, s1, s2)
+                }
+                (true, false) => {
+                    let s1 = v1_raw.total_len;
+                    let v2_clone = v1_raw.clone();
+                    (v1_raw, v2_clone, s1, 0)
+                }
+                (false, true) => {
+                    let s2 = v2_raw.total_len;
+                    let v1_clone = v2_raw.clone();
+                    (v1_clone, v2_raw, 0, s2)
+                }
+                (false, false) => (StreamRegion::empty(), StreamRegion::empty(), 0, 0),
+            };
+
+        let all_pre_interleaved =
+            !c_entries.is_empty() && c_entries.iter().all(|e| e.pre_interleaved_c);
+        let c_layout = if c_extents.is_empty() {
+            CromLayout::Empty
+        } else if all_pre_interleaved || c_extents.len() == 1 || !c_extents.len().is_multiple_of(2)
+        {
+            CromLayout::LinearInterleaved(StreamRegion::from_extents(c_extents))
+        } else {
+            let mut pairs = Vec::with_capacity(c_extents.len() / 2);
             let mut total_c = 0u64;
-            for pair in c_entries.chunks_exact(2) {
-                let odd = pair[0].1;
-                let even = pair[1].1;
+            for pair in c_extents.chunks_exact(2) {
+                let odd = pair[0];
+                let even = pair[1];
                 total_c = total_c.saturating_add(odd.len.min(even.len) * 2);
                 pairs.push((odd, even));
             }
@@ -829,12 +949,9 @@ impl NeoGeoCartridge {
         };
 
         let c_size = c_layout.total_len();
-        let v1_size = v1_region.total_len;
         let p_size = p_rom.len() as u64;
         let s_size = s_rom.len() as u64;
         let m_size = m_rom.len() as u64;
-
-        let fingerprint = compute_fast_fingerprint(&mut *storage, &cd, &p_rom, &s_rom, &m_rom);
 
         Ok(Self {
             meta: NeoGeoCartMetadata {
@@ -849,7 +966,7 @@ impl NeoGeoCartridge {
                 s_size,
                 m_size,
                 v1_size,
-                v2_size: 0,
+                v2_size,
                 c_size,
             },
             fingerprint,
@@ -857,7 +974,7 @@ impl NeoGeoCartridge {
             p_rom_patches: Vec::new(),
             s_rom,
             m_rom,
-            source: SharedBlockSource::new(storage),
+            source,
             c_layout,
             v1_region,
             v2_region,
@@ -1020,18 +1137,30 @@ impl NeoGeoCartridge {
     }
 }
 
+struct ZipEntry {
+    name: String,
+    method: u16,
+    comp_offset: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    pre_interleaved_c: bool,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum RomPartKind {
     P,
     C,
+    CPreInterleaved,
     S,
     M,
-    V,
+    V1,
+    V2,
     Other,
 }
 
-/// Classifies a ZIP bundle entry filename using the same clean-room P/C/S/M/V rules as
-/// `apps/web/src/worker/neogeo-control.ts::classifyNeoGeoRomPartName`.
+/// Classifies a ZIP bundle entry filename covering standard MAME extensions (`.p*`/`.sp*`/`.ep*`/
+/// `.c*`/`.s*`/`.m*`/`.v*`), `.bin`/`.rom` chip suffixes, and extensionless Darksoft filenames
+/// (`prom`, `crom*`, `srom`, `m1rom`, `vroma*`, `vromb*`).
 fn classify_zip_rom_part(path: &str) -> RomPartKind {
     let base = path
         .rsplit(['/', '\\'])
@@ -1040,11 +1169,46 @@ fn classify_zip_rom_part(path: &str) -> RomPartKind {
         .trim()
         .to_ascii_lowercase();
 
+    // Check Darksoft-style names (both extensionless and `.bin`/`.rom` suffixed).
+    let stem_for_darksoft = base
+        .strip_suffix(".bin")
+        .or_else(|| base.strip_suffix(".rom"))
+        .unwrap_or(base.as_str());
+    if stem_for_darksoft == "prom" || is_prefix_digits(stem_for_darksoft, b"prom") {
+        return RomPartKind::P;
+    }
+    if stem_for_darksoft == "crom" || is_prefix_digits(stem_for_darksoft, b"crom") {
+        return RomPartKind::CPreInterleaved;
+    }
+    if stem_for_darksoft == "srom" || is_prefix_digits(stem_for_darksoft, b"srom") {
+        return RomPartKind::S;
+    }
+    if stem_for_darksoft == "m1rom"
+        || stem_for_darksoft == "mrom"
+        || is_prefix_digits(stem_for_darksoft, b"m1rom")
+        || is_prefix_digits(stem_for_darksoft, b"mrom")
+    {
+        return RomPartKind::M;
+    }
+    if stem_for_darksoft == "vroma" || is_prefix_digits(stem_for_darksoft, b"vroma") {
+        return RomPartKind::V1;
+    }
+    if stem_for_darksoft == "vromb" || is_prefix_digits(stem_for_darksoft, b"vromb") {
+        return RomPartKind::V2;
+    }
+
     if let Some((stem, ext)) = base.rsplit_once('.') {
-        if ext == "prom" || is_letter_digits(ext, b'p') {
+        if ext == "prom"
+            || is_letter_digits(ext, b'p')
+            || is_prefix_digits(ext, b"sp")
+            || is_prefix_digits(ext, b"ep")
+        {
             return RomPartKind::P;
         }
-        if ext == "crom" || is_letter_digits(ext, b'c') {
+        if ext == "crom" {
+            return RomPartKind::CPreInterleaved;
+        }
+        if is_letter_digits(ext, b'c') {
             return RomPartKind::C;
         }
         if ext == "srom" || is_letter_digits(ext, b's') {
@@ -1054,11 +1218,14 @@ fn classify_zip_rom_part(path: &str) -> RomPartKind {
             return RomPartKind::M;
         }
         if ext == "vrom" || is_letter_digits(ext, b'v') {
-            return RomPartKind::V;
+            return RomPartKind::V1;
         }
         if ext == "bin" || ext == "rom" {
             let tail = stem.rsplit(['-', '_', '.']).next().unwrap_or(stem);
-            if is_letter_digits(tail, b'p') {
+            if is_letter_digits(tail, b'p')
+                || is_prefix_digits(tail, b"sp")
+                || is_prefix_digits(tail, b"ep")
+            {
                 return RomPartKind::P;
             }
             if is_letter_digits(tail, b'c') {
@@ -1071,7 +1238,7 @@ fn classify_zip_rom_part(path: &str) -> RomPartKind {
                 return RomPartKind::M;
             }
             if is_letter_digits(tail, b'v') {
-                return RomPartKind::V;
+                return RomPartKind::V1;
             }
         }
     }
@@ -1081,6 +1248,55 @@ fn classify_zip_rom_part(path: &str) -> RomPartKind {
 fn is_letter_digits(s: &str, letter: u8) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0] == letter && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_prefix_digits(s: &str, prefix: &[u8]) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() > prefix.len()
+        && bytes.starts_with(prefix)
+        && bytes[prefix.len()..].iter().all(u8::is_ascii_digit)
+}
+
+/// Natural numeric filename comparator (`c2` before `c10`, case-insensitive on ASCII).
+fn natural_cmp_rom_name(a: &str, b: &str) -> core::cmp::Ordering {
+    let ba = a.rsplit(['/', '\\']).next().unwrap_or(a).as_bytes();
+    let bb = b.rsplit(['/', '\\']).next().unwrap_or(b).as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < ba.len() && ib < bb.len() {
+        let ca = ba[ia];
+        let cb = bb[ib];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let sa = ia;
+            while ia < ba.len() && ba[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let da = &ba[sa..ia];
+            let db = &bb[sb..ib];
+            let ta = &da[da.iter().position(|&c| c != b'0').unwrap_or(da.len())..];
+            let tb = &db[db.iter().position(|&c| c != b'0').unwrap_or(db.len())..];
+            let ord = ta
+                .len()
+                .cmp(&tb.len())
+                .then_with(|| ta.cmp(tb))
+                .then_with(|| da.len().cmp(&db.len()));
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+    ba.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
 fn detect_encrypted_magic(head: &[u8]) -> Option<&'static str> {
@@ -1096,9 +1312,24 @@ fn detect_encrypted_magic(head: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Normalizes 16-bit byte-swapped raw P-ROM dumps (`"EN-OEG"` + `'O'` at `$100..$107`) into
-/// native big-endian 68000 byte order (`"NEO-GEO"`). Strictly pure endianness normalization.
+#[inline]
+fn has_neogeo_header_sig(slice: &[u8]) -> bool {
+    slice.len() >= 0x108
+        && (&slice[0x100..0x107] == b"NEO-GEO"
+            || (&slice[0x100..0x106] == b"EN-OEG" && slice[0x107] == b'O'))
+}
+
+/// Normalizes half-swapped `>= 2 MiB` P-ROMs (`"NEO-GEO"`/`"EN-OEG"` at `0x100100` instead of
+/// `0x100`) and 16-bit byte-swapped raw P-ROM dumps (`"EN-OEG"` + `'O'`) into native big-endian
+/// 68000 byte order (`"NEO-GEO"` at `0x100`). Strictly pure layout/endianness normalization.
 fn normalize_prom_endianness(p_rom: &mut [u8]) {
+    if p_rom.len() >= 0x20_0000
+        && !has_neogeo_header_sig(&p_rom[..0x10_0000])
+        && has_neogeo_header_sig(&p_rom[0x10_0000..0x20_0000])
+    {
+        let (first, rest) = p_rom.split_at_mut(0x10_0000);
+        first.swap_with_slice(&mut rest[..0x10_0000]);
+    }
     if p_rom.len() >= 0x108
         && &p_rom[0x100..0x107] != b"NEO-GEO"
         && &p_rom[0x100..0x106] == b"EN-OEG"
@@ -1123,27 +1354,114 @@ fn read_exact_vec(
     Ok(buf)
 }
 
-fn read_extents_vec(
+fn read_single_zip_entry(
     storage: &mut dyn BlockStorage,
-    entries: &[(String, RomExtent)],
+    entry: &ZipEntry,
     max_bytes: u64,
 ) -> Result<Vec<u8>, CoreError> {
-    let total = entries
-        .iter()
-        .try_fold(0u64, |acc, (_, e)| acc.checked_add(e.len))
-        .ok_or_else(overflow_err)?;
-    if total > max_bytes {
+    if entry.method == 0 {
+        if entry.comp_size > max_bytes {
+            return Err(CoreError::InvalidMedia(format!(
+                "ZIP entry '{}' exceeds limit ({} B > {max_bytes} B)",
+                entry.name, entry.comp_size
+            )));
+        }
+        return read_exact_vec(storage, entry.comp_offset, entry.comp_size as usize);
+    }
+    if entry.uncomp_size > max_bytes {
         return Err(CoreError::InvalidMedia(format!(
-            "resident ROM region exceeds limit ({total} B > {max_bytes} B)"
+            "ZIP entry '{}' uncompressed size exceeds limit ({} B > {max_bytes} B)",
+            entry.name, entry.uncomp_size
         )));
     }
-    let mut out = Vec::with_capacity(total as usize);
-    for (_, ext) in entries {
-        let mut chunk = vec![0u8; ext.len as usize];
-        storage.read_exact_at(ext.file_offset, &mut chunk)?;
+    if entry.comp_size > max_bytes {
+        return Err(CoreError::InvalidMedia(format!(
+            "ZIP entry '{}' compressed size exceeds limit ({} B > {max_bytes} B)",
+            entry.name, entry.comp_size
+        )));
+    }
+    let comp = read_exact_vec(storage, entry.comp_offset, entry.comp_size as usize)?;
+    let limit = (max_bytes as usize).max(entry.uncomp_size as usize);
+    miniz_oxide::inflate::decompress_to_vec_with_limit(&comp, limit).map_err(|_| {
+        CoreError::InvalidMedia(format!(
+            "failed to inflate DEFLATE ZIP entry '{}'",
+            entry.name
+        ))
+    })
+}
+
+fn read_zip_entries_vec(
+    storage: &mut dyn BlockStorage,
+    entries: &[ZipEntry],
+    max_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let remaining = max_bytes.saturating_sub(out.len() as u64);
+        let chunk = read_single_zip_entry(storage, entry, remaining)?;
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(CoreError::InvalidMedia(format!(
+                "resident ROM region exceeds limit (> {max_bytes} B)"
+            )));
+        }
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+fn read_zip_prom_entries(
+    storage: &mut dyn BlockStorage,
+    entries: &[ZipEntry],
+    max_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let remaining = max_bytes.saturating_sub(out.len() as u64);
+        let chunk = read_single_zip_entry(storage, entry, remaining)?;
+        if idx == 0 && entries.len() >= 2 && !chunk.is_empty() && chunk.len() < 0x10_0000 {
+            // Mirror-pad `< 1 MiB` p1 up to `1 MiB` so p2 starts cleanly at banked offset `0x10_0000`.
+            if 0x10_0000u64 > max_bytes {
+                return Err(CoreError::InvalidMedia(format!(
+                    "P-ROM exceeds limit (> {max_bytes} B)"
+                )));
+            }
+            out.reserve(0x10_0000);
+            while out.len() < 0x10_0000 {
+                let take = (0x10_0000 - out.len()).min(chunk.len());
+                out.extend_from_slice(&chunk[..take]);
+            }
+        } else {
+            if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                return Err(CoreError::InvalidMedia(format!(
+                    "P-ROM exceeds limit (> {max_bytes} B)"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Ok(out)
+}
+
+fn append_zip_entry_to_buf(
+    storage: &mut dyn BlockStorage,
+    entry: &ZipEntry,
+    dst: &mut Vec<u8>,
+    max_total: u64,
+) -> Result<RomExtent, CoreError> {
+    let remaining = max_total.saturating_sub(dst.len() as u64);
+    let chunk = read_single_zip_entry(storage, entry, remaining)?;
+    let offset = dst.len() as u64;
+    let len = chunk.len() as u64;
+    if offset.saturating_add(len) > max_total {
+        return Err(CoreError::InvalidMedia(format!(
+            "inflated ZIP C/V ROM exceeds {max_total} byte limit"
+        )));
+    }
+    dst.extend_from_slice(&chunk);
+    Ok(RomExtent {
+        file_offset: offset,
+        len,
+    })
 }
 
 fn find_zip_eocd(tail: &[u8]) -> Option<usize> {

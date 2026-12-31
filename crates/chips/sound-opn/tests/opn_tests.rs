@@ -1411,18 +1411,31 @@ fn ym2610_adpcm_a_decoder_golden_step_table_and_clamping() {
     assert_eq!(decode_adpcm_a_nibble(0x00, &mut acc, &mut idx), 73);
     assert_eq!(idx, 19);
 
-    // Positive saturation to 12-bit signed max (+2047) and step_index clamp to 48
-    for _ in 0..16 {
-        decode_adpcm_a_nibble(0x07, &mut acc, &mut idx);
-    }
-    assert_eq!(acc, ADPCM_A_ACC_MAX);
-    assert_eq!(idx, 48);
+    // 12-bit signed wrapping accumulator (hardware silicon wraps rather than clamps)
+    // and step_index clamping at 48.
+    let mut wrap_acc = 2000i32;
+    let mut wrap_idx = 18u8; // step = 88, mag=7 => delta = (15*88)>>3 = 165
+                             // 2000 + 165 = 2165 -> 12-bit signed wrap: 2165 - 4096 = -1931
+    assert_eq!(
+        decode_adpcm_a_nibble(0x07, &mut wrap_acc, &mut wrap_idx),
+        -1931
+    );
+    assert_eq!(wrap_acc, -1931);
 
-    // Negative saturation to 12-bit signed min (-2048)
+    // Negative wrap across -2048 -> +2047
+    wrap_acc = -2000;
+    wrap_idx = 18; // delta = 165 -> -2000 - 165 = -2165 -> -2165 + 4096 = +1931
+    assert_eq!(
+        decode_adpcm_a_nibble(0x0F, &mut wrap_acc, &mut wrap_idx),
+        1931
+    );
+    assert_eq!(wrap_acc, 1931);
+
     for _ in 0..16 {
-        decode_adpcm_a_nibble(0x0F, &mut acc, &mut idx);
+        let s = decode_adpcm_a_nibble(0x07, &mut acc, &mut idx);
+        assert!((ADPCM_A_ACC_MIN..=ADPCM_A_ACC_MAX).contains(&i32::from(s)));
     }
-    assert_eq!(acc, ADPCM_A_ACC_MIN);
+    assert_eq!(idx, 48);
 
     // Step index decays cleanly down to 0 and never underflows
     for _ in 0..64 {
@@ -1793,6 +1806,35 @@ fn ym2610_adpcm_b_delta_t_streaming_repeat_reset_pan_level_and_flag_mask() {
         rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice),
         (0.0, 0.0)
     );
+
+    // Clearing START ($10 = 0x00, START=0, RESET=0) also stops active playback immediately (P1-12)
+    rep.write_reg_port0(0x10, 0x90, &mut io); // START | REPEAT
+    assert!(rep.adpcm_b_ym2610().unwrap().is_busy());
+    for _ in 0..16 {
+        let _ = rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice);
+    }
+    rep.write_reg_port0(0x10, 0x00, &mut io); // Stop via START = 0
+    assert!(
+        !rep.adpcm_b_ym2610().unwrap().is_busy(),
+        "writing $10 = 0x00 (START=0) must halt ADPCM-B playback"
+    );
+    assert_eq!(
+        rep.adpcm_b_ym2610().unwrap().last_output,
+        (0, 0),
+        "writing $10 = 0x00 must zero last_output"
+    );
+    assert_eq!(
+        rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice),
+        (0.0, 0.0)
+    );
+
+    // Power-on / reset pan on YM2610 ADPCM-A and ADPCM-B defaults to (false, false) (P3-19)
+    let fresh = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let fresh_b = fresh.adpcm_b_ym2610().unwrap();
+    assert!(!fresh_b.pan_left && !fresh_b.pan_right);
+    for ch in &fresh.adpcm_a().unwrap().channels {
+        assert!(!ch.pan_left && !ch.pan_right);
+    }
 
     // 4. step_cycles_with_rom matches step_sample_with_rom bit-for-bit across uneven chunks
     let mut c1 = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
