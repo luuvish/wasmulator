@@ -1523,6 +1523,33 @@ fn build_target_xml(
     xml
 }
 
+/// Returns a human-readable GDB `qThreadExtraInfo` label for `(system, cpu_id)`.
+const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'static str> {
+    match (system, cpu_id) {
+        (SystemId::Saturn, 0) => Some("Master SH-2"),
+        (SystemId::Saturn, 1) => Some("Slave SH-2"),
+        (SystemId::Saturn, 2) => Some("SCU DSP"),
+        (SystemId::Saturn, 3) => Some("M68k SCSP"),
+        (SystemId::Sega32x, 0) => Some("M68000"),
+        (SystemId::Sega32x, 1) => Some("Z80"),
+        (SystemId::Sega32x, 2) => Some("Master SH-2"),
+        (SystemId::Sega32x, 3) => Some("Slave SH-2"),
+        (SystemId::Dc, 0) => Some("SH-4"),
+        (SystemId::Dc, 1) => Some("ARM7DI AICA"),
+        (SystemId::N64, 0) => Some("VR4300i"),
+        (SystemId::N64, 1) => Some("RSP"),
+        (SystemId::Nds, 0) => Some("ARM946E-S"),
+        (SystemId::Nds, 1) => Some("ARM7TDMI"),
+        (SystemId::Md, 0) => Some("M68000"),
+        (SystemId::Md, 1) => Some("Z80"),
+        (SystemId::Snes, 0) => Some("65C816"),
+        (SystemId::Snes, 1) => Some("SPC700"),
+        (SystemId::Pc88, 0) => Some("Main Z80"),
+        (SystemId::Pc88, 1) => Some("Sub Z80"),
+        _ => None,
+    }
+}
+
 /// Outcome of handling a single GDB RSP command packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RspAction {
@@ -1618,6 +1645,24 @@ impl GdbSession {
         }
         if cmd == "qsThreadInfo" {
             return Ok(RspAction::Reply(String::from("l")));
+        }
+        if let Some(tid_str) = cmd.strip_prefix("qThreadExtraInfo,") {
+            let count = machine
+                .inspector()
+                .map(|i| i.cpu_count().max(1))
+                .unwrap_or(1);
+            let Ok(tid) = u8::from_str_radix(tid_str.trim(), 16) else {
+                return Ok(RspAction::Reply(String::from("E01")));
+            };
+            if tid == 0 || tid > count {
+                return Ok(RspAction::Reply(String::from("E01")));
+            }
+            let cpu_id = tid - 1;
+            let system = machine.descriptor().id;
+            if let Some(name) = gdb_thread_extra_info_name(system, cpu_id) {
+                return Ok(RspAction::Reply(bytes_to_hex_lower(name.as_bytes())));
+            }
+            return Ok(RspAction::Reply(String::new()));
         }
         if let Some(tid_str) = cmd.strip_prefix('T') {
             let count = machine
@@ -4337,6 +4382,88 @@ mod tests {
         assert_eq!(
             session.handle_command(&mut machine, "m00800100,4").unwrap(),
             RspAction::Reply(String::from("44332211"))
+        );
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn gdb_session_saturn_thread_extra_info_returns_hex_thread_names() {
+        let mut machine = wasmulator_saturn::SaturnMachine::new();
+        let mut session = GdbSession::new();
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2,3,4"))
+        );
+        let expected = [
+            ("1", "Master SH-2"),
+            ("2", "Slave SH-2"),
+            ("3", "SCU DSP"),
+            ("4", "M68k SCSP"),
+        ];
+        for (tid, name) in expected {
+            let RspAction::Reply(hex) = session
+                .handle_command(&mut machine, &format!("qThreadExtraInfo,{tid}"))
+                .unwrap()
+            else {
+                panic!("expected reply for tid {tid}");
+            };
+            let decoded = String::from_utf8(hex_to_bytes(&hex).unwrap()).unwrap();
+            assert_eq!(decoded, name);
+        }
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qThreadExtraInfo,5")
+                .unwrap(),
+            RspAction::Reply(String::from("E01"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qThreadExtraInfo,0")
+                .unwrap(),
+            RspAction::Reply(String::from("E01"))
+        );
+    }
+
+    #[cfg(feature = "sys-32x")]
+    #[test]
+    fn gdb_session_32x_thread_extra_info_returns_hex_thread_names() {
+        let mut machine = wasmulator_32x::Sega32xMachine::new();
+        let mut session = GdbSession::new();
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2,3,4"))
+        );
+        let expected = [
+            ("1", "M68000"),
+            ("2", "Z80"),
+            ("3", "Master SH-2"),
+            ("4", "Slave SH-2"),
+        ];
+        for (tid, name) in expected {
+            let RspAction::Reply(hex) = session
+                .handle_command(&mut machine, &format!("qThreadExtraInfo,{tid}"))
+                .unwrap()
+            else {
+                panic!("expected reply for tid {tid}");
+            };
+            let decoded = String::from_utf8(hex_to_bytes(&hex).unwrap()).unwrap();
+            assert_eq!(decoded, name);
+        }
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qThreadExtraInfo,5")
+                .unwrap(),
+            RspAction::Reply(String::from("E01"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qThreadExtraInfo,0")
+                .unwrap(),
+            RspAction::Reply(String::from("E01"))
         );
     }
 }

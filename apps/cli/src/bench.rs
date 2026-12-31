@@ -92,6 +92,34 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
+/// Resolves whether `wasmulator bench` enables Stage 2B Cranelift native JIT for `system`.
+///
+/// Honors explicit `--no-native-jit` override to benchmark Stage 1 IR across all JIT-capable
+/// systems (PSP, N64, Dreamcast, Saturn, and 32X) while preserving default auto-enable behavior
+/// when neither `--no-native-jit` nor a `--*-wasm-jit` override is specified.
+pub(crate) fn resolve_bench_native_jit(system: SystemId, args: &BenchArgs) -> bool {
+    if args.no_native_jit {
+        return false;
+    }
+    args.native_jit
+        || (system == SystemId::N64
+            && !args.n64_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+        || (system == SystemId::Dc
+            && !args.dc_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+        || (system == SystemId::Saturn
+            && !args.saturn_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+        || (system == SystemId::Sega32x
+            && !args.sega32x_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+}
+
 /// Executes `wasmulator bench` using the provided [`MachineFactory`].
 pub fn execute_bench(
     args: &BenchArgs,
@@ -171,23 +199,7 @@ pub fn execute_bench(
         nds_lcd_correction: args.nds_lcd_correction,
         psp_3d_scale: args.psp_3d_scale,
         psp_wasm_jit: args.psp_wasm_jit,
-        native_jit: args.native_jit
-            || (system == SystemId::N64
-                && !args.n64_wasm_jit
-                && cfg!(feature = "native-jit")
-                && wasmulator_native_engine::native_jit_supported())
-            || (system == SystemId::Dc
-                && !args.dc_wasm_jit
-                && cfg!(feature = "native-jit")
-                && wasmulator_native_engine::native_jit_supported())
-            || (system == SystemId::Saturn
-                && !args.saturn_wasm_jit
-                && cfg!(feature = "native-jit")
-                && wasmulator_native_engine::native_jit_supported())
-            || (system == SystemId::Sega32x
-                && !args.sega32x_wasm_jit
-                && cfg!(feature = "native-jit")
-                && wasmulator_native_engine::native_jit_supported()),
+        native_jit: resolve_bench_native_jit(system, args),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
         gb_palette: args.gb_palette.clone(),
@@ -1096,5 +1108,83 @@ mod tests {
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);
         assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[test]
+    fn resolve_bench_native_jit_honors_no_native_jit_override_across_all_jit_systems() {
+        let jit_systems = [
+            SystemId::Psp,
+            SystemId::N64,
+            SystemId::Dc,
+            SystemId::Saturn,
+            SystemId::Sega32x,
+        ];
+        let no_jit_args = BenchArgs {
+            no_native_jit: true,
+            ..Default::default()
+        };
+        for sys in jit_systems {
+            assert!(
+                !resolve_bench_native_jit(sys, &no_jit_args),
+                "--no-native-jit must disable Cranelift native JIT for {sys}"
+            );
+        }
+
+        let explicit_jit_args = BenchArgs {
+            native_jit: true,
+            ..Default::default()
+        };
+        for sys in jit_systems {
+            assert!(
+                resolve_bench_native_jit(sys, &explicit_jit_args),
+                "--native-jit must enable native JIT for {sys}"
+            );
+        }
+
+        let default_args = BenchArgs::default();
+        let expected_auto =
+            cfg!(feature = "native-jit") && wasmulator_native_engine::native_jit_supported();
+        for sys in [
+            SystemId::N64,
+            SystemId::Dc,
+            SystemId::Saturn,
+            SystemId::Sega32x,
+        ] {
+            assert_eq!(resolve_bench_native_jit(sys, &default_args), expected_auto);
+        }
+        assert!(!resolve_bench_native_jit(SystemId::Psp, &default_args));
+    }
+
+    #[cfg(all(feature = "sys-saturn", feature = "sys-32x"))]
+    #[test]
+    fn execute_bench_no_native_jit_runs_stage1_ir_on_saturn_and_32x() {
+        let factory = DefaultMachineFactory;
+        let sat_ir = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("saturn")),
+                no_native_jit: true,
+                frames: 8,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(sat_ir.system, "saturn");
+        assert_ne!(sat_ir.final_frame_hash, "0000000000000000");
+
+        let m32x_ir = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("32x")),
+                no_native_jit: true,
+                frames: 8,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(m32x_ir.system, "32x");
+        assert_ne!(m32x_ir.final_frame_hash, "0000000000000000");
     }
 }

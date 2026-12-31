@@ -26,6 +26,8 @@ pub const MAX_REWIND_CAP_MB: u32 = 512;
 pub use error::NativeEngineError;
 #[cfg(feature = "sys-nds")]
 pub use factory::build_synthetic_nds_rom;
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+pub use factory::open_cue_track_files;
 pub use factory::{
     allocate_framebuffer_for_descriptor, apply_dc_runtime_config, apply_n64_runtime_config,
     apply_saturn_runtime_config, apply_sega32x_runtime_config, available_system_slugs,

@@ -112,10 +112,72 @@ expected_hash = ""
 
 # =============================================================================
 # 2. Open-Source Permissive Sega 32X Homebrew & Hardware Test ROMs (MIT / BSD)
-# Populated on demand in git-ignored `local/test-suites/32x/` via local/CI
-# permissive upstream source builds (`marsdev` / clean-room 32X test suites;
-# see `tests/fetch-suites.toml`).
+# Populated on demand in git-ignored `local/test-suites/32x/` via
+# `python3 tools/test-fetch/fetch-suites.py --system 32x` (SHA-256 pinned)
+# or local/CI permissive source builds (`marsdev`; see `tests/fetch-suites.toml`).
 # =============================================================================
+
+# --- Pinned Immutable MIT / BSD 32X Homebrew Suites (`tests/fetch-suites.toml`) ---
+
+[[cases]]
+name = "32x-barebones-ntsc"
+suite = "32x-barebones"
+category = "vdp-mixing"
+rom = "32x/barebones/project.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "pw32x/barebones32xproject (MIT): Dual SH-2 + MD VDP / 32X SuperVDP priority & Through-bit overlay demo (NTSC-U)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-barebones-pal"
+suite = "32x-barebones"
+category = "timing"
+rom = "32x/barebones/project.32x"
+region = "pal"
+frames = 180
+required = false
+description = "pw32x/barebones32xproject (MIT): Sega 32X PAL 240-line 49.70 Hz timing & compositing check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-noudar-dungeon"
+suite = "32x-noudar"
+category = "homebrew-3d"
+rom = "32x/noudar/noudar.v0.1.0.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "haroldo-ok/noudar-32x v0.1.0 (BSD-2-Clause): Dual SH-2 software-3D first-person dungeon crawler with 32X PWM audio"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-tideline-gt-racing"
+suite = "32x-tideline-gt"
+category = "homebrew-3d"
+rom = "32x/tideline-gt/TidelineGT v0.2.0.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "haroldo-ok/tideline-gt-32x v0.2.0 (MIT): Dual SH-2 software-3D racing demo with YM2612 music & 32X PWM engine SFX"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
 
 # --- Dual SH-2 Sync, COMM0-7 & 68k->SH-2 DREQ FIFO DMA ---
 

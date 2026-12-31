@@ -103,6 +103,11 @@ class FetchSuitesTests(unittest.TestCase):
             "dc-single-step-sh4",
             "dc-joypad-tester",
             "dc-openmenu",
+            "saturn-disasteroids",
+            "saturn-joengine",
+            "32x-barebones",
+            "32x-noudar",
+            "32x-tideline-gt",
         ):
             self.assertIn(required_suite, suite_ids)
 
@@ -933,6 +938,74 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertIn("johannes-fetz/joengine", fetch_manifest_text)
         self.assertIn("andwn/marsdev", fetch_manifest_text)
 
+        # Cross-validate Phase 16 pinned MIT/BSD Saturn & 32X fetch-suites entries.
+        saturn_pinned_specs = (
+            ("saturn-disasteroids", 2, "MIT"),
+            ("saturn-joengine", 2, "MIT"),
+        )
+        for sat_suite_id, expected_tier, expected_license in saturn_pinned_specs:
+            entry = suites_by_id[sat_suite_id]
+            self.assertEqual(entry["system"], "saturn")
+            self.assertEqual(entry["tier"], expected_tier)
+            self.assertEqual(entry["license"], expected_license)
+            self.assertIn(entry["license"], fetch_suites.ALLOWED_LICENSES)
+            self.assertTrue(entry["assets"], f"Saturn suite {sat_suite_id} must declare assets")
+            for asset in entry["assets"]:
+                self.assertTrue(
+                    fetch_suites.is_valid_sha256(asset["sha256"]),
+                    f"Saturn asset {sat_suite_id}/{asset['id']} missing valid SHA-256 pin",
+                )
+
+        joengine_assets = suites_by_id["saturn-joengine"]["assets"]
+        self.assertEqual(len(joengine_assets), 28)
+        for asset in joengine_assets:
+            self.assertIn(
+                "/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/",
+                asset["url"],
+                f"saturn-joengine asset {asset['id']} must pin immutable commit SHA",
+            )
+        self.assertIn("saturn/disasteroids/game.cue", all_dests)
+        self.assertIn("saturn/disasteroids/game.iso", all_dests)
+        for slug in (
+            "analog",
+            "audio",
+            "backup",
+            "benchmark",
+            "demo_3d",
+            "display_modes",
+            "gamepad",
+            "gouraud",
+            "line_scroll",
+            "minimal",
+            "mode7",
+            "render_to_image",
+            "transparency",
+            "vdp2_plane",
+        ):
+            self.assertIn(f"saturn/joengine/{slug}/game.cue", all_dests)
+            self.assertIn(f"saturn/joengine/{slug}/game.bin", all_dests)
+
+        sega32x_pinned_specs = (
+            ("32x-barebones", 2, "MIT"),
+            ("32x-noudar", 2, "BSD-2-Clause"),
+            ("32x-tideline-gt", 2, "MIT"),
+        )
+        for s32x_suite_id, expected_tier, expected_license in sega32x_pinned_specs:
+            entry = suites_by_id[s32x_suite_id]
+            self.assertEqual(entry["system"], "32x")
+            self.assertEqual(entry["tier"], expected_tier)
+            self.assertEqual(entry["license"], expected_license)
+            self.assertIn(entry["license"], fetch_suites.ALLOWED_LICENSES)
+            self.assertTrue(entry["assets"], f"32X suite {s32x_suite_id} must declare assets")
+            for asset in entry["assets"]:
+                self.assertTrue(
+                    fetch_suites.is_valid_sha256(asset["sha256"]),
+                    f"32X asset {s32x_suite_id}/{asset['id']} missing valid SHA-256 pin",
+                )
+        self.assertIn("32x/barebones/project.32x", all_dests)
+        self.assertIn("32x/noudar/noudar.v0.1.0.32x", all_dests)
+        self.assertIn("32x/tideline-gt/TidelineGT v0.2.0.32x", all_dests)
+
         # Cross-validate Phase 16 tests/suites/saturn.toml and WMOV v2 3D Control Pad smoke movie.
         saturn_suite_path = repo_root / "tests" / "suites" / "saturn.toml"
         self.assertTrue(saturn_suite_path.is_file())
@@ -954,6 +1027,7 @@ class FetchSuitesTests(unittest.TestCase):
         required_saturn_cases = 0
         required_saturn_regions: set[str] = set()
         optional_saturn_suites: set[str] = set()
+        covered_saturn_pinned: set[str] = set()
         for case in saturn_suite["cases"]:
             self.assertNotIn(case["name"], seen_saturn_cases)
             seen_saturn_cases.add(case["name"])
@@ -967,11 +1041,24 @@ class FetchSuitesTests(unittest.TestCase):
                     rom_rel.startswith("saturn/"),
                     f"Optional Saturn case {case['name']} must target saturn/ subpath, got {rom_rel!r}",
                 )
+                if case["suite"] in suites_by_id:
+                    self.assertEqual(suites_by_id[case["suite"]]["system"], "saturn")
+                    covered_saturn_pinned.add(case["suite"])
+                    self.assertIn(
+                        rom_rel,
+                        all_dests,
+                        f"Saturn pinned case {case['name']} references unprocured asset {rom_rel}",
+                    )
             self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
             self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
         self.assertGreaterEqual(required_saturn_cases, 4)
         self.assertTrue({"ntsc", "pal"}.issubset(required_saturn_regions))
-        self.assertTrue({"saturn-libyaul", "saturn-joengine"}.issubset(optional_saturn_suites))
+        self.assertTrue(
+            {"saturn-libyaul", "saturn-joengine", "saturn-disasteroids"}.issubset(
+                optional_saturn_suites
+            )
+        )
+        self.assertEqual(covered_saturn_pinned, {"saturn-disasteroids", "saturn-joengine"})
 
         saturn_movie_path = repo_root / saturn_det["smoke_movie"]
         self.assertTrue(saturn_movie_path.is_file())
@@ -1061,6 +1148,7 @@ class FetchSuitesTests(unittest.TestCase):
         required_32x_cases = 0
         required_32x_regions: set[str] = set()
         optional_32x_cases = 0
+        covered_32x_pinned: set[str] = set()
         for case in s32x_suite["cases"]:
             self.assertNotIn(case["name"], seen_32x_cases)
             seen_32x_cases.add(case["name"])
@@ -1074,11 +1162,23 @@ class FetchSuitesTests(unittest.TestCase):
                     rom_rel.startswith("32x/"),
                     f"Optional 32X case {case['name']} must target 32x/ subpath, got {rom_rel!r}",
                 )
+                if case["suite"] in suites_by_id:
+                    self.assertEqual(suites_by_id[case["suite"]]["system"], "32x")
+                    covered_32x_pinned.add(case["suite"])
+                    self.assertIn(
+                        rom_rel,
+                        all_dests,
+                        f"32X pinned case {case['name']} references unprocured asset {rom_rel}",
+                    )
             self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
             self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
         self.assertGreaterEqual(required_32x_cases, 4)
         self.assertTrue({"ntsc-u", "ntsc-j", "pal"}.issubset(required_32x_regions))
         self.assertGreaterEqual(optional_32x_cases, 6)
+        self.assertEqual(
+            covered_32x_pinned,
+            {"32x-barebones", "32x-noudar", "32x-tideline-gt"},
+        )
 
         s32x_movie_path = repo_root / s32x_det["smoke_movie"]
         self.assertTrue(s32x_movie_path.is_file())

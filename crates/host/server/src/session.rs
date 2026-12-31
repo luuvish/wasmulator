@@ -621,6 +621,9 @@ impl ServerSession {
                     "inline ROM exceeds 64 MiB limit; use remote-chunks mode",
                 )));
             }
+            if looks_like_ascii_cue_sheet(&bytes) {
+                return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
+            }
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
         } else if load.synthetic_smoke {
             mount_synthetic_smoke(machine.as_mut(), system)?;
@@ -1886,6 +1889,40 @@ impl ServerSession {
         &mut self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ServerError> {
+        if is_cue_filename(params) {
+            return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
+        }
+        let mode = params
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inline");
+
+        let decoded_inline_bytes = if mode == "inline" {
+            let b64 = params
+                .get("dataBase64")
+                .or_else(|| params.get("data_base64"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ServerError::Session(String::from(
+                        "mount_drag_media inline mode requires 'dataBase64'",
+                    ))
+                })?;
+            let bytes = BASE64_STD
+                .decode(b64.trim())
+                .map_err(|e| ServerError::Protocol(format!("invalid dataBase64: {e}")))?;
+            if bytes.len() as u64 > DRAG_INLINE_THRESHOLD_BYTES {
+                return Err(ServerError::Session(String::from(
+                    "inline drag media exceeds 64 MiB limit; switch to remote-chunks mode",
+                )));
+            }
+            if looks_like_ascii_cue_sheet(&bytes) {
+                return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
         // Optional auto-create system if `system` is passed and no machine is active yet.
         if let Some(sys_slug) = params.get("system").and_then(|v| v.as_str()) {
             let sys = SystemId::from_slug(sys_slug)
@@ -1922,30 +1959,10 @@ impl ServerSession {
             .or_else(|| params.get("slot_id"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u8;
-        let mode = params
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("inline");
 
         match mode {
             "inline" => {
-                let b64 = params
-                    .get("dataBase64")
-                    .or_else(|| params.get("data_base64"))
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ServerError::Session(String::from(
-                            "mount_drag_media inline mode requires 'dataBase64'",
-                        ))
-                    })?;
-                let bytes = BASE64_STD
-                    .decode(b64.trim())
-                    .map_err(|e| ServerError::Protocol(format!("invalid dataBase64: {e}")))?;
-                if bytes.len() as u64 > DRAG_INLINE_THRESHOLD_BYTES {
-                    return Err(ServerError::Session(String::from(
-                        "inline drag media exceeds 64 MiB limit; switch to remote-chunks mode",
-                    )));
-                }
+                let bytes = decoded_inline_bytes.expect("inline bytes already decoded");
                 let size_bytes = bytes.len() as u64;
                 machine.mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
                 self.encoder.reset_all_displays();
@@ -2014,6 +2031,50 @@ impl ServerSession {
             "slotId": slot_id,
         }))
     }
+}
+
+const RAW_CUE_DRAG_ERROR: &str = "single-file .cue sheets cannot be mounted alone; .cue sheets require companion .bin/.iso track files (load the .cue from --roms-dir or drop a self-contained .iso/.chd/.bin image)";
+
+fn is_cue_filename(params: &serde_json::Value) -> bool {
+    params
+        .get("fileName")
+        .or_else(|| params.get("file_name"))
+        .or_else(|| params.get("filename"))
+        .or_else(|| params.get("name"))
+        .and_then(|v| v.as_str())
+        .and_then(|name| Path::new(name).extension().and_then(|e| e.to_str()))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+}
+
+fn looks_like_ascii_cue_sheet(bytes: &[u8]) -> bool {
+    const MAX_CUE_SHEET_BYTES: usize = 64 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_CUE_SHEET_BYTES || bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut saw_file = false;
+    let mut saw_track = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(first_word) = line.split_whitespace().next() else {
+            continue;
+        };
+        if first_word.eq_ignore_ascii_case("FILE") {
+            saw_file = true;
+        } else if first_word.eq_ignore_ascii_case("TRACK") {
+            saw_track = true;
+        }
+        if saw_file && saw_track {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3424,5 +3485,85 @@ mod tests {
         ));
         assert!(rw_resp.ok, "32X rewind failed: {:?}", rw_resp.error);
         assert!(!extra.is_empty(), "32X rewind must emit restored video packet");
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn mount_drag_media_rejects_raw_single_file_ascii_cue_sheet() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+        let raw_cue = b"FILE \"game.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+        let cue_b64 = BASE64_STD.encode(raw_cue);
+
+        // 1. Inline ASCII .cue WITHOUT fileName must be rejected by content sniffing (never executed as SH-2 FlatBin).
+        let (resp_sniff, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "saturn",
+                "mode": "inline",
+                "slotId": 0,
+                "dataBase64": cue_b64,
+            }),
+        ));
+        assert!(!resp_sniff.ok, "raw ASCII .cue must be rejected");
+        let err_sniff = resp_sniff.error.as_deref().unwrap_or("");
+        assert!(
+            err_sniff.contains(".cue") && err_sniff.contains(".bin") && err_sniff.contains(".iso"),
+            "error should explain companion .bin/.iso tracks are required: {err_sniff}"
+        );
+
+        // 2. Inline .cue WITH fileName must also be rejected cleanly.
+        let (resp_name, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "saturn",
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "game.cue",
+                "dataBase64": cue_b64,
+            }),
+        ));
+        assert!(!resp_name.ok, "named .cue drag upload must be rejected");
+
+        // 3. Remote-chunks .cue WITH fileName must also be rejected cleanly.
+        let (resp_remote, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "saturn",
+                "mode": "remote-chunks",
+                "slotId": 0,
+                "fileName": "GAME.CUE",
+                "sizeBytes": raw_cue.len(),
+            }),
+        ));
+        assert!(!resp_remote.ok, "remote-chunks .cue upload must be rejected");
+
+        // 4. LoadSystem with inline romBase64 ASCII .cue must also be rejected cleanly.
+        let (resp_load_b64, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "saturn",
+                "romBase64": cue_b64,
+            }),
+        ));
+        assert!(!resp_load_b64.ok, "romBase64 ASCII .cue must be rejected");
+
+        // 5. Valid binary media still mounts cleanly via inline MountDragMedia.
+        let nes_rom = build_synthetic_nes_rom();
+        let (resp_ok, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "nes",
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "smoke.nes",
+                "dataBase64": BASE64_STD.encode(&nes_rom),
+            }),
+        ));
+        assert!(resp_ok.ok, "valid binary drag media failed: {:?}", resp_ok.error);
     }
 }

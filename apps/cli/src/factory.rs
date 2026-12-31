@@ -2544,11 +2544,13 @@ fn mount_pce_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), 
             CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cue_file in &sheet.files {
-            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
-            files.push(open_optical_stream_storage(&file_path)?);
-        }
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
+        })?;
         let pce = machine
             .as_any_mut()
             .downcast_mut::<PceMachine>()
@@ -2581,11 +2583,13 @@ fn open_psx_optical_entry(
             CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cue_file in &sheet.files {
-            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
-            files.push(open_optical_stream_storage(&file_path)?);
-        }
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
+        })?;
         let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
             CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
         })?;
@@ -2614,11 +2618,13 @@ fn mount_psx_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), 
             CliError::InvalidArgument(format!("invalid .cue sheet '{}': {e}", path.display()))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cue_file in &sheet.files {
-            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
-            files.push(open_optical_stream_storage(&file_path)?);
-        }
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open .cue '{}': {e}", path.display()))
+        })?;
         let psx = machine
             .as_any_mut()
             .downcast_mut::<PsxMachine>()
@@ -2706,11 +2712,16 @@ fn open_saturn_optical_entry(
             CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cue_file in &sheet.files {
-            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
-            files.push(open_optical_stream_storage(&file_path)?);
-        }
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Saturn .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
         let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
             CliError::InvalidArgument(format!(
                 "failed to open Saturn .cue '{}': {e}",
@@ -2745,11 +2756,16 @@ fn mount_saturn_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(
             CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cue_file in &sheet.files {
-            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
-            files.push(open_optical_stream_storage(&file_path)?);
-        }
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Saturn .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
         let saturn = machine
             .as_any_mut()
             .downcast_mut::<SaturnMachine>()
@@ -5881,5 +5897,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn cli_saturn_cue_mount_substitutes_missing_optional_audio_and_fails_missing_track01() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator-cli-saturn-cue-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let iso = wasmulator_saturn::build_synthetic_saturn_iso(
+            "CLI AUDIO FALLBACK",
+            "JTUE",
+            &wasmulator_saturn::build_synthetic_smoke_bin(),
+        );
+        fs::write(dir.join("game.iso"), &iso).unwrap();
+        let cue_path = dir.join("game.cue");
+        fs::write(
+            &cue_path,
+            concat!(
+                "FILE \"game.iso\" BINARY\n",
+                "  TRACK 01 MODE1/2048\n",
+                "    INDEX 01 00:00:00\n",
+                "    POSTGAP 00:02:00\n",
+                "FILE \"02_TITLE.WAV\" WAVE\n",
+                "  TRACK 02 AUDIO\n",
+                "    PREGAP 00:12:00\n",
+                "    INDEX 01 00:00:00\n",
+            ),
+        )
+        .unwrap();
+
+        let factory = DefaultMachineFactory;
+        let cfg = MachineLaunchConfig::new(SystemId::Saturn, Some(cue_path.clone()));
+        let mut machine = factory.create(&cfg).unwrap();
+        mount_launch_assets(&mut *machine, &cfg)
+            .expect("CLI Saturn .cue mount should substitute silent missing optional WAV");
+        let sat = machine.as_any().downcast_ref::<SaturnMachine>().unwrap();
+        assert!(sat.bus().cdblock.has_disc());
+
+        // Missing Track 01 must hard-fail!
+        fs::remove_file(dir.join("game.iso")).unwrap();
+        let mut machine2 = factory.create(&cfg).unwrap();
+        assert!(
+            mount_launch_assets(&mut *machine2, &cfg).is_err(),
+            "missing Track 01 data file must fail"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

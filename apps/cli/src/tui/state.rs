@@ -3081,8 +3081,9 @@ impl TuiApp {
                 let jit_lbl = if sat.native_jit_enabled() {
                     format!(
                         "Cranelift({}/{})",
-                        sat.master_native_jit().compilations(),
-                        sat.master_native_jit().jit_hits()
+                        sat.master_native_jit().compilations()
+                            + sat.slave_native_jit().compilations(),
+                        sat.master_native_jit().jit_hits() + sat.slave_native_jit().jit_hits()
                     )
                 } else if c.use_wasm_jit {
                     String::from("WASM-JIT")

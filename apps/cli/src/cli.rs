@@ -1069,6 +1069,10 @@ pub struct BenchArgs {
     #[arg(long)]
     pub region: Option<String>,
 
+    /// Disable Stage 2B native Cranelift JIT CPU backend (explicitly benchmark Stage 1 IR on N64/DC/Saturn/32X/PSP).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub no_native_jit: bool,
+
     /// Number of measured video frames.
     #[arg(long, default_value_t = 1200)]
     pub frames: u64,
@@ -1109,6 +1113,7 @@ impl Default for BenchArgs {
             psp_3d_scale: None,
             psp_wasm_jit: false,
             native_jit: false,
+            no_native_jit: false,
             psp_lcd_correction: false,
             gba_lcd_color_correction: false,
             gb_palette: None,
@@ -4993,6 +4998,35 @@ mod tests {
             panic!("expected Bench");
         };
         assert!(bn.native_jit);
+        assert!(!bn.no_native_jit);
+
+        for sys in ["saturn", "32x", "dc", "n64", "psp"] {
+            let bench_no_jit = Cli::try_parse_from([
+                "wasmulator",
+                "bench",
+                "--system",
+                sys,
+                "--no-native-jit",
+                "--frames",
+                "30",
+            ])
+            .unwrap();
+            let Command::Bench(bn_ir) = bench_no_jit.command else {
+                panic!("expected Bench");
+            };
+            assert!(bn_ir.no_native_jit);
+            assert!(!bn_ir.native_jit);
+        }
+
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "bench",
+            "--system",
+            "saturn",
+            "--native-jit",
+            "--no-native-jit",
+        ])
+        .is_err());
 
         assert!(Cli::try_parse_from([
             "wasmulator",

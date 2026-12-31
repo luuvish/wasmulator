@@ -858,16 +858,20 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
     if let Some(saturn) = machine.as_any().downcast_ref::<SaturnMachine>() {
         return Some(NativeJitRuntimeStats {
             enabled: saturn.native_jit_enabled(),
-            active: saturn.master_native_jit().is_native_active(),
-            compilations: saturn.master_native_jit().compilations(),
-            jit_hits: saturn.master_native_jit().jit_hits(),
+            active: saturn.master_native_jit().is_native_active()
+                || saturn.slave_native_jit().is_native_active(),
+            compilations: saturn.master_native_jit().compilations()
+                + saturn.slave_native_jit().compilations(),
+            jit_hits: saturn.master_native_jit().jit_hits()
+                + saturn.slave_native_jit().jit_hits(),
         });
     }
     #[cfg(feature = "sys-32x")]
     if let Some(m32x) = machine.as_any().downcast_ref::<Sega32xMachine>() {
         return Some(NativeJitRuntimeStats {
             enabled: m32x.use_native_jit(),
-            active: m32x.master_native_jit().is_native_active(),
+            active: m32x.master_native_jit().is_native_active()
+                || m32x.slave_native_jit().is_native_active(),
             compilations: m32x.master_native_jit().compilations()
                 + m32x.slave_native_jit().compilations(),
             jit_hits: m32x.master_native_jit().jit_hits() + m32x.slave_native_jit().jit_hits(),
@@ -1586,6 +1590,104 @@ pub fn create_native_machine_with_jit(
     }
 }
 
+/// Default silent Red Book CD-DA track length (`4s` = `300` sectors @ 75 Hz) substituted when a
+/// `.cue` sheet references optional missing `AUDIO` track files alongside a valid Track 01 data
+/// track.
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+const SILENT_AUDIO_FALLBACK_SECTORS: u64 = 300;
+
+/// Zero-allocation silent Red Book CD-DA audio backing storage used when a `.cue` sheet
+/// references optional missing `AUDIO`-only track files (e.g. omitted `.wav` tracks) while
+/// Track 01 data exists cleanly.
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+struct SilentAudioBlockStorage {
+    len: u64,
+}
+
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+impl SilentAudioBlockStorage {
+    fn for_cue_file(cf: &wasmulator_cdrom_drive::CueFile) -> Self {
+        let max_index_lba = cf
+            .tracks
+            .iter()
+            .flat_map(|t| t.indices.iter().map(|&(_, lba)| u64::from(lba)))
+            .max()
+            .unwrap_or(0);
+        let total_sectors = max_index_lba.saturating_add(SILENT_AUDIO_FALLBACK_SECTORS);
+        let len = total_sectors.saturating_mul(wasmulator_cdrom_drive::RAW_SECTOR_SIZE as u64);
+        Self { len }
+    }
+}
+
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+impl BlockStorage for SilentAudioBlockStorage {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, wasmulator_core_api::StorageError> {
+        if offset > self.len {
+            return Err(wasmulator_core_api::StorageError::OutOfBounds {
+                offset,
+                len: out.len(),
+                capacity: self.len,
+            });
+        }
+        let avail = (self.len - offset) as usize;
+        let n = out.len().min(avail);
+        out[..n].fill(0);
+        Ok(n)
+    }
+}
+
+/// Opens all backing track files declared by `sheet`, warning and substituting silent zero-filled
+/// Red Book audio storage when an optional `AUDIO`-only track file (track number `> 1`) is missing
+/// and Track 01 is a valid `MODE1`/`MODE2` data track. Always hard-fails if Track 01 or any data
+/// track file is missing or unreadable.
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+pub fn open_cue_track_files<F, E>(
+    sheet: &wasmulator_cdrom_drive::CueSheet,
+    mut open_track: F,
+) -> Result<Vec<Box<dyn BlockStorage>>, NativeEngineError>
+where
+    F: FnMut(&str) -> Result<Box<dyn BlockStorage>, E>,
+    E: std::fmt::Display,
+{
+    let has_data_track_01 = sheet
+        .files
+        .iter()
+        .flat_map(|f| &f.tracks)
+        .any(|t| t.number == 1 && t.mode.is_data());
+
+    let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+    for cf in &sheet.files {
+        let is_optional_audio_only = has_data_track_01
+            && !cf.tracks.is_empty()
+            && cf.tracks.iter().all(|t| t.number > 1 && t.mode.is_audio());
+        match open_track(&cf.filename) {
+            Ok(storage) => files.push(storage),
+            Err(err) if is_optional_audio_only => {
+                eprintln!(
+                    "warning: missing optional .cue Red Book audio track '{}' ({err}); substituting silent audio track",
+                    cf.filename
+                );
+                files.push(Box::new(SilentAudioBlockStorage::for_cue_file(cf)));
+            }
+            Err(err) => {
+                return Err(NativeEngineError::Media(format!(
+                    "failed to open .cue track '{}': {err}",
+                    cf.filename
+                )));
+            }
+        }
+    }
+    Ok(files)
+}
+
 /// Mounts a multi-track `.cue` disc into a PSX, PCE, or Saturn [`NativeMachine`], resolving sibling
 /// track files through `open_track`. Returns `Ok(true)` if handled as a `.cue` disc, or `Ok(false)`
 /// if `system` does not require special `.cue` multi-track mounting.
@@ -1603,13 +1705,7 @@ where
     if system == SystemId::Psx {
         let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
             .map_err(|e| NativeEngineError::Media(format!("invalid PSX .cue: {e}")))?;
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cf in &sheet.files {
-            files.push(
-                open_track(&cf.filename)
-                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
-            );
-        }
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
         if let Some(psx) = machine.as_any_mut().downcast_mut::<PsxMachine>() {
             psx.mount_cue_disc(cue_text, files)?;
             return Ok(true);
@@ -1620,13 +1716,7 @@ where
     if system == SystemId::Pce {
         let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
             .map_err(|e| NativeEngineError::Media(format!("invalid PCE .cue: {e}")))?;
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cf in &sheet.files {
-            files.push(
-                open_track(&cf.filename)
-                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
-            );
-        }
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
         if let Some(pce) = machine.as_any_mut().downcast_mut::<PceMachine>() {
             pce.mount_cue_disc(cue_text, files)?;
             return Ok(true);
@@ -1637,13 +1727,7 @@ where
     if system == SystemId::Saturn {
         let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
             .map_err(|e| NativeEngineError::Media(format!("invalid Saturn .cue: {e}")))?;
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
-        for cf in &sheet.files {
-            files.push(
-                open_track(&cf.filename)
-                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
-            );
-        }
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
         if let Some(saturn) = machine.as_any_mut().downcast_mut::<SaturnMachine>() {
             saturn.mount_cue(cue_text, files)?;
             return Ok(true);
@@ -2423,5 +2507,170 @@ mod tests {
         fb2.begin_frame();
         let mut ctx2 = FrameContext::new(&input, &mut fb2, &mut audio2);
         assert!(ir_m.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn mount_cue_disc_substitutes_silent_missing_audio_tracks_and_hard_fails_missing_track01() {
+        use wasmulator_cdrom_drive::RAW_SECTOR_SIZE;
+        use wasmulator_saturn::{build_synthetic_saturn_iso, build_synthetic_smoke_bin};
+
+        let iso_bytes = build_synthetic_saturn_iso(
+            "CLEAN-ROOM AUDIO FALLBACK",
+            "JTUE",
+            &build_synthetic_smoke_bin(),
+        );
+        let cue_with_missing_wav = concat!(
+            "FILE \"game.iso\" BINARY\n",
+            "  TRACK 01 MODE1/2048\n",
+            "    INDEX 01 00:00:00\n",
+            "    POSTGAP 00:02:00\n",
+            "FILE \"02_TITLE.WAV\" WAVE\n",
+            "  TRACK 02 AUDIO\n",
+            "    PREGAP 00:12:00\n",
+            "    INDEX 01 00:00:00\n",
+            "FILE \"03_PAUSE.WAV\" WAVE\n",
+            "  TRACK 03 AUDIO\n",
+            "    PREGAP 00:01:00\n",
+            "    INDEX 01 00:00:00\n",
+        );
+
+        let mut machine =
+            create_native_machine_with_jit(SystemId::Saturn, &LoadSystemParams::default(), false)
+                .unwrap();
+        let mounted = mount_cue_disc(
+            machine.as_mut(),
+            SystemId::Saturn,
+            cue_with_missing_wav,
+            |name| {
+                if name == "game.iso" {
+                    Ok::<Box<dyn BlockStorage>, std::io::Error>(Box::new(
+                        MemoryBlockStorage::new_read_only(iso_bytes.clone()),
+                    ))
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("missing track {name}"),
+                    ))
+                }
+            },
+        )
+        .expect("missing optional Red Book audio tracks should substitute silence");
+        assert!(mounted);
+
+        // Verify Track 01 data exists and Track 02/03 audio sectors read all-zero silence.
+        let sat = machine.as_any_mut().downcast_mut::<SaturnMachine>().unwrap();
+        let disc = sat
+            .bus_mut()
+            .cdblock
+            .tray
+            .active_disc_mut()
+            .expect("Saturn disc mounted");
+        let toc = disc.toc().clone();
+        assert_eq!(toc.tracks.len(), 3);
+        let tr2 = toc.track(2).expect("track 2");
+        assert!(tr2.mode.is_audio());
+        assert!(tr2.backed_sectors > 0);
+        let mut raw = [0xAAu8; RAW_SECTOR_SIZE];
+        disc.read_sector_2352(tr2.index1_lba, &mut raw)
+            .expect("read silent track 2 sector");
+        assert!(raw.iter().all(|&b| b == 0), "silent audio track must be zeroed");
+
+        // Machine must still boot and execute frames cleanly.
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(2048);
+        let input = InputFrame::neutral();
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+
+        // Hard-fail if Track 01 data file is missing!
+        let mut fail_m =
+            create_native_machine_with_jit(SystemId::Saturn, &LoadSystemParams::default(), false)
+                .unwrap();
+        let err = mount_cue_disc(
+            fail_m.as_mut(),
+            SystemId::Saturn,
+            cue_with_missing_wav,
+            |name| {
+                Err::<Box<dyn BlockStorage>, std::io::Error>(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing {name}"),
+                ))
+            },
+        )
+        .expect_err("missing Track 01 data track must hard-fail");
+        assert!(
+            err.to_string().contains("game.iso"),
+            "unexpected error: {err}"
+        );
+
+        // Hard-fail if a missing track > 1 is a DATA track rather than AUDIO.
+        let cue_two_data = concat!(
+            "FILE \"game.iso\" BINARY\n",
+            "  TRACK 01 MODE1/2048\n",
+            "    INDEX 01 00:00:00\n",
+            "FILE \"extra_data.bin\" BINARY\n",
+            "  TRACK 02 MODE2/2352\n",
+            "    INDEX 01 00:00:00\n",
+        );
+        let err2 = mount_cue_disc(fail_m.as_mut(), SystemId::Saturn, cue_two_data, |name| {
+            if name == "game.iso" {
+                Ok::<Box<dyn BlockStorage>, std::io::Error>(Box::new(
+                    MemoryBlockStorage::new_read_only(iso_bytes.clone()),
+                ))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing {name}"),
+                ))
+            }
+        })
+        .expect_err("missing non-audio data track must hard-fail");
+        assert!(
+            err2.to_string().contains("extra_data.bin"),
+            "unexpected error: {err2}"
+        );
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn saturn_inspect_native_jit_stats_aggregates_master_and_slave_sh2() {
+        let mut machine =
+            create_native_machine_with_jit(SystemId::Saturn, &LoadSystemParams::default(), true)
+                .unwrap();
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Saturn).unwrap();
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..8 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            machine.run_frame(&mut ctx).unwrap();
+        }
+
+        let stats = inspect_native_jit_stats(machine.as_ref()).expect("Saturn JIT stats");
+        let sat = machine.as_any().downcast_ref::<SaturnMachine>().unwrap();
+        let expected_compilations =
+            sat.master_native_jit().compilations() + sat.slave_native_jit().compilations();
+        let expected_hits = sat.master_native_jit().jit_hits() + sat.slave_native_jit().jit_hits();
+        assert_eq!(stats.enabled, sat.native_jit_enabled());
+        assert_eq!(
+            stats.active,
+            sat.master_native_jit().is_native_active()
+                || sat.slave_native_jit().is_native_active()
+        );
+        assert_eq!(stats.compilations, expected_compilations);
+        assert_eq!(stats.jit_hits, expected_hits);
+        if native_jit_supported() {
+            assert!(stats.enabled);
+            if sat.slave_native_jit().jit_hits() > 0 {
+                assert!(
+                    stats.jit_hits > sat.master_native_jit().jit_hits(),
+                    "Saturn JIT hits must include Slave SH-2 hits"
+                );
+            }
+        }
     }
 }

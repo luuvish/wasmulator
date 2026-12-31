@@ -5579,12 +5579,8 @@ sha256 = "1a606c2118a1a76dbf86de849e210ee8d3fe54d7dc0fbf242c0cdaae9c5ecac8"
 #     - `local/test-suites/saturn/libyaul/dram_cart.iso`
 # - johannes-fetz/joengine (MIT, Johannes Fetz & Jo Engine contributors):
 #   https://github.com/johannes-fetz/joengine
-#   Open Sega Saturn 2D/3D engine samples covering VDP1 3D quads, VDP2 RBG0 Mode7,
-#   SCSP PCM/CD-DA audio, and Internal/Cartridge Backup Memory:
-#   - `local/test-suites/saturn/joengine/demo_3d.iso`
-#   - `local/test-suites/saturn/joengine/demo_mode7.iso`
-#   - `local/test-suites/saturn/joengine/demo_audio_pcm.iso`
-#   - `local/test-suites/saturn/joengine/demo_backup.iso`
+#   Prebuilt NTSC `.cue`/`.bin` binaries are pinned below from immutable commit
+#   `2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae` of `johannes-fetz/joengine-samples-bin`.
 #
 # Verified permissive upstream source-built Sega 32X suites (build locally/in CI
 # with `m68k-elf-gcc` + `sh-elf-gcc` into git-ignored `local/test-suites/32x/` for
@@ -5603,3 +5599,297 @@ sha256 = "1a606c2118a1a76dbf86de849e210ee8d3fe54d7dc0fbf242c0cdaae9c5ecac8"
 #   - `local/test-suites/32x/open-tests/pwm_ym2612_mix.32x`
 #   - `local/test-suites/32x/open-tests/input_6button.32x`
 #   - `local/test-suites/32x/open-tests/sram_eeprom.32x`
+
+# =============================================================================
+# Phase 16 — Pinned Immutable MIT / BSD Sega Saturn & Sega 32X Tier 2 Suites
+# =============================================================================
+
+[[suites]]
+id = "saturn-disasteroids"
+system = "saturn"
+tier = 2
+description = "slinga-homebrew/Disasteroids 1.0.0 MIT Sega Saturn arcade homebrew disc (game.cue + game.iso)"
+upstream_repo = "https://github.com/slinga-homebrew/Disasteroids"
+license = "MIT"
+license_url = "https://github.com/slinga-homebrew/Disasteroids/blob/0a6d8de3ab3ca96ae1abcdb6d27913831fb23f70/LICENSE"
+attribution = "Slinga Homebrew and Disasteroids contributors"
+
+[[suites.assets]]
+id = "disasteroids-1.0.0"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/slinga-homebrew/Disasteroids/releases/download/1.0.0/Disasteroids.zip"
+dest = "saturn/disasteroids"
+strip_components = 0
+expected_files = [
+  "game.cue",
+  "game.iso",
+]
+sha256 = "21a52e1a5affc896e9d05a0b12a2a5aeba51ebfc4a927c193d39f571e842a83f"
+
+[[suites]]
+id = "saturn-joengine"
+system = "saturn"
+tier = 2
+description = "johannes-fetz/joengine-samples-bin @ 2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae MIT Sega Saturn NTSC technical demo discs (14 demos)"
+upstream_repo = "https://github.com/johannes-fetz/joengine-samples-bin"
+license = "MIT"
+license_url = "https://github.com/johannes-fetz/joengine/blob/3b3e89b97135cee3b14579a6dd17407c3a0360c0/LICENSE"
+attribution = "Johannes Fetz and Jo Engine contributors"
+
+[[suites.assets]]
+id = "joengine-analog-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20analog/release/ntsc/game.cue"
+dest = "saturn/joengine/analog/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-analog-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20analog/release/ntsc/game.bin"
+dest = "saturn/joengine/analog/game.bin"
+sha256 = "a9173c7510546405709827bba0d57eaf3ce60bf889c9fdf42a3e0f751f9f0dd0"
+
+[[suites.assets]]
+id = "joengine-audio-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20audio/release/ntsc/game.cue"
+dest = "saturn/joengine/audio/game.cue"
+sha256 = "3a599b01c787295fb51c3306d8b65b9b18de6da6959e3a2d06f1cbcfef423e47"
+
+[[suites.assets]]
+id = "joengine-audio-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20audio/release/ntsc/game.bin"
+dest = "saturn/joengine/audio/game.bin"
+sha256 = "124db151c4c7f2557c03954f6a1a0527d615d62a700cb29a39c3a53959c91400"
+
+[[suites.assets]]
+id = "joengine-backup-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20backup/release/ntsc/game.cue"
+dest = "saturn/joengine/backup/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-backup-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20backup/release/ntsc/game.bin"
+dest = "saturn/joengine/backup/game.bin"
+sha256 = "25e25532c182c2bb970692ca3af1a19445f54b1321ead167b6e806272cf4a4a3"
+
+[[suites.assets]]
+id = "joengine-benchmark-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20benchmark/release/ntsc/game.cue"
+dest = "saturn/joengine/benchmark/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-benchmark-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20benchmark/release/ntsc/game.bin"
+dest = "saturn/joengine/benchmark/game.bin"
+sha256 = "f749cbd6bbf5d223336236d57a20e7d6b01fb09402d62a42f90378377c026320"
+
+[[suites.assets]]
+id = "joengine-demo-3d-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%203D/release/ntsc/game.cue"
+dest = "saturn/joengine/demo_3d/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-demo-3d-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%203D/release/ntsc/game.bin"
+dest = "saturn/joengine/demo_3d/game.bin"
+sha256 = "74217cd532acdf2902b963cfd4c90e1ea6195cf1a4eaeba6cf7f30508ea657a5"
+
+[[suites.assets]]
+id = "joengine-display-modes-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20display%20modes/release/ntsc/game.cue"
+dest = "saturn/joengine/display_modes/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-display-modes-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20display%20modes/release/ntsc/game.bin"
+dest = "saturn/joengine/display_modes/game.bin"
+sha256 = "3c5d8becb7d3feed7d687de2cde8317b0bec127734442bdc845ff04248addf09"
+
+[[suites.assets]]
+id = "joengine-gamepad-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20gamepad/release/ntsc/game.cue"
+dest = "saturn/joengine/gamepad/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-gamepad-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20gamepad/release/ntsc/game.bin"
+dest = "saturn/joengine/gamepad/game.bin"
+sha256 = "2a9d098c71de8486522ea30e1641f28d44104ff8984ad7e8988ad711728c4502"
+
+[[suites.assets]]
+id = "joengine-gouraud-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20gouraud%20shading/release/ntsc/game.cue"
+dest = "saturn/joengine/gouraud/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-gouraud-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20gouraud%20shading/release/ntsc/game.bin"
+dest = "saturn/joengine/gouraud/game.bin"
+sha256 = "7d071768efb41a7f077560ea2a38fc22e86a2b4f9e4a147d63a3202ff171704f"
+
+[[suites.assets]]
+id = "joengine-line-scroll-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20line%20scroll/release/ntsc/game.cue"
+dest = "saturn/joengine/line_scroll/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-line-scroll-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20line%20scroll/release/ntsc/game.bin"
+dest = "saturn/joengine/line_scroll/game.bin"
+sha256 = "5c50842a03ddb6a0192d9e01b58eb4385ce83dcb0bf027b9a50e297e80845107"
+
+[[suites.assets]]
+id = "joengine-minimal-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20minimal/release/ntsc/game.cue"
+dest = "saturn/joengine/minimal/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-minimal-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20minimal/release/ntsc/game.bin"
+dest = "saturn/joengine/minimal/game.bin"
+sha256 = "db834bfb8609f7e1bc5eea71992b5db4e9c74005382cc8f3c49419d9bcbaa334"
+
+[[suites.assets]]
+id = "joengine-mode7-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20mode7/release/ntsc/game.cue"
+dest = "saturn/joengine/mode7/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-mode7-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20mode7/release/ntsc/game.bin"
+dest = "saturn/joengine/mode7/game.bin"
+sha256 = "46637a13880d45afbdf1411b16f47d1266b1a8d6bdf984f335ef5fdabbdbfc7f"
+
+[[suites.assets]]
+id = "joengine-render-to-image-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20render%20to%20image/release/ntsc/game.cue"
+dest = "saturn/joengine/render_to_image/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-render-to-image-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20render%20to%20image/release/ntsc/game.bin"
+dest = "saturn/joengine/render_to_image/game.bin"
+sha256 = "8126ce58c6fbc41750f41483f85a991502bc1a1037df8374e539666d7bda858c"
+
+[[suites.assets]]
+id = "joengine-transparency-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20transparency/release/ntsc/game.cue"
+dest = "saturn/joengine/transparency/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-transparency-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20transparency/release/ntsc/game.bin"
+dest = "saturn/joengine/transparency/game.bin"
+sha256 = "34a877b63c7a330e43212c199bb34d9cf5023fd98a9197cd77b7d1e44eb61be5"
+
+[[suites.assets]]
+id = "joengine-vdp2-plane-cue"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20vdp2%20plane/release/ntsc/game.cue"
+dest = "saturn/joengine/vdp2_plane/game.cue"
+sha256 = "a963ecf449a707428122f1b2d06917b37334f1f523c2512b2da5b508b61424c8"
+
+[[suites.assets]]
+id = "joengine-vdp2-plane-bin"
+kind = "file"
+url = "https://raw.githubusercontent.com/johannes-fetz/joengine-samples-bin/2d6ae044fddf13ae3a1a3f44e3badb2df79e50ae/demo%20-%20vdp2%20plane/release/ntsc/game.bin"
+dest = "saturn/joengine/vdp2_plane/game.bin"
+sha256 = "1a0b6b28c8da767e9f295b0d45cc21d6754568b308c6643b18cef5e87b536a59"
+
+[[suites]]
+id = "32x-barebones"
+system = "32x"
+tier = 2
+description = "pw32x/barebones32xproject MIT Sega 32X Dual SH-2 + MD VDP / 32X SuperVDP priority & PWM demo ROM"
+upstream_repo = "https://github.com/pw32x/barebones32xproject"
+license = "MIT"
+license_url = "https://github.com/pw32x/barebones32xproject/blob/6a9eaa46e8227ed05035c6a46d3b76242e975241/LICENSE"
+attribution = "pw32x and barebones32xproject contributors"
+
+[[suites.assets]]
+id = "barebones-project-32x"
+kind = "file"
+url = "https://github.com/pw32x/barebones32xproject/releases/download/barebones32xproject/project.32x"
+dest = "32x/barebones/project.32x"
+sha256 = "7cae4baa5482d991bce09392253bbeca4b729ad5ce56c5592dc3df2d5314371b"
+
+[[suites]]
+id = "32x-noudar"
+system = "32x"
+tier = 2
+description = "haroldo-ok/noudar-32x v0.1.0 BSD-2-Clause Sega 32X Dual SH-2 software-3D first-person dungeon crawler ROM"
+upstream_repo = "https://github.com/haroldo-ok/noudar-32x"
+license = "BSD-2-Clause"
+license_url = "https://github.com/haroldo-ok/noudar-32x/blob/8fd525c5e8437559db7a12cf8bae673fa148413f/LICENSE-noudar.md"
+attribution = "Daniel Monteiro, Haroldo de Oliveira Pinheiro (haroldo-ok), and noudar-32x contributors"
+
+[[suites.assets]]
+id = "noudar-v0.1.0-32x"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/haroldo-ok/noudar-32x/releases/download/v0.1.0/noudar.v0.1.0.32x.zip"
+dest = "32x/noudar"
+strip_components = 0
+expected_files = [
+  "noudar.v0.1.0.32x",
+]
+sha256 = "08a6ccc9ac1e9f9daa334ffd6a1459eb286b8126ee526ec8d42595ceb8ca34f3"
+
+[[suites]]
+id = "32x-tideline-gt"
+system = "32x"
+tier = 2
+description = "haroldo-ok/tideline-gt-32x v0.2.0 MIT Sega 32X Dual SH-2 3D arcade racing ROM with YM2612 music & 32X PWM SFX"
+upstream_repo = "https://github.com/haroldo-ok/tideline-gt-32x"
+license = "MIT"
+license_url = "https://github.com/haroldo-ok/tideline-gt-32x/blob/9efac6307f8a68f2efdb200590c23a374cbd79fa/LICENSE"
+attribution = "Haroldo de Oliveira Pinheiro (haroldo-ok) and tideline-gt-32x contributors"
+
+[[suites.assets]]
+id = "tideline-gt-v0.2.0-32x"
+kind = "archive"
+archive_format = "zip"
+url = "https://github.com/haroldo-ok/tideline-gt-32x/releases/download/v0.2.0/TidelineGT.v0.2.0.32x.zip"
+dest = "32x/tideline-gt"
+strip_components = 0
+expected_files = [
+  "TidelineGT v0.2.0.32x",
+]
+sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"

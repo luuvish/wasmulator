@@ -323,13 +323,28 @@ kind = "framebuffer_hash"
 hash_algo = "xxhash64"
 expected_hash = ""
 
-# --- Jo Engine Open Saturn Samples (`johannes-fetz/joengine`, MIT) ---
+# --- Jo Engine Open Saturn Samples (`johannes-fetz/joengine-samples-bin`, MIT, SHA-256 pinned) ---
+
+[[cases]]
+name = "saturn-joengine-demo-minimal"
+suite = "saturn-joengine"
+category = "vdp1-vdp2"
+rom = "saturn/joengine/minimal/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): Minimal VDP1/VDP2 checkerboard sprite & translucent quad demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
 
 [[cases]]
 name = "saturn-joengine-demo-3d-ntsc"
 suite = "saturn-joengine"
 category = "vdp1-3d"
-rom = "saturn/joengine/demo_3d.iso"
+rom = "saturn/joengine/demo_3d/game.cue"
 region = "ntsc"
 frames = 240
 required = false
@@ -344,7 +359,7 @@ expected_hash = ""
 name = "saturn-joengine-demo-3d-pal"
 suite = "saturn-joengine"
 category = "timing"
-rom = "saturn/joengine/demo_3d.iso"
+rom = "saturn/joengine/demo_3d/game.cue"
 region = "pal"
 frames = 240
 required = false
@@ -356,10 +371,40 @@ hash_algo = "xxhash64"
 expected_hash = ""
 
 [[cases]]
+name = "saturn-joengine-demo-gouraud"
+suite = "saturn-joengine"
+category = "vdp1-gouraud"
+rom = "saturn/joengine/gouraud/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP1 per-vertex Gouraud-shaded 3D meshes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-transparency"
+suite = "saturn-joengine"
+category = "vdp2-cc"
+rom = "saturn/joengine/transparency/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP1 distorted floor quads & VDP2 translucent color-calculation plane"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
 name = "saturn-joengine-demo-mode7-rbg0"
 suite = "saturn-joengine"
 category = "vdp2-rbg"
-rom = "saturn/joengine/demo_mode7.iso"
+rom = "saturn/joengine/mode7/game.cue"
 region = "ntsc"
 frames = 180
 required = false
@@ -371,10 +416,70 @@ hash_algo = "xxhash64"
 expected_hash = ""
 
 [[cases]]
+name = "saturn-joengine-demo-line-scroll"
+suite = "saturn-joengine"
+category = "vdp2-nbg"
+rom = "saturn/joengine/line_scroll/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP2 per-scanline LSTA parallax scroll demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-vdp2-plane"
+suite = "saturn-joengine"
+category = "vdp2-nbg"
+rom = "saturn/joengine/vdp2_plane/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP2 NBG0/NBG1 scrolling background plane & tilemap demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-display-modes"
+suite = "saturn-joengine"
+category = "vdp2-mode"
+rom = "saturn/joengine/display_modes/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP2 TVMD resolution & display mode switching demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-render-to-image"
+suite = "saturn-joengine"
+category = "vdp1-rtt"
+rom = "saturn/joengine/render_to_image/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): Dynamic VDP1 texture update & offscreen render-to-image demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
 name = "saturn-joengine-demo-audio-pcm"
 suite = "saturn-joengine"
 category = "scsp"
-rom = "saturn/joengine/demo_audio_pcm.iso"
+rom = "saturn/joengine/audio/game.cue"
 region = "ntsc"
 frames = 180
 required = false
@@ -389,11 +494,73 @@ expected_hash = ""
 name = "saturn-joengine-demo-backup"
 suite = "saturn-joengine"
 category = "backup-ram"
-rom = "saturn/joengine/demo_backup.iso"
+rom = "saturn/joengine/backup/game.cue"
 region = "ntsc"
 frames = 180
 required = false
 description = "johannes-fetz/joengine (MIT): Internal 32 KiB & Cartridge Backup Memory read/write/format test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-gamepad"
+suite = "saturn-joengine"
+category = "input"
+rom = "saturn/joengine/gamepad/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): SMPC 6-button Saturn Control Pad input polling demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-analog"
+suite = "saturn-joengine"
+category = "input"
+rom = "saturn/joengine/analog/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): SMPC 3D Control Pad analog thumbstick & L/R trigger demo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-benchmark"
+suite = "saturn-joengine"
+category = "cpu-dma"
+rom = "saturn/joengine/benchmark/game.cue"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): Dual SH-2, SCU DMA & SCU DSP math throughput benchmark"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- Disasteroids Open Saturn Homebrew (`slinga-homebrew/Disasteroids`, MIT, SHA-256 pinned) ---
+
+[[cases]]
+name = "saturn-disasteroids-ntsc"
+suite = "saturn-disasteroids"
+category = "homebrew"
+rom = "saturn/disasteroids/game.cue"
+region = "ntsc"
+frames = 240
+required = false
+description = "slinga-homebrew/Disasteroids 1.0.0 (MIT): Full Sega Saturn vector-style space shooter disc (game.cue + game.iso)"
 
 [cases.pass]
 kind = "framebuffer_hash"
