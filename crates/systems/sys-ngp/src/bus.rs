@@ -111,7 +111,7 @@ impl NgpBus {
             byo_bios: None,
             io_regs: [0; 256],
             input_bits: 0,
-            sound_enable_latch: 0x55,
+            sound_enable_latch: 0xAA,
             z80_enable_latch: 0xAA,
             z80_enabled: false,
             z80_reset_pending: false,
@@ -175,7 +175,7 @@ impl NgpBus {
         self.audio.reset();
         self.cart.reset_fsm();
         self.io_regs.fill(0);
-        self.sound_enable_latch = 0x55;
+        self.sound_enable_latch = 0xAA;
         self.z80_enable_latch = 0xAA;
         self.z80_enabled = false;
         self.z80_reset_pending = true;
@@ -244,6 +244,8 @@ impl NgpBus {
     pub fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
         if let Some(store) = self.flash_storage.as_mut() {
             self.cart.flush_storage(store.as_mut())?;
+        } else {
+            self.cart.clear_dirty();
         }
         Ok(())
     }

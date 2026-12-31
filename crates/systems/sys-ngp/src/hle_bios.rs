@@ -3,12 +3,13 @@
 //! - ZERO proprietary SNK BIOS bytes!
 //! - Populates documented `$006F80..=$006FFF` BIOS system variables and RAM interrupt vector table
 //!   (`$6FB8..=$6FFF`), dispatches cartridge entry at `$20001C`.
-//! - Original clean-room 8×8 bitmap font loaded via `VECT_SYSFONTSET` (vector 4).
-//! - Full System Vector Table handling via BOTH `SWI 1` (`RW3` = vector index) and direct `CALL`
-//!   through `$FFFE00 + vector * 4`: `VECT_SHUTDOWN`, `VECT_CLOCKGEARSET`, `VECT_RTCGET`,
-//!   `VECT_INTLVSET`, `VECT_SYSFONTSET`, `VECT_FLASHWRITE`, `VECT_FLASHALLERS`, `VECT_FLASHERS`,
-//!   `VECT_ALARMSET`, `VECT_ALARMDOWNSET`, `VECT_FLASHPROTECT`, `VECT_GEMODESET`, and local
-//!   loopback `VECT_COM*` serial stubs (`12..=22`).
+//! - Original clean-room 8×8 bitmap font loaded via `VECT_SYSFONTSET` (vector `0x05`).
+//! - Full 32-entry System Vector Table handling via BOTH `SWI 1` (`RW3 & 0x1F` = vector index) and
+//!   direct `CALL` through `$FFFE00 + vector * 4`: `VECT_SHUTDOWN` (`0x00`), `VECT_CLOCKGEARSET`
+//!   (`0x01`), `VECT_RTCGET` (`0x02`), `VECT_INTLVSET` (`0x04`), `VECT_SYSFONTSET` (`0x05`),
+//!   `VECT_FLASHWRITE` (`0x06`), `VECT_FLASHALLERS` (`0x07`), `VECT_FLASHERS` (`0x08`),
+//!   `VECT_ALARMSET` (`0x09`), `VECT_ALARMDOWNSET` (`0x0B`), `VECT_FLASHPROTECT` (`0x0D`),
+//!   `VECT_GEMODESET` (`0x0E`), and local loopback `VECT_COM*` serial stubs (`0x10..=0x1A`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,11 +20,11 @@ use crate::profile::{NgpEffectiveModel, NGP_BIOS_BYTES};
 
 /// Well-known documented BIOS RAM system variable & user interrupt vector addresses (`$6F80..$6FFF`).
 pub mod bios_ram {
-    /// Main battery voltage word (`0x3FFF` = full).
+    /// Main battery voltage 10-bit ADC word (`0x03FF` = full).
     pub const BATTERY_VOLTAGE: u32 = 0x0000_6F80;
-    /// Sub-battery status byte (`0x3F` = OK).
-    pub const SUB_BATTERY: u32 = 0x0000_6F82;
-    /// User boot reason (`0` = normal, `1` = alarm).
+    /// Live BIOS-maintained 1P Controller Status mirror (bits `0..=6` = Up..Option, active-HIGH).
+    pub const CONTROLLER_STATUS: u32 = 0x0000_6F82;
+    /// User boot reason (`0x40` = power-on startup, `0x01` = alarm).
     pub const USER_BOOT: u32 = 0x0000_6F84;
     /// User shutdown status.
     pub const USER_SHUTDOWN: u32 = 0x0000_6F85;
@@ -50,39 +51,47 @@ pub mod bios_ram {
     pub const VEC_TIMER3: u32 = 0x0000_6FE0;
     pub const VEC_SER_TX: u32 = 0x0000_6FE4;
     pub const VEC_SER_RX: u32 = 0x0000_6FE8;
-    pub const VEC_DMA0: u32 = 0x0000_6FEC;
-    pub const VEC_DMA1: u32 = 0x0000_6FF0;
-    pub const VEC_DMA2: u32 = 0x0000_6FF4;
-    pub const VEC_DMA3: u32 = 0x0000_6FF8;
-    pub const VEC_DEFAULT: u32 = 0x0000_6FFC;
+    /// Reserved user vector slot on real SNK hardware (pre-filled with `RETI` stub).
+    pub const VEC_RESERVED: u32 = 0x0000_6FEC;
+    pub const VEC_DMA0: u32 = 0x0000_6FF0;
+    pub const VEC_DMA1: u32 = 0x0000_6FF4;
+    pub const VEC_DMA2: u32 = 0x0000_6FF8;
+    pub const VEC_DMA3: u32 = 0x0000_6FFC;
 }
 
-/// Documented SNK Neo Geo Pocket System Vector Table numbers (`$FFFE00 + vec * 4` / `RW3` in `SWI 1`).
+/// Documented SNK Neo Geo Pocket System Vector Table numbers (`$FFFE00 + (vec & 0x1F) * 4`).
+/// Reserved hardware slots (`0x03`, `0x0A`, `0x0C`, `0x0F`, `0x1B..=0x1F`) are preserved in place
+/// so every call matches real SNK BIOS silicon indices 1:1.
 pub mod sys_vec {
-    pub const SHUTDOWN: u8 = 0;
-    pub const CLOCKGEARSET: u8 = 1;
-    pub const RTCGET: u8 = 2;
-    pub const INTLVSET: u8 = 3;
-    pub const SYSFONTSET: u8 = 4;
-    pub const FLASHWRITE: u8 = 5;
-    pub const FLASHALLERS: u8 = 6;
-    pub const FLASHERS: u8 = 7;
-    pub const ALARMSET: u8 = 8;
-    pub const ALARMDOWNSET: u8 = 9;
-    pub const FLASHPROTECT: u8 = 10;
-    pub const GEMODESET: u8 = 11;
-    pub const COMINIT: u8 = 12;
-    pub const COMSENDSTART: u8 = 13;
-    pub const COMRECIVESTART: u8 = 14;
-    pub const COMCREATEDATA: u8 = 15;
-    pub const COMGETDATA: u8 = 16;
-    pub const COMONRTS: u8 = 17;
-    pub const COMOFFRTS: u8 = 18;
-    pub const COMSENDSTATUS: u8 = 19;
-    pub const COMRECIVESTATUS: u8 = 20;
-    pub const COMCREATEBUFDATA: u8 = 21;
-    pub const COMGETBUFDATA: u8 = 22;
-    pub const COUNT: u8 = 23;
+    pub const SHUTDOWN: u8 = 0x00;
+    pub const CLOCKGEARSET: u8 = 0x01;
+    pub const RTCGET: u8 = 0x02;
+    // 0x03: reserved
+    pub const INTLVSET: u8 = 0x04;
+    pub const SYSFONTSET: u8 = 0x05;
+    pub const FLASHWRITE: u8 = 0x06;
+    pub const FLASHALLERS: u8 = 0x07;
+    pub const FLASHERS: u8 = 0x08;
+    pub const ALARMSET: u8 = 0x09;
+    // 0x0A: reserved
+    pub const ALARMDOWNSET: u8 = 0x0B;
+    // 0x0C: reserved
+    pub const FLASHPROTECT: u8 = 0x0D;
+    pub const GEMODESET: u8 = 0x0E;
+    // 0x0F: reserved
+    pub const COMINIT: u8 = 0x10;
+    pub const COMSENDSTART: u8 = 0x11;
+    pub const COMRECIVESTART: u8 = 0x12;
+    pub const COMCREATEDATA: u8 = 0x13;
+    pub const COMGETDATA: u8 = 0x14;
+    pub const COMONRTS: u8 = 0x15;
+    pub const COMOFFRTS: u8 = 0x16;
+    pub const COMSENDSTATUS: u8 = 0x17;
+    pub const COMRECIVESTATUS: u8 = 0x18;
+    pub const COMCREATEBUFDATA: u8 = 0x19;
+    pub const COMGETBUFDATA: u8 = 0x1A;
+    // 0x1B..=0x1F: reserved
+    pub const COUNT: u8 = 32;
 }
 
 /// Clean-room HLE BIOS address of the default `RETI` (`0x07`) interrupt handler stub.
@@ -319,24 +328,30 @@ pub fn boot_hle_bios(cpu: &mut CpuTlcs900h, bus: &mut NgpBus) {
     let lang = bus.config.language.bios_byte();
 
     // Populate documented BIOS RAM variables `$6F80..=$6FFF`
-    bus.write16(bios_ram::BATTERY_VOLTAGE, 0x3FFF);
-    bus.write8(bios_ram::SUB_BATTERY, 0x3F);
-    bus.write8(bios_ram::USER_BOOT, 0x00);
+    bus.write16(bios_ram::BATTERY_VOLTAGE, 0x03FF);
+    bus.write8(bios_ram::CONTROLLER_STATUS, bus.input_bits & 0x7F);
+    bus.write8(bios_ram::USER_BOOT, 0x40);
     bus.write8(bios_ram::USER_SHUTDOWN, 0x00);
     bus.write8(bios_ram::USER_ANSWER, 0x00);
     bus.write8(bios_ram::LANGUAGE, lang);
     bus.write8(bios_ram::OS_VERSION, os_ver);
     bus.write8(bios_ram::MACHINE_COLOR, os_ver);
 
-    // Pre-populate all 18 RAM user interrupt vectors (`$6FB8..=$6FFF`) with HLE `RETI` stub
+    // Pre-populate all 18 RAM user interrupt vectors (`$6FB8..=$6FFF`, including reserved `$6FEC`)
+    // with the HLE `RETI` stub.
     let mut vec_addr = bios_ram::VEC_SWI3;
-    while vec_addr <= bios_ram::VEC_DEFAULT {
+    while vec_addr <= bios_ram::VEC_DMA3 {
         bus.write32(vec_addr, HLE_RETI_STUB_ADDR);
         vec_addr += 4;
     }
 
     // Load default clean-room 8×8 font (fg = color 3, bg = color 0) into `$A000..=$AFFF`
     install_sysfont(bus, 0x03);
+
+    // Match real SNK BIOS cartridge handoff: sound chip latch `$B8 = 0x55` enabled and PPU
+    // VBlank IRQ (`$8000 = 0x80`) + `INT4` VBlank priority `4` (`INTE45 = 0x04`) pre-armed.
+    bus.write8(0x0000_00B8, 0x55);
+    bus.ppu.irq_ctrl = 0x80;
 
     // Configure initial TLCS-900/H state for cartridge entry handoff
     let entry_pc = if bus.cart.is_loaded() {
@@ -357,15 +372,14 @@ pub fn boot_hle_bios(cpu: &mut CpuTlcs900h, bus: &mut NgpBus) {
     cpu.set_xsp(0x0000_6C00);
     cpu.set_iff(0);
     cpu.set_rfp(0);
+    cpu.periph.intc.set_priority(IrqSource::Int4, 4);
 }
 
 /// Expands 256 clean-room 8×8 1bpp font glyphs into PPU Character RAM `$A000..=$AFFF`.
+/// Uses literal `fg = ra3 & 0x03` and `bg = (ra3 >> 4) & 0x03` (including `0x00` to clear).
 pub fn install_sysfont(bus: &mut NgpBus, ra3: u8) {
-    let (fg, bg) = if ra3 == 0 {
-        (3u16, 0u16)
-    } else {
-        (u16::from(ra3 & 0x03), u16::from((ra3 >> 4) & 0x03))
-    };
+    let fg = u16::from(ra3 & 0x03);
+    let bg = u16::from((ra3 >> 4) & 0x03);
 
     for ch in 0u16..256u16 {
         let glyph = clean_room_font_glyph(ch as u8);
@@ -387,12 +401,17 @@ pub fn install_sysfont(bus: &mut NgpBus, ra3: u8) {
 /// Dispatches a Clean-Room HLE BIOS syscall (`SWI 1` or direct `CALL` to `$FFFE00 + vec * 4`).
 pub fn handle_hle_trap(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, swi_num: u8) {
     let vec_num = match swi_num {
-        1 => cpu.regs.read8(bank3::RW3, cpu.rfp()),
+        1 => cpu.regs.read8(bank3::RW3, cpu.rfp()) & 0x1F,
         2 => {
             // Direct call stub at `$FF0200 + v * 8`: `PC` now points right past `0xFA`
             let stub_pc = cpu.pc().wrapping_sub(1);
             if stub_pc >= HLE_CALL_STUB_BASE {
-                ((stub_pc - HLE_CALL_STUB_BASE) / HLE_CALL_STUB_STRIDE) as u8
+                let idx = (stub_pc - HLE_CALL_STUB_BASE) / HLE_CALL_STUB_STRIDE;
+                if idx < u32::from(sys_vec::COUNT) {
+                    idx as u8
+                } else {
+                    0xFF
+                }
             } else {
                 0xFF
             }
@@ -402,7 +421,7 @@ pub fn handle_hle_trap(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, swi_num: u8) {
     dispatch_vector(cpu, bus, vec_num);
 }
 
-/// Executes documented NGP BIOS System Vector `vec_num` (`0..=22`) cleanly against `cpu` and `bus`.
+/// Executes documented NGP BIOS System Vector `vec_num` (`0x00..=0x1F`) cleanly against `cpu` and `bus`.
 pub fn dispatch_vector(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, vec_num: u8) {
     let rfp = cpu.rfp();
     match vec_num {
@@ -430,8 +449,11 @@ pub fn dispatch_vector(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, vec_num: u8) {
         sys_vec::INTLVSET => {
             let level = cpu.regs.read8(bank3::RB3, rfp) & 0x07;
             let src_idx = cpu.regs.read8(bank3::RC3, rfp);
-            if let Some(src) = intlv_source_from_code(src_idx) {
-                cpu.periph.intc.set_priority(src, level);
+            // Valid maskable priorities are 0 (disable) through 6; level 7 is prohibited.
+            if level <= 6 {
+                if let Some(src) = intlv_source_from_code(src_idx) {
+                    cpu.periph.intc.set_priority(src, level);
+                }
             }
             cpu.regs.write8(bank3::RA3, rfp, 0x00);
         }
@@ -496,15 +518,12 @@ pub fn dispatch_vector(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, vec_num: u8) {
             cpu.regs.write8(bank3::RA3, rfp, 0x00);
         }
         sys_vec::FLASHPROTECT => {
+            // Matches VECT_FLASHERS convention: RA3 = chip (0/1), RB3 = erase block index.
             let chip_id = cpu.regs.read8(bank3::RA3, rfp) & 0x01;
-            let off = cpu.regs.read32(bank3::XDE3, rfp) & 0x001F_FFFF;
-            let block_idx = bus
-                .cart
-                .chip(chip_id)
-                .block_for_offset(off)
-                .map(|d| d.index);
-            if let Some(idx) = block_idx {
-                bus.cart.chip_mut(chip_id).protect_block(idx);
+            let block_idx = cpu.regs.read8(bank3::RB3, rfp);
+            let chip = bus.cart.chip_mut(chip_id);
+            if chip.is_present() && block_idx < chip.block_count() {
+                chip.protect_block(block_idx);
                 cpu.regs.write8(bank3::RA3, rfp, 0x00);
             } else {
                 cpu.regs.write8(bank3::RA3, rfp, 0xFF);
@@ -583,20 +602,19 @@ pub fn dispatch_vector(cpu: &mut CpuTlcs900h, bus: &mut NgpBus, vec_num: u8) {
 
 #[inline]
 const fn intlv_source_from_code(code: u8) -> Option<IrqSource> {
+    // Documented SNK BIOS `VECT_INTLVSET` (`RC3`) interrupt source codes (`0..=9`).
+    // VBlank (`INT4`) is pre-configured to level 4 by BIOS and is not addressable via `RC3`.
     match code {
         0 => Some(IrqSource::Int0),
-        1 => Some(IrqSource::Int4),
-        2 => Some(IrqSource::Int5),
-        3 => Some(IrqSource::Timer0),
-        4 => Some(IrqSource::Timer1),
-        5 => Some(IrqSource::Timer2),
-        6 => Some(IrqSource::Timer3),
-        7 => Some(IrqSource::Serial0Tx),
-        8 => Some(IrqSource::Serial0Rx),
-        9 => Some(IrqSource::Dma0End),
-        10 => Some(IrqSource::Dma1End),
-        11 => Some(IrqSource::Dma2End),
-        12 => Some(IrqSource::Dma3End),
+        1 => Some(IrqSource::Int5),
+        2 => Some(IrqSource::Timer0),
+        3 => Some(IrqSource::Timer1),
+        4 => Some(IrqSource::Timer2),
+        5 => Some(IrqSource::Timer3),
+        6 => Some(IrqSource::Dma0End),
+        7 => Some(IrqSource::Dma1End),
+        8 => Some(IrqSource::Dma2End),
+        9 => Some(IrqSource::Dma3End),
         _ => None,
     }
 }

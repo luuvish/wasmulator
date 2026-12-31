@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
@@ -26,7 +27,7 @@ use wasmulator_runtime::{NGP_CHEAT_REGION_MAIN_RAM, NGP_CHEAT_REGION_Z80_RAM};
 use crate::audio::NgpAudioSaveState;
 use crate::bus::{NgpBus, Z80BusView, COM_LOOPBACK_CAPACITY};
 use crate::flash::{NgpCartridge, NgpFlashSaveState};
-use crate::hle_bios::{boot_hle_bios, handle_hle_trap};
+use crate::hle_bios::{bios_ram, boot_hle_bios, handle_hle_trap};
 use crate::ppu::NgpPpuSaveState;
 use crate::profile::{
     firmware_ids, media_slots, ngp_button_bits, NgpBiosMode, NgpConfig, NgpEffectiveModel,
@@ -77,7 +78,7 @@ pub struct NgpMachine {
     pub(crate) line_clocks: u32,
     hblank_done_for_line: bool,
     /// Signed TLCS-900/H master-clock overshoot carry across scanline/HBlank slices.
-    tlcs_cycle_debt: i32,
+    pub(crate) tlcs_cycle_debt: i32,
     /// Sub-cycle accumulator for Z80A (`1` Z80 clock per `2` master clocks).
     pub(crate) z80_clock_accum: u32,
     active_cheats: CheatTable,
@@ -203,6 +204,11 @@ impl NgpMachine {
         self.bus.config.mono_palette = mono_palette;
         self.bus.ppu.lcd_color_correction = lcd_color_correction;
         self.bus.ppu.mono_palette = mono_palette;
+    }
+
+    /// Returns JSON video/runtime options consumed by Web/CLI tooling.
+    pub fn video_options_json(&self) -> String {
+        self.bus.config.video_options_json()
     }
 
     /// Selects BIOS execution mode (`Auto`/`Hle`/`Bios`). Returns `true` if changed.
@@ -378,6 +384,20 @@ impl NgpMachine {
         self.advance_peripherals(budget);
     }
 
+    /// Mirrors active-HIGH 1P button state (`$B0`) into BIOS RAM `$6F82` (`CONTROLLER_STATUS`)
+    /// when Clean-Room HLE BIOS is active, marking the containing 4 KiB page dirty only on change.
+    #[inline]
+    fn sync_hle_controller_mirror(&mut self) {
+        if self.bus.hle_active() {
+            let off = (bios_ram::CONTROLLER_STATUS - 0x0000_4000) as usize;
+            let bits = self.bus.input_bits & 0x7F;
+            if self.bus.main_ram[off] != bits {
+                self.bus.main_ram[off] = bits;
+                self.bus.dirty_pages.mark_dirty(off >> 12);
+            }
+        }
+    }
+
     /// Advances scanline/frame state machine by `clocks` (used by Tier 2 debug stepping).
     fn advance_debug_clocks(&mut self, clocks: u32, ctx: &mut FrameContext<'_>) -> bool {
         let mut completed_frame = false;
@@ -395,7 +415,8 @@ impl NgpMachine {
                     }
                     self.hblank_done_for_line = true;
                     if self.bus.ppu.hblank_irq_enabled() {
-                        let _ = self.cpu.pulse_hblank(&mut self.bus);
+                        let dma_clocks = self.cpu.pulse_hblank(&mut self.bus);
+                        self.tlcs_cycle_debt += dma_clocks as i32;
                     }
                     continue;
                 } else {
@@ -583,6 +604,7 @@ impl Machine for NgpMachine {
 
     fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
         self.bus.input_bits = (ctx.input.pad_buttons[0] & ngp_button_bits::MASK) as u8;
+        self.sync_hle_controller_mirror();
         self.apply_active_ram_cheats();
 
         let mut instructions = 0u64;
@@ -596,6 +618,7 @@ impl Machine for NgpMachine {
                 self.bus.ppu.begin_frame();
             } else if line == NGP_ACTIVE_LINES && self.line_clocks == 0 {
                 self.bus.ppu.enter_vblank();
+                self.sync_hle_controller_mirror();
                 if self.bus.ppu.vblank_irq_enabled() {
                     self.cpu.request_irq(IrqSource::Int4);
                 }
@@ -670,6 +693,7 @@ impl Machine for NgpMachine {
         ctx: &mut FrameContext<'_>,
     ) -> Result<StepStats, CoreError> {
         self.bus.input_bits = (ctx.input.pad_buttons[0] & ngp_button_bits::MASK) as u8;
+        self.sync_hle_controller_mirror();
         let has_mem_bp = self
             .breakpoints
             .iter()
@@ -726,6 +750,7 @@ impl Machine for NgpMachine {
         mut probe: Option<&mut dyn DebugProbe>,
     ) -> Result<StepStats, CoreError> {
         self.bus.input_bits = (ctx.input.pad_buttons[0] & ngp_button_bits::MASK) as u8;
+        self.sync_hle_controller_mirror();
         let pc_before = self.cpu.pc() & ADDR_MASK;
         let opcode = u32::from(self.bus.peek8(pc_before));
 

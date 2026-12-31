@@ -166,19 +166,18 @@ fn tone_channels_from_left_port_frequency_and_edge_periods() {
         "T6W28 period 1 must toggle every 16 input clocks"
     );
 
-    // Period 0 edge case: acts as 1024 (toggles every 1024 * 16 = 16,384 input clocks).
+    // Period 0 edge case: Toshiba T6W28 reloads `1` (identical to period 1: toggles every 16
+    // input clocks / 96 kHz ultrasonic rather than TI SN76489A's 1024 / 93.75 Hz buzz).
     psg.reset();
-    psg.write_left(0b1000_0000); // ch0 period = 0 -> reload 1024
+    psg.write_left(0b1000_0000); // ch0 period = 0 -> reload 1
     psg.write_left(0b0000_0000);
-    psg.step_cycles(16); // initial reload to 1024
+    psg.step_cycles(16);
     let before = psg.tone_outputs()[0];
-    psg.step_cycles(1023 * 16);
-    assert_eq!(psg.tone_outputs()[0], before);
     psg.step_cycles(16);
     assert_ne!(
         psg.tone_outputs()[0],
         before,
-        "T6W28 period 0 must toggle after 1024 PSG ticks"
+        "Toshiba T6W28 period 0 must reload 1 and toggle every 16 input clocks"
     );
 }
 
@@ -300,20 +299,20 @@ fn noise_15bit_lfsr_white_periodic_and_all_four_rates_including_ch2_tracking() {
         "rate 3 must dynamically follow Left port Tone Ch 2 period=10"
     );
 
-    // Rate 3 with Tone Ch 2 period = 0 acts as 1024 (shift every 32 * 1024 = 32,768 clocks).
+    // Rate 3 with Tone Ch 2 period = 0 acts as 1 on Toshiba T6W28 (shift every 32 * 1 = 32 clocks).
     let mut ch2_zero = T6w28::new();
-    ch2_zero.write_left(0b1100_0000); // ch2 period = 0
+    ch2_zero.write_left(0b1100_0000); // ch2 period = 0 -> reload 1
     ch2_zero.write_left(0b0000_0000);
     ch2_zero.write_right(0b1110_0011); // periodic, rate 3
-    ch2_zero.step_cycles(16); // prime initial shift (loads 1024, noise_flip = true)
+    ch2_zero.step_cycles(16); // prime initial shift (loads 1, noise_flip = true)
     let after_prime = ch2_zero.noise_lfsr();
-    ch2_zero.step_cycles(32_768 - 16);
+    ch2_zero.step_cycles(16); // noise_flip -> false (no shift yet)
     assert_eq!(ch2_zero.noise_lfsr(), after_prime);
-    ch2_zero.step_cycles(16);
+    ch2_zero.step_cycles(16); // rising edge -> shifts after 32 clocks
     assert_ne!(
         ch2_zero.noise_lfsr(),
         after_prime,
-        "rate 3 with Tone Ch 2 period=0 must shift after 32,768 clocks"
+        "Toshiba T6W28 rate 3 with Tone Ch 2 period=0 must reload 1 and shift after 32 clocks"
     );
 }
 

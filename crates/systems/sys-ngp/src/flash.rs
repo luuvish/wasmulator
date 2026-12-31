@@ -25,6 +25,10 @@ pub const NGF1_HEADER_LEN: usize = 16;
 pub const FLASH_MFR_TOSHIBA: u8 = 0x98;
 /// AMD Flash manufacturer ID (`AM29F*`).
 pub const FLASH_MFR_AMD: u8 = 0x01;
+/// Samsung Flash manufacturer ID (`KM29*` / `K9F*`).
+pub const FLASH_MFR_SAMSUNG: u8 = 0xEC;
+/// Sharp Flash manufacturer ID (`LH28F*`).
+pub const FLASH_MFR_SHARP: u8 = 0xB0;
 
 /// Device ID for 4 Mbit (512 KiB) Flash chip.
 pub const FLASH_DEV_4MBIT: u8 = 0xAB;
@@ -47,6 +51,8 @@ pub enum FlashFsmState {
     EraseUnlock1 = 6,
     EraseUnlock2 = 7,
     ProtectSetup = 8,
+    ProtectUnlock1 = 9,
+    ProtectUnlock2 = 10,
 }
 
 /// Geometry descriptor for a single Flash erase block/sector.
@@ -498,9 +504,27 @@ impl FlashChip {
                 self.state = FlashFsmState::ReadArray;
             }
             FlashFsmState::ProtectSetup => {
-                let off = offset % self.logical_size;
-                if let Some(desc) = self.block_for_offset(off) {
-                    self.protect_block(desc.index);
+                // Toshiba TC58FVB* Block Protect requires the full 6-cycle sequence:
+                // 5555<-AA, 2AAA<-55, 5555<-9A, 5555<-AA, 2AAA<-55, block_addr<-9A.
+                if is_5555 && val == 0xAA {
+                    self.state = FlashFsmState::ProtectUnlock1;
+                } else {
+                    self.state = FlashFsmState::ReadArray;
+                }
+            }
+            FlashFsmState::ProtectUnlock1 => {
+                if is_2aaa && val == 0x55 {
+                    self.state = FlashFsmState::ProtectUnlock2;
+                } else {
+                    self.state = FlashFsmState::ReadArray;
+                }
+            }
+            FlashFsmState::ProtectUnlock2 => {
+                if val == 0x9A {
+                    let off = offset % self.logical_size;
+                    if let Some(desc) = self.block_for_offset(off) {
+                        self.protect_block(desc.index);
+                    }
                 }
                 self.state = FlashFsmState::ReadArray;
             }
@@ -519,13 +543,15 @@ impl FlashChip {
     }
 
     pub fn load_state(&mut self, st: &FlashChipSaveState) {
+        let changed = self.modified_blocks != st.modified_blocks
+            || self.protected_blocks != st.protected_blocks;
         self.state = st.state;
         self.manufacturer_id = st.manufacturer_id;
         self.protected_blocks = st.protected_blocks;
         self.modified_blocks = st.modified_blocks.clone();
         self.total_programs = st.total_programs;
         self.total_erases = st.total_erases;
-        self.dirty = !self.modified_blocks.is_empty();
+        self.dirty = !self.modified_blocks.is_empty() || self.protected_blocks != 0 || changed;
     }
 }
 
@@ -793,7 +819,37 @@ impl NgpCartridge {
         }
         let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let expected_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        let payload = &bytes[NGF1_HEADER_LEN..];
+
+        // Self-frame the payload by walking the `count` record headers first so trailing stale
+        // bytes on fixed-size or non-truncating storages never cause false CRC32C failures.
+        let payload_all = &bytes[NGF1_HEADER_LEN..];
+        let mut expected_end = 0usize;
+        for _ in 0..count {
+            let hdr_end = expected_end.checked_add(12).ok_or_else(|| {
+                CoreError::InvalidMedia(String::from("NGF1 Flash block record length overflow"))
+            })?;
+            if hdr_end > payload_all.len() {
+                return Err(CoreError::InvalidMedia(String::from(
+                    "truncated NGF1 Flash block record header",
+                )));
+            }
+            let len = u32::from_le_bytes([
+                payload_all[expected_end + 8],
+                payload_all[expected_end + 9],
+                payload_all[expected_end + 10],
+                payload_all[expected_end + 11],
+            ]) as usize;
+            expected_end = hdr_end.checked_add(len).ok_or_else(|| {
+                CoreError::InvalidMedia(String::from("NGF1 Flash block record length overflow"))
+            })?;
+            if expected_end > payload_all.len() {
+                return Err(CoreError::InvalidMedia(String::from(
+                    "truncated NGF1 Flash block record data",
+                )));
+            }
+        }
+
+        let payload = &payload_all[..expected_end];
         let actual_crc = crc32c(payload);
         if actual_crc != expected_crc {
             return Err(CoreError::InvalidMedia(format!(
@@ -801,13 +857,14 @@ impl NgpCartridge {
             )));
         }
 
+        // Clear any prior sparse blocks/protections only after full header + CRC verification.
+        self.cs0.modified_blocks.clear();
+        self.cs1.modified_blocks.clear();
+        self.cs0.protected_blocks = 0;
+        self.cs1.protected_blocks = 0;
+
         let mut cursor = 0usize;
         for _ in 0..count {
-            if cursor + 12 > payload.len() {
-                return Err(CoreError::InvalidMedia(String::from(
-                    "truncated NGF1 Flash block record header",
-                )));
-            }
             let chip_id = payload[cursor];
             let block_idx = payload[cursor + 1];
             let protected = payload[cursor + 2] != 0;
@@ -818,11 +875,6 @@ impl NgpCartridge {
                 payload[cursor + 11],
             ]) as usize;
             cursor += 12;
-            if cursor + len > payload.len() {
-                return Err(CoreError::InvalidMedia(String::from(
-                    "truncated NGF1 Flash block record data",
-                )));
-            }
             let data = &payload[cursor..cursor + len];
             cursor += len;
 
@@ -887,12 +939,24 @@ impl NgpCartridge {
             if !chip.is_present() {
                 continue;
             }
-            if let Some(desc) = chip.block_for_offset(offset) {
-                let mut buf = vec![0xFFu8; desc.size as usize];
-                let rel = (offset - desc.offset) as usize;
-                let copy_len = len.min(buf.len().saturating_sub(rel));
-                buf[rel..rel + copy_len].copy_from_slice(&data[..copy_len]);
-                chip.modified_blocks.insert(desc.index, buf);
+            // Merge patched bytes onto the existing block buffer (cloning base ROM on first touch)
+            // so unmodified ROM code/assets and earlier records in the same block stay intact.
+            let mut cur_off = offset;
+            let mut src_pos = 0usize;
+            while src_pos < len && cur_off < chip.logical_size() {
+                let Some(desc) = chip.block_for_offset(cur_off) else {
+                    break;
+                };
+                let rel = (cur_off - desc.offset) as usize;
+                let avail = (desc.size as usize).saturating_sub(rel);
+                let copy_len = (len - src_pos).min(avail);
+                if copy_len == 0 {
+                    break;
+                }
+                let buf = chip.ensure_modified_block(desc);
+                buf[rel..rel + copy_len].copy_from_slice(&data[src_pos..src_pos + copy_len]);
+                src_pos += copy_len;
+                cur_off = cur_off.saturating_add(copy_len as u32);
             }
         }
         self.clear_dirty();
@@ -905,10 +969,17 @@ impl NgpCartridge {
         if !self.is_dirty() || !storage.is_writable() {
             return Ok(());
         }
-        let payload = self.export_sparse_flash();
+        let mut payload = self.export_sparse_flash();
         if payload.is_empty() {
-            self.clear_dirty();
-            return Ok(());
+            // Write a valid 16-byte 0-record NGF1 header so non-truncating storages overwrite
+            // any prior save instead of resurrecting deleted blocks on reload.
+            let empty_crc = crc32c(&[]);
+            payload.reserve_exact(NGF1_HEADER_LEN);
+            payload.extend_from_slice(&NGF1_MAGIC);
+            payload.extend_from_slice(&NGF1_VERSION.to_le_bytes());
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&empty_crc.to_le_bytes());
         }
 
         let mut written = 0usize;

@@ -18,8 +18,9 @@
 //!
 //! ## Tone & Noise Timing
 //! - **3 Square-Wave Tone Channels (`ch 0..=2`)**: 10-bit down-counter period (`f_clock / (32 * N)`).
-//!   Follows TI SN76489A/T6W28 edge-period behavior:
-//!   - `period == 0` reloads `1024` (`f_clock / 32768`, lowest programmable square-wave pitch).
+//!   Follows Toshiba T6W28 silicon reload behavior:
+//!   - `period == 0` reloads `1` (identical to `period == 1`, oscillating ultrasonically at
+//!     `f_clock / 32 = 96 kHz` rather than TI SN76489A's `1024` / `93.75 Hz` buzz).
 //!   - `period == 1` reloads `1` and oscillates every `/16` PSG tick (`f_clock / 32`).
 //!     (Unlike Sega DCSG, the Neo Geo Pocket provides dedicated dual 8-bit PCM DACs on `$A2`/`$A3`
 //!     rather than relying on flat-high tone period `0`/`1` volume-DAC playback.)
@@ -28,10 +29,11 @@
 //!   - White noise (`bit 2 = 1`): XOR feedback parity across `T6W28_LFSR_TAPS = 0x0003` (bits 0 & 1).
 //!   - Periodic noise (`bit 2 = 0`): bit 0 circulates directly back into bit 14 (15-step cycle).
 //!   - Shift rate (`bits 1..0`): `0` = `/512`, `1` = `/1024`, `2` = `/2048`, `3` = tracks
-//!     Tone Channel 2's 10-bit period (`0` -> `1024`, otherwise `tone_period[2]`).
+//!     Tone Channel 2's 10-bit period (`0` -> `1`, otherwise `tone_period[2]`).
 //! - **Stereo Mixing**: Each of the 4 channels is independently attenuated for the Left and Right
 //!   outputs via 4-bit `-2 dB/step` logarithmic attenuation (`0x0 = max`, `0xF = silence`),
-//!   supporting full stereo soft-panning without heap allocation or dynamic dispatch.
+//!   outputting symmetric zero-centered bipolar `±vol` levels for click-free host mixing
+//!   (hardware silicon outputs unipolar `0..+vol` before AC coupling).
 
 use crate::{CLOCK_DIVISOR, TI_LFSR_SEED, TI_LFSR_TAPS, VOLUME_LUT_F32, VOLUME_LUT_I16};
 
@@ -382,14 +384,14 @@ impl T6w28 {
     /// Advance all 4 internal channels by one `/16` prescaled PSG tick.
     #[inline]
     pub fn step_psg_tick(&mut self) {
-        // 1. Tone channels 0..=2 (TI-style reload: period 0 -> 1024, period 1 -> 1 at f_clock/32).
+        // 1. Tone channels 0..=2 (Toshiba T6W28 reload: period 0 -> 1, matching period 1 at f_clock/32).
         for ch in 0..3 {
             if self.tone_counter[ch] > 0 {
                 self.tone_counter[ch] -= 1;
             }
             if self.tone_counter[ch] == 0 {
                 let period = self.tone_period[ch];
-                self.tone_counter[ch] = if period == 0 { 1024 } else { period };
+                self.tone_counter[ch] = if period == 0 { 1 } else { period };
                 self.tone_output[ch] = !self.tone_output[ch];
             }
         }
@@ -416,7 +418,7 @@ impl T6w28 {
             _ => {
                 let p = self.tone_period[2];
                 if p == 0 {
-                    1024
+                    1
                 } else {
                     p
                 }

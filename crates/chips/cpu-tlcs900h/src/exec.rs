@@ -20,7 +20,9 @@ impl CpuTlcs900h {
     /// Service any pending MicroDMA channels whose start vector matches a pending unmasked IRQ.
     /// Returns master clocks consumed (`8 * transfers * clock_gear.divider()`).
     pub fn service_micro_dma<B: Tlcs900hBus>(&mut self, bus: &mut B) -> u32 {
-        let base_cycles = self.periph.service_micro_dma(self.iff(), bus);
+        let base_cycles =
+            self.periph
+                .service_micro_dma_with_sfr(self.iff(), self.internal_sfr_decode, bus);
         if base_cycles == 0 {
             return 0;
         }
@@ -843,7 +845,7 @@ impl CpuTlcs900h {
             }
             0x05 => {
                 // POP R
-                if reg == reg_code::XSP && width != Width::Byte {
+                if (reg & 0xFC) == reg_code::XSP && width != Width::Byte {
                     let val = self.bus_read(bus, width, self.regs.xsp());
                     self.regs.write(width, reg, rfp, val);
                 } else {

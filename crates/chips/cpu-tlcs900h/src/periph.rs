@@ -73,6 +73,25 @@ pub mod sfr {
     /// 16-bit Timer 5 Flip-Flop Control.
     pub const T5FFCR: u8 = 0x49;
 
+    /// 10-bit A/D Converter Result Register 0/4 Low (`bits 7..6` = `D1..D0`, R).
+    pub const ADREG04L: u8 = 0x60;
+    /// 10-bit A/D Converter Result Register 0/4 High (`bits 7..0` = `D9..D2`, R).
+    pub const ADREG04H: u8 = 0x61;
+    /// 10-bit A/D Converter Result Register 1/5 Low (`bits 7..6` = `D1..D0`, R).
+    pub const ADREG15L: u8 = 0x62;
+    /// 10-bit A/D Converter Result Register 1/5 High (`bits 7..0` = `D9..D2`, R).
+    pub const ADREG15H: u8 = 0x63;
+    /// 10-bit A/D Converter Result Register 2/6 Low (`bits 7..6` = `D1..D0`, R).
+    pub const ADREG26L: u8 = 0x64;
+    /// 10-bit A/D Converter Result Register 2/6 High (`bits 7..0` = `D9..D2`, R).
+    pub const ADREG26H: u8 = 0x65;
+    /// 10-bit A/D Converter Result Register 3/7 Low (`bits 7..6` = `D1..D0`, R).
+    pub const ADREG37L: u8 = 0x66;
+    /// 10-bit A/D Converter Result Register 3/7 High (`bits 7..0` = `D9..D2`, R).
+    pub const ADREG37H: u8 = 0x67;
+    /// 10-bit A/D Converter Mode Register (`EOCF` bit 7, `ADBF` bit 6, `ADS` bit 2, `ADCH` bits 1..0).
+    pub const ADMOD: u8 = 0x6D;
+
     /// Watchdog Timer Mode Register.
     pub const WDMOD: u8 = 0x6E;
     /// Watchdog Timer Control Register (`0x4E` = clear, `0xB1` = disable).
@@ -412,8 +431,10 @@ impl MicroDmaChannel {
 pub struct Timers8Bit {
     /// `TRUN` (`$20`): bits 0..3 = `T0..T3`, bits 4..5 = `T4..T5`, bit 7 = `PRRUN`.
     pub trun: u8,
-    /// `TREG0..3` compare/reload latches (`0` = 256 counts).
+    /// `TREG0..3` active compare/reload latches (`0` = 256 counts).
     pub treg: [u8; 4],
+    /// `TRDC` (`$29`) double-buffer shadow registers for `TREG0` (index `0`) and `TREG2` (index `1`).
+    pub treg_buf: [u8; 2],
     /// Live 8-bit up-counters for `T0..T3`.
     pub counter: [u8; 4],
     /// `T01MOD` (`$24`): mode & clock select for `T0` and `T1`.
@@ -447,17 +468,59 @@ impl Timers8Bit {
         *self = Self::default();
     }
 
-    /// Update `TRUN` (`$20`). Stopping a timer clears its live up-counter to 0.
+    /// Update `TRUN` (`$20`). Stopping a timer clears its live up-counter to 0 and commits
+    /// any pending `TRDC` double-buffered `TREG0`/`TREG2` reload value.
     pub fn write_trun(&mut self, val: u8) {
         for i in 0..4 {
             if (val & (1 << i)) == 0 {
                 self.counter[i] = 0;
             }
         }
+        if (val & 0x01) == 0 {
+            self.treg[0] = self.treg_buf[0];
+        }
+        if (val & 0x04) == 0 {
+            self.treg[2] = self.treg_buf[1];
+        }
         if (val & 0x80) == 0 {
             self.prescaler_clocks = 0;
         }
         self.trun = val;
+    }
+
+    /// Write `TREGn` (`0..=3`), honoring TMP95C061 `TRDC` (`$29`) double-buffering on `TREG0`
+    /// (`bit 0`) and `TREG2` (`bit 1`) while the corresponding timer is running.
+    #[inline]
+    pub fn write_treg(&mut self, idx: usize, val: u8) {
+        match idx {
+            0 => {
+                self.treg_buf[0] = val;
+                if (self.trdc & 0x01) == 0 || (self.trun & 0x01) == 0 {
+                    self.treg[0] = val;
+                }
+            }
+            2 => {
+                self.treg_buf[1] = val;
+                if (self.trdc & 0x02) == 0 || (self.trun & 0x04) == 0 {
+                    self.treg[2] = val;
+                }
+            }
+            1 | 3 => self.treg[idx] = val,
+            _ => {}
+        }
+    }
+
+    /// Write `TRDC` (`$29`, bits `1..=0`: `T2DE`/`T0DE`). Disabling double-buffering switches
+    /// the active comparator directly to the buffered `TREG0`/`TREG2` latch.
+    #[inline]
+    pub fn write_trdc(&mut self, val: u8) {
+        self.trdc = val & 0x03;
+        if (self.trdc & 0x01) == 0 {
+            self.treg[0] = self.treg_buf[0];
+        }
+        if (self.trdc & 0x02) == 0 {
+            self.treg[2] = self.treg_buf[1];
+        }
     }
 
     /// Increment a single 8-bit timer `idx` by 1 tick; returns `true` on match with `treg[idx]`.
@@ -466,6 +529,11 @@ impl Timers8Bit {
         self.counter[idx] = self.counter[idx].wrapping_add(1);
         if self.counter[idx] == self.treg[idx] {
             self.counter[idx] = 0;
+            if idx == 0 && (self.trdc & 0x01) != 0 {
+                self.treg[0] = self.treg_buf[0];
+            } else if idx == 2 && (self.trdc & 0x02) != 0 {
+                self.treg[2] = self.treg_buf[1];
+            }
             true
         } else {
             false
@@ -482,6 +550,11 @@ impl Timers8Bit {
         if next == target {
             self.counter[lo] = 0;
             self.counter[hi] = 0;
+            if lo == 0 && (self.trdc & 0x01) != 0 {
+                self.treg[0] = self.treg_buf[0];
+            } else if lo == 2 && (self.trdc & 0x02) != 0 {
+                self.treg[2] = self.treg_buf[1];
+            }
             true
         } else {
             self.counter[lo] = next as u8;
@@ -842,6 +915,78 @@ impl Timers16Bit {
     }
 }
 
+/// TMP95C061 10-bit 4-Channel A/D Converter (`ADREG04L/H..ADREG37L/H` `$60..$67`, `ADMOD` `$6D`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AdcUnit {
+    /// `ADMOD` (`$6D`): bit 7 = `EOCF` (end of conversion), bit 6 = `ADBF` (busy),
+    /// bit 5 = `REPEAT`, bit 4 = `SCAN`, bit 3 = `SPEED`, bit 2 = `ADS` (start), bits 1..0 = `ADCH`.
+    pub admod: u8,
+    /// Live 10-bit analog input levels (`AN0..AN3`, `0x0000..=0x03FF`; defaults to `0x03FF` = full AA battery).
+    pub channel_inputs: [u16; 4],
+    /// Latched 10-bit conversion results (`ADREG04`, `ADREG15`, `ADREG26`, `ADREG37`).
+    pub results: [u16; 4],
+}
+
+impl Default for AdcUnit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdcUnit {
+    /// Create a fresh ADC block with full 10-bit (`0x03FF`) analog inputs ready for conversion.
+    pub const fn new() -> Self {
+        Self {
+            admod: 0x00,
+            channel_inputs: [0x03FF; 4],
+            results: [0x0000; 4],
+        }
+    }
+
+    /// Reset ADC mode and latched conversion results while preserving analog input rails (`0x03FF`).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Read `ADREGxxL` (low 2 bits in `bits 7..6`, e.g., `0xC0` for `0x03FF`) or `ADREGxxH`
+    /// (upper 8 bits, e.g., `0xFF` for `0x03FF`) for channel `ch` (`0..=3`).
+    #[inline]
+    pub const fn read_adreg(&self, ch: usize, high_byte: bool) -> u8 {
+        let raw = self.results[ch & 0x03] & 0x03FF;
+        if high_byte {
+            (raw >> 2) as u8
+        } else {
+            ((raw & 0x03) << 6) as u8
+        }
+    }
+
+    /// Write `ADMOD` (`$6D`). When `ADS` (bit 2) is set, completes conversion of the selected
+    /// channel (or `0..=ADCH` in `SCAN` mode), sets `EOCF` (bit 7), clears `ADBF`/`ADS`, and
+    /// returns `true` so the caller latches `IrqSource::Adc`.
+    #[inline]
+    pub fn write_admod(&mut self, val: u8) -> bool {
+        if (val & 0x04) != 0 {
+            let ch = usize::from(val & 0x03);
+            if (val & 0x10) != 0 {
+                // Scan mode converts channels 0..=ch
+                for i in 0..=ch {
+                    self.results[i] = self.channel_inputs[i] & 0x03FF;
+                }
+            } else {
+                self.results[ch] = self.channel_inputs[ch] & 0x03FF;
+            }
+            // Clear ADS (bit 2) and ADBF (bit 6); set EOCF (bit 7).
+            self.admod = (val & 0x3B) | 0x80;
+            true
+        } else {
+            // Preserve read-only EOCF status bit while updating configuration bits.
+            self.admod = (self.admod & 0x80) | (val & 0x3B);
+            false
+        }
+    }
+}
+
 /// TMP95C061 Watchdog Timer (`WDMOD` `$6E`, `WDCR` `$6F`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1076,18 +1221,29 @@ impl InterruptController {
     }
 
     /// Check in O(1) whether at least one maskable source is BOTH pending (`bit 3`/`bit 7` = 1)
-    /// AND enabled with priority `>= max(iff & 7, 1)` (SWAR exact check across all 22 nibbles).
+    /// AND enabled with valid maskable priority `prio in 1..=6` satisfying `prio >= max(iff & 7, 1)`
+    /// (SWAR exact check across all 22 nibbles).
     ///
-    /// This immediately ignores disabled (`priority == 0`) or `IFF`-masked pending latches
-    /// (such as an unmasked-disabled `INTTC0` terminal-count flag) without scanning 22 sources.
+    /// On TMP95C061 silicon, `IFF == 7` (`DI`) unconditionally blocks all maskable interrupts,
+    /// and maskable priority `7` is reserved/prohibited (non-deliverable).
     #[inline]
     pub const fn has_actionable_maskable(&self, iff: u8) -> bool {
-        let min_level = if iff == 0 { 1 } else { iff & 0x07 };
-        // A 4-bit nibble `n = (pending << 3) | prio` (0..=15) is actionable iff `n >= 8 + min_level`,
-        // i.e. `n + (8 - min_level) >= 16` (sets bit 4 = `0x10`, with max sum 15 + 7 = 22 < 32).
+        let eff_iff = iff & 0x07;
+        if eff_iff == 7 {
+            return false;
+        }
+        let min_level = if eff_iff == 0 { 1 } else { eff_iff };
+        // A 4-bit nibble `n = (pending << 3) | prio` (0..=15) is actionable iff
+        // `8 + min_level <= n <= 14` (pending=1, prio >= min_level, and prio != 7):
+        // - `n >= 8 + min_level`  <=> `((n + (8 - min_level)) & 0x10) != 0`
+        // - `n <= 14` (prio != 7) <=> `((n + 1) & 0x10) == 0`  (i.e. `!(n + 1) & 0x10 != 0`)
+        // Because `n <= 15` and `k <= 7`, neither `n + k <= 22` nor `n + 1 <= 16` can carry
+        // across byte lanes.
         let k = (8 - min_level) as u32;
         let k_u32 = k * 0x0101_0101;
         let k_u64 = (k as u64) * 0x0101_0101_0101_0101;
+        const ONE_U32: u32 = 0x0101_0101;
+        const ONE_U64: u64 = 0x0101_0101_0101_0101;
         let lo = u64::from_ne_bytes([
             self.inte[0],
             self.inte[1],
@@ -1099,11 +1255,13 @@ impl InterruptController {
             self.inte[7],
         ]);
         let hi = u32::from_ne_bytes([self.inte[8], self.inte[9], self.inte[10], 0]);
-        let lo_n0 = (lo & 0x0F0F_0F0F_0F0F_0F0F) + k_u64;
-        let lo_n1 = ((lo >> 4) & 0x0F0F_0F0F_0F0F_0F0F) + k_u64;
-        let hi_n0 = (hi & 0x0F0F_0F0F) + k_u32;
-        let hi_n1 = ((hi >> 4) & 0x0F0F_0F0F) + k_u32;
-        (((lo_n0 | lo_n1) & 0x1010_1010_1010_1010) | (((hi_n0 | hi_n1) & 0x1010_1010) as u64)) != 0
+        let lo0 = lo & 0x0F0F_0F0F_0F0F_0F0F;
+        let lo1 = (lo >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+        let hi0 = hi & 0x0F0F_0F0F;
+        let hi1 = (hi >> 4) & 0x0F0F_0F0F;
+        let lo_act = ((lo0 + k_u64) & !(lo0 + ONE_U64)) | ((lo1 + k_u64) & !(lo1 + ONE_U64));
+        let hi_act = ((hi0 + k_u32) & !(hi0 + ONE_U32)) | ((hi1 + k_u32) & !(hi1 + ONE_U32));
+        ((lo_act & 0x1010_1010_1010_1010) | ((hi_act & 0x1010_1010) as u64)) != 0
     }
 
     /// Check in O(1) whether ANY interrupt (NMI, Watchdog, or enabled unmasked maskable IRQ)
@@ -1117,10 +1275,11 @@ impl InterruptController {
     ///
     /// Rules on Toshiba TLCS-900/H:
     /// - `NMI` and `INTWD` are non-maskable (always accepted with level `7`, `NMI > INTWD`).
-    /// - Maskable sources with priority `0` are disabled.
-    /// - Maskable sources with priority `1..=6` (or `7`) are accepted iff `priority >= eff_iff`
-    ///   where `eff_iff = iff.max(1)` (so `IFF = 0` or `1` accepts `1..=6`, `IFF = 6` accepts `6`,
-    ///   and `IFF = 7` masks all `1..=6`).
+    /// - Maskable sources with priority `0` or `7` are disabled/non-deliverable.
+    /// - `IFF = 7` (`DI`) unconditionally masks all maskable interrupts (`1..=6`).
+    /// - Maskable sources with priority `1..=6` are accepted iff `priority >= eff_iff`
+    ///   where `eff_iff = (iff & 7).max(1)` (so `IFF = 0` or `1` accepts `1..=6`, `IFF = 6`
+    ///   accepts `6`, and `IFF = 7` masks all maskable sources).
     /// - Ties among equal priorities break in favor of the earlier source in [`MASKABLE_IRQ_SOURCES`].
     #[inline]
     pub fn highest_pending(&self, iff: u8) -> Option<(IrqSource, u8)> {
@@ -1138,14 +1297,18 @@ impl InterruptController {
 
     #[cold]
     fn highest_maskable_pending_slow(&self, iff: u8) -> Option<(IrqSource, u8)> {
-        let min_level = if iff == 0 { 1 } else { iff & 0x07 };
+        let eff_iff = iff & 0x07;
+        if eff_iff == 7 {
+            return None;
+        }
+        let min_level = if eff_iff == 0 { 1 } else { eff_iff };
         let mut best: Option<(IrqSource, u8)> = None;
         for src in MASKABLE_IRQ_SOURCES {
             if !self.is_pending(src) {
                 continue;
             }
             let lvl = self.priority(src);
-            if lvl == 0 || lvl < min_level {
+            if lvl == 0 || lvl >= 7 || lvl < min_level {
                 continue;
             }
             match best {
@@ -1169,6 +1332,8 @@ pub struct Tmp95c061Peripherals {
     pub timers8: Timers8Bit,
     /// 2 × 16-bit timers (`T4`, `T5`).
     pub timers16: Timers16Bit,
+    /// 10-bit 4-channel A/D Converter (`ADREG04..37`, `ADMOD`).
+    pub adc: AdcUnit,
     /// Watchdog timer (`WDMOD`/`WDCR`).
     pub wdt: WatchdogTimer,
     /// Prioritized interrupt controller (`INTE*`, `IIMC`, `NMI`, `INTWD`).
@@ -1213,6 +1378,7 @@ impl Tmp95c061Peripherals {
             timers8: Timers8Bit {
                 trun: 0,
                 treg: [0; 4],
+                treg_buf: [0; 2],
                 counter: [0; 4],
                 t01mod: 0,
                 tffcr: 0,
@@ -1229,6 +1395,7 @@ impl Tmp95c061Peripherals {
                 ffcr: [0; 2],
                 t45cr: 0,
             },
+            adc: AdcUnit::new(),
             wdt: WatchdogTimer::new(),
             intc: InterruptController {
                 inte: [0; 11],
@@ -1345,14 +1512,142 @@ impl Tmp95c061Peripherals {
     /// Returns the total MicroDMA base cycles consumed (`8` per executed channel transfer).
     #[inline]
     pub fn service_micro_dma<B: Tlcs900hBus>(&mut self, iff: u8, bus: &mut B) -> u32 {
+        self.service_micro_dma_with_sfr(iff, false, bus)
+    }
+
+    /// Service pending MicroDMA channels, optionally routing `< 0x100` source/destination
+    /// accesses through TMP95C061 internal SFR decode (`$20..=$80`) when `internal_sfr_decode`
+    /// is enabled.
+    #[inline]
+    pub fn service_micro_dma_with_sfr<B: Tlcs900hBus>(
+        &mut self,
+        iff: u8,
+        internal_sfr_decode: bool,
+        bus: &mut B,
+    ) -> u32 {
         if !self.has_active_micro_dma() || !self.intc.has_actionable_maskable(iff) {
             return 0;
         }
-        self.service_micro_dma_slow(iff, bus)
+        self.service_micro_dma_slow(iff, internal_sfr_decode, bus)
     }
 
-    fn service_micro_dma_slow<B: Tlcs900hBus>(&mut self, iff: u8, bus: &mut B) -> u32 {
-        let min_level = if iff == 0 { 1 } else { iff & 0x07 };
+    #[inline]
+    fn dma_read8<B: Tlcs900hBus>(&self, internal_sfr_decode: bool, bus: &mut B, addr: u32) -> u8 {
+        let masked = addr & ADDR_MASK;
+        if internal_sfr_decode && masked < 0x100 {
+            if let Some(v) = self.read_sfr(masked as u8) {
+                return v;
+            }
+        }
+        bus.read8(masked)
+    }
+
+    #[inline]
+    fn dma_write8<B: Tlcs900hBus>(
+        &mut self,
+        internal_sfr_decode: bool,
+        bus: &mut B,
+        addr: u32,
+        val: u8,
+    ) {
+        let masked = addr & ADDR_MASK;
+        if internal_sfr_decode && masked < 0x100 && self.write_sfr(masked as u8, val) {
+            return;
+        }
+        bus.write8(masked, val);
+    }
+
+    fn execute_micro_dma_channel<B: Tlcs900hBus>(
+        &mut self,
+        ch: usize,
+        internal_sfr_decode: bool,
+        bus: &mut B,
+    ) -> bool {
+        let width = self.micro_dma[ch].transfer_width();
+        let step = width.bytes();
+        let mode = self.micro_dma[ch].transfer_mode();
+        let src = self.micro_dma[ch].dmas & ADDR_MASK;
+        let dst = self.micro_dma[ch].dmad & ADDR_MASK;
+
+        if mode != MicroDmaMode::Counter {
+            if !internal_sfr_decode || (src >= 0x100 && dst >= 0x100) {
+                match width {
+                    Width::Byte => {
+                        let v = bus.read8(src);
+                        bus.write8(dst, v);
+                    }
+                    Width::Word => {
+                        let v = bus.read16(src);
+                        bus.write16(dst, v);
+                    }
+                    Width::Long => {
+                        let v = bus.read32(src);
+                        bus.write32(dst, v);
+                    }
+                }
+            } else {
+                match width {
+                    Width::Byte => {
+                        let v = self.dma_read8(true, bus, src);
+                        self.dma_write8(true, bus, dst, v);
+                    }
+                    Width::Word => {
+                        let b0 = self.dma_read8(true, bus, src);
+                        let b1 = self.dma_read8(true, bus, src.wrapping_add(1));
+                        self.dma_write8(true, bus, dst, b0);
+                        self.dma_write8(true, bus, dst.wrapping_add(1), b1);
+                    }
+                    Width::Long => {
+                        let b0 = self.dma_read8(true, bus, src);
+                        let b1 = self.dma_read8(true, bus, src.wrapping_add(1));
+                        let b2 = self.dma_read8(true, bus, src.wrapping_add(2));
+                        let b3 = self.dma_read8(true, bus, src.wrapping_add(3));
+                        self.dma_write8(true, bus, dst, b0);
+                        self.dma_write8(true, bus, dst.wrapping_add(1), b1);
+                        self.dma_write8(true, bus, dst.wrapping_add(2), b2);
+                        self.dma_write8(true, bus, dst.wrapping_add(3), b3);
+                    }
+                }
+            }
+
+            match mode {
+                MicroDmaMode::DestInc => {
+                    self.micro_dma[ch].dmad = self.micro_dma[ch].dmad.wrapping_add(step) & ADDR_MASK
+                }
+                MicroDmaMode::DestDec => {
+                    self.micro_dma[ch].dmad = self.micro_dma[ch].dmad.wrapping_sub(step) & ADDR_MASK
+                }
+                MicroDmaMode::SrcInc => {
+                    self.micro_dma[ch].dmas = self.micro_dma[ch].dmas.wrapping_add(step) & ADDR_MASK
+                }
+                MicroDmaMode::SrcDec => {
+                    self.micro_dma[ch].dmas = self.micro_dma[ch].dmas.wrapping_sub(step) & ADDR_MASK
+                }
+                MicroDmaMode::Fixed | MicroDmaMode::Counter => {}
+            }
+            bus.on_micro_dma(ch as u8, src, dst, step as u8);
+        }
+
+        self.micro_dma[ch].dmac = self.micro_dma[ch].dmac.wrapping_sub(1);
+        if self.micro_dma[ch].dmac == 0 {
+            self.micro_dma[ch].start_vector = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn service_micro_dma_slow<B: Tlcs900hBus>(
+        &mut self,
+        iff: u8,
+        internal_sfr_decode: bool,
+        bus: &mut B,
+    ) -> u32 {
+        let eff_iff = iff & 0x07;
+        if eff_iff == 7 {
+            return 0;
+        }
+        let min_level = if eff_iff == 0 { 1 } else { eff_iff };
         let mut cycles = 0u32;
 
         for src in MASKABLE_IRQ_SOURCES {
@@ -1360,7 +1655,7 @@ impl Tmp95c061Peripherals {
                 continue;
             }
             let lvl = self.intc.priority(src);
-            if lvl == 0 || lvl < min_level {
+            if lvl == 0 || lvl >= 7 || lvl < min_level {
                 continue;
             }
             let vec = src.vector_code();
@@ -1368,7 +1663,7 @@ impl Tmp95c061Peripherals {
             for ch in 0..4 {
                 if self.micro_dma[ch].start_vector == vec {
                     matched = true;
-                    let completed = self.micro_dma[ch].execute_one(ch as u8, bus);
+                    let completed = self.execute_micro_dma_channel(ch, internal_sfr_decode, bus);
                     cycles += 8;
                     if completed {
                         self.intc.set_pending(IrqSource::dma_end(ch));
@@ -1389,12 +1684,10 @@ impl Tmp95c061Peripherals {
     pub fn read_sfr(&self, offset: u8) -> Option<u8> {
         match offset {
             sfr::TRUN => Some(self.timers8.trun),
-            sfr::TREG0 => Some(self.timers8.counter[0]),
-            sfr::TREG1 => Some(self.timers8.counter[1]),
+            // TREG0..3 are write-only on TMP95C061 silicon (reads return 0xFF).
+            sfr::TREG0 | sfr::TREG1 | sfr::TREG2 | sfr::TREG3 => Some(0xFF),
             sfr::T01MOD => Some(self.timers8.t01mod),
             sfr::TFFCR => Some(self.timers8.tffcr),
-            sfr::TREG2 => Some(self.timers8.counter[2]),
-            sfr::TREG3 => Some(self.timers8.counter[3]),
             sfr::T23MOD => Some(self.timers8.t23mod),
             sfr::TRDC => Some(self.timers8.trdc),
 
@@ -1421,6 +1714,12 @@ impl Tmp95c061Peripherals {
             sfr::T5MOD => Some(self.timers16.mode[1]),
             sfr::T5FFCR => Some(self.timers16.ffcr[1]),
 
+            sfr::ADREG04L..=sfr::ADREG37H => {
+                let idx = offset - sfr::ADREG04L;
+                Some(self.adc.read_adreg(usize::from(idx >> 1), (idx & 1) != 0))
+            }
+            sfr::ADMOD => Some(self.adc.admod),
+
             sfr::WDMOD => Some(self.wdt.wdmod),
             sfr::WDCR => Some(0x00),
 
@@ -1445,14 +1744,14 @@ impl Tmp95c061Peripherals {
                 self.timers8.write_trun(val);
                 self.timers16.sync_run_bits(val);
             }
-            sfr::TREG0 => self.timers8.treg[0] = val,
-            sfr::TREG1 => self.timers8.treg[1] = val,
+            sfr::TREG0 => self.timers8.write_treg(0, val),
+            sfr::TREG1 => self.timers8.write_treg(1, val),
             sfr::T01MOD => self.timers8.t01mod = val,
             sfr::TFFCR => self.timers8.tffcr = val,
-            sfr::TREG2 => self.timers8.treg[2] = val,
-            sfr::TREG3 => self.timers8.treg[3] = val,
+            sfr::TREG2 => self.timers8.write_treg(2, val),
+            sfr::TREG3 => self.timers8.write_treg(3, val),
             sfr::T23MOD => self.timers8.t23mod = val,
-            sfr::TRDC => self.timers8.trdc = val,
+            sfr::TRDC => self.timers8.write_trdc(val),
 
             sfr::TREG4L => {
                 self.timers16.treg_a[0] = (self.timers16.treg_a[0] & 0xFF00) | u16::from(val);
@@ -1490,6 +1789,13 @@ impl Tmp95c061Peripherals {
             sfr::CAP3L | sfr::CAP3H | sfr::CAP4L | sfr::CAP4H => {}
             sfr::T5MOD => self.timers16.mode[1] = val,
             sfr::T5FFCR => self.timers16.ffcr[1] = val,
+
+            sfr::ADREG04L..=sfr::ADREG37H => {}
+            sfr::ADMOD => {
+                if self.adc.write_admod(val) {
+                    self.intc.set_pending(IrqSource::Adc);
+                }
+            }
 
             sfr::WDMOD => self.wdt.write_wdmod(val),
             sfr::WDCR => self.wdt.write_wdcr(val),

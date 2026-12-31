@@ -17,11 +17,16 @@ use wasmulator_runtime::{
 };
 
 use crate::flash::{
-    FlashFsmState, NgpCartridge, FLASH_DEV_16MBIT, FLASH_DEV_4MBIT, FLASH_MFR_TOSHIBA, NGF1_MAGIC,
+    FlashFsmState, NgpCartridge, FLASH_DEV_16MBIT, FLASH_DEV_4MBIT, FLASH_MFR_AMD,
+    FLASH_MFR_SAMSUNG, FLASH_MFR_SHARP, FLASH_MFR_TOSHIBA, NGF1_HEADER_LEN, NGF1_MAGIC,
 };
-use crate::hle_bios::{bios_ram, sys_vec, HLE_SYS_VECTOR_TABLE_ADDR};
+use crate::hle_bios::{
+    bios_ram, ram_user_vector_for_irq, sys_vec, HLE_RETI_STUB_ADDR, HLE_SYS_VECTOR_TABLE_ADDR,
+};
 use crate::machine::{NgpMachine, NGP_SCHEMA_VERSION};
-use crate::ppu::{rgb444_to_corrected_rgba, rgb444_to_raw_rgba, NgpPpu};
+use crate::ppu::{
+    rgb444_to_corrected_rgba, rgb444_to_raw_rgba, NgpPpu, K2GE_MAX_SPRITES_PER_SCANLINE,
+};
 use crate::profile::{
     firmware_ids, media_slots, ngp_button_bits, NgpBiosMode, NgpConfig, NgpEffectiveModel,
     NgpLanguage, NgpModel, NgpMonoPalette, NGP_BIOS_BYTES, NGP_CLOCKS_PER_FRAME, NGP_DESCRIPTOR,
@@ -392,11 +397,17 @@ fn flash_jedec_state_machine_cs0_cs1_and_sparse_persistence() {
     cart.write_cs0(0x1FA000, 0x5F);
     assert_eq!(cart.read_cs0(0x1FA000), 0x43);
 
-    // 3. Protect block 33 (`AA`, `55`, `9A`, addr) -> subsequent erase ignored!
+    // 3. Protect block 33 requires Toshiba 6-cycle sequence (`AA, 55, 9A, AA, 55, block<-9A`);
+    //    4th cycle (`5555<-AA`) must NOT prematurely protect block 0!
     cart.write_cs0(0x5555, 0xAA);
     cart.write_cs0(0x2AAA, 0x55);
     cart.write_cs0(0x5555, 0x9A);
-    cart.write_cs0(0x1FA000, 0x00);
+    cart.write_cs0(0x5555, 0xAA);
+    assert!(!cart.cs0.is_block_protected(0));
+    assert!(!cart.cs0.is_block_protected(33));
+    cart.write_cs0(0x2AAA, 0x55);
+    cart.write_cs0(0x1FA000, 0x9A);
+    assert!(!cart.cs0.is_block_protected(0));
     assert!(cart.cs0.is_block_protected(33));
     cart.write_cs0(0x5555, 0xAA);
     cart.write_cs0(0x2AAA, 0x55);
@@ -475,9 +486,9 @@ fn hle_bios_vectors_direct_and_swi_plus_byo_bios_override() {
     m.dispatch_hle_vector(sys_vec::CLOCKGEARSET);
     assert_eq!(m.cpu().clock_gear(), ClockGear::Div4);
 
-    // VECT_INTLVSET -> Timer2 prio 5
+    // VECT_INTLVSET -> Timer2 (RC3 = 4 on real SNK BIOS) prio 5
     m.cpu_mut().regs.write8(0x35, 0, 5);
-    m.cpu_mut().regs.write8(0x34, 0, 5);
+    m.cpu_mut().regs.write8(0x34, 0, 4);
     m.dispatch_hle_vector(sys_vec::INTLVSET);
     assert_eq!(m.cpu().periph.intc.priority(IrqSource::Timer2), 5);
 
@@ -730,6 +741,9 @@ fn wasm_abi_wrapper_exposes_all_web_methods() {
     core.set_ngp_language("en");
     core.set_ngp_video_options(true, "k1ge-amber");
     core.set_ngp_bios_mode("auto");
+    assert!(core
+        .video_options_json()
+        .contains("\"mono_palette\":\"k1ge-amber\""));
 
     let audio_frames = core.run_frame(0.5, true).unwrap();
     assert!(audio_frames >= 790);
@@ -966,6 +980,7 @@ fn halted_z80_and_muted_audio_fast_paths_are_bit_exact() {
     let mut a_muted = NgpAudio::new();
     let mut a_unmuted = NgpAudio::new();
     for a in [&mut a_muted, &mut a_unmuted] {
+        a.sound_chip_enabled = true;
         a.write_t6w28_left(0x8A);
         a.write_t6w28_left(0x1B);
         a.write_t6w28_left(0x92);
@@ -981,5 +996,478 @@ fn halted_z80_and_muted_audio_fast_paths_are_bit_exact() {
     assert_eq!(
         a_muted.t6w28.save_snapshot(),
         a_unmuted.t6w28.save_snapshot()
+    );
+}
+
+#[test]
+fn hle_bios_real_hardware_vectors_intlvset_ram_layout_and_live_controller_mirror() {
+    let mut m = NgpMachine::new_empty(NgpConfig::default());
+
+    // 1. P0-1: Verify real SNK `$FFFE00` vector indices (including reserved gaps 0x03/0x0A/0x0C/0x0F).
+    assert_eq!(sys_vec::SHUTDOWN, 0x00);
+    assert_eq!(sys_vec::CLOCKGEARSET, 0x01);
+    assert_eq!(sys_vec::RTCGET, 0x02);
+    assert_eq!(sys_vec::INTLVSET, 0x04);
+    assert_eq!(sys_vec::SYSFONTSET, 0x05);
+    assert_eq!(sys_vec::FLASHWRITE, 0x06);
+    assert_eq!(sys_vec::FLASHALLERS, 0x07);
+    assert_eq!(sys_vec::FLASHERS, 0x08);
+    assert_eq!(sys_vec::ALARMSET, 0x09);
+    assert_eq!(sys_vec::ALARMDOWNSET, 0x0B);
+    assert_eq!(sys_vec::FLASHPROTECT, 0x0D);
+    assert_eq!(sys_vec::GEMODESET, 0x0E);
+    assert_eq!(sys_vec::COMINIT, 0x10);
+    assert_eq!(sys_vec::COMGETBUFDATA, 0x1A);
+    assert_eq!(sys_vec::COUNT, 32);
+
+    // 2. P0-4 & P3-2: Verify boot_hle_bios RAM variables and pre-armed VBlank INT4 / $8000 = 0x80.
+    let mut rom = vec![0xAAu8; 512 * 1024];
+    rom[0x1C..0x20].copy_from_slice(&0x0020_0040u32.to_le_bytes());
+    rom[0x23] = 0x10;
+    // Test program:
+    // - SWI 1 with RW3 = 0xE1 (0xE1 & 0x1F = 0x01 = VECT_CLOCKGEARSET) and RB3 = 2 (/4)
+    // - SWI 1 with RW3 = 0xF0 (0xF0 & 0x1F = 0x10 = VECT_COMINIT)
+    // - HALT; JR T, -3
+    let prog: &[u8] = &[
+        0xC7, 0x35, 0x03, 0x02, // LD RB3, #2
+        0xC7, 0x31, 0x03, 0xE1, // LD RW3, #$E1 -> masked & 0x1F = 1 (CLOCKGEARSET)
+        0xF9, // SWI 1
+        0xC7, 0x31, 0x03, 0xF0, // LD RW3, #$F0 -> masked & 0x1F = 0x10 (COMINIT)
+        0xF9, // SWI 1
+        0x05, 0x68, 0xFD, // HALT; JR T, -3
+    ];
+    rom[0x40..0x40 + prog.len()].copy_from_slice(prog);
+    m.load_cartridge_bytes(rom).unwrap();
+
+    // Check boot_hle_bios state immediately after reset
+    let batt = u16::from_le_bytes([
+        m.bus().peek8(bios_ram::BATTERY_VOLTAGE),
+        m.bus().peek8(bios_ram::BATTERY_VOLTAGE + 1),
+    ]);
+    assert_eq!(batt, 0x03FF);
+    assert_eq!(m.bus().peek8(bios_ram::CONTROLLER_STATUS), 0x00);
+    assert_eq!(m.bus().peek8(bios_ram::USER_BOOT), 0x40);
+    assert_eq!(m.cpu().periph.intc.priority(IrqSource::Int4), 4);
+    assert_eq!(m.bus().ppu.irq_ctrl, 0x80);
+    assert_eq!(m.bus().sound_enable_latch, 0x55);
+    assert!(m.bus().audio.sound_chip_enabled);
+
+    // Push a loopback byte before running so RW3 = 0xF0 -> COMINIT proves it cleared it.
+    m.bus_mut().com_loopback_push(0x99);
+    let mut inp = InputFrame::neutral();
+    inp.set_button(0, ngp_button_bits::A | ngp_button_bits::RIGHT, true);
+    let _ = run_frames(&mut m, 1, &inp);
+    assert_eq!(m.cpu().clock_gear(), ClockGear::Div4);
+    assert!(m.bus().com_loopback_is_empty());
+    // Live controller mirror at `$6F82` tracks active input and clears when released
+    assert_eq!(
+        m.bus().peek8(bios_ram::CONTROLLER_STATUS),
+        (ngp_button_bits::A | ngp_button_bits::RIGHT) as u8
+    );
+    let _ = run_frames(&mut m, 1, &InputFrame::neutral());
+    assert_eq!(m.bus().peek8(bios_ram::CONTROLLER_STATUS), 0x00);
+
+    // 3. P0-2: Verify ALL 10 real SNK VECT_INTLVSET RC3 mappings (0..=9) & level 7 rejection
+    let expected_sources = [
+        (0u8, IrqSource::Int0),
+        (1, IrqSource::Int5),
+        (2, IrqSource::Timer0),
+        (3, IrqSource::Timer1),
+        (4, IrqSource::Timer2),
+        (5, IrqSource::Timer3),
+        (6, IrqSource::Dma0End),
+        (7, IrqSource::Dma1End),
+        (8, IrqSource::Dma2End),
+        (9, IrqSource::Dma3End),
+    ];
+    for (rc3, src) in expected_sources {
+        let lvl = (rc3 % 6) + 1;
+        m.cpu_mut().regs.write8(0x35, 0, lvl); // RB3
+        m.cpu_mut().regs.write8(0x34, 0, rc3); // RC3
+        m.dispatch_hle_vector(sys_vec::INTLVSET);
+        assert_eq!(m.cpu().periph.intc.priority(src), lvl);
+    }
+    // VBlank (Int4) must STILL be level 4 (never overwritten by RC3=1)!
+    assert_eq!(m.cpu().periph.intc.priority(IrqSource::Int4), 4);
+    // Level 7 is rejected by VECT_INTLVSET (leaves Timer0 at its existing priority)
+    let t0_before = m.cpu().periph.intc.priority(IrqSource::Timer0);
+    m.cpu_mut().regs.write8(0x35, 0, 7);
+    m.cpu_mut().regs.write8(0x34, 0, 2); // Timer0
+    m.dispatch_hle_vector(sys_vec::INTLVSET);
+    assert_eq!(m.cpu().periph.intc.priority(IrqSource::Timer0), t0_before);
+
+    // 4. P0-3: Verify RAM user interrupt vector table `$6FEC` reserved, `$6FF0..$6FFC` = DMA0..DMA3
+    assert_eq!(bios_ram::VEC_RESERVED, 0x0000_6FEC);
+    assert_eq!(bios_ram::VEC_DMA0, 0x0000_6FF0);
+    assert_eq!(bios_ram::VEC_DMA1, 0x0000_6FF4);
+    assert_eq!(bios_ram::VEC_DMA2, 0x0000_6FF8);
+    assert_eq!(bios_ram::VEC_DMA3, 0x0000_6FFC);
+    assert_eq!(
+        ram_user_vector_for_irq(IrqSource::Dma0End.vector_code()),
+        Some(0x0000_6FF0)
+    );
+    assert_eq!(
+        ram_user_vector_for_irq(IrqSource::Dma1End.vector_code()),
+        Some(0x0000_6FF4)
+    );
+    assert_eq!(
+        ram_user_vector_for_irq(IrqSource::Dma2End.vector_code()),
+        Some(0x0000_6FF8)
+    );
+    assert_eq!(
+        ram_user_vector_for_irq(IrqSource::Dma3End.vector_code()),
+        Some(0x0000_6FFC)
+    );
+    let reserved_vec = u32::from_le_bytes([
+        m.bus().peek8(0x6FEC),
+        m.bus().peek8(0x6FED),
+        m.bus().peek8(0x6FEE),
+        m.bus().peek8(0x6FEF),
+    ]);
+    assert_eq!(reserved_vec, HLE_RETI_STUB_ADDR);
+
+    // 5. P2-6: VECT_SYSFONTSET with RA3=0 literally clears font tiles to 0; VECT_FLASHPROTECT uses RB3
+    m.cpu_mut().regs.write8(0x30, 0, 0x00);
+    m.dispatch_hle_vector(sys_vec::SYSFONTSET);
+    assert!(m.bus().ppu.char_ram[..256 * 16].iter().all(|&b| b == 0));
+
+    m.cpu_mut().regs.write8(0x30, 0, 0); // chip 0
+    m.cpu_mut().regs.write8(0x35, 0, 9); // block 9 (RB3)
+    m.dispatch_hle_vector(sys_vec::FLASHPROTECT);
+    assert_eq!(m.cpu().regs.read8(0x30, 0), 0x00);
+    assert!(m.bus().cart.cs0.is_block_protected(9));
+}
+
+#[test]
+fn byo_bios_adc_battery_boot_2d_soft_reset_and_k2ge_unlock_gate() {
+    let mut m = NgpMachine::new_empty(NgpConfig::default());
+    // Synthetic 64 KiB BYO BIOS exercising real SNK BIOS boot checks:
+    //   1. Trigger TMP95C061 ADC AN0 (`LD ($6D), #$04`), poll EOCF (`BIT 7, ($6D)`), read `$60`/`$61`
+    //      into `$4000`/`$4001`.
+    //   2. Write `$8032 = $33`, then trigger K2GE 2D soft reset (`LD ($87E0), #$52`), store `$8032`
+    //      into `$4002` (must be `0x00`!).
+    //   3. Attempt locked `$87E2 = $80` without unlock -> store `$87E2` into `$4003` (must stay `0x00`).
+    //   4. Unlock `$87F0 = $AA`, write `$87E2 = $80`, lock `$87F0 = $55`, try `$87E2 = $00` ->
+    //      store `$87E2` into `$4004` (must remain `0x80`!).
+    //   5. Verify `$B8` hardware reset default (`0xAA`) ignores T6W28 write to `$A1`, then enable
+    //      `$B8 = 0x55` and write Tone 0 low nibble -> store `$B8` initial value at `$4005`.
+    //   6. HALT; JR T, -3
+    let mut byo = vec![0x00u8; NGP_BIOS_BYTES];
+    byo[0xFF00..0xFF04].copy_from_slice(&0x00FF_0040u32.to_le_bytes());
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        // Read initial $B8 hardware reset latch -> ($4005)
+        0xC0, 0xB8, 0x21,                   // LD A, ($B8)
+        0xF1, 0x05, 0x40, 0x41,             // LD ($4005), A
+        // Attempt T6W28 write while $B8 == 0xAA (must be ignored!)
+        0x08, 0xA1, 0x8F,                   // LD ($A1), #$8F (Tone 0 low = 0xF)
+        // Trigger ADC AN0 conversion
+        0x08, 0x6D, 0x04,                   // LD ($6D), #$04 (ADS=1, AN0)
+        // Poll ADMOD bit 7 (EOCF)
+        0xC0, 0x6D, 0x21,                   // LD A, ($6D)
+        0xC9, 0x33, 0x07,                   // BIT 7, A
+        0x66, 0xF8,                         // JR Z, -8 (loops if EOCF not set)
+        // Copy ADREG04L/H ($60/$61) -> $4000/$4001
+        0xC0, 0x60, 0x21,                   // LD A, ($60)
+        0xF1, 0x00, 0x40, 0x41,             // LD ($4000), A
+        0xC0, 0x61, 0x21,                   // LD A, ($61)
+        0xF1, 0x01, 0x40, 0x41,             // LD ($4001), A
+        // K2GE 2D soft reset ($87E0 = 0x52) resets $8032 back to 0
+        0xF1, 0x32, 0x80, 0x00, 0x33,       // LD ($8032), #$33
+        0xF1, 0xE0, 0x87, 0x00, 0x52,       // LD ($87E0), #$52
+        0xC1, 0x32, 0x80, 0x21,             // LD A, ($8032)
+        0xF1, 0x02, 0x40, 0x41,             // LD ($4002), A
+        // Locked $87E2 write ignored before $87F0 = $AA
+        0xF1, 0xE2, 0x87, 0x00, 0x80,       // LD ($87E2), #$80
+        0xC1, 0xE2, 0x87, 0x21,             // LD A, ($87E2)
+        0xF1, 0x03, 0x40, 0x41,             // LD ($4003), A
+        // Unlock $87F0 = $AA, set $87E2 = $80, lock $87F0 = $55, attempt $87E2 = $00
+        0xF1, 0xF0, 0x87, 0x00, 0xAA,       // LD ($87F0), #$AA
+        0xF1, 0xE2, 0x87, 0x00, 0x80,       // LD ($87E2), #$80
+        0xF1, 0xF0, 0x87, 0x00, 0x55,       // LD ($87F0), #$55
+        0xF1, 0xE2, 0x87, 0x00, 0x00,       // LD ($87E2), #$00 (must be ignored!)
+        0xC1, 0xE2, 0x87, 0x21,             // LD A, ($87E2)
+        0xF1, 0x04, 0x40, 0x41,             // LD ($4004), A
+        0x05, 0x68, 0xFD,                   // HALT; JR T, -3
+    ];
+    byo[0x0040..0x0040 + code.len()].copy_from_slice(code);
+
+    m.set_model(NgpModel::Color);
+    m.mount_firmware(firmware_ids::NGP_BIOS, byo).unwrap();
+    assert!(!m.hle_active());
+
+    let _ = run_frames(&mut m, 1, &InputFrame::neutral());
+    assert_eq!(m.bus().peek8(0x4000), 0xC0); // ADREG04L = 0xC0
+    assert_eq!(m.bus().peek8(0x4001), 0xFF); // ADREG04H = 0xFF -> 0x03FF battery
+    assert_eq!(m.bus().peek8(0x4002), 0x00); // $87E0=0x52 reset $8032 to 0
+    assert_eq!(m.bus().peek8(0x4003), 0x00); // Locked $87E2 write ignored
+    assert_eq!(m.bus().peek8(0x4004), 0x80); // Unlocked $87E2 took effect and stayed locked
+    assert_eq!(m.bus().peek8(0x4005), 0xAA); // $B8 reset default = 0xAA (sound off)
+    assert_eq!(
+        m.bus().audio.t6w28.tone_period(0),
+        0,
+        "T6W28 write while $B8 == 0xAA must be ignored"
+    );
+    // Once $B8 = 0x55 is written, T6W28 writes take effect normally
+    m.bus_mut().write8(0xB8, 0x55);
+    m.bus_mut().write8(0xA1, 0x8F);
+    assert_eq!(m.bus().audio.t6w28.tone_period(0), 0x000F);
+}
+
+#[test]
+fn color_k1ge_compat_mode_uses_8380_palette_ram_and_covr_and_window_clip() {
+    let mut ppu = NgpPpu::new(NgpEffectiveModel::Color, false, NgpMonoPalette::Grayscale);
+    // Unlock K2GE mode and enter Color-in-K1GE-compat mode (`$87E2 = 0x80`)
+    ppu.write8(0x07F0, 0xAA);
+    ppu.write8(0x07E2, 0x80);
+    assert!(ppu.is_color_k1ge_compat());
+
+    // Tile 1 = solid color index 1
+    for row in 0..8 {
+        let [lo, hi] = 0x5555u16.to_le_bytes();
+        ppu.char_ram[16 + row * 2] = lo;
+        ppu.char_ram[16 + row * 2 + 1] = hi;
+    }
+    // K1GE mono palettes map color index 1 -> shade 3 for Sprite pal 0, Plane 1 pal 0, Plane 2 pal 1
+    ppu.write8(0x0101, 3); // Sprite pal 0, idx 1 -> shade 3
+    ppu.write8(0x0109, 3); // Plane 1 pal 0, idx 1 -> shade 3
+    ppu.write8(0x0115, 3); // Plane 2 pal 1, idx 1 -> shade 3
+
+    // Program distinct RGB444 colorization entries in `$8380..=$83DF` for shade 3:
+    // - Sprite pal 0 shade 3: `$8380 + 3*2 = $8386` -> Pure Red (`0x000F`)
+    ppu.write8(0x0386, 0x0F);
+    ppu.write8(0x0387, 0x00);
+    // - Plane 1 pal 0 shade 3: `$83A0 + 3*2 = $83A6` -> Pure Green (`0x00F0`)
+    ppu.write8(0x03A6, 0xF0);
+    ppu.write8(0x03A7, 0x00);
+    // - Plane 2 pal 1 shade 3: `$83D0 + 3*2 = $83D6` -> Pure Blue (`0x0F00`)
+    ppu.write8(0x03D6, 0x00);
+    ppu.write8(0x03D7, 0x0F);
+    // - BG color 2 (`$83E4`) -> Yellow (`0x00FF`), enabled via `$8118 = 0x82`
+    ppu.write8(0x03E4, 0xFF);
+    ppu.write8(0x03E5, 0x00);
+    ppu.write8(0x0118, 0x82);
+    // - OOW color 1 (`$83F2`) -> Magenta (`0x0F0F`), `$8012 = 0x01`
+    ppu.write8(0x03F2, 0x0F);
+    ppu.write8(0x03F3, 0x0F);
+    ppu.write8(0x0012, 0x01);
+
+    // Place Sprite 0 at x=0 (PR=3), Plane 1 tile at x=8..15, Plane 2 (mpal=1) at x=16..23, BG at x=24
+    ppu.sprite_ram[0] = 1;
+    ppu.sprite_ram[1] = 3 << 3;
+    ppu.sprite_ram[2] = 0;
+    ppu.sprite_ram[3] = 0;
+    ppu.plane1[2] = 1; // tx=1 (x=8..15)
+    ppu.plane2[4] = 1; // tx=2 (x=16..23)
+    ppu.plane2[5] = 0x20; // bit 13 = mpal 1
+
+    // Test sliding window `WBA.H = 0, WSI.H = 160` then `WBA.H = 120, WSI.H = 160` (sum=280 > 255)
+    ppu.render_scanline(0);
+    assert_eq!(&ppu.framebuffer[0..4], &[0xFF, 0x00, 0x00, 0xFF]); // Sprite pal 0 -> Red
+    assert_eq!(
+        &ppu.framebuffer[8 * 4..8 * 4 + 4],
+        &[0x00, 0xFF, 0x00, 0xFF]
+    ); // Plane 1 -> Green
+    assert_eq!(
+        &ppu.framebuffer[16 * 4..16 * 4 + 4],
+        &[0x00, 0x00, 0xFF, 0xFF]
+    ); // Plane 2 pal 1 -> Blue
+    assert_eq!(
+        &ppu.framebuffer[24 * 4..24 * 4 + 4],
+        &[0xFF, 0xFF, 0x00, 0xFF]
+    ); // BG -> Yellow
+
+    // Sliding window off right edge: WBA.H=120, WSI.H=160 -> x<120 is OOW Magenta, x>=120 is BG Yellow
+    ppu.write8(0x0002, 120);
+    ppu.write8(0x0004, 160);
+    ppu.render_scanline(0);
+    assert_eq!(&ppu.framebuffer[0..4], &[0xFF, 0x00, 0xFF, 0xFF]);
+    assert_eq!(
+        &ppu.framebuffer[120 * 4..120 * 4 + 4],
+        &[0xFF, 0xFF, 0x00, 0xFF]
+    );
+
+    // P2-4: Latch STATUS ($8010) bit 7 (C.OVR) when > K2GE_MAX_SPRITES_PER_SCANLINE sprites hit line
+    ppu.write8(0x0002, 0);
+    ppu.write8(0x0004, 160);
+    ppu.begin_frame();
+    assert_eq!(ppu.read8(0x0010) & 0x80, 0);
+    for i in 0..=K2GE_MAX_SPRITES_PER_SCANLINE {
+        let base = i * 4;
+        ppu.sprite_ram[base] = 1;
+        ppu.sprite_ram[base + 1] = 3 << 3;
+        ppu.sprite_ram[base + 2] = (i as u8).wrapping_mul(4);
+        ppu.sprite_ram[base + 3] = 0;
+    }
+    ppu.render_scanline(0);
+    assert_ne!(ppu.read8(0x0010) & 0x80, 0, "C.OVR must latch on overflow");
+    ppu.enter_vblank();
+    assert_eq!(
+        ppu.read8(0x0010) & 0xC0,
+        0xC0,
+        "C.OVR must persist into VBlank alongside BLNK"
+    );
+    ppu.begin_frame();
+    assert_eq!(
+        ppu.read8(0x0010) & 0x80,
+        0,
+        "C.OVR must clear at frame start"
+    );
+}
+
+#[test]
+fn flash_ngf1_self_framing_shrink_clear_legacy_merge_mfr_ids_and_none_storage_dirty_clear() {
+    // 1. P1-2: Legacy `.ngf` partial-block import preserves unmodified ROM bytes & merges multi-records
+    let mut rom = vec![0x5Au8; 512 * 1024];
+    for (i, b) in rom.iter_mut().enumerate().take(0x080000).skip(0x07A000) {
+        *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+    }
+    let mut cart = NgpCartridge::from_bytes(rom.clone()).unwrap();
+    let mut legacy = Vec::new();
+    legacy.extend_from_slice(&0x0053u16.to_le_bytes());
+    legacy.extend_from_slice(&2u16.to_le_bytes()); // 2 records in the same 8 KiB block!
+    legacy.extend_from_slice(&0u32.to_le_bytes());
+    // Record 1: 4 bytes at $27A010
+    legacy.extend_from_slice(&0x0027_A010u32.to_le_bytes());
+    legacy.extend_from_slice(&4u32.to_le_bytes());
+    legacy.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    // Record 2: 2 bytes at $27A020
+    legacy.extend_from_slice(&0x0027_A020u32.to_le_bytes());
+    legacy.extend_from_slice(&2u32.to_le_bytes());
+    legacy.extend_from_slice(&[0xCA, 0xFE]);
+
+    cart.import_sparse_flash(&legacy).unwrap();
+    assert_eq!(cart.read_cs0(0x07A000), rom[0x07A000]); // Unmodified ROM byte preserved!
+    assert_eq!(cart.read_cs0(0x07A010), 0xDE);
+    assert_eq!(cart.read_cs0(0x07A013), 0xEF);
+    assert_eq!(cart.read_cs0(0x07A014), rom[0x07A014]); // Unmodified ROM byte between records!
+    assert_eq!(cart.read_cs0(0x07A020), 0xCA);
+    assert_eq!(cart.read_cs0(0x07A021), 0xFE);
+
+    // 2. #634 P0-1: Non-truncating storage shrink (2 blocks -> 1 block -> 0 blocks) never fails CRC
+    //    and writing 0-record NGF1 header prevents resurrecting deleted blocks!
+    let mut store = GrowableStorage::new();
+    let mut c_save = NgpCartridge::from_bytes(rom.clone()).unwrap();
+    assert!(c_save.cs0.erase_block(8));
+    assert!(c_save.cs0.program_byte(0x078000, 0x11));
+    assert!(c_save.cs0.erase_block(9));
+    assert!(c_save.cs0.program_byte(0x07A000, 0x22));
+    c_save.flush_storage(&mut store).unwrap();
+    let size_2blk = store.data.len();
+
+    // Shrink to 1 block (leaving stale trailing bytes on non-truncating GrowableStorage!)
+    c_save.cs0.modified_blocks.remove(&8);
+    c_save.cs0.dirty = true;
+    c_save.flush_storage(&mut store).unwrap();
+    assert_eq!(
+        store.data.len(),
+        size_2blk,
+        "Non-truncating storage retains trailing bytes"
+    );
+
+    let mut c_reload1 = NgpCartridge::from_bytes(rom.clone()).unwrap();
+    c_reload1.import_sparse_flash(&store.data).unwrap();
+    assert_eq!(c_reload1.read_cs0(0x07A000), 0x22);
+    assert_eq!(c_reload1.read_cs0(0x078000), rom[0x078000]);
+
+    // Clear all modified blocks via load_state (empty snapshot) -> flush writes 16-byte 0-record NGF1!
+    let empty_snap = NgpCartridge::from_bytes(rom.clone()).unwrap().save_state();
+    c_reload1.load_state(&empty_snap);
+    assert!(
+        c_reload1.is_dirty(),
+        "Loading empty Flash state over non-empty Flash must mark dirty for flush"
+    );
+    c_reload1.flush_storage(&mut store).unwrap();
+    assert_eq!(&store.data[0..4], &NGF1_MAGIC);
+    assert_eq!(u32::from_le_bytes(store.data[8..12].try_into().unwrap()), 0);
+    assert!(store.data.len() >= NGF1_HEADER_LEN);
+
+    let mut c_reload0 = NgpCartridge::from_bytes(rom.clone()).unwrap();
+    c_reload0.import_sparse_flash(&store.data).unwrap();
+    assert_eq!(c_reload0.modified_block_count(), 0);
+    assert_eq!(c_reload0.read_cs0(0x07A000), rom[0x07A000]);
+
+    // 3. P3-3: Additional Flash manufacturer IDs (Toshiba, AMD, Samsung, Sharp)
+    for mfr in [
+        FLASH_MFR_TOSHIBA,
+        FLASH_MFR_AMD,
+        FLASH_MFR_SAMSUNG,
+        FLASH_MFR_SHARP,
+    ] {
+        c_reload0.cs0.manufacturer_id = mfr;
+        c_reload0.write_cs0(0x5555, 0xAA);
+        c_reload0.write_cs0(0x2AAA, 0x55);
+        c_reload0.write_cs0(0x5555, 0x90);
+        assert_eq!(c_reload0.read_cs0(0), mfr);
+        c_reload0.write_cs0(0, 0xF0);
+    }
+
+    // 4. #634 P1-1: flush_persistent_storage clears dirty flag when flash_storage is None
+    let mut m = NgpMachine::new();
+    assert!(m.bus().flash_storage.is_none());
+    assert!(m.bus_mut().cart.cs0.erase_block(9));
+    assert!(m.bus().persistent_dirty());
+    m.flush_persistent_storage().unwrap();
+    assert!(
+        !m.bus().persistent_dirty(),
+        "flush_persistent_storage must clear dirty flag even when flash_storage is None"
+    );
+}
+
+#[test]
+fn z80_shadow_wz_debug_writes_video_options_json_and_debug_hblank_dma_debt() {
+    let mut m = NgpMachine::new();
+
+    // #634 P2-4: GDB thread 2 (Z80A) write_register supports AF', BC', DE', HL', WZ
+    for (name, val) in [
+        ("AF'", 0x1234u32),
+        ("BC'", 0x5678),
+        ("DE'", 0x9ABC),
+        ("HL'", 0xDEF0),
+        ("WZ", 0xCAFE),
+    ] {
+        assert!(
+            m.write_register(1, name, val),
+            "write_register failed for {name}"
+        );
+        let regs = m.read_registers(1);
+        let found = regs
+            .iter()
+            .find(|r| r.name == name)
+            .expect("register missing");
+        assert_eq!(found.value, val, "readback mismatch for {name}");
+    }
+
+    // #634 P3-1: video_options_json symmetry
+    m.set_config(NgpConfig {
+        model: NgpModel::Color,
+        language: NgpLanguage::Jp,
+        lcd_color_correction: false,
+        mono_palette: NgpMonoPalette::K1geAmber,
+        bios_mode: NgpBiosMode::Hle,
+    });
+    let json = m.video_options_json();
+    assert!(json.contains("\"model\":\"color\""));
+    assert!(json.contains("\"language\":\"jp\""));
+    assert!(json.contains("\"lcd_color_correction\":false"));
+    assert!(json.contains("\"mono_palette\":\"k1ge-amber\""));
+    assert!(json.contains("\"bios_mode\":\"hle\""));
+
+    // P2-5: Debug stepping across HBlank MicroDMA accumulates tlcs_cycle_debt instead of dropping it
+    let neutral = InputFrame::neutral();
+    let _ = run_frames(&mut m, 2, &neutral);
+    let mut fb = OwnedFramebuffer::new_single(NGP_DISPLAY_WIDTH, NGP_DISPLAY_HEIGHT);
+    let mut audio = VecAudioSink::with_capacity_frames(2048);
+    let dmac_before = m.cpu().periph.micro_dma[0].dmac;
+    assert_eq!(dmac_before, 152);
+    {
+        let mut ctx = FrameContext::new(&neutral, &mut fb, &mut audio);
+        let _ = m.step_cycles(515 * 4, &mut ctx).unwrap();
+    }
+    assert!(m.cpu().periph.micro_dma[0].dmac < dmac_before);
+    assert!(
+        m.tlcs_cycle_debt > 0,
+        "advance_debug_clocks must accumulate HBlank MicroDMA cycle debt (got {})",
+        m.tlcs_cycle_debt
     );
 }

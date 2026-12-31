@@ -45,7 +45,8 @@ pub use debug::NGP_MEMORY_REGIONS;
 pub use flash::{
     FlashBlockDesc, FlashChip, FlashChipSaveState, FlashFsmState, NgpCartHeader, NgpCartridge,
     NgpFlashSaveState, FLASH_DEV_16MBIT, FLASH_DEV_4MBIT, FLASH_DEV_8MBIT, FLASH_MFR_AMD,
-    FLASH_MFR_TOSHIBA, NGF1_HEADER_LEN, NGF1_MAGIC, NGF1_VERSION,
+    FLASH_MFR_SAMSUNG, FLASH_MFR_SHARP, FLASH_MFR_TOSHIBA, NGF1_HEADER_LEN, NGF1_MAGIC,
+    NGF1_VERSION,
 };
 pub use hle_bios::{
     bios_ram, boot_hle_bios, build_clean_room_hle_bios, clean_room_font_glyph, dispatch_vector,
@@ -55,8 +56,8 @@ pub use hle_bios::{
 pub use machine::{NgpMachine, NGP_SCHEMA_VERSION};
 pub use ppu::{
     rgb444_to_corrected_rgba, rgb444_to_raw_rgba, NgpPpu, NgpPpuSaveState, K1GE_MONO_PAL_BYTES,
-    K2GE_CHAR_RAM_BYTES, K2GE_PALETTE_RAM_BYTES, K2GE_PLANE_BYTES, K2GE_SPRITE_COLOR_BYTES,
-    K2GE_SPRITE_RAM_BYTES, K2GE_TILE_COUNT, NGP_FRAMEBUFFER_BYTES,
+    K2GE_CHAR_RAM_BYTES, K2GE_MAX_SPRITES_PER_SCANLINE, K2GE_PALETTE_RAM_BYTES, K2GE_PLANE_BYTES,
+    K2GE_SPRITE_COLOR_BYTES, K2GE_SPRITE_RAM_BYTES, K2GE_TILE_COUNT, NGP_FRAMEBUFFER_BYTES,
 };
 pub use profile::{
     firmware_ids, media_slots, ngp_button_bits, NgpBiosMode, NgpConfig, NgpEffectiveModel,
@@ -144,6 +145,11 @@ mod wasm_api {
                 NgpMonoPalette::parse_str(mono_palette),
             );
             let _ = self.bridge_mut().memory_epoch();
+        }
+
+        /// Returns JSON video/runtime options for Web/CLI inspection.
+        pub fn video_options_json(&self) -> String {
+            self.bridge().machine().video_options_json()
         }
 
         /// Selects BIOS execution mode (`"auto"`, `"hle"`, `"bios"`).

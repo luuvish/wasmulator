@@ -42,8 +42,9 @@ mod tests;
 
 pub use disasm::{disassemble_at, disassemble_bytes, DisassembledInstruction, MAX_INSTRUCTION_LEN};
 pub use periph::{
-    sfr, ClockGear, InterruptController, IrqSource, MicroDmaChannel, MicroDmaMode, Timers16Bit,
-    Timers8Bit, Tmp95c061Peripherals, WatchdogEvent, WatchdogTimer, MASKABLE_IRQ_SOURCES,
+    sfr, AdcUnit, ClockGear, InterruptController, IrqSource, MicroDmaChannel, MicroDmaMode,
+    Timers16Bit, Timers8Bit, Tmp95c061Peripherals, WatchdogEvent, WatchdogTimer,
+    MASKABLE_IRQ_SOURCES,
 };
 pub use regs::{
     control_reg_name, cr, reg_code, reg_code_name, short_reg16_to_code, short_reg32_to_code,

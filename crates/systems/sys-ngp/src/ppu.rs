@@ -36,6 +36,19 @@ pub const K1GE_MONO_PAL_BYTES: usize = 25;
 /// RGBA8888 framebuffer byte size (`160 × 152 × 4 = 97_280` bytes).
 pub const NGP_FRAMEBUFFER_BYTES: usize =
     (NGP_DISPLAY_WIDTH as usize) * (NGP_DISPLAY_HEIGHT as usize) * 4;
+/// Hardware per-scanline sprite evaluation budget before `STATUS` (`$8010`) bit 7 (`C.OVR`) latches.
+pub const K2GE_MAX_SPRITES_PER_SCANLINE: usize = 32;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RenderColorMode {
+    /// Native K1GE Monochrome hardware (`!effective_model.is_color()`): 8-shade host mono palette.
+    NativeMono,
+    /// K2GE Color hardware in K1GE-compatibility mode (`effective_model.is_color() && (k2ge_mode & 0x80) != 0`):
+    /// K1GE 3-bit shades resolved through K2GE `$8380..=$83DF` colorization palette RAM + `$83E0..=$83FF` BG/OOW.
+    ColorK1geCompat,
+    /// Native K2GE 4096-Color mode (`effective_model.is_color() && (k2ge_mode & 0x80) == 0`).
+    ColorK2ge,
+}
 
 /// Pure-integer reflective TFT LCD intensity ramp (`0..=15` -> `0..=255`).
 const REFLECTIVE_GAMMA_4BIT: [u32; 16] = [
@@ -309,11 +322,11 @@ impl NgpPpu {
                 self.palette_ram[off + 1] = hi;
             }
         }
-        // Default K2GE K1GE-compat mono shade ramps (`$8380..$83DF`)
+        // Default K2GE K1GE-compat mono shade ramps (`$8380..$83DF`) + BG/OOW ramps (`$83E0..$83FF`)
         let mono_ramp: [u16; 8] = [
             0x0FFF, 0x0DDD, 0x0BBB, 0x0999, 0x0777, 0x0555, 0x0333, 0x0000,
         ];
-        for group in 0..6 {
+        for group in 0..8 {
             let base = 0x180 + group * 16;
             for (s, &c) in mono_ramp.iter().enumerate() {
                 let [lo, hi] = c.to_le_bytes();
@@ -321,6 +334,28 @@ impl NgpPpu {
                 self.palette_ram[base + s * 2 + 1] = hi;
             }
         }
+    }
+
+    /// Performs a K1GE/K2GE 2D Graphics Engine software reset (`$87E0 = 0x52`), resetting 2D
+    /// control, scroll, window, and offset latches while preserving VRAM, palettes, and mode lock.
+    pub fn soft_reset_2d(&mut self) {
+        self.irq_ctrl = 0xC0;
+        self.wba_h = 0;
+        self.wba_v = 0;
+        self.wsi_h = NGP_DISPLAY_WIDTH as u8;
+        self.wsi_v = NGP_DISPLAY_HEIGHT as u8;
+        self.frame_ref = 0xC6;
+        self.status &= !0x80; // clear C.OVR, preserve live BLNK state
+        self.ctrl_2d = 0;
+        self.po_h = 0;
+        self.po_v = 0;
+        self.plane_prio = 0;
+        self.s1_x = 0;
+        self.s1_y = 0;
+        self.s2_x = 0;
+        self.s2_y = 0;
+        self.mono_regs[0x18] = 0;
+        self.misc_regs.fill(0);
     }
 
     #[inline]
@@ -337,6 +372,23 @@ impl NgpPpu {
     #[inline]
     pub const fn is_mono_mode(&self) -> bool {
         !self.effective_model.is_color() || (self.k2ge_mode & 0x80) != 0
+    }
+
+    /// Returns `true` when running on Color K2GE silicon with K1GE-compatibility mode (`$87E2` bit 7 = 1).
+    #[inline]
+    pub const fn is_color_k1ge_compat(&self) -> bool {
+        self.effective_model.is_color() && (self.k2ge_mode & 0x80) != 0
+    }
+
+    #[inline]
+    const fn render_color_mode(&self) -> RenderColorMode {
+        if !self.effective_model.is_color() {
+            RenderColorMode::NativeMono
+        } else if (self.k2ge_mode & 0x80) != 0 {
+            RenderColorMode::ColorK1geCompat
+        } else {
+            RenderColorMode::ColorK2ge
+        }
     }
 
     /// Marks start of frame (`scanline = 0`, clears `BLNK` and `C.OVR`).
@@ -449,8 +501,13 @@ impl NgpPpu {
                 }
             }
             0x0400 => self.led_ctrl = val,
+            0x07E0 => {
+                if val == 0x52 {
+                    self.soft_reset_2d();
+                }
+            }
             0x07E2 => {
-                if self.effective_model.is_color() {
+                if self.effective_model.is_color() && self.k2ge_unlock == 0xAA {
                     self.k2ge_mode = val & 0x80;
                 }
             }
@@ -511,7 +568,7 @@ impl NgpPpu {
         &self,
         is_plane2: bool,
         line: u16,
-        mono_mode: bool,
+        color_mode: RenderColorMode,
         out_rgba: &mut [[u8; 4]; 160],
         out_opaque: &mut [bool; 160],
     ) {
@@ -527,6 +584,7 @@ impl NgpPpu {
 
         let color_pal_base = if is_plane2 { 128usize } else { 64usize };
         let mono_reg_base = if is_plane2 { 16usize } else { 8usize };
+        let compat_group_base = if is_plane2 { 4usize } else { 2usize };
 
         for x in 0..160usize {
             let world_x = (x as u8).wrapping_add(scroll_x);
@@ -548,31 +606,44 @@ impl NgpPpu {
                 continue;
             }
             out_opaque[x] = true;
-            out_rgba[x] = if mono_mode {
-                let mpal = usize::from((entry >> 13) & 0x01);
-                let shade = self.mono_regs[mono_reg_base + mpal * 4 + usize::from(cidx)] & 0x07;
-                self.resolve_mono_shade_rgba(shade)
-            } else {
-                let pal = usize::from((entry >> 9) & 0x0F);
-                self.resolve_color_rgba(color_pal_base + pal * 4 + usize::from(cidx))
+            out_rgba[x] = match color_mode {
+                RenderColorMode::NativeMono => {
+                    let mpal = usize::from((entry >> 13) & 0x01);
+                    let shade = self.mono_regs[mono_reg_base + mpal * 4 + usize::from(cidx)] & 0x07;
+                    self.resolve_mono_shade_rgba(shade)
+                }
+                RenderColorMode::ColorK1geCompat => {
+                    let mpal = usize::from((entry >> 13) & 0x01);
+                    let shade = usize::from(
+                        self.mono_regs[mono_reg_base + mpal * 4 + usize::from(cidx)] & 0x07,
+                    );
+                    self.resolve_color_rgba(0xC0 + (compat_group_base + mpal) * 8 + shade)
+                }
+                RenderColorMode::ColorK2ge => {
+                    let pal = usize::from((entry >> 9) & 0x0F);
+                    self.resolve_color_rgba(color_pal_base + pal * 4 + usize::from(cidx))
+                }
             };
         }
     }
 
     /// Evaluates all 64 hardware sprites with `H.CHAIN` / `V.CHAIN` relative coordinate chaining
     /// for scanline `line`, resolving the highest-priority (lowest index) non-transparent sprite
-    /// pixel `(rgba, priority)` per X coordinate.
+    /// pixel `(rgba, priority)` per X coordinate. Returns `true` if per-scanline sprite budget
+    /// (`K2GE_MAX_SPRITES_PER_SCANLINE`) overflowed (`C.OVR`).
     fn render_sprites_line(
         &self,
         line: u16,
-        mono_mode: bool,
+        color_mode: RenderColorMode,
         out_rgba: &mut [[u8; 4]; 160],
         out_prio: &mut [u8; 160],
-    ) {
+    ) -> bool {
         out_prio.fill(0);
         let y_u8 = line as u8;
         let mut chain_x = 0u8;
         let mut chain_y = 0u8;
+        let mut line_sprites = 0usize;
+        let mut char_over = false;
 
         for i in 0..64usize {
             let base = i * 4;
@@ -606,6 +677,12 @@ impl NgpPpu {
                 continue;
             }
 
+            line_sprites += 1;
+            if line_sprites > K2GE_MAX_SPRITES_PER_SCANLINE {
+                char_over = true;
+                continue;
+            }
+
             let tile_idx = usize::from(tile_lo) | (usize::from(flags & 0x01) << 8);
             let h_flip = (flags & 0x80) != 0;
             let v_flip = (flags & 0x40) != 0;
@@ -628,14 +705,23 @@ impl NgpPpu {
                     continue;
                 }
                 out_prio[x_idx] = prio;
-                out_rgba[x_idx] = if mono_mode {
-                    let shade = self.mono_regs[mpal * 4 + usize::from(cidx)] & 0x07;
-                    self.resolve_mono_shade_rgba(shade)
-                } else {
-                    self.resolve_color_rgba(cpal * 4 + usize::from(cidx))
+                out_rgba[x_idx] = match color_mode {
+                    RenderColorMode::NativeMono => {
+                        let shade = self.mono_regs[mpal * 4 + usize::from(cidx)] & 0x07;
+                        self.resolve_mono_shade_rgba(shade)
+                    }
+                    RenderColorMode::ColorK1geCompat => {
+                        let shade =
+                            usize::from(self.mono_regs[mpal * 4 + usize::from(cidx)] & 0x07);
+                        self.resolve_color_rgba(0xC0 + mpal * 8 + shade)
+                    }
+                    RenderColorMode::ColorK2ge => {
+                        self.resolve_color_rgba(cpal * 4 + usize::from(cidx))
+                    }
                 };
             }
         }
+        char_over
     }
 
     /// Renders active visible scanline `line` (`0..152`) directly into [`Self::framebuffer`] using
@@ -644,10 +730,11 @@ impl NgpPpu {
         if line >= NGP_DISPLAY_HEIGHT {
             return;
         }
-        let mono_mode = self.is_mono_mode();
+        let color_mode = self.render_color_mode();
+        let native_mono = color_mode == RenderColorMode::NativeMono;
         let invert = (self.ctrl_2d & 0x80) != 0;
         let oow_idx = usize::from(self.ctrl_2d & 0x07);
-        let oow_rgba = if mono_mode {
+        let oow_rgba = if native_mono {
             self.resolve_mono_shade_rgba(oow_idx as u8)
         } else {
             self.resolve_color_rgba(0xF8 + oow_idx)
@@ -656,22 +743,24 @@ impl NgpPpu {
         let bg_reg = self.mono_regs[0x18];
         let bg_rgba = if (bg_reg & 0xC0) == 0x80 {
             let bg_idx = usize::from(bg_reg & 0x07);
-            if mono_mode {
+            if native_mono {
                 self.resolve_mono_shade_rgba(bg_idx as u8)
             } else {
                 self.resolve_color_rgba(0xF0 + bg_idx)
             }
-        } else if mono_mode {
+        } else if native_mono {
             self.resolve_mono_shade_rgba(0)
         } else {
             self.active_lut()[0x0FFF]
         };
 
+        // K1GE/K2GE window bounds are non-wrapping 9-bit sums (`wba + wsi` in `0..=510`), so
+        // sliding a 160px window off the right/bottom edge clips smoothly at screen bounds.
         let wy0 = u16::from(self.wba_v);
-        let wy1 = wy0.saturating_add(u16::from(self.wsi_v));
+        let wy1 = wy0 + u16::from(self.wsi_v);
         let wx0 = u16::from(self.wba_h);
-        let wx1 = wx0.saturating_add(u16::from(self.wsi_h));
-        let line_in_window = line >= wy0 && line < wy1 && wx0 < wx1;
+        let wx1 = wx0 + u16::from(self.wsi_h);
+        let line_in_window = line >= wy0 && line < wy1 && wx0 < wx1 && wx0 < NGP_DISPLAY_WIDTH;
 
         let row_offset = (line as usize) * (NGP_DISPLAY_WIDTH as usize) * 4;
         if !line_in_window {
@@ -690,9 +779,11 @@ impl NgpPpu {
         let mut sp_rgba = [[0u8; 4]; 160];
         let mut sp_prio = [0u8; 160];
 
-        self.render_plane_line(false, line, mono_mode, &mut p1_rgba, &mut p1_opaque);
-        self.render_plane_line(true, line, mono_mode, &mut p2_rgba, &mut p2_opaque);
-        self.render_sprites_line(line, mono_mode, &mut sp_rgba, &mut sp_prio);
+        self.render_plane_line(false, line, color_mode, &mut p1_rgba, &mut p1_opaque);
+        self.render_plane_line(true, line, color_mode, &mut p2_rgba, &mut p2_opaque);
+        if self.render_sprites_line(line, color_mode, &mut sp_rgba, &mut sp_prio) {
+            self.status |= 0x80; // Latch STATUS bit 7 (C.OVR) until next frame begin
+        }
 
         let plane2_front = (self.plane_prio & 0x80) != 0;
         let (front_rgba, front_op, back_rgba, back_op) = if plane2_front {

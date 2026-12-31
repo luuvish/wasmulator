@@ -58,14 +58,15 @@ impl Default for NgpAudio {
 }
 
 impl NgpAudio {
-    /// Constructs a new NGP stereo audio subsystem initialized to silent power-on state.
+    /// Constructs a new NGP stereo audio subsystem initialized to silent power-on state
+    /// (`$B8 = 0xAA` sound chip powered off until enabled via `$B8 = 0x55`).
     pub fn new() -> Self {
         let cfg = DrcConfig::new(NGP_AUDIO_INPUT_RATE_HZ, f64::from(CANONICAL_SAMPLE_RATE_HZ));
         Self {
             t6w28: T6w28::new(),
             dac_left: 0x80,
             dac_right: 0x80,
-            sound_chip_enabled: true,
+            sound_chip_enabled: false,
             clock_accum: 0,
             raw_samples: Vec::with_capacity(2048),
             resampler: DrcResampler::new(cfg),
@@ -78,22 +79,28 @@ impl NgpAudio {
         self.t6w28.reset();
         self.dac_left = 0x80;
         self.dac_right = 0x80;
-        self.sound_chip_enabled = true;
+        self.sound_chip_enabled = false;
         self.clock_accum = 0;
         self.raw_samples.clear();
         self.resampler.reset();
     }
 
     /// Writes the T6W28 Right port (`$4000` on Z80 / `$0000A0` on TLCS-900H).
+    /// Ignored while the sound chip is powered off (`$B8 = 0xAA`).
     #[inline]
     pub fn write_t6w28_right(&mut self, val: u8) {
-        self.t6w28.write_right(val);
+        if self.sound_chip_enabled {
+            self.t6w28.write_right(val);
+        }
     }
 
     /// Writes the T6W28 Left port (`$4001` on Z80 / `$0000A1` on TLCS-900H).
+    /// Ignored while the sound chip is powered off (`$B8 = 0xAA`).
     #[inline]
     pub fn write_t6w28_left(&mut self, val: u8) {
-        self.t6w28.write_left(val);
+        if self.sound_chip_enabled {
+            self.t6w28.write_left(val);
+        }
     }
 
     /// Writes the Left 8-bit unsigned PCM DAC (`$0000A2`).

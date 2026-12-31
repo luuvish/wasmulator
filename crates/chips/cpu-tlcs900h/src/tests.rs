@@ -1290,12 +1290,12 @@ fn intc_swar_actionable_check_matches_exhaustive_scan() {
                 assert!(!intc.has_actionable_maskable(iff));
                 assert_eq!(intc.highest_pending(iff), None);
             }
-            // Now latch pending -> actionable iff prio >= max(iff, 1)
+            // Now latch pending -> actionable iff iff < 7 && prio in 1..=6 && prio >= max(iff, 1)
             intc.set_pending(src);
             assert!(intc.has_any_pending());
             for iff in 0..=7u8 {
                 let min_lvl = if iff == 0 { 1 } else { iff };
-                let expected = prio >= min_lvl;
+                let expected = iff < 7 && (1..=6).contains(&prio) && prio >= min_lvl;
                 assert_eq!(
                     intc.has_actionable_maskable(iff),
                     expected,
@@ -1432,4 +1432,181 @@ fn halt_fast_forward_is_bit_exact_with_single_stepping_across_timers_wdt_and_gea
         },
         &[50, 100, 500],
     );
+}
+
+#[test]
+fn maskable_priority_7_and_di_iff7_never_fire_or_trigger_micro_dma() {
+    let mut bus = TestBus::new();
+    let mut cpu = new_cpu_at(0x1000);
+    cpu.set_internal_sfr_decode(true);
+    bus.set_vector(IrqSource::Int4.vector_code(), 0x2000);
+    bus.set_vector(IrqSource::Nmi.vector_code(), 0x2100);
+    bus.load(0x1000, &[0x05, 0x68, 0xFD]); // HALT; JR T, -3
+    bus.load(0x2000, &[0xC9, 0x61, 0x07]); // INC #1, A; RETI
+    bus.load(0x2100, &[0xCA, 0x61, 0x07]); // INC #1, B; RETI
+
+    // Program maskable Int4 with prohibited priority 7, arm MicroDMA Ch0 on Int4, and latch pending.
+    cpu.periph.write_sfr(sfr::INTE45, 0x0F); // lo prio = 7, pending preserved
+    cpu.request_irq(IrqSource::Int4);
+    cpu.write_control_reg(Width::Long, cr::DMAS0, 0x3000);
+    cpu.write_control_reg(Width::Long, cr::DMAD0, 0x3100);
+    cpu.write_control_reg(Width::Word, cr::DMAC0, 4);
+    cpu.write_control_reg(Width::Byte, cr::DMAM0, 0x08);
+    cpu.periph
+        .write_sfr(sfr::DMA0V, IrqSource::Int4.vector_code());
+    bus.write8(0x3000, 0xAB);
+
+    // Under DI (IFF=7) AND under EI 0 (IFF=0), maskable prio 7 must NEVER fire or trigger MicroDMA.
+    for iff in [7u8, 0u8] {
+        cpu.set_iff(iff);
+        assert!(!cpu.periph.intc.has_actionable_maskable(iff));
+        assert_eq!(cpu.periph.intc.highest_pending(iff), None);
+        assert_eq!(cpu.service_micro_dma(&mut bus), 0);
+        cpu.run_cycles(&mut bus, 32);
+        assert_eq!(cpu.a(), 0);
+        assert_eq!(cpu.periph.micro_dma[0].dmac, 4);
+        assert_eq!(bus.read8(0x3100), 0x00);
+    }
+
+    // Valid maskable prio 6 under DI (IFF=7) must STILL be blocked (both CPU ISR and MicroDMA).
+    cpu.set_iff(7);
+    cpu.periph.intc.set_priority(IrqSource::Int4, 6);
+    assert!(!cpu.periph.intc.has_actionable_maskable(7));
+    assert_eq!(cpu.service_micro_dma(&mut bus), 0);
+    cpu.run_cycles(&mut bus, 32);
+    assert_eq!(cpu.a(), 0);
+    assert_eq!(cpu.periph.micro_dma[0].dmac, 4);
+
+    // NMI MUST still fire and wake HALT even under DI (IFF=7)!
+    cpu.request_nmi();
+    assert!(cpu.periph.intc.has_actionable_pending(7));
+    cpu.run_cycles(&mut bus, 40);
+    assert_eq!(cpu.read_reg8(0xE4), 0); // C untouched
+    assert_eq!(cpu.read_reg8(0xE5), 1); // B incremented in NMI ISR
+}
+
+#[test]
+fn tmp95c061_adc_conversion_adreg_packing_and_irq() {
+    let mut bus = TestBus::new();
+    let mut cpu = new_cpu_at(0x1000);
+    cpu.set_internal_sfr_decode(true);
+
+    // Default AN0 input is 0x03FF (full 10-bit battery voltage), initial results are 0.
+    assert_eq!(cpu.periph.read_sfr(sfr::ADMOD), Some(0x00));
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG04L), Some(0x00));
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG04H), Some(0x00));
+
+    // Trigger AN0 single conversion via ADMOD bit 2 (ADS = 1): LD ($6D), #$04
+    bus.load(0x1000, &[0x08, sfr::ADMOD, 0x04]);
+    cpu.step(&mut bus);
+
+    // EOCF (bit 7) set, ADS (bit 2) and ADBF (bit 6) cleared, IrqSource::Adc pending,
+    // ADREG04L = 0xC0, ADREG04H = 0xFF -> (0xFFC0 >> 6) == 0x03FF.
+    assert_eq!(cpu.periph.read_sfr(sfr::ADMOD), Some(0x80));
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG04L), Some(0xC0));
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG04H), Some(0xFF));
+    assert!(cpu.periph.intc.is_pending(IrqSource::Adc));
+
+    // Custom 10-bit voltage on AN1 (0x02A5 = 0b10_1010_0101 -> L=0x40, H=0xA9) in scan mode
+    cpu.periph.adc.channel_inputs[1] = 0x02A5;
+    cpu.periph.write_sfr(sfr::ADMOD, 0x15); // SCAN=1, ADS=1, ADCH=1
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG15L), Some(0x40));
+    assert_eq!(cpu.periph.read_sfr(sfr::ADREG15H), Some(0xA9));
+    // Writing ADMOD without ADS preserves EOCF and does not re-trigger conversion
+    cpu.periph.intc.clear_pending(IrqSource::Adc);
+    cpu.periph.write_sfr(sfr::ADMOD, 0x00);
+    assert_eq!(cpu.periph.read_sfr(sfr::ADMOD), Some(0x80));
+    assert!(!cpu.periph.intc.is_pending(IrqSource::Adc));
+}
+
+#[test]
+fn micro_dma_routes_internal_sfr_reads_and_writes() {
+    let mut bus = TestBus::new();
+    let mut cpu = new_cpu_at(0x1000);
+    cpu.set_internal_sfr_decode(true);
+    cpu.set_iff(0);
+
+    // 1. MicroDMA Ch0 writes from RAM $3000 -> internal SFR TREG2 ($26) on Int4
+    bus.write8(0x3000, 0x42);
+    cpu.write_control_reg(Width::Long, cr::DMAS0, 0x3000);
+    cpu.write_control_reg(Width::Long, cr::DMAD0, u32::from(sfr::TREG2));
+    cpu.write_control_reg(Width::Word, cr::DMAC0, 1);
+    cpu.write_control_reg(Width::Byte, cr::DMAM0, 0x08); // 8-bit SrcInc
+    cpu.periph
+        .write_sfr(sfr::DMA0V, IrqSource::Int4.vector_code());
+    cpu.periph.intc.set_priority(IrqSource::Int4, 4);
+    cpu.request_irq(IrqSource::Int4);
+
+    // 2. MicroDMA Ch1 reads from internal SFR ADREG04H ($61) -> RAM $3100 on Int5
+    cpu.periph.write_sfr(sfr::ADMOD, 0x04); // ADREG04H = 0xFF
+    cpu.write_control_reg(Width::Long, cr::DMAS1, u32::from(sfr::ADREG04H));
+    cpu.write_control_reg(Width::Long, cr::DMAD1, 0x3100);
+    cpu.write_control_reg(Width::Word, cr::DMAC1, 1);
+    cpu.write_control_reg(Width::Byte, cr::DMAM1, 0x00); // 8-bit DestInc
+    cpu.periph
+        .write_sfr(sfr::DMA1V, IrqSource::Int5.vector_code());
+    cpu.periph.intc.set_priority(IrqSource::Int5, 4);
+    cpu.request_irq(IrqSource::Int5);
+
+    assert!(cpu.service_micro_dma(&mut bus) > 0);
+    assert_eq!(cpu.periph.timers8.treg[2], 0x42);
+    assert_eq!(bus.read8(u32::from(sfr::TREG2)), 0x00); // Absorbed by SFR, did not leak to bus RAM
+    assert_eq!(bus.read8(0x3100), 0xFF); // Read ADREG04H via SFR decode
+}
+
+#[test]
+fn treg_write_only_and_trdc_double_buffering_with_halt_fast_forward() {
+    let mut cpu = new_cpu_at(0x1000);
+    cpu.periph.write_sfr(sfr::TREG0, 3);
+    cpu.periph.write_sfr(sfr::TREG1, 4);
+    cpu.periph.write_sfr(sfr::TREG2, 5);
+    cpu.periph.write_sfr(sfr::TREG3, 6);
+    // TREG0..3 are write-only on TMP95C061 silicon -> reads return 0xFF (not live counters)
+    assert_eq!(cpu.periph.read_sfr(sfr::TREG0), Some(0xFF));
+    assert_eq!(cpu.periph.read_sfr(sfr::TREG1), Some(0xFF));
+    assert_eq!(cpu.periph.read_sfr(sfr::TREG2), Some(0xFF));
+    assert_eq!(cpu.periph.read_sfr(sfr::TREG3), Some(0xFF));
+
+    // Enable TRDC double buffering for T0 (bit 0) and T2 (bit 1), start T0 on ΦT1 (/16)
+    cpu.periph.write_sfr(sfr::TRDC, 0x03);
+    cpu.periph.write_sfr(sfr::T01MOD, 0x01); // T0 = ΦT1 (/16)
+    cpu.periph.write_sfr(sfr::TRUN, 0x81); // PRRUN | T0RUN
+
+    // While T0 is running with active target = 3, write TREG0 = 5 -> deferred in treg_buf[0]!
+    cpu.periph.write_sfr(sfr::TREG0, 5);
+    assert_eq!(cpu.periph.timers8.treg[0], 3);
+    assert_eq!(cpu.periph.timers8.treg_buf[0], 5);
+
+    // First match occurs at 3 * 16 = 48 clocks and reloads active treg[0] = 5!
+    cpu.periph.tick(32);
+    assert!(!cpu.periph.intc.is_pending(IrqSource::Timer0));
+    assert_eq!(cpu.periph.timers8.treg[0], 3);
+    cpu.periph.tick(16);
+    assert!(cpu.periph.intc.is_pending(IrqSource::Timer0));
+    assert_eq!(cpu.periph.timers8.treg[0], 5);
+
+    // Second match now requires 5 * 16 = 80 clocks (not 48!)
+    cpu.periph.intc.clear_pending(IrqSource::Timer0);
+    cpu.periph.tick(64);
+    assert!(!cpu.periph.intc.is_pending(IrqSource::Timer0));
+    cpu.periph.tick(16);
+    assert!(cpu.periph.intc.is_pending(IrqSource::Timer0));
+}
+
+#[test]
+fn pop_r_handles_unaligned_xsp_codes_0xfd_to_0xff() {
+    for code in [0xFCu8, 0xFD, 0xFE, 0xFF] {
+        let mut bus = TestBus::new();
+        let mut cpu = new_cpu_at(0x1000);
+        cpu.set_xsp(0x4000);
+        bus.write32(0x4000, 0x0000_5678);
+        // Long reg prefix `0xE7`, reg `code`, sub-op `0x05` (`POP XSP`)
+        bus.load(0x1000, &[0xE7, code, 0x05]);
+        cpu.step(&mut bus);
+        assert_eq!(
+            cpu.xsp(),
+            0x0000_5678,
+            "POP with XSP code {code:#04X} must load popped value directly without +4 post-inc"
+        );
+    }
 }

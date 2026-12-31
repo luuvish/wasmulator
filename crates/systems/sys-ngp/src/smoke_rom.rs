@@ -2,7 +2,7 @@
 //! Built-in clean-room synthetic SNK Neo Geo Pocket / Color TLCS-900/H + Z80A smoke cartridge
 //! (`build_synthetic_smoke_rom` & `build_synthetic_mono_smoke_rom`):
 //! - Genuine TLCS-900/H + Z80A machine code exercising:
-//!   - HLE BIOS `VECT_SYSFONTSET` (`SWI 1`, `RW3 = 4`) & `VECT_RTCGET` (`SWI 1`, `RW3 = 2`)
+//!   - HLE BIOS `VECT_SYSFONTSET` (`SWI 1`, `RW3 = 5`) & `VECT_RTCGET` (`SWI 1`, `RW3 = 2`)
 //!   - K2GE 4096-color & K1GE monochrome palettes, Plane 1 & Plane 2 tilemaps, Window clipping
 //!   - 4 chained hardware sprites (`H.CHAIN`/`V.CHAIN`) driven by 1P thumbstick (`$B0` bits `0..=6`)
 //!   - HBlank MicroDMA Channel 0 (`INTT0` on `TI0`) per-scanline Plane 2 parallax wave splits
@@ -395,9 +395,9 @@ fn build_smoke_rom_internal(color: bool) -> Vec<u8> {
     // 1. Disable interrupts during setup
     a.di();
 
-    // 2. Call HLE BIOS `VECT_SYSFONTSET` (`SWI 1`, `RW3 = 4`, `RA3 = 0x03`) to load 8x8 bitmap font
+    // 2. Call HLE BIOS `VECT_SYSFONTSET` (`SWI 1`, `RW3 = 5`, `RA3 = 0x03`) to load 8x8 bitmap font
     a.ld_ext8_imm(0x30, 0x03); // RA3 = 0x03 (fg=3, bg=0)
-    a.ld_ext8_imm(0x31, 0x04); // RW3 = 4 (VECT_SYSFONTSET)
+    a.ld_ext8_imm(0x31, 0x05); // RW3 = 5 (VECT_SYSFONTSET)
     a.swi(1);
 
     // 3. Call HLE BIOS `VECT_RTCGET` (`SWI 1`, `RW3 = 2`, `XHL3 = $4200`) to capture BCD RTC

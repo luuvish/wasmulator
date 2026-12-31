@@ -4,6 +4,8 @@
 //! locked 1P button bit positions, media/firmware slots, and authoritative [`NGP_DESCRIPTOR`]
 //! aligned 1:1 with `docs/systems/ngp.md` and `apps/web`.
 
+use alloc::format;
+use alloc::string::String;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
     ButtonDescriptor, DisplayDescriptor, FirmwareSlotDescriptor, InputDeviceKind,
@@ -323,6 +325,20 @@ impl Default for NgpConfig {
             mono_palette: NgpMonoPalette::Grayscale,
             bios_mode: NgpBiosMode::Auto,
         }
+    }
+}
+
+impl NgpConfig {
+    /// Returns JSON video/runtime options consumed by Web/CLI tooling.
+    pub fn video_options_json(&self) -> String {
+        format!(
+            "{{\"model\":\"{}\",\"language\":\"{}\",\"lcd_color_correction\":{},\"mono_palette\":\"{}\",\"bios_mode\":\"{}\"}}",
+            self.model.as_str(),
+            self.language.as_str(),
+            self.lcd_color_correction,
+            self.mono_palette.as_str(),
+            self.bios_mode.as_str(),
+        )
     }
 }
 

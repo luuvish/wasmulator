@@ -208,6 +208,16 @@ fn write_z80_reg(cpu: &mut CpuZ80, name: &str, value: u32) -> bool {
         cpu.sp = v16;
     } else if name.eq_ignore_ascii_case("PC") {
         cpu.pc = v16;
+    } else if name.eq_ignore_ascii_case("AF'") {
+        cpu.af_ = v16;
+    } else if name.eq_ignore_ascii_case("BC'") {
+        cpu.bc_ = v16;
+    } else if name.eq_ignore_ascii_case("DE'") {
+        cpu.de_ = v16;
+    } else if name.eq_ignore_ascii_case("HL'") {
+        cpu.hl_ = v16;
+    } else if name.eq_ignore_ascii_case("WZ") {
+        cpu.wz = v16;
     } else if name.eq_ignore_ascii_case("I") {
         cpu.i = v8;
     } else if name.eq_ignore_ascii_case("R") {
