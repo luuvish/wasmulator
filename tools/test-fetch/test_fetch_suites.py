@@ -1426,6 +1426,320 @@ class FetchSuitesTests(unittest.TestCase):
                 f"CPS smoke movie P{port_idx + 1} must exercise exact bits 0..11 (0x0FFF), got 0x{cps_pad_unions[port_idx]:04X}",
             )
 
+        # Verify Phase 18 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 asset entries.
+        self.assertIn("Phase 18", fetch_manifest_text)
+        self.assertIn("WonderfulToolchain/wonderful-i8086", fetch_manifest_text)
+        self.assertIn("Tixul/NgpCraft_Toolchain", fetch_manifest_text)
+        self.assertIn("VUEngine/libgccvb", fetch_manifest_text)
+        self.assertNotIn(f'"{fetch_suites.UNVERIFIED_SENTINEL}"', fetch_manifest_text)
+
+        # Cross-validate Phase 18 tests/suites/ws.toml and WMOV v2 dual-D-pad smoke movie.
+        ws_suite_path = repo_root / "tests" / "suites" / "ws.toml"
+        self.assertTrue(ws_suite_path.is_file())
+        ws_suite_text = ws_suite_path.read_text(encoding="utf-8")
+        ws_suite = fetch_suites.loads_toml(ws_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(ws_suite_text), ws_suite)
+        self.assertEqual(ws_suite["schema_version"], 1)
+        self.assertEqual(ws_suite["system"], "ws")
+        self.assertEqual(ws_suite["asset_root"], "local/test-suites")
+        self.assertEqual(ws_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_ws_profiles = {"auto", "mono", "color", "swancrystal"}
+        valid_ws_orientations = {"auto", "horizontal", "vertical"}
+        valid_ws_mono_palettes = {"classic", "grayscale", "amber"}
+        ws_det = ws_suite["determinism"]
+        self.assertEqual(ws_det["smoke_rom"], "")
+        self.assertEqual(ws_det["smoke_movie"], "tests/movies/ws-smoke.wmov.jsonl")
+        self.assertIn(ws_det["profile"], valid_ws_profiles)
+        self.assertIn(ws_det["ws_orientation"], valid_ws_orientations)
+        self.assertIsInstance(ws_det["ws_auto_rotate_controls"], bool)
+        self.assertIsInstance(ws_det["ws_lcd_color_correction"], bool)
+        self.assertIsInstance(ws_det["ws_lcd_persistence"], bool)
+        self.assertIn(ws_det["ws_mono_palette"], valid_ws_mono_palettes)
+        self.assertEqual(ws_det["total_frames"], 120)
+        self.assertEqual(ws_det["save_state_split_frame"], 60)
+        self.assertEqual(ws_det["rewind_frames"], 30)
+
+        seen_ws_cases: set[str] = set()
+        required_ws_cases = 0
+        required_ws_profiles: set[str] = set()
+        required_ws_orientations: set[str] = set()
+        required_ws_lcd_cc: set[bool] = set()
+        required_ws_lcd_persist: set[bool] = set()
+        required_ws_mono_palettes: set[str] = set()
+        optional_ws_cases = 0
+        for case in ws_suite["cases"]:
+            self.assertNotIn(case["name"], seen_ws_cases)
+            seen_ws_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_ws_profiles)
+            self.assertIn(case.get("ws_orientation", "horizontal"), valid_ws_orientations)
+            self.assertIsInstance(case.get("ws_auto_rotate_controls", True), bool)
+            self.assertIsInstance(case.get("ws_lcd_color_correction", True), bool)
+            self.assertIsInstance(case.get("ws_lcd_persistence", False), bool)
+            self.assertIn(case.get("ws_mono_palette", "classic"), valid_ws_mono_palettes)
+            if case.get("required", True):
+                required_ws_cases += 1
+                required_ws_profiles.add(case["profile"])
+                required_ws_orientations.add(case.get("ws_orientation", "horizontal"))
+                required_ws_lcd_cc.add(bool(case.get("ws_lcd_color_correction", True)))
+                required_ws_lcd_persist.add(bool(case.get("ws_lcd_persistence", False)))
+                required_ws_mono_palettes.add(case.get("ws_mono_palette", "classic"))
+            else:
+                optional_ws_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("ws/") and rom_rel.endswith((".ws", ".wsc")),
+                    f"Optional WS case {case['name']} must target ws/*.ws(c), got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_ws_cases, 4)
+        self.assertEqual(required_ws_profiles, {"mono", "color", "swancrystal"})
+        self.assertEqual(required_ws_orientations, {"horizontal", "vertical"})
+        self.assertEqual(required_ws_lcd_cc, {False, True})
+        self.assertEqual(required_ws_lcd_persist, {False, True})
+        self.assertEqual(required_ws_mono_palettes, {"classic", "grayscale", "amber"})
+        self.assertGreaterEqual(optional_ws_cases, 6)
+
+        ws_movie_path = repo_root / ws_det["smoke_movie"]
+        self.assertTrue(ws_movie_path.is_file())
+        ws_movie_lines = [
+            json.loads(line)
+            for line in ws_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        ws_hdr = ws_movie_lines[0]
+        self.assertEqual(ws_hdr["type"], "header")
+        self.assertEqual(ws_hdr["version"], 2)
+        self.assertEqual(ws_hdr["system"], "ws")
+        self.assertEqual(ws_hdr["total_frames"], ws_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(ws_hdr[fp_key]))
+
+        ws_cursor = 0
+        ws_pad0_union = 0
+        for entry in ws_movie_lines[1:]:
+            self.assertEqual(entry["frame"], ws_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            ws_cursor += rep
+            ws_pad0_union |= int(entry.get("pad0", 0))
+            for port_idx in (1, 2, 3):
+                self.assertEqual(int(entry.get(f"pad{port_idx}", 0)), 0)
+        self.assertEqual(ws_cursor, ws_hdr["total_frames"])
+        # Locked WonderSwan button_bits on pad0 (bits 0..10 = 0x07FF):
+        # x1..x4 (0..3), y1..y4 (4..7), a (8), b (9), start (10).
+        self.assertEqual(
+            ws_pad0_union,
+            0x07FF,
+            f"WS smoke movie pad0 must exercise exact bits 0..10 (0x07FF), got 0x{ws_pad0_union:04X}",
+        )
+
+        # Cross-validate Phase 18 tests/suites/ngp.toml and WMOV v2 smoke movie.
+        ngp_suite_path = repo_root / "tests" / "suites" / "ngp.toml"
+        self.assertTrue(ngp_suite_path.is_file())
+        ngp_suite_text = ngp_suite_path.read_text(encoding="utf-8")
+        ngp_suite = fetch_suites.loads_toml(ngp_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(ngp_suite_text), ngp_suite)
+        self.assertEqual(ngp_suite["schema_version"], 1)
+        self.assertEqual(ngp_suite["system"], "ngp")
+        self.assertEqual(ngp_suite["asset_root"], "local/test-suites")
+        self.assertEqual(ngp_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_ngp_profiles = {"auto", "mono", "color"}
+        valid_ngp_languages = {"en", "jp"}
+        valid_ngp_mono_palettes = {"grayscale", "k1ge-green", "k1ge-amber", "k1ge-red"}
+        valid_ngp_bios_modes = {"auto", "hle", "bios"}
+        ngp_det = ngp_suite["determinism"]
+        self.assertEqual(ngp_det["smoke_rom"], "")
+        self.assertEqual(ngp_det["smoke_movie"], "tests/movies/ngp-smoke.wmov.jsonl")
+        self.assertIn(ngp_det["profile"], valid_ngp_profiles)
+        self.assertIn(ngp_det["ngp_language"], valid_ngp_languages)
+        self.assertIsInstance(ngp_det["ngp_lcd_color_correction"], bool)
+        self.assertIn(ngp_det["ngp_mono_palette"], valid_ngp_mono_palettes)
+        self.assertIn(ngp_det["ngp_bios_mode"], valid_ngp_bios_modes)
+        self.assertEqual(ngp_det["total_frames"], 120)
+        self.assertEqual(ngp_det["save_state_split_frame"], 60)
+        self.assertEqual(ngp_det["rewind_frames"], 30)
+
+        seen_ngp_cases: set[str] = set()
+        required_ngp_cases = 0
+        required_ngp_profiles: set[str] = set()
+        required_ngp_languages: set[str] = set()
+        required_ngp_lcd_cc: set[bool] = set()
+        optional_ngp_cases = 0
+        for case in ngp_suite["cases"]:
+            self.assertNotIn(case["name"], seen_ngp_cases)
+            seen_ngp_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_ngp_profiles)
+            self.assertIn(case.get("ngp_language", "en"), valid_ngp_languages)
+            self.assertIsInstance(case.get("ngp_lcd_color_correction", True), bool)
+            self.assertIn(case.get("ngp_mono_palette", "grayscale"), valid_ngp_mono_palettes)
+            self.assertIn(case.get("ngp_bios_mode", "hle"), valid_ngp_bios_modes)
+            if case.get("required", True):
+                required_ngp_cases += 1
+                required_ngp_profiles.add(case["profile"])
+                required_ngp_languages.add(case.get("ngp_language", "en"))
+                required_ngp_lcd_cc.add(bool(case.get("ngp_lcd_color_correction", True)))
+            else:
+                optional_ngp_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("ngp/") and rom_rel.endswith((".ngp", ".ngc")),
+                    f"Optional NGP case {case['name']} must target ngp/*.ngp|ngc, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_ngp_cases, 3)
+        self.assertEqual(required_ngp_profiles, {"mono", "color"})
+        self.assertEqual(required_ngp_languages, {"en", "jp"})
+        self.assertEqual(required_ngp_lcd_cc, {False, True})
+        self.assertGreaterEqual(optional_ngp_cases, 6)
+
+        ngp_movie_path = repo_root / ngp_det["smoke_movie"]
+        self.assertTrue(ngp_movie_path.is_file())
+        ngp_movie_lines = [
+            json.loads(line)
+            for line in ngp_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        ngp_hdr = ngp_movie_lines[0]
+        self.assertEqual(ngp_hdr["type"], "header")
+        self.assertEqual(ngp_hdr["version"], 2)
+        self.assertEqual(ngp_hdr["system"], "ngp")
+        self.assertEqual(ngp_hdr["total_frames"], ngp_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(ngp_hdr[fp_key]))
+
+        ngp_cursor = 0
+        ngp_pad0_union = 0
+        for entry in ngp_movie_lines[1:]:
+            self.assertEqual(entry["frame"], ngp_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            ngp_cursor += rep
+            ngp_pad0_union |= int(entry.get("pad0", 0))
+            for port_idx in (1, 2, 3):
+                self.assertEqual(int(entry.get(f"pad{port_idx}", 0)), 0)
+        self.assertEqual(ngp_cursor, ngp_hdr["total_frames"])
+        # Locked Neo Geo Pocket button_bits on pad0 (bits 0..6 = 0x007F):
+        # up (0), down (1), left (2), right (3), a (4), b (5), option (6).
+        self.assertEqual(
+            ngp_pad0_union,
+            0x007F,
+            f"NGP smoke movie pad0 must exercise exact bits 0..6 (0x007F), got 0x{ngp_pad0_union:04X}",
+        )
+
+        # Cross-validate Phase 18 tests/suites/vb.toml and WMOV v2 Dual-D-Pad smoke movie.
+        vb_suite_path = repo_root / "tests" / "suites" / "vb.toml"
+        self.assertTrue(vb_suite_path.is_file())
+        vb_suite_text = vb_suite_path.read_text(encoding="utf-8")
+        vb_suite = fetch_suites.loads_toml(vb_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(vb_suite_text), vb_suite)
+        self.assertEqual(vb_suite["schema_version"], 1)
+        self.assertEqual(vb_suite["system"], "vb")
+        self.assertEqual(vb_suite["asset_root"], "local/test-suites")
+        self.assertEqual(vb_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_vb_stereo_modes = {
+            "anaglyph-red-cyan",
+            "2d-red",
+            "2d-grayscale",
+            "sbs-3d",
+            "anaglyph-red-blue",
+        }
+        valid_vb_eye_selects = {"left", "right"}
+        vb_det = vb_suite["determinism"]
+        self.assertEqual(vb_det["smoke_rom"], "")
+        self.assertEqual(vb_det["smoke_movie"], "tests/movies/vb-smoke.wmov.jsonl")
+        self.assertIn(vb_det["vb_stereo_mode"], valid_vb_stereo_modes)
+        self.assertIn(vb_det["vb_eye_select"], valid_vb_eye_selects)
+        self.assertIsInstance(vb_det["vb_anaglyph_ghosting"], int)
+        self.assertGreaterEqual(vb_det["vb_anaglyph_ghosting"], 0)
+        self.assertLessEqual(vb_det["vb_anaglyph_ghosting"], 100)
+        self.assertIsInstance(vb_det["vb_parallax_scale"], int)
+        self.assertGreaterEqual(vb_det["vb_parallax_scale"], 0)
+        self.assertLessEqual(vb_det["vb_parallax_scale"], 200)
+        self.assertEqual(vb_det["total_frames"], 120)
+        self.assertEqual(vb_det["save_state_split_frame"], 60)
+        self.assertEqual(vb_det["rewind_frames"], 30)
+
+        seen_vb_cases: set[str] = set()
+        required_vb_cases = 0
+        required_vb_stereo_modes: set[str] = set()
+        required_vb_eye_selects: set[str] = set()
+        optional_vb_cases = 0
+        for case in vb_suite["cases"]:
+            self.assertNotIn(case["name"], seen_vb_cases)
+            seen_vb_cases.add(case["name"])
+            self.assertIn(case.get("vb_stereo_mode", "anaglyph-red-cyan"), valid_vb_stereo_modes)
+            self.assertIn(case.get("vb_eye_select", "left"), valid_vb_eye_selects)
+            ghosting = case.get("vb_anaglyph_ghosting", 0)
+            self.assertIsInstance(ghosting, int)
+            self.assertGreaterEqual(ghosting, 0)
+            self.assertLessEqual(ghosting, 100)
+            parallax = case.get("vb_parallax_scale", 100)
+            self.assertIsInstance(parallax, int)
+            self.assertGreaterEqual(parallax, 0)
+            self.assertLessEqual(parallax, 200)
+            if case.get("required", True):
+                required_vb_cases += 1
+                required_vb_stereo_modes.add(case.get("vb_stereo_mode", "anaglyph-red-cyan"))
+                required_vb_eye_selects.add(case.get("vb_eye_select", "left"))
+            else:
+                optional_vb_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("vb/") and rom_rel.endswith(".vb"),
+                    f"Optional VB case {case['name']} must target vb/*.vb, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_vb_cases, 4)
+        self.assertTrue(
+            {"anaglyph-red-cyan", "2d-red", "2d-grayscale", "sbs-3d"}.issubset(
+                required_vb_stereo_modes
+            )
+        )
+        self.assertEqual(required_vb_eye_selects, {"left", "right"})
+        self.assertGreaterEqual(optional_vb_cases, 6)
+
+        vb_movie_path = repo_root / vb_det["smoke_movie"]
+        self.assertTrue(vb_movie_path.is_file())
+        vb_movie_lines = [
+            json.loads(line)
+            for line in vb_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        vb_hdr = vb_movie_lines[0]
+        self.assertEqual(vb_hdr["type"], "header")
+        self.assertEqual(vb_hdr["version"], 2)
+        self.assertEqual(vb_hdr["system"], "vb")
+        self.assertEqual(vb_hdr["total_frames"], vb_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(vb_hdr[fp_key]))
+
+        vb_cursor = 0
+        vb_pad0_union = 0
+        for entry in vb_movie_lines[1:]:
+            self.assertEqual(entry["frame"], vb_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            vb_cursor += rep
+            vb_pad0_union |= int(entry.get("pad0", 0))
+            for port_idx in (1, 2, 3):
+                self.assertEqual(int(entry.get(f"pad{port_idx}", 0)), 0)
+        self.assertEqual(vb_cursor, vb_hdr["total_frames"])
+        # Locked Virtual Boy button_bits on pad0 (bits 0..13 = 0x3FFF):
+        # l_up..l_right (0..3), r_up..r_right (4..7), a (8), b (9), l (10), r (11),
+        # start (12), select (13).
+        self.assertEqual(
+            vb_pad0_union,
+            0x3FFF,
+            f"VB smoke movie pad0 must exercise exact bits 0..13 (0x3FFF), got 0x{vb_pad0_union:04X}",
+        )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

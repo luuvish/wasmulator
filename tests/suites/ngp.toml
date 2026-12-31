@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source SNK Neo Geo Pocket / Color
+# (`SystemId = 21`) verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/ngp.toml [--filter <name>]
+#
+# Policy (docs/systems/ngp.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room HLE BIOS default (documented System Vector Table, Flash
+#   write/erase, RTC & clean-room 8x8 bitmap font) + optional local BYO BIOS
+#   (`ngp-bios`, 64 KiB). Zero proprietary BIOS bytes, commercial game titles,
+#   or commercial ROM hashes are committed to Git.
+# - Section 1 (`ngp-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-ngp's built-in clean-room HLE BIOS + synthetic
+#   TLCS-900H / Z80 / K1GE & K2GE (160x152 @ 59.95 Hz, 4096-color & 8-shade
+#   mono palettes, Plane 1/2, 64 chained sprites, clipping window, HBlank
+#   MicroDMA) / T6W28 stereo PSG + Dual 8-bit DAC / Toshiba-AMD Flash & RTC
+#   smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT)
+#   source-built open Neo Geo Pocket / Color hardware verification ROMs
+#   targeting git-ignored `local/test-suites/ngp/` (documented in
+#   `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `ngp-control.ts` & LocalServer camelCase):
+#   - `profile`: `"auto" | "mono" | "color"` (maps to `ngpModel`)
+#   - `ngp_language`: `"en" | "jp"` (maps to `ngpLanguage`)
+#   - `ngp_lcd_color_correction`: `bool` (maps to `ngpLcdColorCorrection`)
+#   - `ngp_mono_palette`: `"grayscale" | "k1ge-green" | "k1ge-amber" | "k1ge-red"` (maps to `ngpMonoPalette`)
+#   - `ngp_bios_mode`: `"auto" | "hle" | "bios"` (maps to `ngpBiosMode`)
+#
+# Full Tier 1 hardware & subsystem suites (new `cpu-tlcs900h` @ 6.144 MHz,
+# reused `cpu-z80` @ 3.072 MHz, extended `sound-sn76489` Toshiba T6W28 stereo
+# PSG + Dual 8-bit DACs, K1GE/K2GE scanline PPU, Toshiba/AMD Flash state
+# machines, HLE BIOS vectors, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-tlcs900h --release
+#   cargo test -p wasmulator-cpu-z80 --release
+#   cargo test -p wasmulator-sound-sn76489 --release
+#   cargo test -p wasmulator-ngp --release
+
+schema_version = 1
+system = "ngp"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying TLCS-900H + Z80 + K1GE/K2GE RGBA8888 framebuffer (59.9502 Hz),
+#   T6W28 stereo PSG + Dual DAC 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4 over 12 KiB
+#   Main RAM + 4 KiB Shared Sound RAM + K2GE VRAM/Palette): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/ngp-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 7 locked Neo Geo Pocket buttons on `pad0` (`0x007F`: bits 0..3
+#   `up/down/left/right`, bit 4 `a`, bit 5 `b`, bit 6 `option`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/ngp-smoke.wmov.jsonl"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS & Synthetic TLCS-900H / Z80 / K1GE-K2GE / T6W28 Smoke
+# =============================================================================
+
+[[cases]]
+name = "ngp-smoke-color-k2ge-hle-en-120f"
+suite = "ngp-clean-room"
+category = "ngpc-color"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS EN boot on Neo Geo Pocket Color (K2GE 160x152 @ 59.95 Hz, 4096 colors + HBlank MicroDMA + TLCS-900H 6.144 MHz + Z80 3.072 MHz T6W28 stereo PSG + Dual 8-bit DAC + LCD color correction) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-smoke-mono-k1ge-jp-120f"
+suite = "ngp-clean-room"
+category = "ngp-mono"
+profile = "mono"
+ngp_language = "jp"
+ngp_lcd_color_correction = false
+ngp_mono_palette = "k1ge-green"
+ngp_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS JP boot on Neo Geo Pocket Mono (K1GE 160x152 @ 59.95 Hz, 8-shade K1GE palette, clipping window, clean-room VECT_SYSFONTSET bitmap font & Z80 T6W28 stereo audio) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-smoke-flash-rtc-persistence-120f"
+suite = "ngp-clean-room"
+category = "flash-rtc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = false
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room Toshiba/AMD Flash cartridge Auto-Select ID, sector erase, byte program (VECT_FLASHWRITE / VECT_FLASHERS), sparse diff save & VECT_RTCGET RTC persistence 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-smoke-k2ge-microdma-t6w28-180f"
+suite = "ngp-clean-room"
+category = "microdma-audio"
+profile = "color"
+ngp_language = "jp"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "k1ge-amber"
+ngp_bios_mode = "hle"
+frames = 180
+required = true
+description = "Sustained 180-frame Neo Geo Pocket Color workload exercising TLCS-900H 4-bank RFP, clock gear, 4-ch HBlank MicroDMA parallax strips, 64 chained sprites & Z80 T6W28 stereo PSG + Dual DAC 48 kHz DRC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Neo Geo Pocket Verification ROMs (MIT Source-Built)
+# Populated on demand in git-ignored `local/test-suites/ngp/open-tests/` via
+# local/CI permissive upstream source builds (`Tixul/NgpCraft_Toolchain`, MIT;
+# see `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "ngp-open-tlcs900h-alu-microdma"
+suite = "ngp-open-tests"
+category = "cpu-microdma"
+rom = "ngp/open-tests/tlcs900h_alu_microdma.ngc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGP/NGPC hardware test: TLCS-900H 4-bank RFP, MUL/DIV/MULA/MINC/MDEC, clock gear, 4-ch MicroDMA & prioritized IRQ dispatch"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-open-k2ge-planes-sprites-window"
+suite = "ngp-open-tests"
+category = "ppu-k2ge"
+rom = "ngp/open-tests/k2ge_planes_sprites_window.ngc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGPC hardware test: K2GE 160x152 Plane 1/2 scroll & priority swap, 64 relative-chained sprites, WBA/WSI window & HBlank MicroDMA parallax"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-open-k1ge-mono-palettes"
+suite = "ngp-open-tests"
+category = "ppu-k1ge"
+rom = "ngp/open-tests/k1ge_mono_palettes.ngp"
+profile = "mono"
+ngp_language = "jp"
+ngp_lcd_color_correction = false
+ngp_mono_palette = "k1ge-green"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGP Mono hardware test: K1GE 8-shade monochrome palette pipeline & NGPC compatibility palette mapping"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-open-z80-t6w28-dual-dac"
+suite = "ngp-open-tests"
+category = "audio-t6w28"
+rom = "ngp/open-tests/z80_t6w28_dual_dac.ngc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGPC hardware test: Z80 4 KiB shared RAM command latch + Toshiba T6W28 dual-port stereo PSG (3 tone + noise ch2 tracking) & Dual 8-bit DACs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-open-flash-erase-program"
+suite = "ngp-open-tests"
+category = "save-flash"
+rom = "ngp/open-tests/flash_erase_program.ngc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = false
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGPC hardware test: Toshiba TC58FVB / AMD AM29F CS0/CS1 Flash Auto-Select ID, sector erase, byte program & sparse diff reload"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ngp-open-hle-bios-vectors-rtc"
+suite = "ngp-open-tests"
+category = "bios-rtc"
+rom = "ngp/open-tests/hle_bios_vectors_rtc.ngc"
+profile = "color"
+ngp_language = "en"
+ngp_lcd_color_correction = true
+ngp_mono_palette = "grayscale"
+ngp_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open MIT NGPC hardware test: System Vector Table (VECT_CLOCKGEARSET, VECT_RTCGET, VECT_INTLVSET, VECT_SYSFONTSET, VECT_ALARMSET) under clean-room HLE BIOS"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

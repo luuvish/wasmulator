@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Bandai WonderSwan / WonderSwan Color /
+# SwanCrystal (`SystemId = 20`) verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/ws.toml [--filter <name>]
+#
+# Policy (docs/systems/ws.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room Direct Boot default (exact post-boot V30MZ / PPU / internal
+#   EEPROM state) + optional local BYO Boot ROM (`ws-boot`, Mono 4 KiB /
+#   Color 8 KiB). Zero proprietary boot ROMs, commercial game titles, or
+#   commercial ROM hashes are committed to Git.
+# - Section 1 (`ws-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-ws's built-in clean-room synthetic WonderSwan Mono /
+#   WonderSwan Color / SwanCrystal smoke workload (224x144 Horizontal & 144x224
+#   dynamic 90 deg CCW Vertical TATE rotation with automatic dual-D-pad input
+#   rotation, 2bpp planar + 4bpp planar/packed 4096-color tiles, Screen 1/2 +
+#   128 sprites + inside/outside windows, 4-ch wavetable + Hyper Voice stereo
+#   SDMA @ 75.47 Hz, Bandai 2001/2003 mapper, 93LCx6 EEPROM & Seiko S-3511A
+#   RTC) with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (Zlib / CC0-1.0)
+#   source-built open WonderSwan hardware verification ROMs targeting git-ignored
+#   `local/test-suites/ws/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `ws-control.ts` & LocalServer camelCase):
+#   - `profile`: `"auto" | "mono" | "color" | "swancrystal"` (maps to `wsModel`)
+#   - `ws_orientation`: `"auto" | "horizontal" | "vertical"` (maps to `wsOrientation`)
+#   - `ws_auto_rotate_controls`: `bool` (maps to `wsAutoRotateControls`)
+#   - `ws_lcd_color_correction`: `bool` (maps to `wsLcdColorCorrection`)
+#   - `ws_lcd_persistence`: `bool` (maps to `wsLcdPersistence`)
+#   - `ws_mono_palette`: `"classic" | "grayscale" | "amber"` (maps to `wsMonoPalette`)
+#
+# Full Tier 1 hardware & subsystem suites (reused `cpu-x86` NEC V30MZ @
+# 3.072 MHz, GDMA/SDMA, scanline PPU + dynamic TATE rotation, 4-ch wavetable +
+# Hyper Voice DMA, Bandai 2001/2003 mappers + EEPROM + RTC, Dirty-Page XOR+LZ4
+# Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-x86 --release
+#   cargo test -p wasmulator-ws --release
+
+schema_version = 1
+system = "ws"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying NEC V30MZ + Scanline PPU RGBA8888 framebuffer (75.4717 Hz),
+#   4-ch wavetable + Hyper Voice SDMA 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4 over 64 KiB
+#   IRAM + internal EEPROM + Wave/Sprite/Tile RAM): run(N), rewind(K), replay(K)
+#   == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/ws-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 11 locked WonderSwan buttons on `pad0` (`0x07FF`: bits 0..3
+#   `x1..x4`, bits 4..7 `y1..y4`, bit 8 `a`, bit 9 `b`, bit 10 `start`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/ws-smoke.wmov.jsonl"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "classic"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room Synthetic WonderSwan / Color / SwanCrystal & TATE Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "ws-smoke-color-horiz-120f"
+suite = "ws-clean-room"
+category = "wsc-horizontal"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "classic"
+frames = 120
+required = true
+description = "Clean-room WonderSwan Color Horizontal (224x144, 75.47 Hz, 4bpp packed/planar 4096-color tiles, Screen 1/2 + 128 sprites + GDMA + 4-ch wavetable + Hyper Voice stereo SDMA 48 kHz DRC) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-smoke-mono-8shade-window-120f"
+suite = "ws-clean-room"
+category = "ws-mono"
+profile = "mono"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = false
+ws_lcd_persistence = true
+ws_mono_palette = "classic"
+frames = 120
+required = true
+description = "Clean-room WonderSwan Mono 8-shade (224x144, 75.47 Hz, 2bpp planar tiles, Screen 2 & Sprite inside/outside windowing, LCD frame persistence enabled, 16 KiB IRAM + 128 B internal EEPROM) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-smoke-color-tate-vert-120f"
+suite = "ws-clean-room"
+category = "tate-vertical"
+profile = "color"
+ws_orientation = "vertical"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "grayscale"
+frames = 120
+required = true
+description = "Clean-room WonderSwan Color dynamic Vertical TATE 90 deg CCW (144x224, 9:14 DAR) with automatic dual-D-pad X1-X4/Y1-Y4 input rotation & 75.47 Hz frame pacing 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-smoke-swancrystal-lcd-cc-120f"
+suite = "ws-clean-room"
+category = "swancrystal"
+profile = "swancrystal"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "amber"
+frames = 120
+required = true
+description = "Clean-room SwanCrystal TFT reflective LCD color-correction curve, 64 KiB IRAM, Bandai 2003 mapper, 93LCx6 EEPROM, Seiko S-3511A RTC & Hyper Voice stereo DMA 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-smoke-color-raw-bandai2003-180f"
+suite = "ws-clean-room"
+category = "mapper-audio"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = false
+ws_lcd_color_correction = false
+ws_lcd_persistence = false
+ws_mono_palette = "grayscale"
+frames = 180
+required = true
+description = "Sustained 180-frame WonderSwan Color workload with raw RGB444 output, GDMA/SDMA transfers, 4-ch wavetable voice/sweep/LFSR noise & Bandai 2001/2003 bank/RTC registers"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive WonderSwan Hardware Verification ROMs (Zlib / CC0)
+# Populated on demand in git-ignored `local/test-suites/ws/open-tests/` via
+# local/CI permissive upstream source builds (`WonderfulToolchain/wonderful-i8086`
+# `libws` Zlib + `target-wswan-examples` CC0-1.0; see `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "ws-open-v30mz-cpu-timers"
+suite = "ws-open-tests"
+category = "cpu-timers"
+rom = "ws/open-tests/v30mz_cpu_timers.wsc"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "classic"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan hardware test: NEC V30MZ 80186/V30 ops, 75.47 Hz HBlank/VBlank countdown timers & 8-source IRQ priority"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-open-ppu-4bpp-packed-planar"
+suite = "ws-open-tests"
+category = "ppu-color"
+rom = "ws/open-tests/ppu_4bpp_packed_planar.wsc"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "classic"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan Color test: 4bpp planar & 4bpp packed-pixel tile modes, 16x16-color RGB444 palettes, 1024-tile banks & 32 sprites/line"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-open-mono-2bpp-windows"
+suite = "ws-open-tests"
+category = "ppu-mono"
+rom = "ws/open-tests/mono_2bpp_windows.ws"
+profile = "mono"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = false
+ws_lcd_persistence = true
+ws_mono_palette = "classic"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan Mono test: 2bpp planar 8-shade LUT, Screen 2 & Sprite inside/outside clipping windows & LCD persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-open-tate-vertical-90"
+suite = "ws-open-tests"
+category = "tate"
+rom = "ws/open-tests/tate_vertical_90.wsc"
+profile = "color"
+ws_orientation = "vertical"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "grayscale"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan Color TATE test: 144x224 vertical viewport & dynamic X1-X4/Y1-Y4 dual-D-pad input rotation"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-open-audio-wavetable-sdma"
+suite = "ws-open-tests"
+category = "audio"
+rom = "ws/open-tests/audio_wavetable_sdma.wsc"
+profile = "swancrystal"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "amber"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan Color audio test: 4-ch 32x4-bit wavetable (Ch2 voice, Ch3 sweep, Ch4 15-bit LFSR noise) + Hyper Voice stereo SDMA"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "ws-open-mapper-eeprom-rtc"
+suite = "ws-open-tests"
+category = "save-rtc"
+rom = "ws/open-tests/mapper_eeprom_rtc.wsc"
+profile = "color"
+ws_orientation = "horizontal"
+ws_auto_rotate_controls = true
+ws_lcd_color_correction = true
+ws_lcd_persistence = false
+ws_mono_palette = "classic"
+frames = 180
+required = false
+description = "Open Zlib/CC0 WonderSwan cartridge test: Bandai 2001/2003 ROM/SRAM banking, 93LCx6 serial EEPROM & Seiko S-3511A calendar RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

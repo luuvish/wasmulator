@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Nintendo Virtual Boy (`SystemId = 22`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/vb.toml [--filter <name>]
+#
+# Policy (docs/systems/vb.md, docs/architecture/04-verification-and-oracle.md):
+# - Direct `.vb` cartridge execution (no BIOS required). Zero commercial game
+#   titles, proprietary assets, or commercial ROM hashes are committed to Git.
+# - Section 1 (`vb-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-vb's built-in clean-room synthetic V810 / VIP / VSU smoke
+#   workload (NEC V810 20 MHz + Bitstring/FPU/XB/XH/REV/MPYHW, VIP 32 worlds
+#   Normal/H-Bias/Affine/OBJ + direct framebuffer drawing + BRT1-3 column table,
+#   dual-eye Left/Right 384x224 & Side-by-Side 768x224 stereo modes @ 50.27 Hz,
+#   VSU 6-ch stereo wavetable/sweep/modulation/noise & battery SRAM) with ZERO
+#   external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (Public-Domain)
+#   source-built open Virtual Boy hardware verification ROMs targeting
+#   git-ignored `local/test-suites/vb/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `vb-control.ts` & LocalServer camelCase):
+#   - `vb_stereo_mode`: `"anaglyph-red-cyan" | "2d-red" | "2d-grayscale" | "sbs-3d" | "anaglyph-red-blue"` (maps to `vbStereoMode`)
+#   - `vb_eye_select`: `"left" | "right"` (maps to `vbEyeSelect`)
+#   - `vb_anaglyph_ghosting`: `u8` (`0..=100`, default `0`; maps to `vbAnaglyphGhosting`)
+#   - `vb_parallax_scale`: `u16` (`0..=200`, default `100`; maps to `vbParallaxScale`)
+#
+# Full Tier 1 hardware & subsystem suites (new `cpu-v810` NEC V810 32-bit RISC
+# @ 20 MHz with all 12 Bitstring ops, IEEE-754 FPU, Nintendo extended ops &
+# Stage 1 `BlockExecutor` parity, VIP 32-world dual-eye compositor, VSU 6-ch
+# audio, Timer, Battery SRAM, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-v810 --release
+#   cargo test -p wasmulator-vb --release
+
+schema_version = 1
+system = "vb"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying NEC V810 + dual-eye VIP L/R buffers & composited RGBA8888 output
+#   (50.2715 Hz), VSU 6-ch 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (stride=1 4 KiB Dirty-Page XOR+LZ4 over 64 KiB
+#   WRAM + 256 KiB VIP RAM + Battery SRAM): run(N), rewind(K), replay(K) ==
+#   bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/vb-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 14 locked Virtual Boy Dual-D-Pad buttons on `pad0` (`0x3FFF`:
+#   bits 0..3 `l_up..l_right`, bits 4..7 `r_up..r_right`, bit 8 `a`, bit 9 `b`,
+#   bit 10 `l`, bit 11 `r`, bit 12 `start`, bit 13 `select`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/vb-smoke.wmov.jsonl"
+vb_stereo_mode = "anaglyph-red-cyan"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room Synthetic V810 / VIP Dual-Eye / VSU Stereoscopic Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "vb-smoke-anaglyph-red-cyan-3d-120f"
+suite = "vb-clean-room"
+category = "anaglyph-3d"
+vb_stereo_mode = "anaglyph-red-cyan"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 120
+required = true
+description = "Clean-room Virtual Boy Red/Cyan Anaglyph 3D (384x224 @ 50.27 Hz, V810 20 MHz + Bitstring/FPU/XB/XH/REV/MPYHW, VIP 32 worlds Normal/H-Bias/Affine/OBJ + BRT1-3 column table, VSU 6-ch stereo 48 kHz DRC) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-smoke-2d-mono-red-120f"
+suite = "vb-clean-room"
+category = "2d-red"
+vb_stereo_mode = "2d-red"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 120
+required = true
+description = "Clean-room Virtual Boy 2D Monochrome Red left-eye LED presentation (384x224 @ 50.27 Hz, 4-level LED brightness & VIP GAMESTART/FRAMESTART/XPEND interrupts) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-smoke-2d-grayscale-right-eye-120f"
+suite = "vb-clean-room"
+category = "2d-grayscale"
+vb_stereo_mode = "2d-grayscale"
+vb_eye_select = "right"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 120
+required = true
+description = "Clean-room Virtual Boy 2D Grayscale high-contrast right-eye select presentation (384x224 @ 50.27 Hz, right-eye VIP double-buffered framebuffer & dual D-pad inputs) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-smoke-sbs-3d-dual-eye-120f"
+suite = "vb-clean-room"
+category = "sbs-3d"
+vb_stereo_mode = "sbs-3d"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 120
+required = true
+description = "Clean-room Virtual Boy Side-by-Side 3D full dual-eye stereo output (768x224, 24:7 DAR, simultaneous Left+Right 384x224 VIP framebuffers with per-world MP/JP stereoscopic parallax) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-smoke-anaglyph-red-blue-sustained-180f"
+suite = "vb-clean-room"
+category = "vip-vsu"
+vb_stereo_mode = "anaglyph-red-blue"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 15
+vb_parallax_scale = 125
+frames = 180
+required = true
+description = "Sustained 180-frame Virtual Boy workload exercising Red/Blue Anaglyph anti-ghosting balance (15%), scaled stereo parallax (125%), V810 Bitstring/FPU direct-FB drawing, Affine/H-Bias worlds, VSU Ch5 sweep/modulation & battery SRAM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Virtual Boy Verification ROMs (Public-Domain)
+# Populated on demand in git-ignored `local/test-suites/vb/open-tests/` via
+# local/CI permissive upstream source builds (`VUEngine/libgccvb`,
+# Public-Domain; see `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "vb-open-v810-alu-fpu-bitstring"
+suite = "vb-open-tests"
+category = "cpu-v810"
+rom = "vb/open-tests/v810_alu_fpu_bitstring.vb"
+vb_stereo_mode = "2d-red"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: NEC V810 integer ALU, all 12 Bitstring ops, IEEE-754 single-precision FPU & XB/XH/REV/MPYHW extended opcodes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-open-vip-normal-hbias-affine"
+suite = "vb-open-tests"
+category = "vip-worlds"
+rom = "vb/open-tests/vip_normal_hbias_affine.vb"
+vb_stereo_mode = "anaglyph-red-cyan"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: VIP 32-World Normal, H-Bias per-scanline skew & Affine rotation/scaling parameter tables"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-open-vip-obj-parallax-sbs"
+suite = "vb-open-tests"
+category = "vip-stereo"
+rom = "vb/open-tests/vip_obj_parallax_sbs.vb"
+vb_stereo_mode = "sbs-3d"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: VIP 4 OBJ sprite groups (1024 sprites), per-sprite JP parallax & Side-by-Side 768x224 stereo output"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-open-vip-direct-fb-column-table"
+suite = "vb-open-tests"
+category = "vip-fb"
+rom = "vb/open-tests/vip_direct_fb_column_table.vb"
+vb_stereo_mode = "2d-grayscale"
+vb_eye_select = "right"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: V810 direct dual-eye framebuffer polygon/wireframe drawing & VIP BRT1-3 column-table shading"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-open-vsu-6ch-sweep-noise"
+suite = "vb-open-tests"
+category = "audio-vsu"
+rom = "vb/open-tests/vsu_6ch_sweep_noise.vb"
+vb_stereo_mode = "2d-red"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: VSU 5x32x6-bit wavetable channels, Ch5 frequency sweep/modulation table & Ch6 8-tap LFSR stereo noise"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "vb-open-sram-timer-gamepad"
+suite = "vb-open-tests"
+category = "save-io"
+rom = "vb/open-tests/sram_timer_gamepad.vb"
+vb_stereo_mode = "anaglyph-red-cyan"
+vb_eye_select = "left"
+vb_anaglyph_ghosting = 0
+vb_parallax_scale = 100
+frames = 180
+required = false
+description = "Open Public-Domain Virtual Boy test: 16-bit 20us/100us hardware timer IRQs, 14-button serial Dual-D-Pad gamepad & battery-backed SRAM persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

@@ -5946,3 +5946,78 @@ sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"
 #   - `local/test-suites/cps/open-tests/qsound_4p.cps`
 #   - `local/test-suites/cps/open-tests/cps2_raster_eeprom.cps`
 #   - `local/test-suites/cps/open-tests/tate_vertical.cps`
+#
+# =============================================================================
+# Phase 18 — Bandai WonderSwan / Color (`ws`, SystemId = 20), SNK Neo Geo
+# Pocket / Color (`ngp`, SystemId = 21) & Nintendo Virtual Boy (`vb`,
+# SystemId = 22) Open-Source Hardware Test Metadata (Source-Built Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/ws.md, docs/systems/ngp.md,
+# docs/systems/vb.md, docs/compliance/trademark-and-assets.md):
+# - Tier 1 CPU verification coverage across all three Phase 18 systems:
+#   - Zilog Z80A (`sys-ngp` sound CPU): already pinned above in
+#     `single-step-z80` (`SingleStepTests/z80`, MIT) and `z80test`
+#     (`raxoft/z80test`, MIT).
+#   - NEC V30 / V30MZ (`sys-ws` main CPU): verified by `wasmulator-cpu-x86`
+#     Tier 1 suites (optional upstream reference: `SingleStepTests/v30`, MIT,
+#     https://github.com/SingleStepTests/v30 — not pinned until verified online).
+#   - Toshiba TLCS-900H (`sys-ngp` main CPU): verified by `wasmulator-cpu-tlcs900h`
+#     Tier 1 ISA, 4-bank RFP, MicroDMA, timer, and IRQ unit suites.
+#   - NEC V810 (`sys-vb` main CPU): verified by `wasmulator-cpu-v810` Tier 1
+#     RISC ISA, 12 Bitstring ops, 8 IEEE-754 FPU ops, Nintendo extended ops,
+#     and Stage 1 `BlockExecutor` parity unit suites.
+# - ZERO proprietary WonderSwan boot ROMs (`ws-boot`), Neo Geo Pocket BIOSes
+#   (`ngp-bios`), commercial game titles, commercial ROM hashes, or cryptographic
+#   keys are committed to Git or fetched by this manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL-2.0 / GPL-3.0 / LGPL): Mednafen, Ares, Mesen, Oswan, NeoPop,
+#     Red Viper, Reality Boy, `libgcc` GPL runtime sources, and any GPL/LGPL
+#     WonderSwan, Neo Geo Pocket, or Virtual Boy homebrew/test suites.
+#   - Unlicensed or proprietary SDKs (no explicit permissive LICENSE file,
+#     proprietary vendor devkits, or commercial-IP fan ports).
+#
+# Verified permissive upstream source-built WonderSwan SDK (build locally/in CI
+# into git-ignored `local/test-suites/ws/open-tests/` for optional Tier 2 cases
+# declared in `tests/suites/ws.toml`):
+# - WonderfulToolchain/wonderful-i8086 (`libws` Zlib; `target-wswan-examples`
+#   CC0-1.0; Adrian Siekierka & Wonderful Toolchain contributors):
+#   https://github.com/WonderfulToolchain/wonderful-i8086
+#   https://codeberg.org/WonderfulToolchain
+#   Open-source WonderSwan / Color hardware library & templates targeting:
+#   - `local/test-suites/ws/open-tests/v30mz_cpu_timers.wsc`
+#   - `local/test-suites/ws/open-tests/ppu_4bpp_packed_planar.wsc`
+#   - `local/test-suites/ws/open-tests/mono_2bpp_windows.ws`
+#   - `local/test-suites/ws/open-tests/tate_vertical_90.wsc`
+#   - `local/test-suites/ws/open-tests/audio_wavetable_sdma.wsc`
+#   - `local/test-suites/ws/open-tests/mapper_eeprom_rtc.wsc`
+#
+# Verified permissive upstream source-built Neo Geo Pocket / Color toolchain
+# (build locally/in CI into git-ignored `local/test-suites/ngp/open-tests/` for
+# optional Tier 2 cases declared in `tests/suites/ngp.toml`):
+# - Tixul/NgpCraft_Toolchain (MIT, Tixul & NgpCraft contributors):
+#   https://github.com/Tixul/NgpCraft_Toolchain
+#   Open-source TLCS-900H / NGPC assembler, linker & C toolchain targeting:
+#   - `local/test-suites/ngp/open-tests/tlcs900h_alu_microdma.ngc`
+#   - `local/test-suites/ngp/open-tests/k2ge_planes_sprites_window.ngc`
+#   - `local/test-suites/ngp/open-tests/k1ge_mono_palettes.ngp`
+#   - `local/test-suites/ngp/open-tests/z80_t6w28_dual_dac.ngc`
+#   - `local/test-suites/ngp/open-tests/flash_erase_program.ngc`
+#   - `local/test-suites/ngp/open-tests/hle_bios_vectors_rtc.ngc`
+#
+# Verified permissive upstream source-built Virtual Boy library (build locally/
+# in CI into git-ignored `local/test-suites/vb/open-tests/` for optional Tier 2
+# cases declared in `tests/suites/vb.toml`):
+# - VUEngine/libgccvb (Public-Domain, VUEngine & libgccvb contributors):
+#   https://github.com/VUEngine/libgccvb
+#   Open-source Virtual Boy V810 / VIP / VSU hardware library targeting:
+#   - `local/test-suites/vb/open-tests/v810_alu_fpu_bitstring.vb`
+#   - `local/test-suites/vb/open-tests/vip_normal_hbias_affine.vb`
+#   - `local/test-suites/vb/open-tests/vip_obj_parallax_sbs.vb`
+#   - `local/test-suites/vb/open-tests/vip_direct_fb_column_table.vb`
+#   - `local/test-suites/vb/open-tests/vsu_6ch_sweep_noise.vb`
+#   - `local/test-suites/vb/open-tests/sram_timer_gamepad.vb`
