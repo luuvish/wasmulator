@@ -2529,13 +2529,23 @@ export function detectMediaSlotForFilename(
     return CPS_MEDIA_SLOT.ROMSET;
   }
   if (slug === "ws") {
-    if (lower.endsWith(".sav") || lower.endsWith(".srm") || lower.endsWith(".eep")) {
+    if (
+      lower.endsWith(".sav") ||
+      lower.endsWith(".srm") ||
+      lower.endsWith(".eep") ||
+      lower.endsWith(".rtc")
+    ) {
       return WS_MEDIA_SLOT.SRAM;
     }
     return WS_MEDIA_SLOT.CART;
   }
   if (slug === "ngp") {
-    if (lower.endsWith(".ngf") || lower.endsWith(".sav") || lower.endsWith(".fla")) {
+    if (
+      lower.endsWith(".ngf") ||
+      lower.endsWith(".sav") ||
+      lower.endsWith(".fla") ||
+      lower.endsWith(".srm")
+    ) {
       return NGP_MEDIA_SLOT.FLASH;
     }
     return NGP_MEDIA_SLOT.CART;

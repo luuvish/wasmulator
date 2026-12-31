@@ -39,24 +39,37 @@ import {
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   GB_FIRMWARE_KEYS,
+  GB_MEDIA_SLOT,
   GBA_FIRMWARE_KEYS,
+  GBA_MEDIA_SLOT,
+  MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
+  N64_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
+  NDS_MEDIA_SLOT,
   NEOGEO_MEDIA_SLOT,
   NEOGEO_MEMCARD_SIZE_BYTES,
   NEOGEO_MVS_NVRAM_SIZE_BYTES,
+  NGP_MEDIA_SLOT,
   PC88_FIRMWARE_KEYS,
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   PCE_FIRMWARE_KEYS,
   PCE_MEDIA_SLOT,
   PSP_FIRMWARE_KEYS,
+  PSP_MEDIA_SLOT,
   PSX_FIRMWARE_KEYS,
+  PSX_MEDIA_SLOT,
   SATURN_BUP_CART_512K_BYTES,
   SATURN_BUP_INT_SIZE_BYTES,
   SATURN_MEDIA_SLOT,
+  SEGA32X_MEDIA_SLOT,
   SMS_FIRMWARE_KEYS,
+  SMS_MEDIA_SLOT,
   SNES_DSP_FIRMWARE_KEYS,
+  SNES_MEDIA_SLOT,
+  VB_MEDIA_SLOT,
+  WS_MEDIA_SLOT,
   X68K_FIRMWARE_KEYS,
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
@@ -148,7 +161,12 @@ import {
   type X68kMachineProfile,
   type X68kRuntimeConfig,
 } from "../abi/types.js";
-import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibration.js";
+import {
+  cloneGbDmgPalette,
+  createCalibrationForSystem,
+  describeSecondaryDisplay,
+  type CalibrationConfig,
+} from "../renderer/calibration.js";
 import {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
@@ -2481,6 +2499,21 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     }
     return false;
   }
+  if (activeSlug === "ws") {
+    // Keep shared .rom / .bin WonderSwan cartridge drops on active ws (sys-ws accepts
+    // .ws/.wsc/.bin/.rom on Slot 0) rather than auto-switching away to MSX (.rom) or PSX (.bin),
+    // unless an explicit PS-X EXE magic header is present.
+    if (detectedSlug === "msx" && lower.endsWith(".rom")) {
+      return true;
+    }
+    if (detectedSlug === "psx" && lower.endsWith(".bin")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
   if (activeSlug === "vb") {
     // Keep shared .bin Virtual Boy ROM drops on vb unless an explicit PS-X EXE magic is present.
     if (detectedSlug === "psx" && lower.endsWith(".bin")) {
@@ -2525,4 +2558,252 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     }
   }
   return true;
+}
+
+export interface SystemCalibrationRuntimeInputs {
+  readonly snesConfig: SnesRuntimeConfig;
+  readonly ndsConfig: NdsRuntimeConfig;
+  readonly pspConfig: PspRuntimeConfig;
+  readonly gbConfig: GbRuntimeConfig;
+  readonly psxConfig: PsxRuntimeConfig;
+  readonly mdConfig: MdRuntimeConfig;
+  readonly n64Config: N64RuntimeConfig;
+  readonly dcConfig: DcRuntimeConfig;
+  readonly saturnConfig: SaturnRuntimeConfig;
+  readonly cpsConfig: CpsRuntimeConfig;
+}
+
+/**
+ * Resolves the authoritative per-system `CalibrationConfig` used by both Pure WASM and
+ * Local Native Server modes on system switch and server library boot.
+ */
+export function resolveSystemCalibrationConfig(
+  slug: SystemSlug,
+  savedSysCal: Partial<CalibrationConfig> | null | undefined,
+  configs: SystemCalibrationRuntimeInputs,
+): CalibrationConfig {
+  let calibration: CalibrationConfig = savedSysCal
+    ? { ...createCalibrationForSystem(slug), ...savedSysCal }
+    : createCalibrationForSystem(slug);
+  if (slug === "snes") {
+    calibration = {
+      ...calibration,
+      pseudoHiresBlend: configs.snesConfig.videoOptions.pseudoHiresBlend,
+      deinterlace: configs.snesConfig.videoOptions.deinterlace,
+    };
+  } else if (slug === "nds") {
+    calibration = {
+      ...calibration,
+      dualScreenLayout: configs.ndsConfig.dualScreenLayout,
+      hingeGapPx: configs.ndsConfig.hingeGapPx,
+      lcdColorCorrection: configs.ndsConfig.lcdColorCorrection,
+      scale3d: configs.ndsConfig.internal3dScale,
+    };
+  } else if (slug === "psp") {
+    calibration = {
+      ...calibration,
+      lcdColorCorrection: configs.pspConfig.lcdColorCorrection,
+      scale3d: configs.pspConfig.internal3dScale,
+    };
+  } else if (slug === "gba") {
+    // GBA reflective LCD color correction executes natively inside the 2D PPU via set_video_options
+    calibration = {
+      ...calibration,
+      lcdColorCorrection: false,
+    };
+  } else if (slug === "gb") {
+    calibration = {
+      ...calibration,
+      lcdColorCorrection: configs.gbConfig.cgbLcdColorCorrection,
+    };
+  } else if (slug === "psx") {
+    calibration = {
+      ...calibration,
+      scale3d: configs.psxConfig.videoOptions.resolutionScale,
+      deinterlace: configs.psxConfig.videoOptions.deinterlace,
+    };
+  } else if (slug === "md") {
+    calibration = {
+      ...calibration,
+      deinterlace: configs.mdConfig.videoOptions.deinterlace,
+    };
+  } else if (slug === "n64") {
+    calibration = {
+      ...calibration,
+      scale3d: configs.n64Config.videoOptions.internalScale,
+      viAaDivot: configs.n64Config.videoOptions.viAaDivot,
+      viGamma: configs.n64Config.videoOptions.viGamma,
+      widescreen16x9: configs.n64Config.videoOptions.widescreen16x9,
+      parMode: configs.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+    };
+  } else if (slug === "dc") {
+    calibration = {
+      ...calibration,
+      scale3d: configs.dcConfig.videoOptions.internalScale,
+      widescreen16x9: configs.dcConfig.videoOptions.widescreen16x9,
+      parMode: configs.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
+    };
+  } else if (slug === "saturn") {
+    calibration = {
+      ...calibration,
+      scale3d: configs.saturnConfig.videoOptions.internalScale,
+      deinterlace: configs.saturnConfig.videoOptions.deinterlace,
+    };
+  } else if (slug === "cps") {
+    calibration = {
+      ...calibration,
+      tateRotation: configs.cpsConfig.rotation,
+      parMode: configs.cpsConfig.rotation === "normal" ? "4:3" : "3:4",
+    };
+  } else if (slug === "ws" || slug === "ngp" || slug === "vb") {
+    // WonderSwan Color, Neo Geo Pocket Color & Virtual Boy handle color/stereo output natively
+    // inside their 2D cores; keep shader uLcdGamma disabled and clear any leaked widescreen/TATE
+    // flags so 1:1 PAR (including 768x224 VB SBS 3D and 144x224 WS TATE) is preserved.
+    calibration = {
+      ...calibration,
+      lcdColorCorrection: false,
+      widescreen16x9: undefined,
+      tateRotation: undefined,
+    };
+  }
+  return calibration;
+}
+
+export interface BatteryFlushSlotPassFlags {
+  readonly flushedNeoGeoMemcard?: boolean;
+  readonly flushedDcVmuA1?: boolean;
+  readonly flushedSaturnBupInt?: boolean;
+}
+
+/**
+ * Returns whether `slotId` should also be flushed via `flushSingleFloppySlot` during
+ * `performBatteryFlush`. Dedicated cartridge battery/Flash save slots (including WS/NGP/VB
+ * Slot 1) are already persisted via `flushBattery` into OPFS `"saves"` and must NEVER be
+ * double-flushed into the `"floppies"` namespace.
+ */
+export function shouldFlushMediaSlotInBatteryPass(
+  slug: SystemSlug,
+  slotId: number,
+  flags: BatteryFlushSlotPassFlags = {},
+): boolean {
+  return (
+    !(slug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
+    !(slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) &&
+    !(slug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK) &&
+    !(slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) &&
+    !(slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) &&
+    !(slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
+    !(slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
+    !(slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) &&
+    !(slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
+    !(slug === "n64" && slotId === N64_MEDIA_SLOT.SAVE) &&
+    !(slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) &&
+    !(slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) &&
+    !(slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) &&
+    !(slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) &&
+    !(slug === "neogeo" && Boolean(flags.flushedNeoGeoMemcard) && slotId === NEOGEO_MEDIA_SLOT.MEMCARD) &&
+    !(slug === "dc" && Boolean(flags.flushedDcVmuA1) && slotId === DC_MEDIA_SLOT.VMU_A1) &&
+    !(
+      slug === "saturn" &&
+      Boolean(flags.flushedSaturnBupInt) &&
+      slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+    ) &&
+    !(slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
+    !(slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0)
+  );
+}
+
+/**
+ * Returns `true` when `flushSingleFloppySlot` must write `slotId` to the OPFS `"saves"`
+ * namespace rather than `"floppies"`.
+ */
+export function isDedicatedSaveNamespaceMediaSlot(slug: SystemSlug, slotId: number): boolean {
+  return (
+    (slug === "psx" && (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)) ||
+    (slug === "n64" &&
+      slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
+      slotId <= N64_MEDIA_SLOT.MEMPAK4) ||
+    (slug === "dc" &&
+      slotId >= DC_MEDIA_SLOT.VMU_A1 &&
+      slotId <= DC_MEDIA_SLOT.VMU_D1) ||
+    (slug === "saturn" &&
+      (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART)) ||
+    (slug === "neogeo" &&
+      (slotId === NEOGEO_MEDIA_SLOT.MEMCARD || slotId === NEOGEO_MEDIA_SLOT.NVRAM)) ||
+    (slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
+    (slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
+    (slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
+    (slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
+  );
+}
+
+/**
+ * Determines whether the active system still has primary playable media mounted (as opposed to
+ * only a secondary battery/SRAM/Flash/Memory Card save slot).
+ */
+export function hasPrimaryMountedMedia(
+  slug: SystemSlug,
+  mountedSlots: ReadonlyMap<number, unknown> | ReadonlySet<number>,
+): boolean {
+  switch (slug) {
+    case "snes":
+      return mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE);
+    case "nds":
+      return mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD);
+    case "psp":
+      return mountedSlots.has(PSP_MEDIA_SLOT.UMD_DISC);
+    case "gba":
+      return mountedSlots.has(GBA_MEDIA_SLOT.CARTRIDGE);
+    case "gb":
+      return mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE);
+    case "pce":
+      return (
+        mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) || mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
+      );
+    case "md":
+      return mountedSlots.has(MD_MEDIA_SLOT.CARTRIDGE);
+    case "32x":
+      return mountedSlots.has(SEGA32X_MEDIA_SLOT.CARTRIDGE);
+    case "sms":
+      return mountedSlots.has(SMS_MEDIA_SLOT.CARTRIDGE);
+    case "n64":
+      return mountedSlots.has(N64_MEDIA_SLOT.CARTRIDGE);
+    case "neogeo":
+      return mountedSlots.has(NEOGEO_MEDIA_SLOT.CART);
+    case "cps":
+      return mountedSlots.has(CPS_MEDIA_SLOT.ROMSET);
+    case "ws":
+      return mountedSlots.has(WS_MEDIA_SLOT.CART);
+    case "ngp":
+      return mountedSlots.has(NGP_MEDIA_SLOT.CART);
+    case "vb":
+      return mountedSlots.has(VB_MEDIA_SLOT.CART);
+    default:
+      return mountedSlots.size > 0;
+  }
+}
+
+/**
+ * Mounts BYO firmware on Local Native Server first and persists to OPFS only on acceptance,
+ * deleting any stale/rejected OPFS entry if the server rejects the image.
+ */
+export async function mountServerFirmwareWithOpfsCleanup(params: {
+  readonly slug: SystemSlug;
+  readonly key: string;
+  readonly bytes: Uint8Array;
+  readonly mountFirmware: (key: string, bytes: Uint8Array) => Promise<unknown>;
+  readonly writeFirmware: (slug: SystemSlug, key: string, bytes: Uint8Array) => Promise<unknown>;
+  readonly deleteFirmware: (slug: SystemSlug, key: string) => Promise<unknown>;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  try {
+    await params.mountFirmware(params.key, params.bytes);
+  } catch (err) {
+    await params.deleteFirmware(params.slug, params.key);
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  await params.writeFirmware(params.slug, params.key, params.bytes);
+  return { ok: true };
 }

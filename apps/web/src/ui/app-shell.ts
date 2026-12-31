@@ -166,7 +166,6 @@ import {
 } from "../pacing/frame-pacer.js";
 import {
   cloneGbDmgPalette,
-  createCalibrationForSystem,
   createDefaultCalibration,
   GB_LCD_DOT_GRID_PARAMS,
   parsePalFile,
@@ -268,10 +267,13 @@ import {
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
   getKeyboardCaptureReleaseHint,
+  hasPrimaryMountedMedia,
+  isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
   MD_CONFIG_STORAGE_KEY,
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
+  mountServerFirmwareWithOpfsCleanup,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   N64_CONFIG_STORAGE_KEY,
   N64_HLE_PIF_BOOT_BADGE,
@@ -324,6 +326,7 @@ import {
   resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveSystemCalibrationConfig,
   resolveVbRuntimeConfig,
   resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
@@ -336,6 +339,7 @@ import {
   sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
   shouldAutoMountSaturnCartBackupRam,
+  shouldFlushMediaSlotInBatteryPass,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
@@ -436,10 +440,13 @@ export {
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
   getKeyboardCaptureReleaseHint,
+  hasPrimaryMountedMedia,
+  isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
   MD_CONFIG_STORAGE_KEY,
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
+  mountServerFirmwareWithOpfsCleanup,
   MSX_EXPANSION_AUDIO_STORAGE_KEY,
   N64_CONFIG_STORAGE_KEY,
   N64_HLE_PIF_BOOT_BADGE,
@@ -492,6 +499,7 @@ export {
   resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
+  resolveSystemCalibrationConfig,
   resolveVbRuntimeConfig,
   resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
@@ -504,6 +512,7 @@ export {
   sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
   shouldAutoMountSaturnCartBackupRam,
+  shouldFlushMediaSlotInBatteryPass,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
@@ -4359,20 +4368,27 @@ export class WasmulatorApp {
       const { key, filename, bytes } = (
         ev as CustomEvent<{ key: string; filename: string; bytes: Uint8Array }>
       ).detail;
-      await this.opfs.writeFirmware(this.systemSlug, key, bytes);
       if (this.serverConnected && this.serverCore) {
-        try {
-          await this.serverCore.mountFirmware(key, bytes);
+        const res = await mountServerFirmwareWithOpfsCleanup({
+          slug: this.systemSlug,
+          key,
+          bytes,
+          mountFirmware: (k, b) => this.serverCore!.mountFirmware(k, b),
+          writeFirmware: (s, k, b) => this.opfs.writeFirmware(s, k, b),
+          deleteFirmware: (s, k) => this.opfs.deleteFirmware(s, k),
+        });
+        if (res.ok) {
+          if (key === "opl4_wavebank") {
+            this.opl4WavebankLoaded = true;
+          }
           this.toast.show(`Mounted firmware '${filename}' on Local Native Server.`, "info");
-        } catch (err) {
-          this.toast.show(
-            `Server firmware mount failed: ${err instanceof Error ? err.message : String(err)}`,
-            "warn",
-          );
+        } else {
+          this.toast.show(`Server firmware mount failed: ${res.error}`, "warn");
         }
         await this.refreshStoragePanel();
         return;
       }
+      await this.opfs.writeFirmware(this.systemSlug, key, bytes);
       this.pendingFirmwareUploads.set(key, filename);
       this.workerClient?.mountFirmware(key, bytes);
       if (key === "opl4_wavebank") {
@@ -4552,9 +4568,13 @@ export class WasmulatorApp {
           "warn",
         );
       }
+      this.mountedSlots.clear();
+      this.dirtyFloppySlots.clear();
+      this.wsActiveVertical = false;
       this.currentMediaName = null;
       this.hasMountedMedia = false;
       this.toolbarEl.update({ mediaName: null, serverConnected: true });
+      await this.refreshStoragePanel();
       this.toast.show("Local Server media ejected.", "info", 2000);
       return;
     }
@@ -4590,8 +4610,96 @@ export class WasmulatorApp {
     this.toast.show("Media ejected.", "info", 2000);
   }
 
+  private clearDependentSlotsOnPrimaryEject(slotId: number): void {
+    if (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
+      this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
+    }
+    if (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) {
+      this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+      this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
+    }
+    if (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) {
+      this.mountedSlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
+      this.dirtyFloppySlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
+    }
+    if (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(GBA_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
+      this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
+    }
+    if (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(MD_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(N64_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) {
+      this.mountedSlots.delete(CPS_MEDIA_SLOT.EEPROM);
+      this.dirtyFloppySlots.delete(CPS_MEDIA_SLOT.EEPROM);
+    }
+    if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(WS_MEDIA_SLOT.SRAM);
+      this.dirtyFloppySlots.delete(WS_MEDIA_SLOT.SRAM);
+    }
+    if (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(NGP_MEDIA_SLOT.FLASH);
+      this.dirtyFloppySlots.delete(NGP_MEDIA_SLOT.FLASH);
+    }
+    if (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) {
+      this.mountedSlots.delete(VB_MEDIA_SLOT.SRAM);
+      this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
+    }
+    if (
+      this.systemSlug === "pce" &&
+      !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
+      !this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
+    ) {
+      this.mountedSlots.delete(PCE_MEDIA_SLOT.BRAM);
+      this.dirtyFloppySlots.delete(PCE_MEDIA_SLOT.BRAM);
+    }
+  }
+
   private async ejectMediaSlot(slotId: number): Promise<void> {
     const slotInfo = this.mountedSlots.get(slotId);
+    if (this.serverConnected && this.serverCore) {
+      try {
+        await this.serverCore.ejectMedia(slotId);
+      } catch (err) {
+        this.toast.show(
+          `Server eject slot ${slotId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+        return;
+      }
+      this.mountedSlots.delete(slotId);
+      this.dirtyFloppySlots.delete(slotId);
+      this.clearDependentSlotsOnPrimaryEject(slotId);
+      if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
+        this.wsActiveVertical = false;
+        this.rebuildVirtualPad();
+      }
+      this.hasMountedMedia = hasPrimaryMountedMedia(this.systemSlug, this.mountedSlots);
+      const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
+      this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
+      this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
+      await this.refreshStoragePanel();
+      this.toast.show(`Ejected ${slotInfo?.name ?? `slot ${slotId}`} on Local Server.`, "info", 2000);
+      return;
+    }
     const isSnesSram = this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM;
     const isNdsSave = this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP;
     const isPspMs = this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK;
@@ -4680,65 +4788,10 @@ export class WasmulatorApp {
     if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
       this.pc98CowStats = null;
     }
-    if (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
-    }
-    if (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) {
-      this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
-      this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
-    }
-    if (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) {
-      this.mountedSlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
-      this.dirtyFloppySlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
-    }
-    if (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(GBA_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
-      this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
-    }
-    if (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(MD_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(N64_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) {
-      this.mountedSlots.delete(CPS_MEDIA_SLOT.EEPROM);
-      this.dirtyFloppySlots.delete(CPS_MEDIA_SLOT.EEPROM);
-    }
+    this.clearDependentSlotsOnPrimaryEject(slotId);
     if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(WS_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(WS_MEDIA_SLOT.SRAM);
-    }
-    if (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(NGP_MEDIA_SLOT.FLASH);
-      this.dirtyFloppySlots.delete(NGP_MEDIA_SLOT.FLASH);
-    }
-    if (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(VB_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
-    }
-    if (
-      this.systemSlug === "pce" &&
-      !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
-      !this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
-    ) {
-      this.mountedSlots.delete(PCE_MEDIA_SLOT.BRAM);
-      this.dirtyFloppySlots.delete(PCE_MEDIA_SLOT.BRAM);
+      this.wsActiveVertical = false;
+      this.rebuildVirtualPad();
     }
     if (
       (this.systemSlug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) ||
@@ -4746,33 +4799,7 @@ export class WasmulatorApp {
     ) {
       this.cassetteStatus = null;
     }
-    this.hasMountedMedia =
-      this.systemSlug === "snes"
-        ? this.mountedSlots.has(SNES_MEDIA_SLOT.CARTRIDGE)
-        : this.systemSlug === "nds"
-          ? this.mountedSlots.has(NDS_MEDIA_SLOT.GAME_CARD)
-          : this.systemSlug === "psp"
-            ? this.mountedSlots.has(PSP_MEDIA_SLOT.UMD_DISC)
-            : this.systemSlug === "gba"
-              ? this.mountedSlots.has(GBA_MEDIA_SLOT.CARTRIDGE)
-              : this.systemSlug === "gb"
-                ? this.mountedSlots.has(GB_MEDIA_SLOT.CARTRIDGE)
-                : this.systemSlug === "pce"
-                  ? this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) ||
-                    this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
-                  : this.systemSlug === "md"
-                    ? this.mountedSlots.has(MD_MEDIA_SLOT.CARTRIDGE)
-                    : this.systemSlug === "32x"
-                      ? this.mountedSlots.has(SEGA32X_MEDIA_SLOT.CARTRIDGE)
-                      : this.systemSlug === "sms"
-                      ? this.mountedSlots.has(SMS_MEDIA_SLOT.CARTRIDGE)
-                      : this.systemSlug === "n64"
-                        ? this.mountedSlots.has(N64_MEDIA_SLOT.CARTRIDGE)
-                        : this.systemSlug === "neogeo"
-                          ? this.mountedSlots.has(NEOGEO_MEDIA_SLOT.CART)
-                          : this.systemSlug === "cps"
-                            ? this.mountedSlots.has(CPS_MEDIA_SLOT.ROMSET)
-                            : this.mountedSlots.size > 0;
+    this.hasMountedMedia = hasPrimaryMountedMedia(this.systemSlug, this.mountedSlots);
     const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
     this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? null) : null;
     if (!this.hasMountedMedia) {
@@ -4996,6 +5023,7 @@ export class WasmulatorApp {
       this.serverSystemLoaded = false;
       this.systemSlug = slug;
       this.descriptor = createSystemDescriptor(slug);
+      await this.loadCalibrationForSystem(slug);
       this.syncServerCanvases();
       this.currentMediaName = null;
       this.hasMountedMedia = false;
@@ -5033,6 +5061,7 @@ export class WasmulatorApp {
         this.syncServerDisplayCalibration();
         this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, serverConnected: true });
+        await this.refreshStoragePanel();
       } catch (err) {
         this.toast.show(
           `Server load_system('${slug}') failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -5163,7 +5192,81 @@ export class WasmulatorApp {
     await this.refreshStoragePanel();
   }
 
+  private async mountServerFileIntoSlot(targetSlot: number, file: File): Promise<void> {
+    if (!this.serverConnected || !this.serverCore) return;
+    const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === targetSlot);
+    const isWritable = Boolean(slotDesc?.writable);
+    try {
+      this.syncServerCanvases();
+      const mode = await this.serverCore.mountDragFile(targetSlot, file, this.systemSlug);
+      this.serverSystemLoaded = true;
+      this.mountedSlots.set(targetSlot, {
+        slotId: targetSlot,
+        name: file.name,
+        sizeBytes: file.size,
+        writable: isWritable,
+        dirty: false,
+        opfsKey: `${this.systemSlug}-server-slot${targetSlot}-${file.name}`,
+      });
+      if (this.systemSlug === "ws" && targetSlot === WS_MEDIA_SLOT.CART) {
+        this.wsActiveVertical = false;
+      }
+      this.hasMountedMedia = hasPrimaryMountedMedia(this.systemSlug, this.mountedSlots);
+      const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
+      this.currentMediaName = this.hasMountedMedia ? (primarySlot?.name ?? file.name) : null;
+      this.pacer.resetClock();
+      if (this.systemSlug === "n64") {
+        this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
+      } else if (this.systemSlug === "dc") {
+        this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
+        this.syncVmuBezelVisibility();
+      } else if (this.systemSlug === "saturn") {
+        this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
+      } else if (this.systemSlug === "32x") {
+        this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
+      } else if (this.systemSlug === "neogeo") {
+        if (targetSlot === NEOGEO_MEDIA_SLOT.CART) {
+          await this.syncServerOpfsFirmware("neogeo");
+        }
+        this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
+      } else if (this.systemSlug === "cps") {
+        this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
+      } else if (this.systemSlug === "ws") {
+        if (targetSlot === WS_MEDIA_SLOT.CART) {
+          await this.syncServerOpfsFirmware("ws");
+        }
+        this.forwardServerConfig(buildWsServerConfigPayload(this.wsConfig));
+      } else if (this.systemSlug === "ngp") {
+        if (targetSlot === NGP_MEDIA_SLOT.CART) {
+          await this.syncServerOpfsFirmware("ngp");
+        }
+        this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
+      } else if (this.systemSlug === "vb") {
+        this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
+      }
+      this.syncServerDisplayCalibration();
+      this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
+      await this.refreshStoragePanel();
+      this.toast.show(
+        mode === "remote-chunks"
+          ? `Streaming '${file.name}' (${(file.size / (1024 * 1024)).toFixed(1)} MiB) to Local Server via 64 KiB on-demand chunks.`
+          : `Mounted '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+        "info",
+        3600,
+      );
+    } catch (err) {
+      this.toast.show(
+        `Server media mount failed: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  }
+
   private async mountFileIntoSlot(slotId: number, file: File): Promise<void> {
+    if (this.serverConnected && this.serverCore) {
+      await this.mountServerFileIntoSlot(slotId, file);
+      return;
+    }
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === slotId);
     const isWritable = Boolean(slotDesc?.writable);
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
@@ -6174,57 +6277,7 @@ export class WasmulatorApp {
       new Set(this.mountedSlots.keys()),
     );
     if (this.serverConnected && this.serverCore) {
-      try {
-        this.syncServerCanvases();
-        const mode = await this.serverCore.mountDragFile(targetSlot, file, this.systemSlug);
-        this.serverSystemLoaded = true;
-        this.hasMountedMedia = true;
-        this.currentMediaName = file.name;
-        this.pacer.resetClock();
-        if (this.systemSlug === "n64") {
-          this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
-        } else if (this.systemSlug === "dc") {
-          this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
-          this.syncVmuBezelVisibility();
-        } else if (this.systemSlug === "saturn") {
-          this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
-        } else if (this.systemSlug === "32x") {
-          this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
-        } else if (this.systemSlug === "neogeo") {
-          if (targetSlot === NEOGEO_MEDIA_SLOT.CART) {
-            await this.syncServerOpfsFirmware("neogeo");
-          }
-          this.forwardServerConfig(buildNeoGeoServerConfigPayload(this.neogeoConfig));
-        } else if (this.systemSlug === "cps") {
-          this.forwardServerConfig(buildCpsServerConfigPayload(this.cpsConfig));
-        } else if (this.systemSlug === "ws") {
-          if (targetSlot === WS_MEDIA_SLOT.CART) {
-            await this.syncServerOpfsFirmware("ws");
-          }
-          this.forwardServerConfig(buildWsServerConfigPayload(this.wsConfig));
-        } else if (this.systemSlug === "ngp") {
-          if (targetSlot === NGP_MEDIA_SLOT.CART) {
-            await this.syncServerOpfsFirmware("ngp");
-          }
-          this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
-        } else if (this.systemSlug === "vb") {
-          this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
-        }
-        this.syncServerDisplayCalibration();
-        this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
-        this.toast.show(
-          mode === "remote-chunks"
-            ? `Streaming '${file.name}' (${(file.size / (1024 * 1024)).toFixed(1)} MiB) to Local Server via 64 KiB on-demand chunks.`
-            : `Mounted '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
-          "info",
-          3600,
-        );
-      } catch (err) {
-        this.toast.show(
-          `Server drag-and-drop mount failed: ${err instanceof Error ? err.message : String(err)}`,
-          "error",
-        );
-      }
+      await this.mountServerFileIntoSlot(targetSlot, file);
       return;
     }
     await this.mountFileIntoSlot(targetSlot, file);
@@ -6476,32 +6529,12 @@ export class WasmulatorApp {
             .filter((s) => s.writable)
             .map((s) => s.slotId)
         : Array.from(this.dirtyFloppySlots)
-    ).filter(
-      (slotId) =>
-        !(this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.SRAM) &&
-        !(this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) &&
-        !(this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.MEMORY_STICK) &&
-        !(this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) &&
-        !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
-        !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE) &&
-        !(this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) &&
-        !(
-          this.systemSlug === "neogeo" &&
-          flushedNeoGeoMemcard &&
-          slotId === NEOGEO_MEDIA_SLOT.MEMCARD
-        ) &&
-        !(this.systemSlug === "dc" && flushedDcVmuA1 && slotId === DC_MEDIA_SLOT.VMU_A1) &&
-        !(
-          this.systemSlug === "saturn" &&
-          flushedSaturnBupInt &&
-          slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
-        ) &&
-        !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
-        !(this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0),
+    ).filter((slotId) =>
+      shouldFlushMediaSlotInBatteryPass(this.systemSlug, slotId, {
+        flushedNeoGeoMemcard,
+        flushedDcVmuA1,
+        flushedSaturnBupInt,
+      }),
     );
     for (const slotId of slotsToFlush) {
       await this.flushSingleFloppySlot(slotId, reason);
@@ -6521,21 +6554,7 @@ export class WasmulatorApp {
         this.dirtyFloppySlots.delete(slotId);
         return;
       }
-      if (
-        (this.systemSlug === "psx" &&
-          (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1)) ||
-        (this.systemSlug === "n64" &&
-          slotId >= N64_MEDIA_SLOT.MEMPAK1 &&
-          slotId <= N64_MEDIA_SLOT.MEMPAK4) ||
-        (this.systemSlug === "dc" &&
-          slotId >= DC_MEDIA_SLOT.VMU_A1 &&
-          slotId <= DC_MEDIA_SLOT.VMU_D1) ||
-        (this.systemSlug === "saturn" &&
-          (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART)) ||
-        (this.systemSlug === "neogeo" &&
-          (slotId === NEOGEO_MEDIA_SLOT.MEMCARD || slotId === NEOGEO_MEDIA_SLOT.NVRAM)) ||
-        (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
-      ) {
+      if (isDedicatedSaveNamespaceMediaSlot(this.systemSlug, slotId)) {
         if (
           this.systemSlug === "saturn" &&
           slotId === SATURN_MEDIA_SLOT.BUP_CART &&
@@ -6561,95 +6580,33 @@ export class WasmulatorApp {
     }
   }
 
-  private async initializeSystemRuntimeState(descriptor: SystemDescriptor): Promise<void> {
-    // Load per-system calibration (MSX defaults to 4:3 without NES overscan crop)
-    const savedSysCal = await this.opfs.loadJson<CalibrationConfig>(
-      `calibration-${descriptor.slug}`,
-    );
-    this.calibration = savedSysCal
-      ? { ...createCalibrationForSystem(descriptor.slug), ...savedSysCal }
-      : createCalibrationForSystem(descriptor.slug);
-    if (descriptor.slug === "snes") {
-      this.calibration = {
-        ...this.calibration,
-        pseudoHiresBlend: this.snesConfig.videoOptions.pseudoHiresBlend,
-        deinterlace: this.snesConfig.videoOptions.deinterlace,
-      };
-    } else if (descriptor.slug === "nds") {
-      this.calibration = {
-        ...this.calibration,
-        dualScreenLayout: this.ndsConfig.dualScreenLayout,
-        hingeGapPx: this.ndsConfig.hingeGapPx,
-        lcdColorCorrection: this.ndsConfig.lcdColorCorrection,
-        scale3d: this.ndsConfig.internal3dScale,
-      };
+  private async loadCalibrationForSystem(slug: SystemSlug): Promise<void> {
+    // Load per-system calibration (shared across Pure WASM and Local Native Server modes)
+    const savedSysCal = await this.opfs.loadJson<CalibrationConfig>(`calibration-${slug}`);
+    this.calibration = resolveSystemCalibrationConfig(slug, savedSysCal, {
+      snesConfig: this.snesConfig,
+      ndsConfig: this.ndsConfig,
+      pspConfig: this.pspConfig,
+      gbConfig: this.gbConfig,
+      psxConfig: this.psxConfig,
+      mdConfig: this.mdConfig,
+      n64Config: this.n64Config,
+      dcConfig: this.dcConfig,
+      saturnConfig: this.saturnConfig,
+      cpsConfig: this.cpsConfig,
+    });
+    if (slug === "nds") {
       this.input.setLidClosed(this.ndsConfig.lidClosed);
-    } else if (descriptor.slug === "psp") {
-      this.calibration = {
-        ...this.calibration,
-        lcdColorCorrection: this.pspConfig.lcdColorCorrection,
-        scale3d: this.pspConfig.internal3dScale,
-      };
+    } else if (slug === "psp") {
       this.input.setAnalogDeadzone(this.pspConfig.analogDeadzone);
       this.input.setAnalogCircularityClamp(this.pspConfig.analogCircularityClamp);
+    }
+  }
+
+  private async initializeSystemRuntimeState(descriptor: SystemDescriptor): Promise<void> {
+    await this.loadCalibrationForSystem(descriptor.slug);
+    if (descriptor.slug === "psp") {
       await this.ms0.acquireLock();
-    } else if (descriptor.slug === "gba") {
-      // GBA reflective LCD color correction executes natively inside the 2D PPU via set_video_options
-      this.calibration = {
-        ...this.calibration,
-        lcdColorCorrection: false,
-      };
-    } else if (descriptor.slug === "gb") {
-      this.calibration = {
-        ...this.calibration,
-        lcdColorCorrection: this.gbConfig.cgbLcdColorCorrection,
-      };
-    } else if (descriptor.slug === "psx") {
-      this.calibration = {
-        ...this.calibration,
-        scale3d: this.psxConfig.videoOptions.resolutionScale,
-        deinterlace: this.psxConfig.videoOptions.deinterlace,
-      };
-    } else if (descriptor.slug === "md") {
-      this.calibration = {
-        ...this.calibration,
-        deinterlace: this.mdConfig.videoOptions.deinterlace,
-      };
-    } else if (descriptor.slug === "n64") {
-      this.calibration = {
-        ...this.calibration,
-        scale3d: this.n64Config.videoOptions.internalScale,
-        viAaDivot: this.n64Config.videoOptions.viAaDivot,
-        viGamma: this.n64Config.videoOptions.viGamma,
-        widescreen16x9: this.n64Config.videoOptions.widescreen16x9,
-        parMode: this.n64Config.videoOptions.widescreen16x9 ? "16:9" : "4:3",
-      };
-    } else if (descriptor.slug === "dc") {
-      this.calibration = {
-        ...this.calibration,
-        scale3d: this.dcConfig.videoOptions.internalScale,
-        widescreen16x9: this.dcConfig.videoOptions.widescreen16x9,
-        parMode: this.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
-      };
-    } else if (descriptor.slug === "saturn") {
-      this.calibration = {
-        ...this.calibration,
-        scale3d: this.saturnConfig.videoOptions.internalScale,
-        deinterlace: this.saturnConfig.videoOptions.deinterlace,
-      };
-    } else if (descriptor.slug === "cps") {
-      this.calibration = {
-        ...this.calibration,
-        tateRotation: this.cpsConfig.rotation,
-        parMode: this.cpsConfig.rotation === "normal" ? "4:3" : "3:4",
-      };
-    } else if (descriptor.slug === "ws" || descriptor.slug === "ngp") {
-      // WonderSwan Color & Neo Geo Pocket Color execute reflective LCD color correction natively
-      // inside their 2D PPU/K2GE cores; keep shader uLcdGamma disabled to avoid double-correction.
-      this.calibration = {
-        ...this.calibration,
-        lcdColorCorrection: false,
-      };
     }
     this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
@@ -7715,9 +7672,21 @@ export class WasmulatorApp {
       this.serverSystemLoaded = true;
       this.systemSlug = desc.slug;
       this.descriptor = desc;
+      this.wsActiveVertical = false;
+      this.mountedSlots.clear();
+      this.dirtyFloppySlots.clear();
+      await this.loadCalibrationForSystem(desc.slug);
       this.syncServerCanvases(desc.slug);
       this.hasMountedMedia = true;
       this.currentMediaName = relPath.split("/").pop() || relPath;
+      this.mountedSlots.set(0, {
+        slotId: 0,
+        name: this.currentMediaName,
+        sizeBytes: 0,
+        writable: false,
+        dirty: false,
+        opfsKey: `${desc.slug}-server-slot0-${this.currentMediaName}`,
+      });
       this.pacer.updateConfig({
         nativeFpsNum: desc.nativeFpsNum,
         nativeFpsDen: desc.nativeFpsDen,
@@ -7752,6 +7721,7 @@ export class WasmulatorApp {
         mediaName: this.currentMediaName,
         serverConnected: true,
       });
+      await this.refreshStoragePanel();
       if (this.running) {
         void this.audio.resume();
       }

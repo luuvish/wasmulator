@@ -2590,15 +2590,15 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           {
             slotId: WS_MEDIA_SLOT.CART,
             label: "Cartridge (.ws / .wsc)",
-            extensions: [".ws", ".wsc"],
+            extensions: [".ws", ".wsc", ".bin", ".rom"],
             writable: false,
             required: true,
             hotSwappable: false,
           },
           {
             slotId: WS_MEDIA_SLOT.SRAM,
-            label: "Save RAM / EEPROM",
-            extensions: [".sav", ".srm", ".eep"],
+            label: "Save RAM / EEPROM / RTC",
+            extensions: [".sav", ".srm", ".eep", ".rtc"],
             writable: true,
             required: false,
             hotSwappable: false,

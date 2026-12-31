@@ -2344,7 +2344,8 @@ export function inspectWsCartridgeHeader(
   const flags = hasFooter ? bytes[footerBase + 6]! : 0;
   const rtcFlag = hasFooter ? bytes[footerBase + 7]! : 0;
 
-  const colorSupported = colorFlag === 0x01 || lower.endsWith(".wsc");
+  const colorBitSet = (colorFlag & 0x01) !== 0;
+  const colorSupported = colorBitSet || lower.endsWith(".wsc");
   const isVertical = (flags & 0x01) !== 0;
   const hasRtc = (rtcFlag & 0x01) !== 0;
 
@@ -2379,7 +2380,7 @@ export function inspectWsCartridgeHeader(
       break;
   }
 
-  const format: WsCartridgeHeaderInspection["format"] = lower.endsWith(".wsc") || colorFlag === 0x01
+  const format: WsCartridgeHeaderInspection["format"] = lower.endsWith(".wsc") || colorBitSet
     ? "wsc"
     : lower.endsWith(".ws")
       ? "ws"

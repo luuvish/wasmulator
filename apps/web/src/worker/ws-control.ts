@@ -94,8 +94,8 @@ export function resolveWsEffectiveVertical(
  * double-rotation.
  *
  * When `effectiveVertical && autoRotateControls`:
- * - `X1(Up) -> Y4`, `X2(Right) -> Y1`, `X3(Down) -> Y2`, `X4(Left) -> Y3`
- * - `Y1 -> X4`, `Y2 -> X1`, `Y3 -> X2`, `Y4 -> X3`
+ * - `X1(Up) -> Y2`, `X2(Right) -> Y3`, `X3(Down) -> Y4`, `X4(Left) -> Y1`
+ * - `Y1 -> X2`, `Y2 -> X3`, `Y3 -> X4`, `Y4 -> X1`
  * - Preserves `A(8)`, `B(9)`, `START(10)` and any higher bits verbatim.
  */
 export function rotateWsInputBits(
@@ -119,14 +119,14 @@ export function rotateWsInputBits(
   const preserved = raw & ~dpadMask;
   let rotated = 0;
 
-  if ((raw & WS_BUTTON_BITS.X1) !== 0) rotated |= WS_BUTTON_BITS.Y4;
-  if ((raw & WS_BUTTON_BITS.X2) !== 0) rotated |= WS_BUTTON_BITS.Y1;
-  if ((raw & WS_BUTTON_BITS.X3) !== 0) rotated |= WS_BUTTON_BITS.Y2;
-  if ((raw & WS_BUTTON_BITS.X4) !== 0) rotated |= WS_BUTTON_BITS.Y3;
-  if ((raw & WS_BUTTON_BITS.Y1) !== 0) rotated |= WS_BUTTON_BITS.X4;
-  if ((raw & WS_BUTTON_BITS.Y2) !== 0) rotated |= WS_BUTTON_BITS.X1;
-  if ((raw & WS_BUTTON_BITS.Y3) !== 0) rotated |= WS_BUTTON_BITS.X2;
-  if ((raw & WS_BUTTON_BITS.Y4) !== 0) rotated |= WS_BUTTON_BITS.X3;
+  if ((raw & WS_BUTTON_BITS.X1) !== 0) rotated |= WS_BUTTON_BITS.Y2;
+  if ((raw & WS_BUTTON_BITS.X2) !== 0) rotated |= WS_BUTTON_BITS.Y3;
+  if ((raw & WS_BUTTON_BITS.X3) !== 0) rotated |= WS_BUTTON_BITS.Y4;
+  if ((raw & WS_BUTTON_BITS.X4) !== 0) rotated |= WS_BUTTON_BITS.Y1;
+  if ((raw & WS_BUTTON_BITS.Y1) !== 0) rotated |= WS_BUTTON_BITS.X2;
+  if ((raw & WS_BUTTON_BITS.Y2) !== 0) rotated |= WS_BUTTON_BITS.X3;
+  if ((raw & WS_BUTTON_BITS.Y3) !== 0) rotated |= WS_BUTTON_BITS.X4;
+  if ((raw & WS_BUTTON_BITS.Y4) !== 0) rotated |= WS_BUTTON_BITS.X1;
 
   return (preserved | rotated) >>> 0;
 }

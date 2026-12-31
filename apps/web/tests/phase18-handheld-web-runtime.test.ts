@@ -36,7 +36,17 @@ import {
 import { createSystemDescriptor, MockCore } from "../src/abi/mock-core.js";
 import { decodeWmov, encodeWmov, RewindBuffer } from "../src/abi/rewind-and-containers.js";
 import {
+  DEFAULT_CPS_RUNTIME_CONFIG,
+  DEFAULT_DC_RUNTIME_CONFIG,
+  DEFAULT_GB_RUNTIME_CONFIG,
+  DEFAULT_MD_RUNTIME_CONFIG,
+  DEFAULT_N64_RUNTIME_CONFIG,
+  DEFAULT_NDS_RUNTIME_CONFIG,
   DEFAULT_NGP_RUNTIME_CONFIG,
+  DEFAULT_PSP_RUNTIME_CONFIG,
+  DEFAULT_PSX_RUNTIME_CONFIG,
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SNES_RUNTIME_CONFIG,
   DEFAULT_VB_RUNTIME_CONFIG,
   DEFAULT_WS_RUNTIME_CONFIG,
   detectMediaSlotForFilename,
@@ -136,12 +146,17 @@ import {
   buildNgpServerConfigPayload,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
+  hasPrimaryMountedMedia,
+  isDedicatedSaveNamespaceMediaSlot,
+  mountServerFirmwareWithOpfsCleanup,
   NGP_CONFIG_STORAGE_KEY,
   ngpFlashFilename,
   resolveBatteryFlushFilename,
   resolveNgpRuntimeConfig,
+  resolveSystemCalibrationConfig,
   resolveVbRuntimeConfig,
   resolveWsRuntimeConfig,
+  shouldFlushMediaSlotInBatteryPass,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
   VB_CONFIG_STORAGE_KEY,
@@ -309,10 +324,10 @@ test("Phase 18 SystemIds (20=ws, 21=ngp, 22=vb), SystemDescriptors (2D), package
   assert.equal(wsDesc.displays[0]?.maxHeight, WS_DISPLAY_MAX_HEIGHT);
   assert.equal(wsDesc.mediaSlots.length, 2);
   assert.equal(wsDesc.mediaSlots[0]?.slotId, WS_MEDIA_SLOT.CART);
-  assert.deepEqual(wsDesc.mediaSlots[0]?.extensions, [".ws", ".wsc"]);
+  assert.deepEqual(wsDesc.mediaSlots[0]?.extensions, [".ws", ".wsc", ".bin", ".rom"]);
   assert.equal(wsDesc.mediaSlots[1]?.slotId, WS_MEDIA_SLOT.SRAM);
   assert.equal(wsDesc.mediaSlots[1]?.writable, true);
-  assert.deepEqual(wsDesc.mediaSlots[1]?.extensions, [".sav", ".srm", ".eep"]);
+  assert.deepEqual(wsDesc.mediaSlots[1]?.extensions, [".sav", ".srm", ".eep", ".rtc"]);
   assert.equal(wsDesc.firmwareSlots.length, 1);
   assert.equal(wsDesc.firmwareSlots[0]?.key, "ws-boot");
   assert.equal(wsDesc.firmwareSlots[0]?.required, false);
@@ -483,18 +498,28 @@ test("Locked WS/NGP/VB button bitmasks, zero-collision keys, Gamepad Right Stick
       VB_BUTTON_BITS.R_LEFT,
   );
 
-  // 6. Locked rotateWsInputBits 90° CCW permutation (and zero-rotation when horizontal or disabled)
+  // 6. Locked rotateWsInputBits true 90° CCW permutation (and zero-rotation when horizontal or disabled)
   const preserved = WS_BUTTON_BITS.A | WS_BUTTON_BITS.B | WS_BUTTON_BITS.START;
   assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X1 | preserved, false, true), WS_BUTTON_BITS.X1 | preserved);
   assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X1 | preserved, true, false), WS_BUTTON_BITS.X1 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X1 | preserved, true, true), WS_BUTTON_BITS.Y4 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X2 | preserved, true, true), WS_BUTTON_BITS.Y1 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X3 | preserved, true, true), WS_BUTTON_BITS.Y2 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X4 | preserved, true, true), WS_BUTTON_BITS.Y3 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y1 | preserved, true, true), WS_BUTTON_BITS.X4 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y2 | preserved, true, true), WS_BUTTON_BITS.X1 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y3 | preserved, true, true), WS_BUTTON_BITS.X2 | preserved);
-  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y4 | preserved, true, true), WS_BUTTON_BITS.X3 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X1 | preserved, true, true), WS_BUTTON_BITS.Y2 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X2 | preserved, true, true), WS_BUTTON_BITS.Y3 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X3 | preserved, true, true), WS_BUTTON_BITS.Y4 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.X4 | preserved, true, true), WS_BUTTON_BITS.Y1 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y1 | preserved, true, true), WS_BUTTON_BITS.X2 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y2 | preserved, true, true), WS_BUTTON_BITS.X3 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y3 | preserved, true, true), WS_BUTTON_BITS.X4 | preserved);
+  assert.equal(rotateWsInputBits(WS_BUTTON_BITS.Y4 | preserved, true, true), WS_BUTTON_BITS.X1 | preserved);
+  // True 90° CCW dual-pad permutation has order 4 (2× = 180° opposite on same pad, 4× = identity)
+  let stepped = WS_BUTTON_BITS.X1 | WS_BUTTON_BITS.Y2 | preserved;
+  stepped = rotateWsInputBits(stepped, true, true);
+  assert.equal(stepped, WS_BUTTON_BITS.Y2 | WS_BUTTON_BITS.X3 | preserved);
+  stepped = rotateWsInputBits(stepped, true, true);
+  assert.equal(stepped, WS_BUTTON_BITS.X3 | WS_BUTTON_BITS.Y4 | preserved);
+  stepped = rotateWsInputBits(stepped, true, true);
+  assert.equal(stepped, WS_BUTTON_BITS.Y4 | WS_BUTTON_BITS.X1 | preserved);
+  stepped = rotateWsInputBits(stepped, true, true);
+  assert.equal(stepped, WS_BUTTON_BITS.X1 | WS_BUTTON_BITS.Y2 | preserved);
 
   // 7. Verify InputManager & LocalServerCore NEVER call rotateWsInputBits (zero double-rotation)
   const inputMgrSrc = readFileSync(resolve(process.cwd(), "src/input/input-manager.ts"), "utf8");
@@ -1060,8 +1085,8 @@ test("End-to-end MockCore('ws'), MockCore('ngp'), MockCore('vb') lifecycles (TAT
   assert.equal(wsVertSurf.height, 224);
   assert.equal(
     ws.getWsLastEffectiveButtons(),
-    WS_BUTTON_BITS.Y4 | WS_BUTTON_BITS.A,
-    "MockCore('ws') rotates X1 -> Y4 in vertical mode",
+    WS_BUTTON_BITS.Y2 | WS_BUTTON_BITS.A,
+    "MockCore('ws') rotates X1 -> Y2 (true 90° CCW) in vertical mode",
   );
   // Switch to horizontal -> 224x144 & unrotated X1
   ws.setWsOrientation("horizontal", true);
@@ -1302,4 +1327,296 @@ test("LocalServerCore forwards locked WS/NGP/VB camelCase config keys, ws-boot &
   assert.ok(workerSrc.includes("dispatchWsControlMessage"));
   assert.ok(workerSrc.includes("dispatchNgpControlMessage"));
   assert.ok(workerSrc.includes("dispatchVbControlMessage"));
+});
+
+test("Phase 18 QA fixes: Local Server calibration (VB SBS 3D / wsActiveVertical), OPFS flush exclusion, slot RPC parity, BYO cleanup, WS drop/slot routing, CSS & header bit 0", async () => {
+  const defaultConfigs = {
+    snesConfig: DEFAULT_SNES_RUNTIME_CONFIG,
+    ndsConfig: DEFAULT_NDS_RUNTIME_CONFIG,
+    pspConfig: DEFAULT_PSP_RUNTIME_CONFIG,
+    gbConfig: DEFAULT_GB_RUNTIME_CONFIG,
+    psxConfig: DEFAULT_PSX_RUNTIME_CONFIG,
+    mdConfig: DEFAULT_MD_RUNTIME_CONFIG,
+    n64Config: {
+      ...DEFAULT_N64_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_N64_RUNTIME_CONFIG.videoOptions, widescreen16x9: true },
+    },
+    dcConfig: {
+      ...DEFAULT_DC_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_DC_RUNTIME_CONFIG.videoOptions, widescreen16x9: true },
+    },
+    saturnConfig: DEFAULT_SATURN_RUNTIME_CONFIG,
+    cpsConfig: { ...DEFAULT_CPS_RUNTIME_CONFIG, rotation: "tate-cw" as const },
+  };
+
+  // 1. P0-2: Switching from NES (8:7), PSX (4:3), N64 (16:9), or CPS TATE (3:4) to ws/ngp/vb
+  // resolves clean 1:1 PAR with overscanCrop=false, lcdColorCorrection=false, and cleared
+  // widescreen16x9/tateRotation (even if a polluted saved calibration object is passed).
+  const n64Cal = resolveSystemCalibrationConfig("n64", null, defaultConfigs);
+  assert.equal(n64Cal.parMode, "16:9");
+  assert.equal(n64Cal.widescreen16x9, true);
+  const cpsTateCal = resolveSystemCalibrationConfig("cps", null, defaultConfigs);
+  assert.equal(cpsTateCal.parMode, "3:4");
+  assert.equal(cpsTateCal.tateRotation, "tate-cw");
+
+  const pollutedSaved = {
+    lcdColorCorrection: true,
+    widescreen16x9: true,
+    tateRotation: "tate-cw" as const,
+  };
+  for (const slug of ["ws", "ngp", "vb"] as const) {
+    const cal = resolveSystemCalibrationConfig(slug, pollutedSaved, defaultConfigs);
+    assert.equal(cal.parMode, "1:1", `${slug} must use 1:1 PAR`);
+    assert.equal(cal.overscanCrop, false, `${slug} must disable NES overscan crop`);
+    assert.equal(cal.lcdColorCorrection, false, `${slug} must keep shader LCD gamma off`);
+    assert.equal(cal.widescreen16x9, undefined, `${slug} must clear widescreen16x9`);
+    assert.equal(cal.tateRotation, undefined, `${slug} must clear tateRotation`);
+  }
+
+  // Verify VB SBS 3D (768x224 = 24:7) and WS (224x144 / 144x224) + NGP (160x152) on Local Server
+  const vbCal = resolveSystemCalibrationConfig("vb", null, defaultConfigs);
+  const vbSbsRect = computeServerDisplayRect(1000, 1000, 768, 224, vbCal, 1);
+  assert.ok(
+    Math.abs(vbSbsRect.widthPx / vbSbsRect.heightPx - 768 / 224) < 0.02,
+    `VB SBS 3D aspect must stay 24:7, got ${vbSbsRect.widthPx}x${vbSbsRect.heightPx}`,
+  );
+  // Confirm the pre-fix failure mode would have squished VB SBS 3D to 4:3 under PSX calibration
+  const psxCal = resolveSystemCalibrationConfig("psx", null, defaultConfigs);
+  const squishedRect = computeServerDisplayRect(1000, 1000, 768, 224, psxCal, 1);
+  assert.ok(Math.abs(squishedRect.widthPx / squishedRect.heightPx - 4 / 3) < 0.02);
+
+  // Verify AppShell wires loadCalibrationForSystem in initializeSystemRuntimeState,
+  // switchSystem (Local Server branch), and bootServerLibraryFile (plus wsActiveVertical reset).
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("private async loadCalibrationForSystem(slug: SystemSlug)"));
+  const switchServerStart = appShellSrc.indexOf("if (this.serverConnected && this.serverCore) {\n      this.serverSystemLoaded = false;");
+  assert.ok(switchServerStart > 0, "switchSystem Local Server branch missing");
+  const switchServerSlice = appShellSrc.slice(switchServerStart, switchServerStart + 900);
+  const switchCalIdx = switchServerSlice.indexOf("await this.loadCalibrationForSystem(slug);");
+  const switchApplyIdx = switchServerSlice.indexOf("await this.applyDescriptorToUi(this.descriptor);");
+  assert.ok(switchCalIdx > 0 && switchApplyIdx > switchCalIdx);
+
+  const bootServerStart = appShellSrc.indexOf("private async bootServerLibraryFile(");
+  assert.ok(bootServerStart > 0, "bootServerLibraryFile missing");
+  const bootServerSlice = appShellSrc.slice(bootServerStart, bootServerStart + 1400);
+  const bootVertResetIdx = bootServerSlice.indexOf("this.wsActiveVertical = false;");
+  const bootCalIdx = bootServerSlice.indexOf("await this.loadCalibrationForSystem(desc.slug);");
+  const bootApplyIdx = bootServerSlice.indexOf("await this.applyDescriptorToUi(desc);");
+  assert.ok(bootVertResetIdx > 0, "bootServerLibraryFile must reset wsActiveVertical = false");
+  assert.ok(bootCalIdx > 0 && bootApplyIdx > bootCalIdx);
+
+  // 2. P1-2: WS/NGP/VB Slot 1 excluded from performBatteryFlush floppy pass & routed to OPFS "saves"
+  assert.equal(shouldFlushMediaSlotInBatteryPass("ws", WS_MEDIA_SLOT.SRAM), false);
+  assert.equal(shouldFlushMediaSlotInBatteryPass("ngp", NGP_MEDIA_SLOT.FLASH), false);
+  assert.equal(shouldFlushMediaSlotInBatteryPass("vb", VB_MEDIA_SLOT.SRAM), false);
+  // Real writable floppy slots still flush through the floppy pass
+  assert.equal(shouldFlushMediaSlotInBatteryPass("msx", 2), true);
+  assert.equal(shouldFlushMediaSlotInBatteryPass("pc88", 0), true);
+  assert.equal(isDedicatedSaveNamespaceMediaSlot("ws", WS_MEDIA_SLOT.SRAM), true);
+  assert.equal(isDedicatedSaveNamespaceMediaSlot("ngp", NGP_MEDIA_SLOT.FLASH), true);
+  assert.equal(isDedicatedSaveNamespaceMediaSlot("vb", VB_MEDIA_SLOT.SRAM), true);
+  assert.equal(isDedicatedSaveNamespaceMediaSlot("msx", 2), false);
+
+  // Verify zero accidental writes to OPFS "floppies" when manually flushing WS/NGP/VB saves
+  const flushOpfs = new OpfsStore();
+  await flushOpfs.init();
+  for (const [slug, slotId, key, bytes] of [
+    ["ws", WS_MEDIA_SLOT.SRAM, wsSramFilename("ws-test"), new Uint8Array([1, 2, 3, 4])],
+    ["ngp", NGP_MEDIA_SLOT.FLASH, ngpFlashFilename("ngp-test"), new Uint8Array([5, 6, 7, 8])],
+    ["vb", VB_MEDIA_SLOT.SRAM, vbSramFilename("vb-test"), new Uint8Array([9, 10, 11, 12])],
+  ] as const) {
+    await flushOpfs.writeBytes("saves", key, bytes);
+    if (shouldFlushMediaSlotInBatteryPass(slug, slotId)) {
+      await flushOpfs.writeFloppyImage(key, bytes);
+    }
+  }
+  assert.equal((await flushOpfs.listEntries("floppies")).length, 0);
+  assert.equal((await flushOpfs.listEntries("saves")).length, 3);
+
+  // 3. P1-3: Local Server mountFileIntoSlot (wmul:slot-upload) & ejectMediaSlot (wmul:slot-eject)
+  const mountSlotIdx = appShellSrc.indexOf("private async mountFileIntoSlot(slotId: number, file: File)");
+  assert.ok(mountSlotIdx > 0);
+  const mountSlotSlice = appShellSrc.slice(mountSlotIdx, mountSlotIdx + 300);
+  assert.ok(
+    mountSlotSlice.includes("if (this.serverConnected && this.serverCore)") &&
+      mountSlotSlice.includes("this.mountServerFileIntoSlot(slotId, file)"),
+    "mountFileIntoSlot must route through serverCore when connected to Local Native Server",
+  );
+  const ejectSlotIdx = appShellSrc.indexOf("private async ejectMediaSlot(slotId: number)");
+  assert.ok(ejectSlotIdx > 0);
+  const ejectSlotSlice = appShellSrc.slice(ejectSlotIdx, ejectSlotIdx + 420);
+  assert.ok(
+    ejectSlotSlice.includes("if (this.serverConnected && this.serverCore)") &&
+      ejectSlotSlice.includes("this.serverCore.ejectMedia(slotId)"),
+    "ejectMediaSlot must route through serverCore.ejectMedia(slotId) when connected to Local Native Server",
+  );
+
+  // Exercise LocalServerCore per-slot mountDragFile + ejectMedia RPCs for WS/NGP/VB
+  const slotOps: Array<{ op: string; params: Record<string, unknown> }> = [];
+  let rejectNextFw: string | null = null;
+  const serverFactory = (): ServerWebSocketLike => {
+    const sock: ServerWebSocketLike = {
+      binaryType: "arraybuffer",
+      readyState: 1,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(data: Uint8Array | ArrayBuffer) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const decoded = decodeServerMessage(bytes);
+        if (decoded.type === ServerMsgType.Hello) {
+          sock.onmessage?.({
+            data: encodeAuthOk({
+              protocolVersion: 1,
+              sessionToken: "sess-qa",
+              hostKind: "rust-cli",
+              gpuBackend: "wgpu-metal",
+              jitBackend: "cranelift",
+              availableSystems: ["ws", "ngp", "vb"],
+              rewindCapMb: 256,
+              hasLocalLibrary: true,
+            }),
+          });
+        } else if (decoded.type === ServerMsgType.ControlReq) {
+          const params = (decoded.payload.params as Record<string, unknown>) ?? {};
+          slotOps.push({ op: decoded.payload.op, params });
+          if (decoded.payload.op === "mount_firmware" && rejectNextFw) {
+            const msg = rejectNextFw;
+            rejectNextFw = null;
+            sock.onmessage?.({
+              data: encodeControlResp({ reqId: decoded.payload.reqId, ok: false, error: msg }),
+            });
+            return;
+          }
+          sock.onmessage?.({
+            data: encodeControlResp({ reqId: decoded.payload.reqId, ok: true, result: { ok: true } }),
+          });
+        }
+      },
+      close() {},
+    };
+    queueMicrotask(() => sock.onopen?.({}));
+    return sock;
+  };
+
+  const makeMockDragFile = (name: string, bytes: Uint8Array) => ({
+    name,
+    size: bytes.byteLength,
+    arrayBuffer: async () =>
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+    slice: (start?: number, end?: number) => {
+      const sub = bytes.slice(start, end);
+      return {
+        arrayBuffer: async () =>
+          sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength) as ArrayBuffer,
+      };
+    },
+  });
+
+  const qaServer = new LocalServerCore({ webSocketFactory: serverFactory });
+  await qaServer.connect({ hostPort: "127.0.0.1:19877", token: "qa-tok" });
+  await qaServer.mountDragFile(WS_MEDIA_SLOT.CART, makeMockDragFile("game.wsc", new Uint8Array(32)), "ws");
+  await qaServer.mountDragFile(WS_MEDIA_SLOT.SRAM, makeMockDragFile("game.sav", new Uint8Array(16)), "ws");
+  await qaServer.ejectMedia(WS_MEDIA_SLOT.SRAM);
+  await qaServer.ejectMedia(WS_MEDIA_SLOT.CART);
+  await qaServer.mountDragFile(NGP_MEDIA_SLOT.FLASH, makeMockDragFile("game.ngf", new Uint8Array(16)), "ngp");
+  await qaServer.ejectMedia(NGP_MEDIA_SLOT.FLASH);
+  await qaServer.mountDragFile(VB_MEDIA_SLOT.SRAM, makeMockDragFile("game.srm", new Uint8Array(16)), "vb");
+  await qaServer.ejectMedia(VB_MEDIA_SLOT.SRAM);
+
+  const dragOps = slotOps.filter((x) => x.op === "mount_drag_media");
+  assert.equal(dragOps.length, 4);
+  assert.equal(dragOps[0]?.params.slotId, WS_MEDIA_SLOT.CART);
+  assert.equal(dragOps[0]?.params.system, "ws");
+  assert.equal(dragOps[1]?.params.slotId, WS_MEDIA_SLOT.SRAM);
+  assert.equal(dragOps[2]?.params.slotId, NGP_MEDIA_SLOT.FLASH);
+  assert.equal(dragOps[3]?.params.slotId, VB_MEDIA_SLOT.SRAM);
+  const ejectOps = slotOps.filter((x) => x.op === "eject_media").map((x) => x.params.slotId);
+  assert.deepEqual(ejectOps, [WS_MEDIA_SLOT.SRAM, WS_MEDIA_SLOT.CART, NGP_MEDIA_SLOT.FLASH, VB_MEDIA_SLOT.SRAM]);
+
+  // 4. P2-1: Rejected BYO ws-boot / ngp-bios firmware must NOT remain in OPFS in Local Server mode
+  const fwOpfs = new OpfsStore();
+  await fwOpfs.init();
+  // Seed a stale/corrupt entry to verify rollback cleanup removes it on rejection
+  await fwOpfs.writeFirmware("ws", "ws-boot", new Uint8Array(123));
+  rejectNextFw = "invalid ws-boot firmware size";
+  const rejectedWs = await mountServerFirmwareWithOpfsCleanup({
+    slug: "ws",
+    key: "ws-boot",
+    bytes: new Uint8Array(512),
+    mountFirmware: (k, b) => qaServer.mountFirmware(k, b),
+    writeFirmware: (s, k, b) => fwOpfs.writeFirmware(s, k, b),
+    deleteFirmware: (s, k) => fwOpfs.deleteFirmware(s, k),
+  });
+  assert.equal(rejectedWs.ok, false);
+  assert.equal(await fwOpfs.readFirmware("ws", "ws-boot"), null);
+  assert.equal((await fwOpfs.listFirmware("ws")).length, 0);
+
+  rejectNextFw = "invalid ngp-bios firmware size";
+  const rejectedNgp = await mountServerFirmwareWithOpfsCleanup({
+    slug: "ngp",
+    key: "ngp-bios",
+    bytes: new Uint8Array(1024),
+    mountFirmware: (k, b) => qaServer.mountFirmware(k, b),
+    writeFirmware: (s, k, b) => fwOpfs.writeFirmware(s, k, b),
+    deleteFirmware: (s, k) => fwOpfs.deleteFirmware(s, k),
+  });
+  assert.equal(rejectedNgp.ok, false);
+  assert.equal(await fwOpfs.readFirmware("ngp", "ngp-bios"), null);
+  assert.equal((await fwOpfs.listFirmware("ngp")).length, 0);
+
+  // Accepted BYO ws-boot & ngp-bios DO persist cleanly to OPFS
+  const validWsBoot = new Uint8Array(WS_BOOT_COLOR_SIZE_BYTES);
+  validWsBoot[0] = 0xeb;
+  const acceptedWs = await mountServerFirmwareWithOpfsCleanup({
+    slug: "ws",
+    key: "ws-boot",
+    bytes: validWsBoot,
+    mountFirmware: (k, b) => qaServer.mountFirmware(k, b),
+    writeFirmware: (s, k, b) => fwOpfs.writeFirmware(s, k, b),
+    deleteFirmware: (s, k) => fwOpfs.deleteFirmware(s, k),
+  });
+  assert.equal(acceptedWs.ok, true);
+  assert.equal((await fwOpfs.readFirmware("ws", "ws-boot"))?.byteLength, WS_BOOT_COLOR_SIZE_BYTES);
+  qaServer.dispose();
+
+  // 5. P2-2: Active ws protection on .rom/.bin drops + .rtc (WS) / .srm (NGP) slot routing
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("ws", "msx", "homebrew.rom"), true);
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("ws", "psx", "homebrew.bin"), true);
+  const psxExeMagic = new TextEncoder().encode("PS-X EXE\0\0\0\0");
+  assert.equal(
+    shouldKeepActiveSystemForSharedOpticalMedia("ws", "psx", "homebrew.bin", psxExeMagic),
+    false,
+    "Explicit PS-X EXE .bin must still auto-switch to PSX",
+  );
+  assert.equal(shouldKeepActiveSystemForSharedOpticalMedia("ws", "ngp", "homebrew.ngc"), false);
+  assert.equal(detectMediaSlotForFilename("ws", "save.rtc", new Set()), WS_MEDIA_SLOT.SRAM);
+  assert.equal(detectMediaSlotForFilename("ngp", "save.srm", new Set()), NGP_MEDIA_SLOT.FLASH);
+
+  // 6. P3-2: Responsive CSS rules for dual D-Pad & WS horizontal/vertical touch layouts
+  const mainCss = readFileSync(resolve(process.cwd(), "src/styles/main.css"), "utf8");
+  assert.ok(mainCss.includes(".vpad-dpad--secondary"));
+  assert.ok(mainCss.includes(".vpad-ws--horizontal"));
+  assert.ok(mainCss.includes(".vpad-ws--vertical"));
+
+  // 7. P3-3: Explicit ws/ngp/vb Slot 0 checks in hasPrimaryMountedMedia & WS header colorFlag bit 0
+  assert.equal(hasPrimaryMountedMedia("ws", new Set([WS_MEDIA_SLOT.SRAM])), false);
+  assert.equal(hasPrimaryMountedMedia("ws", new Set([WS_MEDIA_SLOT.CART])), true);
+  assert.equal(hasPrimaryMountedMedia("ngp", new Set([NGP_MEDIA_SLOT.FLASH])), false);
+  assert.equal(hasPrimaryMountedMedia("ngp", new Set([NGP_MEDIA_SLOT.CART])), true);
+  assert.equal(hasPrimaryMountedMedia("vb", new Set([VB_MEDIA_SLOT.SRAM])), false);
+  assert.equal(hasPrimaryMountedMedia("vb", new Set([VB_MEDIA_SLOT.CART])), true);
+
+  const wsBit0Rom = new Uint8Array(64 * 1024);
+  wsBit0Rom[wsBit0Rom.length - 9] = 0x03; // bit 0 set + upper bit set
+  const bit0Info = inspectWsCartridgeHeader("homebrew.ws", wsBit0Rom);
+  assert.equal(bit0Info.colorSupported, true);
+  assert.equal(bit0Info.format, "wsc");
+
+  const wsBit0ClearRom = new Uint8Array(64 * 1024);
+  wsBit0ClearRom[wsBit0ClearRom.length - 9] = 0x02; // bit 0 clear, bit 1 set
+  const bit0ClearInfo = inspectWsCartridgeHeader("homebrew.ws", wsBit0ClearRom);
+  assert.equal(bit0ClearInfo.colorSupported, false);
+  assert.equal(bit0ClearInfo.format, "ws");
 });

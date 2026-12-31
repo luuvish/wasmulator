@@ -755,6 +755,43 @@ body {
   height: auto;
 }
 
+.vpad-dpad--secondary {
+  flex: 0 1 112px;
+  max-width: 26vw;
+}
+
+.vpad-ws--horizontal .vpad-left-cluster {
+  align-items: center;
+  gap: 6px;
+}
+
+.vpad-ws--horizontal .vpad-dpad {
+  flex: 0 1 124px;
+  max-width: 28vw;
+}
+
+.vpad-ws--horizontal .vpad-dpad--secondary {
+  flex: 0 1 104px;
+  max-width: 22vw;
+}
+
+.vpad-ws--vertical .vpad-left-cluster,
+.vpad-ws--vertical .vpad-right-cluster {
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.vpad-ws--vertical .vpad-dpad,
+.vpad-ws--vertical .vpad-actions {
+  flex: 0 1 124px;
+  max-width: 28vw;
+}
+
+.vpad-ws--vertical .vpad-dpad--secondary {
+  flex: 0 1 108px;
+  max-width: 24vw;
+}
+
 .vpad-stick {
   flex: 0 1 108px;
   max-width: 24vw;
@@ -1004,5 +1041,33 @@ body {
     flex: 0 0 260px;
     border-left: 0;
     border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 600px) {
+  .vpad-main-row {
+    gap: 6px;
+  }
+  .vpad-left-cluster,
+  .vpad-right-cluster {
+    gap: 4px;
+  }
+  .vpad-dpad--secondary {
+    flex: 0 1 92px;
+    max-width: 22vw;
+  }
+  .vpad-ws--horizontal .vpad-dpad {
+    flex: 0 1 104px;
+    max-width: 24vw;
+  }
+  .vpad-ws--horizontal .vpad-dpad--secondary,
+  .vpad-ws--vertical .vpad-dpad--secondary {
+    flex: 0 1 88px;
+    max-width: 20vw;
+  }
+  .vpad-ws--vertical .vpad-dpad,
+  .vpad-ws--vertical .vpad-actions {
+    flex: 0 1 104px;
+    max-width: 24vw;
   }
 }
