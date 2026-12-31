@@ -66,8 +66,10 @@ use wasmulator_saturn::{
 };
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("wasmulator-saturn-e2e-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "wasmulator-saturn-e2e-{tag}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -202,10 +204,7 @@ fn saturn_autodetects_cue_iso_elf_and_smoke_dumps_png_wav_trace_gpu_bup_and_flag
     let mut m_bup1 = factory.create(&bup_cfg).unwrap();
     mount_launch_assets(&mut *m_bup1, &bup_cfg).unwrap();
     {
-        let sat = m_bup1
-            .as_any_mut()
-            .downcast_mut::<SaturnMachine>()
-            .unwrap();
+        let sat = m_bup1.as_any_mut().downcast_mut::<SaturnMachine>().unwrap();
         sat.bus_mut()
             .backup_cart
             .bup_write_file(0, b"E2ESAVE", b"SATURN", 1, 12345, b"PERSISTED-BUP")
@@ -339,7 +338,11 @@ fn saturn_test_suite_manifest_passes_all_6_required_and_determinism_offline() {
             .iter()
             .find(|o| o.name == expected)
             .unwrap_or_else(|| panic!("missing outcome '{expected}'"));
-        assert!(outcome.passed, "case '{expected}' failed: {}", outcome.detail);
+        assert!(
+            outcome.passed,
+            "case '{expected}' failed: {}",
+            outcome.detail
+        );
     }
     assert!(json_out.is_file());
 
@@ -423,8 +426,7 @@ fn saturn_movie_conversion_v1_v2_and_replay_determinism() {
     v1_bytes[8..10].copy_from_slice(&(SystemId::Saturn as u16).to_le_bytes());
     v1_bytes[108..116].copy_from_slice(&2u64.to_le_bytes());
     let mut f0 = InputFrame::neutral();
-    f0.pad_buttons[0] =
-        button_bits::A | button_bits::B | button_bits::C_RIGHT | button_bits::START;
+    f0.pad_buttons[0] = button_bits::A | button_bits::B | button_bits::C_RIGHT | button_bits::START;
     let f0_bytes = f0.to_bytes();
     let prev = [0u8; INPUT_FRAME_V1_BYTES];
     let mut mask = 0u64;
@@ -444,7 +446,10 @@ fn saturn_movie_conversion_v1_v2_and_replay_determinism() {
     let v1_mov = WmovMovie::decode(&v1_bytes).unwrap();
     assert_eq!(v1_mov.header.system_id, SystemId::Saturn);
     assert_eq!(v1_mov.total_frames(), 2);
-    assert_eq!(v1_mov.frame_at(0).unwrap().pad_buttons[0], f0.pad_buttons[0]);
+    assert_eq!(
+        v1_mov.frame_at(0).unwrap().pad_buttons[0],
+        f0.pad_buttons[0]
+    );
 
     let run1 = execute_run(
         &RunArgs {

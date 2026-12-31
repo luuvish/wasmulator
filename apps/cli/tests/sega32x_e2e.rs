@@ -30,9 +30,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use wasmulator_32x::{
-    build_hle_sh2_boot_rom, build_synthetic_32x_smoke_rom, smoke_addrs, MarsHeader,
-    Sega32xMachine, HLE_MASTER_INITIAL_SP, HLE_SLAVE_INITIAL_SP, SEGA32X_BOOT_M_BYTES,
-    SEGA32X_BOOT_S_BYTES, SEGA32X_DISPLAY_HEIGHT, SEGA32X_DISPLAY_WIDTH,
+    build_hle_sh2_boot_rom, build_synthetic_32x_smoke_rom, smoke_addrs, MarsHeader, Sega32xMachine,
+    HLE_MASTER_INITIAL_SP, HLE_SLAVE_INITIAL_SP, SEGA32X_BOOT_M_BYTES, SEGA32X_BOOT_S_BYTES,
+    SEGA32X_DISPLAY_HEIGHT, SEGA32X_DISPLAY_WIDTH,
 };
 use wasmulator_cli::bench::execute_bench;
 use wasmulator_cli::cli::{
@@ -179,7 +179,10 @@ fn sega32x_autodetects_32x_and_smoke_dumps_png_wav_trace_firmware_sram_and_flags
     assert!(save_path.is_file(), "32X SRAM file must flush to disk");
     let saved = fs::read(&save_path).unwrap();
     assert!(!saved.is_empty());
-    assert_eq!(saved[0], 0x32, "32X smoke SRAM magic byte 0x32 must persist");
+    assert_eq!(
+        saved[0], 0x32,
+        "32X smoke SRAM magic byte 0x32 must persist"
+    );
     assert_eq!(smoke_addrs::SRAM_MAGIC_ADDR, 0x0020_0001);
 
     // 3. Verify composite blend, 3-button pad, NTSC-J & PAL regions, and `--native-jit` parity.
@@ -289,7 +292,11 @@ fn sega32x_test_suite_manifest_passes_all_6_required_and_determinism_offline() {
             .iter()
             .find(|o| o.name == expected)
             .unwrap_or_else(|| panic!("missing outcome '{expected}'"));
-        assert!(outcome.passed, "case '{expected}' failed: {}", outcome.detail);
+        assert!(
+            outcome.passed,
+            "case '{expected}' failed: {}",
+            outcome.detail
+        );
     }
     assert!(json_out.is_file());
 
@@ -393,7 +400,10 @@ fn sega32x_movie_conversion_v1_v2_and_replay_determinism() {
     let v1_mov = WmovMovie::decode(&v1_bytes).unwrap();
     assert_eq!(v1_mov.header.system_id, SystemId::Sega32x);
     assert_eq!(v1_mov.total_frames(), 2);
-    assert_eq!(v1_mov.frame_at(0).unwrap().pad_buttons[0], f0.pad_buttons[0]);
+    assert_eq!(
+        v1_mov.frame_at(0).unwrap().pad_buttons[0],
+        f0.pad_buttons[0]
+    );
 
     let run1 = execute_run(
         &RunArgs {
@@ -722,7 +732,10 @@ fn sega32x_tui_4_panel_quad_cpu_mars_comm_supervdp_hotkeys_and_savestate_rewind(
         .as_any()
         .downcast_ref::<Sega32xMachine>()
         .unwrap();
-    assert_eq!(m32x.config().pad_mode.is_six_button(), app.sega32x_six_button);
+    assert_eq!(
+        m32x.config().pad_mode.is_six_button(),
+        app.sega32x_six_button
+    );
 
     let init_comp = app.sega32x_composite_blend;
     app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE))

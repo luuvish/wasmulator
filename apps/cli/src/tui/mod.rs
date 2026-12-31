@@ -203,10 +203,7 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         n64_scale: args.n64_scale,
         n64_rsp_mode: args.n64_rsp.clone(),
         n64_rdp_mode: args.n64_rdp.clone(),
-        n64_expansion_pak: resolve_bool_override(
-            args.n64_expansion_pak,
-            args.no_n64_expansion_pak,
-        ),
+        n64_expansion_pak: resolve_bool_override(args.n64_expansion_pak, args.no_n64_expansion_pak),
         n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
         n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
         n64_widescreen: args.n64_widescreen,
@@ -244,6 +241,26 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             args.no_sega32x_composite,
         ),
         sega32x_wasm_jit: args.sega32x_wasm_jit,
+        neogeo_mode: args.neogeo_mode.clone(),
+        neogeo_crop_overscan: resolve_bool_override(
+            args.neogeo_crop_overscan,
+            args.no_neogeo_crop_overscan,
+        ),
+        neogeo_sprite_limit: resolve_bool_override(
+            args.neogeo_sprite_limit,
+            args.no_neogeo_sprite_limit,
+        ),
+        neogeo_bios_mode: args.neogeo_bios_mode.clone(),
+        neogeo_dip_switches: args.neogeo_dip,
+        cps_board: args.cps_board.clone(),
+        cps_rotation: args.cps_rotation.clone(),
+        cps_tate_rotate_controls: resolve_bool_override(
+            args.cps_tate_rotate_controls,
+            args.no_cps_tate_rotate_controls,
+        ),
+        cps_players: args.cps_players,
+        cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
+        cps_dips: args.cps_dips.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -282,6 +299,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("saturn-synthetic-smoke.bin")
             } else if system == wasmulator_core_api::SystemId::Sega32x {
                 String::from("32x-synthetic-smoke.32x")
+            } else if system == wasmulator_core_api::SystemId::NeoGeo {
+                String::from("neogeo-synthetic-smoke.neo")
+            } else if system == wasmulator_core_api::SystemId::Cps {
+                String::from("cps-synthetic-smoke.cps")
             } else {
                 system.as_str().to_string()
             }

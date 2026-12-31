@@ -25,12 +25,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use wasmulator_core_api::InputFrame;
 use wasmulator_local_server::{
     build_synthetic_nes_rom, compute_ws_accept_key, ws_read_frame, ws_write_client_frame,
     ControlOp, ControlReqPayload, HelloPayload, HostKind, InputPacket, JitBackendKind, JitMode,
     LocalServerConfig, ServerMessage, WsFrame,
 };
-use wasmulator_core_api::InputFrame;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

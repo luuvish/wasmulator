@@ -315,12 +315,7 @@ fn matches_wildcard_subdomain(host_lower: &str, base_domain: &str) -> bool {
     })
 }
 
-fn origin_matches_pattern(
-    scheme: &str,
-    host: &str,
-    port_opt: Option<u16>,
-    pattern: &str,
-) -> bool {
+fn origin_matches_pattern(scheme: &str, host: &str, port_opt: Option<u16>, pattern: &str) -> bool {
     let Some((pat_scheme, pat_auth)) = split_origin(pattern) else {
         return false;
     };
@@ -499,7 +494,9 @@ impl JailedDir {
                         }
                     } else if !is_last {
                         let canonical = fs::canonicalize(&current).map_err(|e| {
-                            ServerError::Security(format!("failed to verify parent of '{rel}': {e}"))
+                            ServerError::Security(format!(
+                                "failed to verify parent of '{rel}': {e}"
+                            ))
                         })?;
                         if !canonical.starts_with(&self.root) {
                             return Err(ServerError::Security(format!(
@@ -753,7 +750,9 @@ mod tests {
 
         // Traversal, absolute paths, backslash, NUL, drive letter all fail.
         assert!(jail.resolve_existing("../secret/outside.txt").is_err());
-        assert!(jail.resolve_existing("sub/../../secret/outside.txt").is_err());
+        assert!(jail
+            .resolve_existing("sub/../../secret/outside.txt")
+            .is_err());
         assert!(jail.resolve_existing("/etc/passwd").is_err());
         assert!(jail.resolve_existing("ok.bin\0.txt").is_err());
         assert!(jail.resolve_existing("C:ok.bin").is_err());

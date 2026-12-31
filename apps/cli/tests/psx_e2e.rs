@@ -774,11 +774,7 @@ fn psx_e2e_test_suite_determinism_and_repo_manifest() {
     act.pad_buttons[0] = button_bits::RIGHT | button_bits::B | button_bits::L2;
     act.pad_axes[0] = [14_000, -10_000, 8_000, -8_000, 0, 0];
     mov.push_run(18, act);
-    fs::write(
-        &movie_path,
-        wasmulator_runtime::export_jsonl(&mov).unwrap(),
-    )
-    .unwrap();
+    fs::write(&movie_path, wasmulator_runtime::export_jsonl(&mov).unwrap()).unwrap();
 
     let manifest_path = tmp.join("psx_local.toml");
     let report_json = tmp.join("suite_report.json");

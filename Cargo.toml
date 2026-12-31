@@ -56,12 +56,12 @@ members = [
     "crates/systems/sys-32x",
     "crates/systems/sys-sms",
     "crates/systems/sys-x68k",
-    "crates/systems/sys-cps",
     "crates/systems/sys-pc98",
     "crates/systems/sys-n64",
     "crates/systems/sys-dc",
     "crates/systems/sys-saturn",
     "crates/systems/sys-neogeo",
+    "crates/systems/sys-cps",
     "crates/host/engine",
     "crates/host/renderer-wgpu",
     "crates/host/server",
@@ -140,12 +140,12 @@ wasmulator-md = { path = "crates/systems/sys-md" }
 wasmulator-32x = { path = "crates/systems/sys-32x" }
 wasmulator-sms = { path = "crates/systems/sys-sms" }
 wasmulator-x68k = { path = "crates/systems/sys-x68k" }
-wasmulator-cps = { path = "crates/systems/sys-cps" }
 wasmulator-pc98 = { path = "crates/systems/sys-pc98" }
 wasmulator-n64 = { path = "crates/systems/sys-n64" }
 wasmulator-dc = { path = "crates/systems/sys-dc" }
 wasmulator-saturn = { path = "crates/systems/sys-saturn" }
 wasmulator-neogeo = { path = "crates/systems/sys-neogeo" }
+wasmulator-cps = { path = "crates/systems/sys-cps" }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

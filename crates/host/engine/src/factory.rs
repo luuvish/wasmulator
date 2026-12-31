@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 18-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 20-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -14,10 +14,10 @@ use wasmulator_32x::{
     parse_32x_region, region_slug as sega32x_region_slug, Sega32xConfig, Sega32xMachine,
     Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
 };
+#[cfg(feature = "sys-cps")]
+use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
 #[cfg(feature = "sys-dc")]
-use wasmulator_dc::{
-    DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions,
-};
+use wasmulator_dc::{DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
 #[cfg(feature = "sys-gba")]
@@ -33,6 +33,10 @@ use wasmulator_n64::{
 };
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::{NdsConfig, NdsMachine};
+#[cfg(feature = "sys-neogeo")]
+use wasmulator_neogeo::{
+    NeoGeoBiosMode, NeoGeoConfig, NeoGeoMachine, NeoGeoMachineMode, NeoGeoRegion,
+};
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 #[cfg(feature = "sys-pc88")]
@@ -251,7 +255,8 @@ pub fn apply_n64_runtime_config(
             },
         };
 
-        let mut parsed_paks: Vec<(u8, N64PakKind)> = Vec::with_capacity(update.controller_paks.len());
+        let mut parsed_paks: Vec<(u8, N64PakKind)> =
+            Vec::with_capacity(update.controller_paks.len());
         for (port, raw_pak) in &update.controller_paks {
             if *port >= 4 {
                 return Err(NativeEngineError::Config(format!(
@@ -822,6 +827,367 @@ pub fn apply_sega32x_runtime_config(
     Ok(None)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::NeoGeo` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NeoGeoRuntimeConfigUpdate {
+    pub machine_mode: Option<String>,
+    pub region: Option<String>,
+    pub crop_overscan: Option<bool>,
+    pub sprite_limit: Option<bool>,
+    pub bios_mode: Option<String>,
+    pub dip_switches: Option<u8>,
+}
+
+impl NeoGeoRuntimeConfigUpdate {
+    /// Returns `true` when no Neo Geo runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.machine_mode.is_none()
+            && self.region.is_none()
+            && self.crop_overscan.is_none()
+            && self.sprite_limit.is_none()
+            && self.bios_mode.is_none()
+            && self.dip_switches.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::NeoGeo` runtime configuration returned by
+/// [`apply_neogeo_runtime_config`] and [`inspect_neogeo_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeoGeoRuntimeConfigSnapshot {
+    pub machine_mode: String,
+    pub region: String,
+    pub crop_overscan: bool,
+    pub sprite_limit: bool,
+    pub bios_mode: String,
+    pub dip_switches: u8,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub clear_rewind: bool,
+    pub dimensions_changed: bool,
+}
+
+#[cfg(feature = "sys-neogeo")]
+fn snapshot_neogeo_machine(
+    neogeo: &NeoGeoMachine,
+    clear_rewind: bool,
+    dimensions_changed: bool,
+) -> NeoGeoRuntimeConfigSnapshot {
+    let cfg = neogeo.config();
+    NeoGeoRuntimeConfigSnapshot {
+        machine_mode: String::from(cfg.machine_mode.as_str()),
+        region: String::from(cfg.region.as_str()),
+        crop_overscan: cfg.crop_overscan,
+        sprite_limit: cfg.sprite_limit,
+        bios_mode: String::from(cfg.bios_mode.as_str()),
+        dip_switches: cfg.dip_switches,
+        output_width: cfg.output_width(),
+        output_height: wasmulator_neogeo::NEOGEO_DISPLAY_HEIGHT,
+        clear_rewind,
+        dimensions_changed,
+    }
+}
+
+#[cfg(feature = "sys-neogeo")]
+fn parse_neogeo_machine_mode_strict(raw: &str) -> Result<NeoGeoMachineMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aes" | "home" | "console" | "0" => Ok(NeoGeoMachineMode::Aes),
+        "mvs" | "arcade" | "cabinet" | "1" => Ok(NeoGeoMachineMode::Mvs),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Neo Geo machine mode '{raw}' (expected 'aes' or 'mvs')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-neogeo")]
+fn parse_neogeo_region_strict(raw: &str) -> Result<NeoGeoRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "us" | "usa" | "ntsc-u" | "ntsc_u" | "ntsc" | "1" => Ok(NeoGeoRegion::Us),
+        "jp" | "jpn" | "japan" | "ntsc-j" | "ntsc_j" | "0" => Ok(NeoGeoRegion::Jp),
+        "eu" | "eur" | "europe" | "pal" | "2" => Ok(NeoGeoRegion::Eu),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Neo Geo region '{raw}' (expected 'us', 'jp', or 'eu')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-neogeo")]
+fn parse_neogeo_bios_mode_strict(raw: &str) -> Result<NeoGeoBiosMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(NeoGeoBiosMode::Auto),
+        "hle" | "1" => Ok(NeoGeoBiosMode::Hle),
+        "bios" | "byo" | "2" => Ok(NeoGeoBiosMode::Bios),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Neo Geo BIOS mode '{raw}' (expected 'auto', 'hle', or 'bios')"
+        ))),
+    }
+}
+
+/// Inspects the active SNK Neo Geo runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`NeoGeoMachine`] (or `sys-neogeo` is disabled).
+#[must_use]
+pub fn inspect_neogeo_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<NeoGeoRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-neogeo")]
+    if let Some(neogeo) = machine.as_any().downcast_ref::<NeoGeoMachine>() {
+        return Some(snapshot_neogeo_machine(neogeo, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`NeoGeoRuntimeConfigUpdate`] to a live [`NeoGeoMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`NeoGeoMachine`] (or `sys-neogeo` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_neogeo_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &NeoGeoRuntimeConfigUpdate,
+) -> Result<Option<NeoGeoRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-neogeo")]
+    if let Some(neogeo) = machine.as_any_mut().downcast_mut::<NeoGeoMachine>() {
+        let parsed_mode = match update.machine_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_neogeo_machine_mode_strict(raw)?),
+        };
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_neogeo_region_strict(raw)?),
+        };
+        let parsed_bios = match update.bios_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_neogeo_bios_mode_strict(raw)?),
+        };
+
+        let prev = neogeo.config();
+        let next = NeoGeoConfig {
+            machine_mode: parsed_mode.unwrap_or(prev.machine_mode),
+            region: parsed_region.unwrap_or(prev.region),
+            crop_overscan: update.crop_overscan.unwrap_or(prev.crop_overscan),
+            sprite_limit: update.sprite_limit.unwrap_or(prev.sprite_limit),
+            bios_mode: parsed_bios.unwrap_or(prev.bios_mode),
+            dip_switches: update.dip_switches.unwrap_or(prev.dip_switches),
+        };
+        let dimensions_changed = prev.crop_overscan != next.crop_overscan;
+        let clear_rewind = neogeo.set_config(next);
+        return Ok(Some(snapshot_neogeo_machine(
+            neogeo,
+            clear_rewind,
+            dimensions_changed,
+        )));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO `"neogeo-bios"` on a live [`NeoGeoMachine`], reverting cleanly to
+/// Clean-Room HLE BIOS. Returns `Ok(true)` if cleared, `Ok(false)` if not a Neo Geo machine.
+pub fn clear_neogeo_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-neogeo")]
+    if let Some(neogeo) = machine.as_any_mut().downcast_mut::<NeoGeoMachine>() {
+        neogeo.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Cps` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpsRuntimeConfigUpdate {
+    pub board: Option<String>,
+    pub rotation: Option<String>,
+    pub tate_rotate_controls: Option<bool>,
+    pub players: Option<u8>,
+    pub region: Option<String>,
+    pub qsound_echo: Option<bool>,
+    pub dip_a: Option<u8>,
+    pub dip_b: Option<u8>,
+    pub dip_c: Option<u8>,
+}
+
+impl CpsRuntimeConfigUpdate {
+    /// Returns `true` when no CPS runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.board.is_none()
+            && self.rotation.is_none()
+            && self.tate_rotate_controls.is_none()
+            && self.players.is_none()
+            && self.region.is_none()
+            && self.qsound_echo.is_none()
+            && self.dip_a.is_none()
+            && self.dip_b.is_none()
+            && self.dip_c.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Cps` runtime configuration returned by
+/// [`apply_cps_runtime_config`] and [`inspect_cps_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpsRuntimeConfigSnapshot {
+    pub board: String,
+    pub effective_board: String,
+    pub rotation: String,
+    pub tate_rotate_controls: bool,
+    pub players: u8,
+    pub region: String,
+    pub qsound_echo: bool,
+    pub dip_a: u8,
+    pub dip_b: u8,
+    pub dip_c: u8,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub clear_rewind: bool,
+    pub dimensions_changed: bool,
+}
+
+#[cfg(feature = "sys-cps")]
+fn snapshot_cps_machine(
+    cps: &CpsMachine,
+    clear_rewind: bool,
+    dimensions_changed: bool,
+) -> CpsRuntimeConfigSnapshot {
+    let cfg = cps.config();
+    let (output_width, output_height) = cfg.rotation.output_dimensions();
+    CpsRuntimeConfigSnapshot {
+        board: String::from(cfg.board.as_str()),
+        effective_board: String::from(cps.effective_board().as_str()),
+        rotation: String::from(cfg.rotation.as_str()),
+        tate_rotate_controls: cfg.tate_rotate_controls,
+        players: cfg.players,
+        region: String::from(cfg.region.as_str()),
+        qsound_echo: cfg.qsound_echo,
+        dip_a: cfg.dip_a,
+        dip_b: cfg.dip_b,
+        dip_c: cfg.dip_c,
+        output_width,
+        output_height,
+        clear_rewind,
+        dimensions_changed,
+    }
+}
+
+#[cfg(feature = "sys-cps")]
+fn parse_cps_board_strict(raw: &str) -> Result<CpsBoardProfile, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(CpsBoardProfile::Auto),
+        "cps1" | "cps-1" => Ok(CpsBoardProfile::Cps1),
+        "cps1-qsound" | "cps1_qsound" | "cps1qsound" | "qsound" => Ok(CpsBoardProfile::Cps1Qsound),
+        "cps2" | "cps-2" => Ok(CpsBoardProfile::Cps2),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown CPS board profile '{raw}' (expected 'auto', 'cps1', 'cps1-qsound', or 'cps2')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-cps")]
+fn parse_cps_rotation_strict(raw: &str) -> Result<CpsRotation, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "normal" | "0" | "landscape" => Ok(CpsRotation::Normal),
+        "tate-cw" | "tate_cw" | "cw" | "90" => Ok(CpsRotation::TateCw),
+        "tate-ccw" | "tate_ccw" | "ccw" | "270" => Ok(CpsRotation::TateCcw),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown CPS rotation '{raw}' (expected 'normal', 'tate-cw', or 'tate-ccw')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-cps")]
+fn parse_cps_region_strict(raw: &str) -> Result<CpsRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "us" | "usa" | "ntsc-u" | "ntsc_u" | "ntsc" => Ok(CpsRegion::Us),
+        "jp" | "jpn" | "japan" | "ntsc-j" | "ntsc_j" => Ok(CpsRegion::Jp),
+        "eu" | "eur" | "europe" | "pal" => Ok(CpsRegion::Eu),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown CPS region '{raw}' (expected 'us', 'jp', or 'eu')"
+        ))),
+    }
+}
+
+/// Inspects the active Capcom CPS-1 / CPS-2 runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`CpsMachine`] (or `sys-cps` is disabled).
+#[must_use]
+pub fn inspect_cps_runtime_config(machine: &dyn NativeMachine) -> Option<CpsRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-cps")]
+    if let Some(cps) = machine.as_any().downcast_ref::<CpsMachine>() {
+        return Some(snapshot_cps_machine(cps, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`CpsRuntimeConfigUpdate`] to a live [`CpsMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`CpsMachine`] (or `sys-cps` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_cps_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &CpsRuntimeConfigUpdate,
+) -> Result<Option<CpsRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-cps")]
+    if let Some(cps) = machine.as_any_mut().downcast_mut::<CpsMachine>() {
+        let parsed_board = match update.board.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_cps_board_strict(raw)?),
+        };
+        let parsed_rotation = match update.rotation.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_cps_rotation_strict(raw)?),
+        };
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_cps_region_strict(raw)?),
+        };
+        let parsed_players = match update.players {
+            None => None,
+            Some(2) => Some(2),
+            Some(4) => Some(4),
+            Some(other) => {
+                return Err(NativeEngineError::Config(format!(
+                    "invalid CPS player count '{other}' (expected 2 or 4)"
+                )));
+            }
+        };
+
+        let prev = cps.config();
+        let next = CpsConfig {
+            board: parsed_board.unwrap_or(prev.board),
+            rotation: parsed_rotation.unwrap_or(prev.rotation),
+            tate_rotate_controls: update
+                .tate_rotate_controls
+                .unwrap_or(prev.tate_rotate_controls),
+            players: parsed_players.unwrap_or(prev.players),
+            region: parsed_region.unwrap_or(prev.region),
+            qsound_echo: update.qsound_echo.unwrap_or(prev.qsound_echo),
+            dip_a: update.dip_a.unwrap_or(prev.dip_a),
+            dip_b: update.dip_b.unwrap_or(prev.dip_b),
+            dip_c: update.dip_c.unwrap_or(prev.dip_c),
+        };
+        let dimensions_changed = prev.rotation.output_dimensions()
+            != next.rotation.output_dimensions()
+            || prev.rotation != next.rotation;
+        let clear_rewind = cps.set_config(next);
+        return Ok(Some(snapshot_cps_machine(
+            cps,
+            clear_rewind,
+            dimensions_changed,
+        )));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
 /// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast,
 /// Sega Saturn, and Sega 32X).
@@ -862,8 +1228,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
                 || saturn.slave_native_jit().is_native_active(),
             compilations: saturn.master_native_jit().compilations()
                 + saturn.slave_native_jit().compilations(),
-            jit_hits: saturn.master_native_jit().jit_hits()
-                + saturn.slave_native_jit().jit_hits(),
+            jit_hits: saturn.master_native_jit().jit_hits() + saturn.slave_native_jit().jit_hits(),
         });
     }
     #[cfg(feature = "sys-32x")]
@@ -885,7 +1250,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(18);
+    let mut out = Vec::with_capacity(20);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -922,6 +1287,10 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::Dc);
     #[cfg(feature = "sys-saturn")]
     out.push(SystemId::Saturn);
+    #[cfg(feature = "sys-neogeo")]
+    out.push(SystemId::NeoGeo);
+    #[cfg(feature = "sys-cps")]
+    out.push(SystemId::Cps);
     out
 }
 
@@ -957,6 +1326,10 @@ pub struct LoadSystemParams {
         alias = "sega32x_region",
         alias = "32xRegion",
         alias = "32x_region",
+        alias = "neogeoRegion",
+        alias = "neogeo_region",
+        alias = "cpsRegion",
+        alias = "cps_region",
         default
     )]
     pub region: Option<String>,
@@ -1018,12 +1391,7 @@ pub struct LoadSystemParams {
         default
     )]
     pub widescreen_16x9: Option<bool>,
-    #[serde(
-        rename = "dcCable",
-        alias = "dc_cable",
-        alias = "cable",
-        default
-    )]
+    #[serde(rename = "dcCable", alias = "dc_cable", alias = "cable", default)]
     pub dc_cable: Option<String>,
     #[serde(
         rename = "dcOitEnabled",
@@ -1092,11 +1460,7 @@ pub struct LoadSystemParams {
         default
     )]
     pub saturn_cart_slot: Option<String>,
-    #[serde(
-        rename = "saturnPadMode",
-        alias = "saturn_pad_mode",
-        default
-    )]
+    #[serde(rename = "saturnPadMode", alias = "saturn_pad_mode", default)]
     pub saturn_pad_mode: Option<String>,
     #[serde(rename = "saturnWasmJit", alias = "saturn_wasm_jit", default)]
     pub saturn_wasm_jit: Option<bool>,
@@ -1128,6 +1492,42 @@ pub struct LoadSystemParams {
     pub sega32x_wasm_jit: Option<bool>,
     #[serde(rename = "useWasmJit", alias = "use_wasm_jit", default)]
     pub use_wasm_jit: Option<bool>,
+    #[serde(
+        rename = "neogeoMachineMode",
+        alias = "neogeo_machine_mode",
+        alias = "neogeoMode",
+        alias = "neogeo_mode",
+        default
+    )]
+    pub neogeo_machine_mode: Option<String>,
+    #[serde(rename = "neogeoCropOverscan", alias = "neogeo_crop_overscan", default)]
+    pub neogeo_crop_overscan: Option<bool>,
+    #[serde(rename = "neogeoSpriteLimit", alias = "neogeo_sprite_limit", default)]
+    pub neogeo_sprite_limit: Option<bool>,
+    #[serde(rename = "neogeoBiosMode", alias = "neogeo_bios_mode", default)]
+    pub neogeo_bios_mode: Option<String>,
+    #[serde(rename = "neogeoDipSwitches", alias = "neogeo_dip_switches", default)]
+    pub neogeo_dip_switches: Option<u8>,
+    #[serde(rename = "cpsBoard", alias = "cps_board", default)]
+    pub cps_board: Option<String>,
+    #[serde(rename = "cpsRotation", alias = "cps_rotation", default)]
+    pub cps_rotation: Option<String>,
+    #[serde(
+        rename = "cpsTateRotateControls",
+        alias = "cps_tate_rotate_controls",
+        default
+    )]
+    pub cps_tate_rotate_controls: Option<bool>,
+    #[serde(rename = "cpsPlayers", alias = "cps_players", default)]
+    pub cps_players: Option<u8>,
+    #[serde(rename = "cpsQsoundEcho", alias = "cps_qsound_echo", default)]
+    pub cps_qsound_echo: Option<bool>,
+    #[serde(rename = "cpsDipA", alias = "cps_dip_a", default)]
+    pub cps_dip_a: Option<u8>,
+    #[serde(rename = "cpsDipB", alias = "cps_dip_b", default)]
+    pub cps_dip_b: Option<u8>,
+    #[serde(rename = "cpsDipC", alias = "cps_dip_c", default)]
+    pub cps_dip_c: Option<u8>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -1522,7 +1922,10 @@ pub fn create_native_machine_with_jit(
                         .as_deref()
                         .is_some_and(|s| s.trim().eq_ignore_ascii_case("bob"))
                 });
-                let use_wasm_jit = params.saturn_wasm_jit.or(params.use_wasm_jit).unwrap_or(false);
+                let use_wasm_jit = params
+                    .saturn_wasm_jit
+                    .or(params.use_wasm_jit)
+                    .unwrap_or(false);
                 let cfg = SaturnConfig {
                     region,
                     cart_slot,
@@ -1585,6 +1988,78 @@ pub fn create_native_machine_with_jit(
             #[cfg(not(feature = "sys-32x"))]
             Err(NativeEngineError::UnsupportedSystem(String::from(
                 "sys-32x feature disabled",
+            )))
+        }
+        SystemId::NeoGeo => {
+            #[cfg(feature = "sys-neogeo")]
+            {
+                let machine_mode = params
+                    .neogeo_machine_mode
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .map(NeoGeoMachineMode::parse_str)
+                    .unwrap_or(NeoGeoMachineMode::Aes);
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(NeoGeoRegion::parse_str)
+                    .unwrap_or(NeoGeoRegion::Us);
+                let bios_mode = params
+                    .neogeo_bios_mode
+                    .as_deref()
+                    .map(NeoGeoBiosMode::parse_str)
+                    .unwrap_or(NeoGeoBiosMode::Auto);
+                let cfg = NeoGeoConfig {
+                    machine_mode,
+                    region,
+                    crop_overscan: params.neogeo_crop_overscan.unwrap_or(false),
+                    sprite_limit: params.neogeo_sprite_limit.unwrap_or(true),
+                    bios_mode,
+                    dip_switches: params.neogeo_dip_switches.unwrap_or(0),
+                };
+                Ok(Box::new(NeoGeoMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-neogeo"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-neogeo feature disabled",
+            )))
+        }
+        SystemId::Cps => {
+            #[cfg(feature = "sys-cps")]
+            {
+                let board = params
+                    .cps_board
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .map(CpsBoardProfile::from_slug)
+                    .unwrap_or(CpsBoardProfile::Auto);
+                let rotation = params
+                    .cps_rotation
+                    .as_deref()
+                    .map(CpsRotation::from_slug)
+                    .unwrap_or(CpsRotation::Normal);
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(CpsRegion::from_slug)
+                    .unwrap_or(CpsRegion::Us);
+                let players = CpsConfig::normalize_players(params.cps_players.unwrap_or(2));
+                let cfg = CpsConfig {
+                    board,
+                    rotation,
+                    tate_rotate_controls: params.cps_tate_rotate_controls.unwrap_or(true),
+                    players,
+                    region,
+                    qsound_echo: params.cps_qsound_echo.unwrap_or(true),
+                    dip_a: params.cps_dip_a.unwrap_or(0xFF),
+                    dip_b: params.cps_dip_b.unwrap_or(0xFF),
+                    dip_c: params.cps_dip_c.unwrap_or(0xFF),
+                };
+                Ok(Box::new(CpsMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-cps"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-cps feature disabled",
             )))
         }
     }
@@ -1758,8 +2233,7 @@ where
         let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.tracks.len());
         for track in &sheet.tracks {
             files.push(
-                open_track(&track.filename)
-                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
+                open_track(&track.filename).map_err(|e| NativeEngineError::Media(e.to_string()))?,
             );
         }
         if let Some(dc) = machine.as_any_mut().downcast_mut::<DcMachine>() {
@@ -1808,8 +2282,8 @@ pub fn mount_synthetic_smoke(
             let rom = wasmulator_n64::build_synthetic_smoke_z64();
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
-        // `DcMachine`, `SaturnMachine`, and `Sega32xMachine` preload their clean-room built-in smoke workloads.
-        SystemId::Dc | SystemId::Saturn | SystemId::Sega32x => {}
+        // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, and `CpsMachine` preload their clean-room built-in smoke workloads.
+        SystemId::Dc | SystemId::Saturn | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps => {}
         _ => {}
     }
     Ok(())
@@ -1923,12 +2397,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_18_systems() {
+    fn native_factory_instantiates_all_20_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            18,
-            "all-systems default feature must compile all 18 systems"
+            20,
+            "all-systems default feature must compile all 20 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -2082,10 +2556,7 @@ mod tests {
         assert!(!snap.vi_aa_divot);
         assert!(!snap.vi_gamma);
         assert!(snap.widescreen_16x9);
-        assert_eq!(
-            snap.controller_paks,
-            ["rumble", "none", "mempak", "rumble"]
-        );
+        assert_eq!(snap.controller_paks, ["rumble", "none", "mempak", "rumble"]);
 
         // Invalid pak must fail atomically without mutating prior RSP mode.
         let bad = N64RuntimeConfigUpdate {
@@ -2559,7 +3030,10 @@ mod tests {
         assert!(mounted);
 
         // Verify Track 01 data exists and Track 02/03 audio sectors read all-zero silence.
-        let sat = machine.as_any_mut().downcast_mut::<SaturnMachine>().unwrap();
+        let sat = machine
+            .as_any_mut()
+            .downcast_mut::<SaturnMachine>()
+            .unwrap();
         let disc = sat
             .bus_mut()
             .cdblock
@@ -2574,7 +3048,10 @@ mod tests {
         let mut raw = [0xAAu8; RAW_SECTOR_SIZE];
         disc.read_sector_2352(tr2.index1_lba, &mut raw)
             .expect("read silent track 2 sector");
-        assert!(raw.iter().all(|&b| b == 0), "silent audio track must be zeroed");
+        assert!(
+            raw.iter().all(|&b| b == 0),
+            "silent audio track must be zeroed"
+        );
 
         // Machine must still boot and execute frames cleanly.
         let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
@@ -2658,8 +3135,7 @@ mod tests {
         assert_eq!(stats.enabled, sat.native_jit_enabled());
         assert_eq!(
             stats.active,
-            sat.master_native_jit().is_native_active()
-                || sat.slave_native_jit().is_native_active()
+            sat.master_native_jit().is_native_active() || sat.slave_native_jit().is_native_active()
         );
         assert_eq!(stats.compilations, expected_compilations);
         assert_eq!(stats.jit_hits, expected_hits);
@@ -2672,5 +3148,256 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "sys-neogeo")]
+    #[test]
+    fn neogeo_factory_runs_smoke_bios_saves_crop_config_and_dual_cpu_inspector() {
+        use wasmulator_neogeo::{
+            build_clean_room_hle_bios, build_synthetic_smoke_rom, firmware_ids, media_slots,
+            NeoGeoMachineMode, NeoGeoRegion, NEOGEO_MEMCARD_BYTES, NEOGEO_NVRAM_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("neogeo"),
+            neogeo_machine_mode: Some(String::from("mvs")),
+            region: Some(String::from("jp")),
+            neogeo_crop_overscan: Some(true),
+            neogeo_sprite_limit: Some(false),
+            neogeo_bios_mode: Some(String::from("hle")),
+            neogeo_dip_switches: Some(0x2A),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::NeoGeo, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::NeoGeo);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::NeoGeo).unwrap();
+
+        let snap0 = inspect_neogeo_runtime_config(machine.as_ref()).expect("Neo Geo config");
+        assert_eq!(snap0.machine_mode, "mvs");
+        assert_eq!(snap0.region, "jp");
+        assert!(snap0.crop_overscan);
+        assert!(!snap0.sprite_limit);
+        assert_eq!(snap0.bios_mode, "hle");
+        assert_eq!(snap0.dip_switches, 0x2A);
+        assert_eq!((snap0.output_width, snap0.output_height), (304, 224));
+
+        // Step frames in cropped 304×224 MVS mode.
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("Neo Geo display 0");
+        assert!(d0.presented);
+        assert_eq!((d0.width, d0.height), (304, 224));
+
+        // Dual-CPU DebugInspector exposes 68000 (0) + Z80 (1).
+        let insp = machine.inspector().expect("Neo Geo DebugInspector");
+        assert_eq!(insp.cpu_count(), 2);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "D0"));
+        assert!(insp.read_registers(1).iter().any(|r| r.name == "AF"));
+
+        // Atomic runtime config update (switch back to AES US 320×224, 96-sprite limit) + invalid rejection.
+        let upd = NeoGeoRuntimeConfigUpdate {
+            machine_mode: Some(String::from("aes")),
+            region: Some(String::from("us")),
+            crop_overscan: Some(false),
+            sprite_limit: Some(true),
+            bios_mode: Some(String::from("auto")),
+            dip_switches: Some(0x00),
+        };
+        let snap1 = apply_neogeo_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("Neo Geo updated");
+        assert_eq!(snap1.machine_mode, "aes");
+        assert_eq!(snap1.region, "us");
+        assert!(!snap1.crop_overscan);
+        assert!(snap1.sprite_limit);
+        assert_eq!(snap1.bios_mode, "auto");
+        assert_eq!(snap1.dip_switches, 0x00);
+        assert_eq!((snap1.output_width, snap1.output_height), (320, 224));
+        assert!(snap1.clear_rewind);
+        assert!(snap1.dimensions_changed);
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+        let d0_full = fb.meta(0).expect("Neo Geo full display 0");
+        assert_eq!((d0_full.width, d0_full.height), (320, 224));
+
+        let bad = NeoGeoRuntimeConfigUpdate {
+            machine_mode: Some(String::from("mvs")),
+            bios_mode: Some(String::from("bogus-bios")),
+            ..Default::default()
+        };
+        assert!(apply_neogeo_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_neogeo_runtime_config(machine.as_ref())
+                .unwrap()
+                .machine_mode,
+            "aes"
+        );
+
+        // Mount BYO neogeo-bios, clear it cleanly, mount smoke .neo + AES Memcard + MVS NVRAM.
+        let hle_bios = build_clean_room_hle_bios(NeoGeoMachineMode::Aes, NeoGeoRegion::Us);
+        machine
+            .mount_firmware(firmware_ids::NEOGEO_BIOS, hle_bios)
+            .unwrap();
+        assert!(clear_neogeo_firmware(machine.as_mut(), firmware_ids::NEOGEO_BIOS).unwrap());
+        machine
+            .mount_media(
+                media_slots::CART,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_synthetic_smoke_rom(),
+                )),
+            )
+            .unwrap();
+        machine
+            .mount_media(
+                media_slots::MEMCARD,
+                Box::new(MemoryBlockStorage::new_writable(vec![
+                    0u8;
+                    NEOGEO_MEMCARD_BYTES
+                ])),
+            )
+            .unwrap();
+        machine
+            .mount_media(
+                media_slots::NVRAM,
+                Box::new(MemoryBlockStorage::new_writable(vec![
+                    0u8;
+                    NEOGEO_NVRAM_BYTES
+                ])),
+            )
+            .unwrap();
+        fb.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-cps")]
+    #[test]
+    fn cps_factory_runs_smoke_boards_tate_eeprom_config_and_dual_cpu_inspector() {
+        use wasmulator_cps::{
+            build_synthetic_smoke_rom_for_board, media_slots, CpsEffectiveBoard, CPS_EEPROM_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("cps"),
+            cps_board: Some(String::from("cps2")),
+            cps_rotation: Some(String::from("tate-cw")),
+            cps_tate_rotate_controls: Some(true),
+            cps_players: Some(4),
+            region: Some(String::from("jp")),
+            cps_qsound_echo: Some(false),
+            cps_dip_a: Some(0xAA),
+            cps_dip_b: Some(0xBB),
+            cps_dip_c: Some(0xCC),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Cps, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Cps);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Cps).unwrap();
+
+        let snap0 = inspect_cps_runtime_config(machine.as_ref()).expect("CPS config");
+        assert_eq!(snap0.board, "cps2");
+        assert_eq!(snap0.effective_board, "cps2");
+        assert_eq!(snap0.rotation, "tate-cw");
+        assert!(snap0.tate_rotate_controls);
+        assert_eq!(snap0.players, 4);
+        assert_eq!(snap0.region, "jp");
+        assert!(!snap0.qsound_echo);
+        assert_eq!((snap0.dip_a, snap0.dip_b, snap0.dip_c), (0xAA, 0xBB, 0xCC));
+        assert_eq!((snap0.output_width, snap0.output_height), (224, 384));
+
+        // Step frames in TATE CW 224×384 mode.
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0_tate = fb.meta(0).expect("CPS TATE display 0");
+        assert!(d0_tate.presented);
+        assert_eq!((d0_tate.width, d0_tate.height), (224, 384));
+
+        // Dual-CPU DebugInspector exposes 68000 (0) + Z80 (1).
+        let insp = machine.inspector().expect("CPS DebugInspector");
+        assert_eq!(insp.cpu_count(), 2);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "D0"));
+        assert!(insp.read_registers(1).iter().any(|r| r.name == "AF"));
+
+        // Switch dynamically to Normal 384×224 CPS-1 QSound 2P + atomic invalid rejection.
+        let upd = CpsRuntimeConfigUpdate {
+            board: Some(String::from("cps1-qsound")),
+            rotation: Some(String::from("normal")),
+            tate_rotate_controls: Some(false),
+            players: Some(2),
+            region: Some(String::from("eu")),
+            qsound_echo: Some(true),
+            dip_a: Some(0xFE),
+            dip_b: Some(0xFD),
+            dip_c: Some(0xFC),
+        };
+        let snap1 = apply_cps_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("CPS updated");
+        assert_eq!(snap1.board, "cps1-qsound");
+        assert_eq!(snap1.effective_board, "cps1-qsound");
+        assert_eq!(snap1.rotation, "normal");
+        assert!(!snap1.tate_rotate_controls);
+        assert_eq!(snap1.players, 2);
+        assert_eq!(snap1.region, "eu");
+        assert!(snap1.qsound_echo);
+        assert_eq!((snap1.dip_a, snap1.dip_b, snap1.dip_c), (0xFE, 0xFD, 0xFC));
+        assert_eq!((snap1.output_width, snap1.output_height), (384, 224));
+        assert!(snap1.clear_rewind);
+        assert!(snap1.dimensions_changed);
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+        let d0_norm = fb.meta(0).expect("CPS landscape display 0");
+        assert_eq!((d0_norm.width, d0_norm.height), (384, 224));
+
+        let bad = CpsRuntimeConfigUpdate {
+            board: Some(String::from("cps1")),
+            players: Some(3),
+            ..Default::default()
+        };
+        assert!(apply_cps_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_cps_runtime_config(machine.as_ref()).unwrap().board,
+            "cps1-qsound"
+        );
+
+        // Mount explicit CPS-2 smoke ROM + writable 93C46 EEPROM slot 1.
+        machine
+            .mount_media(
+                media_slots::ROMSET,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_synthetic_smoke_rom_for_board(CpsEffectiveBoard::Cps2),
+                )),
+            )
+            .unwrap();
+        machine
+            .mount_media(
+                media_slots::EEPROM,
+                Box::new(MemoryBlockStorage::new_writable(vec![
+                    0u8;
+                    CPS_EEPROM_BYTES
+                ])),
+            )
+            .unwrap();
+        fb.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
     }
 }

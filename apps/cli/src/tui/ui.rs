@@ -464,6 +464,37 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::NeoGeo {
+        let crop = if app.neogeo_crop_overscan {
+            "304"
+        } else {
+            "320"
+        };
+        let spr = if app.neogeo_sprite_limit {
+            "96Spr"
+        } else {
+            "Unlim"
+        };
+        let bios = if app.neogeo_byo_bios { "BYO" } else { "HLE" };
+        Span::styled(
+            format!(
+                " CPU:{} [{} {}|{crop}x224|{spr}|{bios}] ",
+                app.inspector_cache.cpu_label, app.neogeo_mode_label, app.neogeo_region_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Cps {
+        let echo = if app.cps_qsound_echo { "|Echo" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}|{}P{echo}] ",
+                app.inspector_cache.cpu_label,
+                app.cps_board_label,
+                app.cps_rotation_label,
+                app.cps_players
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -538,7 +569,10 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .map(|m| (m.width, m.height))
             .unwrap_or((640, 480));
         let aspect = if app.dc_widescreen { "16:9" } else { "4:3" };
-        format!(" {w}x{h} {aspect} {} {}", app.dc_cable_label, app.dc_region_label)
+        format!(
+            " {w}x{h} {aspect} {} {}",
+            app.dc_cable_label, app.dc_region_label
+        )
     } else if sys == SystemId::Saturn {
         let (w, h) = app
             .framebuffer
@@ -559,6 +593,35 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .map(|m| (m.width, m.height))
             .unwrap_or((320, 224));
         format!(" {w}x{h} 4:3 {}", app.sega32x_region_label)
+    } else if sys == SystemId::NeoGeo {
+        let default_w = if app.neogeo_crop_overscan { 304 } else { 320 };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((default_w, 224));
+        format!(
+            " {w}x{h} 4:3 {} {}",
+            app.neogeo_mode_label, app.neogeo_region_label
+        )
+    } else if sys == SystemId::Cps {
+        let (default_w, default_h) = if app.cps_is_tate {
+            (224, 384)
+        } else {
+            (384, 224)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((default_w, default_h));
+        let dar = if w < h { "3:4" } else { "4:3" };
+        format!(
+            " {w}x{h} {dar} {} {}",
+            app.cps_board_label, app.cps_rotation_label
+        )
     } else {
         app.framebuffer
             .meta(0)
@@ -620,6 +683,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dc = sys == SystemId::Dc;
     let is_saturn = sys == SystemId::Saturn;
     let is_sega32x = sys == SystemId::Sega32x;
+    let is_neogeo = sys == SystemId::NeoGeo;
+    let is_cps = sys == SystemId::Cps;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -654,6 +719,13 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_sega32x {
         format!(
             " [2] CPU: {} ({}/{}) [F3=68k/Z80/MSH2/SSH2] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
+        )
+    } else if is_neogeo || is_cps {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=68k/Z80] & Breakpoints ",
             cache.cpu_label,
             cache.selected_cpu_id + 1,
             cache.cpu_count
@@ -1427,6 +1499,64 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_neogeo {
+        if let Some(cpu_sum) = &cache.neogeo_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Dual-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.neogeo_z80_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Z80A: PC:{:04X} AF:{:04X} BC:{:04X} DE:{:04X} HL:{:04X} SP:{:04X}",
+                    find_r(&cache.neogeo_z80_registers, "PC") & 0xFFFF,
+                    find_r(&cache.neogeo_z80_registers, "AF") & 0xFFFF,
+                    find_r(&cache.neogeo_z80_registers, "BC") & 0xFFFF,
+                    find_r(&cache.neogeo_z80_registers, "DE") & 0xFFFF,
+                    find_r(&cache.neogeo_z80_registers, "HL") & 0xFFFF,
+                    find_r(&cache.neogeo_z80_registers, "SP") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    if is_cps {
+        if let Some(cpu_sum) = &cache.cps_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Dual-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.cps_z80_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Z80A: PC:{:04X} AF:{:04X} BC:{:04X} DE:{:04X} HL:{:04X} SP:{:04X}",
+                    find_r(&cache.cps_z80_registers, "PC") & 0xFFFF,
+                    find_r(&cache.cps_z80_registers, "AF") & 0xFFFF,
+                    find_r(&cache.cps_z80_registers, "BC") & 0xFFFF,
+                    find_r(&cache.cps_z80_registers, "DE") & 0xFFFF,
+                    find_r(&cache.cps_z80_registers, "HL") & 0xFFFF,
+                    find_r(&cache.cps_z80_registers, "SP") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
@@ -1439,7 +1569,10 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         || (is_x68k && app.x68k_is_030)
     {
         8
-    } else if ((is_snes || is_md || is_sega32x) && cache.selected_cpu_id != 1) || is_x68k {
+    } else if ((is_snes || is_md || is_sega32x || is_neogeo || is_cps)
+        && cache.selected_cpu_id != 1)
+        || is_x68k
+    {
         6
     } else {
         4
@@ -1623,6 +1756,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dc = sys == SystemId::Dc;
     let is_saturn = sys == SystemId::Saturn;
     let is_sega32x = sys == SystemId::Sega32x;
+    let is_neogeo = sys == SystemId::NeoGeo;
+    let is_cps = sys == SystemId::Cps;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1669,6 +1804,16 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(
             " [4] 32X MARS COMM / SuperVDP / MD VDP / PWM+YM2612 (SL:{:03}) ",
             v.scanline
+        )
+    } else if is_neogeo {
+        format!(
+            " [4] Neo Geo LSPC2 / Fix / Palette / YM2610 (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_cps {
+        format!(
+            " [4] {} PPU / Scroll1-3 / Obj / Audio / EEPROM (SL:{:03}) ",
+            app.cps_board_label, v.scanline
         )
     } else if is_snes {
         format!(
@@ -2020,6 +2165,42 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // SNK Neo Geo LSPC2 & YM2610 telemetry
+    if is_neogeo {
+        if let Some(lspc2) = &app.inspector_cache.neogeo_lspc2_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {lspc2}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.neogeo_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // Capcom CPS-1 / CPS-2 PPU, TATE & Audio/EEPROM telemetry
+    if is_cps {
+        if let Some(ppu) = &app.inspector_cache.cps_ppu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {ppu}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.cps_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -2307,17 +2488,26 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows =
-            if is_snes || is_nds || is_gba || is_gb || is_pce || is_md || is_pc98 || is_sega32x {
-                4
-            } else {
-                2
-            };
+        let max_rows = if is_snes
+            || is_nds
+            || is_gba
+            || is_gb
+            || is_pce
+            || is_md
+            || is_pc98
+            || is_sega32x
+            || is_neogeo
+            || is_cps
+        {
+            4
+        } else {
+            2
+        };
         for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
             for &rgba in chunk {
-                let (r, g, b) = if is_gb || is_pce || is_sms || is_x68k {
+                let (r, g, b) = if is_gb || is_pce || is_sms || is_x68k || is_neogeo || is_cps {
                     (
                         (rgba & 0xFF) as u8,
                         ((rgba >> 8) & 0xFF) as u8,
@@ -2436,6 +2626,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dc = app.machine.descriptor().id == SystemId::Dc;
     let is_saturn = app.machine.descriptor().id == SystemId::Saturn;
     let is_sega32x = app.machine.descriptor().id == SystemId::Sega32x;
+    let is_neogeo = app.machine.descriptor().id == SystemId::NeoGeo;
+    let is_cps = app.machine.descriptor().id == SystemId::Cps;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -2480,6 +2672,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z=A x=B 5=C d=X a=Y 6=Z w/e=L/R i/j/k/l=3DStick] [F3]Quad-CPU [F6]Mesh [F11]Deint [F12]Scale [M]3D/6B [?]Help"
     } else if is_sega32x {
         " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]Quad-CPU [F6]3B/6B [F12]Comp [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
+    } else if is_neogeo {
+        " [z=A x=B a=C d=D Ret=Start s=Sel w=Coin e=Svc 5=Test] [F3]68k/Z80 [F6]Crop304 [F11]96Spr [F5/F9]State [r/R]Rewind [?]Help"
+    } else if is_cps {
+        " [z=LP x=MP e=HP a=LK s=MK d=HK Ret=Start w=Coin 5=Svc 6=Test] [F3]68k/Z80 [F6]TATE [F11]Echo [F5/F9]State [r/R]Rewind [?]Help"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2552,6 +2748,10 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   Saturn Dbg: F3/C=MSH2/SSH2/DSP/68k  F6=Mesh  F11=Bob/Weave  F12=Scale(1x-4x)\n\
   32X Pad   : Z=A  X=B  E=C  D=X  A=Y  W=Z  S=Mode  Enter=Start\n\
   32X Debug : F3/C=68k/Z80/MSH2/SSH2  F6=3B/6B Pad  F12=Composite Blend\n\
+  Neo Geo   : Z=A  X=B  A=C  D=D  Enter=Start  S=Sel  W=Coin  E=Svc  5=Test\n\
+              F3/C=68k/Z80  F6=Crop(320/304)  F11=96-Sprite Limit\n\
+  CPS-1/2   : Z=LP X=MP E=HP A=LK S=MK D=HK Enter=Start W=Coin 5=Svc 6=Test\n\
+              F3/C=68k/Z80  F6=TATE Rotation(0/CW/CCW)  F11=QSound Echo\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\

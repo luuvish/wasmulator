@@ -54,9 +54,9 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    dc_media_slots, flush_x68k_persistent_save, md_media_slots, mount_launch_assets,
-    n64_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
-    sms_media_slots, MachineFactory, MachineLaunchConfig,
+    cps_media_slots, dc_media_slots, flush_x68k_persistent_save, md_media_slots,
+    mount_launch_assets, n64_media_slots, neogeo_media_slots, psp_media_slots, psx_media_slots,
+    saturn_media_slots, sega32x_media_slots, sms_media_slots, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -246,10 +246,7 @@ pub fn execute_bench(
         n64_scale: args.n64_scale,
         n64_rsp_mode: args.n64_rsp.clone(),
         n64_rdp_mode: args.n64_rdp.clone(),
-        n64_expansion_pak: resolve_bool_override(
-            args.n64_expansion_pak,
-            args.no_n64_expansion_pak,
-        ),
+        n64_expansion_pak: resolve_bool_override(args.n64_expansion_pak, args.no_n64_expansion_pak),
         n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
         n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
         n64_widescreen: args.n64_widescreen,
@@ -287,6 +284,26 @@ pub fn execute_bench(
             args.no_sega32x_composite,
         ),
         sega32x_wasm_jit: args.sega32x_wasm_jit,
+        neogeo_mode: args.neogeo_mode.clone(),
+        neogeo_crop_overscan: resolve_bool_override(
+            args.neogeo_crop_overscan,
+            args.no_neogeo_crop_overscan,
+        ),
+        neogeo_sprite_limit: resolve_bool_override(
+            args.neogeo_sprite_limit,
+            args.no_neogeo_sprite_limit,
+        ),
+        neogeo_bios_mode: args.neogeo_bios_mode.clone(),
+        neogeo_dip_switches: args.neogeo_dip,
+        cps_board: args.cps_board.clone(),
+        cps_rotation: args.cps_rotation.clone(),
+        cps_tate_rotate_controls: resolve_bool_override(
+            args.cps_tate_rotate_controls,
+            args.no_cps_tate_rotate_controls,
+        ),
+        cps_players: args.cps_players,
+        cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
+        cps_dips: args.cps_dips.clone(),
         writable_file_backing: system != SystemId::Pc98,
     };
     let mut machine = factory.create(&config)?;
@@ -610,6 +627,22 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == sega32x_media_slots::CARTRIDGE)
         {
             String::from("32x-synthetic-smoke.32x")
+        } else if system == SystemId::NeoGeo
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == neogeo_media_slots::CART)
+        {
+            String::from("neogeo-synthetic-smoke.neo")
+        } else if system == SystemId::Cps
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == cps_media_slots::ROMSET)
+        {
+            String::from("cps-synthetic-smoke.cps")
         } else {
             config.media_display_label()
         }
@@ -726,7 +759,9 @@ mod tests {
         feature = "sys-n64",
         feature = "sys-dc",
         feature = "sys-saturn",
-        feature = "sys-32x"
+        feature = "sys-32x",
+        feature = "sys-neogeo",
+        feature = "sys-cps"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1186,5 +1221,49 @@ mod tests {
         .unwrap();
         assert_eq!(m32x_ir.system, "32x");
         assert_ne!(m32x_ir.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-neogeo")]
+    #[test]
+    fn execute_bench_neogeo_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("neogeo")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "neogeo");
+        assert_eq!(report.media, "neogeo-synthetic-smoke.neo");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-cps")]
+    #[test]
+    fn execute_bench_cps_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("cps")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "cps");
+        assert_eq!(report.media, "cps-synthetic-smoke.cps");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
     }
 }

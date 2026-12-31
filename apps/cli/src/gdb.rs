@@ -1119,7 +1119,10 @@ pub const SCU_DSP_GDB_REGS: &[(&str, &str, u8)] = &[
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
-    (matches!(system, SystemId::Md | SystemId::X68k) && selected_cpu == 0)
+    (matches!(
+        system,
+        SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+    ) && selected_cpu == 0)
         || matches!(system, SystemId::N64 | SystemId::Saturn)
         || (matches!(system, SystemId::Sega32x) && selected_cpu != 1)
 }
@@ -1169,19 +1172,21 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::Md | SystemId::X68k | SystemId::Sega32x, 0) | (SystemId::Saturn, 3) => {
-            M68K_GDB_REGS
-                .iter()
-                .map(|&(gdb_name, insp_name, bits)| {
-                    let value = regs
-                        .iter()
-                        .find(|r| r.name.eq_ignore_ascii_case(insp_name))
-                        .map(|r| u64::from(r.value))
-                        .unwrap_or(0);
-                    (gdb_name.to_string(), insp_name.to_string(), bits, value)
-                })
-                .collect()
-        }
+        (
+            SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
+            0,
+        )
+        | (SystemId::Saturn, 3) => M68K_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
         (SystemId::Saturn, 0 | 1) | (SystemId::Sega32x, 2 | 3) => SH2_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
@@ -1205,7 +1210,7 @@ fn gdb_register_entries(
             })
             .collect(),
         (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _)
-        | (SystemId::Md | SystemId::Sega32x, 1) => Z80_GDB_REGS
+        | (SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps, 1) => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -1463,15 +1468,19 @@ fn build_target_xml(
         return xml;
     }
     match (system, selected_cpu) {
-        (SystemId::Md | SystemId::X68k | SystemId::Sega32x, 0) | (SystemId::Saturn, 3) => {
-            xml.push_str("<architecture>m68k</architecture>")
-        }
+        (
+            SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
+            0,
+        )
+        | (SystemId::Saturn, 3) => xml.push_str("<architecture>m68k</architecture>"),
         (SystemId::Saturn, 0 | 1) | (SystemId::Sega32x, 2 | 3) => {
             xml.push_str("<architecture>sh2</architecture>")
         }
         (SystemId::Saturn, 2) => xml.push_str("<architecture>scu-dsp</architecture>"),
         (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _)
-        | (SystemId::Md | SystemId::Sega32x, 1) => xml.push_str("<architecture>z80</architecture>"),
+        | (SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps, 1) => {
+            xml.push_str("<architecture>z80</architecture>")
+        }
         (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
         (SystemId::Nds | SystemId::Gba, _) | (SystemId::Dc, 1) => {
             xml.push_str("<architecture>arm</architecture>")
@@ -1484,8 +1493,10 @@ fn build_target_xml(
         || (system == SystemId::Dc && selected_cpu == 1)
     {
         "org.gnu.gdb.arm.core"
-    } else if (matches!(system, SystemId::Md | SystemId::X68k | SystemId::Sega32x)
-        && selected_cpu == 0)
+    } else if (matches!(
+        system,
+        SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+    ) && selected_cpu == 0)
         || (system == SystemId::Saturn && selected_cpu == 3)
     {
         "org.gnu.gdb.m68k.core"
@@ -1542,6 +1553,10 @@ const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'st
         (SystemId::Nds, 1) => Some("ARM7TDMI"),
         (SystemId::Md, 0) => Some("M68000"),
         (SystemId::Md, 1) => Some("Z80"),
+        (SystemId::NeoGeo, 0) => Some("M68000"),
+        (SystemId::NeoGeo, 1) => Some("Z80"),
+        (SystemId::Cps, 0) => Some("M68000"),
+        (SystemId::Cps, 1) => Some("Z80"),
         (SystemId::Snes, 0) => Some("65C816"),
         (SystemId::Snes, 1) => Some("SPC700"),
         (SystemId::Pc88, 0) => Some("Main Z80"),
@@ -1896,8 +1911,10 @@ impl GdbSession {
                                 | SystemId::N64
                                 | SystemId::Dc
                                 | SystemId::Saturn
-                        ) || (matches!(system, SystemId::Md | SystemId::X68k)
-                            && self.selected_cpu == 0)
+                        ) || (matches!(
+                            system,
+                            SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+                        ) && self.selected_cpu == 0)
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
@@ -1941,8 +1958,10 @@ impl GdbSession {
                                 | SystemId::N64
                                 | SystemId::Dc
                                 | SystemId::Saturn
-                        ) || (matches!(system, SystemId::Md | SystemId::X68k)
-                            && self.selected_cpu == 0)
+                        ) || (matches!(
+                            system,
+                            SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+                        ) && self.selected_cpu == 0)
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
@@ -2218,8 +2237,14 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
             {
                 8
             } else if sys_id == SystemId::Snes
-                || (matches!(sys_id, SystemId::Md | SystemId::X68k | SystemId::Sega32x)
-                    && selected_cpu == 0)
+                || (matches!(
+                    sys_id,
+                    SystemId::Md
+                        | SystemId::X68k
+                        | SystemId::Sega32x
+                        | SystemId::NeoGeo
+                        | SystemId::Cps
+                ) && selected_cpu == 0)
                 || addr > 0xFFFF
             {
                 6
@@ -2265,6 +2290,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::Sega32x, 1) => "Z80 (Sound)",
                         (SystemId::Sega32x, 2) => "Master SH-2 (23 MHz)",
                         (SystemId::Sega32x, 3) => "Slave SH-2 (23 MHz)",
+                        (SystemId::NeoGeo, 0) => "M68000 (12 MHz)",
+                        (SystemId::NeoGeo, 1) => "Z80A (4 MHz)",
+                        (SystemId::Cps, 0) => "M68000 (CPS)",
+                        (SystemId::Cps, 1) => "Z80A (Sound)",
                         _ => "CPU",
                     }
                 };
@@ -2317,7 +2346,12 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         }
                     } else if matches!(
                         sys_id,
-                        SystemId::Pc88 | SystemId::Md | SystemId::N64 | SystemId::Dc
+                        SystemId::Pc88
+                            | SystemId::Md
+                            | SystemId::N64
+                            | SystemId::Dc
+                            | SystemId::NeoGeo
+                            | SystemId::Cps
                     ) && (arg.eq_ignore_ascii_case("main")
                         || arg.eq_ignore_ascii_case("m68k")
                         || arg.eq_ignore_ascii_case("vr4300")
@@ -2328,7 +2362,12 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         Ok(0u8)
                     } else if matches!(
                         sys_id,
-                        SystemId::Pc88 | SystemId::Md | SystemId::N64 | SystemId::Dc
+                        SystemId::Pc88
+                            | SystemId::Md
+                            | SystemId::N64
+                            | SystemId::Dc
+                            | SystemId::NeoGeo
+                            | SystemId::Cps
                     ) && (arg.eq_ignore_ascii_case("sub")
                         || arg.eq_ignore_ascii_case("z80")
                         || arg.eq_ignore_ascii_case("rsp")
@@ -2736,10 +2775,7 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         n64_scale: args.n64_scale,
         n64_rsp_mode: args.n64_rsp.clone(),
         n64_rdp_mode: args.n64_rdp.clone(),
-        n64_expansion_pak: resolve_bool_override(
-            args.n64_expansion_pak,
-            args.no_n64_expansion_pak,
-        ),
+        n64_expansion_pak: resolve_bool_override(args.n64_expansion_pak, args.no_n64_expansion_pak),
         n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
         n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
         n64_widescreen: args.n64_widescreen,
@@ -2777,6 +2813,26 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.no_sega32x_composite,
         ),
         sega32x_wasm_jit: args.sega32x_wasm_jit,
+        neogeo_mode: args.neogeo_mode.clone(),
+        neogeo_crop_overscan: resolve_bool_override(
+            args.neogeo_crop_overscan,
+            args.no_neogeo_crop_overscan,
+        ),
+        neogeo_sprite_limit: resolve_bool_override(
+            args.neogeo_sprite_limit,
+            args.no_neogeo_sprite_limit,
+        ),
+        neogeo_bios_mode: args.neogeo_bios_mode.clone(),
+        neogeo_dip_switches: args.neogeo_dip,
+        cps_board: args.cps_board.clone(),
+        cps_rotation: args.cps_rotation.clone(),
+        cps_tate_rotate_controls: resolve_bool_override(
+            args.cps_tate_rotate_controls,
+            args.no_cps_tate_rotate_controls,
+        ),
+        cps_players: args.cps_players,
+        cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
+        cps_dips: args.cps_dips.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -4256,7 +4312,9 @@ mod tests {
 
         // Dual CPU threads: thread 1 = SH-4, thread 2 = ARM7DI AICA.
         assert_eq!(
-            session.handle_command(&mut machine, "qfThreadInfo").unwrap(),
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
             RspAction::Reply(String::from("m1,2"))
         );
         assert_eq!(
@@ -4315,9 +4373,7 @@ mod tests {
 
         // Write R4 (regnum 4) = 0x12345678 (LE: 78563412) and verify round-trip.
         assert_eq!(
-            session
-                .handle_command(&mut machine, "P4=78563412")
-                .unwrap(),
+            session.handle_command(&mut machine, "P4=78563412").unwrap(),
             RspAction::Reply(String::from("OK"))
         );
         assert_eq!(

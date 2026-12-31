@@ -24,8 +24,8 @@ mod enabled {
 
     use serde::{Deserialize, Serialize};
     use wasmulator_local_server::{
-        HostKind, LocalServerConfig, LocalServerHandle, DEFAULT_REWIND_CAP_MB,
-        DEFAULT_SERVER_PORT, LOCAL_SERVER_PROTOCOL_VERSION, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+        HostKind, LocalServerConfig, LocalServerHandle, DEFAULT_REWIND_CAP_MB, DEFAULT_SERVER_PORT,
+        LOCAL_SERVER_PROTOCOL_VERSION, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
     };
 
     use crate::cli::{
@@ -99,9 +99,7 @@ mod enabled {
     #[must_use]
     pub fn build_server_config(args: &ServeArgs) -> LocalServerConfig {
         let default_cfg = LocalServerConfig::default();
-        let rewind_cap_mb = args
-            .rewind_mb
-            .clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB);
+        let rewind_cap_mb = args.rewind_mb.clamp(MIN_REWIND_CAP_MB, MAX_REWIND_CAP_MB);
         LocalServerConfig {
             port: args.port,
             allow_lan: args.allow_lan,
@@ -253,7 +251,10 @@ mod enabled {
             assert_eq!(cfg.saves_dir, Some(PathBuf::from("/tmp/saves")));
             assert_eq!(cfg.firmware_dir, Some(PathBuf::from("/tmp/fw")));
             assert_eq!(cfg.serve_web_dir, Some(PathBuf::from("apps/web/dist")));
-            assert_eq!(cfg.allow_origins, vec![String::from("https://play.example")]);
+            assert_eq!(
+                cfg.allow_origins,
+                vec![String::from("https://play.example")]
+            );
             assert_eq!(cfg.rewind_cap_mb, 384);
             assert!(!cfg.prefer_cranelift);
         }

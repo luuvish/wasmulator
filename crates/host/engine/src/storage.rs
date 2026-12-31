@@ -141,26 +141,40 @@ pub struct GrowableHostSaveStorage {
     path: PathBuf,
     file: Option<File>,
     len: u64,
+    fill_byte: u8,
     dirty: bool,
 }
 
 impl GrowableHostSaveStorage {
     /// Opens an existing save file or defers creation until first write.
     pub fn open_or_defer(path: PathBuf) -> io::Result<Self> {
+        Self::open_or_defer_with_capacity(path, 0, 0x00)
+    }
+
+    /// Opens an existing save file or defers creation with a fixed logical capacity and blank fill
+    /// byte (`fill_byte`) for systems whose persistence layer clamps flushes to `storage.len()`
+    /// (e.g. Neo Geo 2 KiB Memory Card / 64 KiB MVS NVRAM and CPS 128 B 93C46 EEPROM).
+    pub fn open_or_defer_with_capacity(
+        path: PathBuf,
+        default_len: u64,
+        fill_byte: u8,
+    ) -> io::Result<Self> {
         if path.is_file() {
             let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-            let len = file.metadata()?.len();
+            let len = file.metadata()?.len().max(default_len);
             Ok(Self {
                 path,
                 file: Some(file),
                 len,
+                fill_byte,
                 dirty: false,
             })
         } else {
             Ok(Self {
                 path,
                 file: None,
-                len: 0,
+                len: default_len,
+                fill_byte,
                 dirty: false,
             })
         }
@@ -169,6 +183,15 @@ impl GrowableHostSaveStorage {
     /// Convenience alias accepting `&Path` (used by CLI battery SRAM helpers).
     pub fn open_or_create(path: &Path) -> io::Result<Self> {
         Self::open_or_defer(path.to_path_buf())
+    }
+
+    /// Convenience alias accepting `&Path` with a default logical capacity and blank fill byte.
+    pub fn open_or_create_with_capacity(
+        path: &Path,
+        default_len: u64,
+        fill_byte: u8,
+    ) -> io::Result<Self> {
+        Self::open_or_defer_with_capacity(path.to_path_buf(), default_len, fill_byte)
     }
 
     fn ensure_open(&mut self) -> Result<&mut File, StorageError> {
@@ -218,12 +241,26 @@ impl BlockStorage for GrowableHostSaveStorage {
             return Ok(0);
         }
         let Some(file) = self.file.as_mut() else {
-            return Ok(0);
+            out[..to_read].fill(self.fill_byte);
+            return Ok(to_read);
         };
+        let file_len = file
+            .metadata()
+            .map_err(|e| StorageError::Io(e.to_string()))?
+            .len();
+        if offset >= file_len {
+            out[..to_read].fill(self.fill_byte);
+            return Ok(to_read);
+        }
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.read(&mut out[..to_read])
-            .map_err(|e| StorageError::Io(e.to_string()))
+        let n = file
+            .read(&mut out[..to_read])
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        if n < to_read {
+            out[n..to_read].fill(self.fill_byte);
+        }
+        Ok(to_read)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
@@ -282,7 +319,21 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "gdi" | "cdi" | "vmu" | "vms" | "dci" => Some(SystemId::Dc),
         "bup" => Some(SystemId::Saturn),
         "32x" => Some(SystemId::Sega32x),
+        "neo" => Some(SystemId::NeoGeo),
+        "cps" | "cps1" | "cps2" => Some(SystemId::Cps),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
+        _ => None,
+    }
+}
+
+/// Returns the default `(byte_capacity, blank_fill_byte)` for fixed-size persistent save slots
+/// whose system engines clamp flushes to `storage.len()`.
+#[must_use]
+pub const fn default_save_capacity_for_slot(system: SystemId, slot_id: u8) -> Option<(u64, u8)> {
+    match (system, slot_id) {
+        (SystemId::NeoGeo, 1) => Some((2 * 1024, 0x00)),
+        (SystemId::NeoGeo, 2) => Some((64 * 1024, 0x00)),
+        (SystemId::Cps, 1) => Some((128, 0xFF)),
         _ => None,
     }
 }
@@ -325,6 +376,9 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::Saturn, "bup" | "sav" | "bup1" | "int") => 1,
         (SystemId::Saturn, "bup2" | "cart" | "bupcart") => 2,
         (SystemId::Sega32x, "srm" | "sav" | "eep" | "ram") => 1,
+        (SystemId::NeoGeo, "mem" | "mcr" | "sav") => 1,
+        (SystemId::NeoGeo, "nv" | "nvram" | "srm") => 2,
+        (SystemId::Cps, "eep" | "nv" | "nvram" | "sav" | "srm") => 1,
         _ => 0,
     }
 }
@@ -442,7 +496,13 @@ mod tests {
         for ext in ["gdi", "cdi", "vmu", "vms", "dci", "GDI", "CDI", "VMU"] {
             assert_eq!(infer_system_from_extension(ext), Some(SystemId::Dc));
         }
-        for disc in ["disc.gdi", "disc.chd", "disc.cdi", "homebrew.elf", "1st_read.bin"] {
+        for disc in [
+            "disc.gdi",
+            "disc.chd",
+            "disc.cdi",
+            "homebrew.elf",
+            "1st_read.bin",
+        ] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::Dc, Path::new(disc)),
                 0
@@ -475,7 +535,13 @@ mod tests {
         assert_eq!(infer_system_from_extension("32x"), Some(SystemId::Sega32x));
         assert_eq!(infer_system_from_extension("32X"), Some(SystemId::Sega32x));
 
-        for disc in ["game.cue", "game.chd", "game.iso", "homebrew.elf", "boot.bin"] {
+        for disc in [
+            "game.cue",
+            "game.chd",
+            "game.iso",
+            "homebrew.elf",
+            "boot.bin",
+        ] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::Saturn, Path::new(disc)),
                 0
@@ -503,6 +569,47 @@ mod tests {
         for save in ["game.srm", "game.sav", "game.eep", "game.ram"] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::Sega32x, Path::new(save)),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn infers_neogeo_and_cps_extensions_and_media_slots() {
+        assert_eq!(infer_system_from_extension("neo"), Some(SystemId::NeoGeo));
+        assert_eq!(infer_system_from_extension("NEO"), Some(SystemId::NeoGeo));
+        for ext in ["cps", "cps1", "cps2", "CPS", "CPS1", "CPS2"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Cps));
+        }
+
+        for cart in ["game.neo", "game.zip", "game.bin", "game.rom"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(cart)),
+                0
+            );
+        }
+        for memcard in ["card.mem", "card.mcr", "card.sav"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(memcard)),
+                1
+            );
+        }
+        for nvram in ["mvs.nv", "mvs.nvram", "mvs.srm"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(nvram)),
+                2
+            );
+        }
+
+        for romset in ["game.cps", "game.cps1", "game.cps2", "game.zip", "game.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Cps, Path::new(romset)),
+                0
+            );
+        }
+        for save in ["game.eep", "game.nv", "game.nvram", "game.sav", "game.srm"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Cps, Path::new(save)),
                 1
             );
         }

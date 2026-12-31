@@ -17,8 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError};
 use wasmulator_native_engine::{
-    infer_system_from_extension, open_host_file_lru, GrowableHostSaveStorage,
-    DEFAULT_HOST_LRU_BLOCKS,
+    default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,
+    GrowableHostSaveStorage, DEFAULT_HOST_LRU_BLOCKS,
 };
 use wasmulator_runtime::{LruBlockCache, LRU_BLOCK_SIZE};
 
@@ -346,6 +346,25 @@ impl ServerMediaManager {
         })?;
         let target = jail.resolve_for_write(rel_path)?;
         Ok(Box::new(GrowableHostSaveStorage::open_or_defer(target)?))
+    }
+
+    /// Opens or defers a jailed persistent save file with system/slot-appropriate default sizing.
+    pub fn open_jailed_save_for_slot(
+        &self,
+        rel_path: &str,
+        system: wasmulator_core_api::SystemId,
+        slot_id: u8,
+    ) -> Result<Box<dyn BlockStorage>, ServerError> {
+        let jail = self.saves_dir.as_ref().ok_or_else(|| {
+            ServerError::Security(String::from("--saves-dir is not configured on this server"))
+        })?;
+        let target = jail.resolve_for_write(rel_path)?;
+        let store = if let Some((cap, fill)) = default_save_capacity_for_slot(system, slot_id) {
+            GrowableHostSaveStorage::open_or_defer_with_capacity(target, cap, fill)?
+        } else {
+            GrowableHostSaveStorage::open_or_defer(target)?
+        };
+        Ok(Box::new(store))
     }
 
     /// Reads a jailed firmware file from `--firmware-dir`.

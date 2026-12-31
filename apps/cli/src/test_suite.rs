@@ -21,11 +21,11 @@ use wasmulator_core_api::{
 use wasmulator_gb::GbMachine;
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::PceMachine;
-#[cfg(feature = "sys-saturn")]
-use wasmulator_saturn::SaturnMachine;
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::SaturnMachine;
 #[cfg(feature = "sys-x68k")]
 use wasmulator_x68k::X68kMachine;
 
@@ -199,6 +199,24 @@ pub struct DeterminismSpec {
     pub sega32x_composite_blend: Option<bool>,
     #[serde(default)]
     pub sega32x_wasm_jit: bool,
+    #[serde(default)]
+    pub neogeo_crop_overscan: Option<bool>,
+    #[serde(default)]
+    pub neogeo_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub neogeo_bios_mode: Option<String>,
+    #[serde(default)]
+    pub neogeo_dip_switches: Option<u8>,
+    #[serde(default)]
+    pub cps_rotation: Option<String>,
+    #[serde(default)]
+    pub cps_tate_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub cps_players: Option<u8>,
+    #[serde(default)]
+    pub cps_qsound_echo: Option<bool>,
+    #[serde(default)]
+    pub cps_dips: Option<String>,
     #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
@@ -384,6 +402,24 @@ pub struct TestCaseSpec {
     pub sega32x_composite_blend: Option<bool>,
     #[serde(default)]
     pub sega32x_wasm_jit: bool,
+    #[serde(default)]
+    pub neogeo_crop_overscan: Option<bool>,
+    #[serde(default)]
+    pub neogeo_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub neogeo_bios_mode: Option<String>,
+    #[serde(default)]
+    pub neogeo_dip_switches: Option<u8>,
+    #[serde(default)]
+    pub cps_rotation: Option<String>,
+    #[serde(default)]
+    pub cps_tate_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub cps_players: Option<u8>,
+    #[serde(default)]
+    pub cps_qsound_echo: Option<bool>,
+    #[serde(default)]
+    pub cps_dips: Option<String>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -1833,8 +1869,22 @@ fn resolve_extra_media_map(
         return out;
     }
     if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
-        let save_slot = if system == SystemId::Pce { 2 } else { 1 };
-        out.push((save_slot, resolve_asset_entry(asset_root, rel)));
+        let resolved = resolve_asset_entry(asset_root, rel);
+        let save_slot = if system == SystemId::Pce
+            || (system == SystemId::NeoGeo
+                && resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("nv")
+                            || e.eq_ignore_ascii_case("nvram")
+                            || e.eq_ignore_ascii_case("srm")
+                    })) {
+            2
+        } else {
+            1
+        };
+        out.push((save_slot, resolved));
     }
     if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
@@ -2002,6 +2052,17 @@ pub fn execute_test_suite(
                     sega32x_pad_mode: det.sega32x_pad_mode.clone(),
                     sega32x_composite_blend: det.sega32x_composite_blend,
                     sega32x_wasm_jit: det.sega32x_wasm_jit,
+                    neogeo_mode: None,
+                    neogeo_crop_overscan: det.neogeo_crop_overscan,
+                    neogeo_sprite_limit: det.neogeo_sprite_limit,
+                    neogeo_bios_mode: det.neogeo_bios_mode.clone(),
+                    neogeo_dip_switches: det.neogeo_dip_switches,
+                    cps_board: None,
+                    cps_rotation: det.cps_rotation.clone(),
+                    cps_tate_rotate_controls: det.cps_tate_rotate_controls,
+                    cps_players: det.cps_players,
+                    cps_qsound_echo: det.cps_qsound_echo,
+                    cps_dips: det.cps_dips.clone(),
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -2185,6 +2246,17 @@ pub fn execute_test_suite(
             sega32x_pad_mode: case.sega32x_pad_mode.clone(),
             sega32x_composite_blend: case.sega32x_composite_blend,
             sega32x_wasm_jit: case.sega32x_wasm_jit,
+            neogeo_mode: None,
+            neogeo_crop_overscan: case.neogeo_crop_overscan,
+            neogeo_sprite_limit: case.neogeo_sprite_limit,
+            neogeo_bios_mode: case.neogeo_bios_mode.clone(),
+            neogeo_dip_switches: case.neogeo_dip_switches,
+            cps_board: None,
+            cps_rotation: case.cps_rotation.clone(),
+            cps_tate_rotate_controls: case.cps_tate_rotate_controls,
+            cps_players: case.cps_players,
+            cps_qsound_echo: case.cps_qsound_echo,
+            cps_dips: case.cps_dips.clone(),
             writable_file_backing: false,
         };
 
@@ -3013,6 +3085,59 @@ mod tests {
         assert_eq!(det.smoke_rom, "");
         assert_eq!(det.smoke_movie, "tests/movies/32x-smoke.wmov.jsonl");
         assert_eq!(det.region.as_deref(), Some("ntsc-u"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_neogeo_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/neogeo.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "neogeo");
+        assert!(manifest.cases.len() >= 10);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            4,
+            "expected 4 required clean-room Neo Geo cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/neogeo-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("aes"));
+        assert_eq!(det.region.as_deref(), Some("us"));
+        assert_eq!(det.neogeo_crop_overscan, Some(false));
+        assert_eq!(det.neogeo_sprite_limit, Some(true));
+        assert_eq!(det.neogeo_bios_mode.as_deref(), Some("hle"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_cps_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/cps.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "cps");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room CPS cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/cps-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("cps1"));
+        assert_eq!(det.region.as_deref(), Some("us"));
+        assert_eq!(det.cps_rotation.as_deref(), Some("normal"));
+        assert_eq!(det.cps_players, Some(2));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
         assert_eq!(det.rewind_frames, 30);

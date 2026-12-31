@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -68,7 +68,7 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU / Saturn Backup RAM / 32X SRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1, Saturn 32 KiB Internal Backup RAM `.bup`/`.sav` slot 1, 32X Battery SRAM/EEPROM `.srm`/`.sav`/`.eep` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo Memory Card or MVS NVRAM / CPS EEPROM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1, Saturn 32 KiB Internal Backup RAM `.bup`/`.sav` slot 1, 32X Battery SRAM/EEPROM `.srm`/`.sav`/`.eep` slot 1, Neo Geo 2 KiB Memory Card `.mem`/`.mcr`/`.sav` slot 1 or 64 KiB MVS NVRAM `.nv`/`.nvram`/`.srm` slot 2, CPS 128 B 93C46 EEPROM `.eep`/`.nv`/`.sav` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -111,7 +111,8 @@ pub struct RunArgs {
     /// `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`,
     /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`,
     /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`,
-    /// `32x-g=32x_g_bios.bin`, `32x-m=32x_m_bios.bin`, `32x-s=32x_s_bios.bin`).
+    /// `32x-g=32x_g_bios.bin`, `32x-m=32x_m_bios.bin`, `32x-s=32x_s_bios.bin`,
+    /// `neogeo-bios=neogeo_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -489,7 +490,11 @@ pub struct RunArgs {
     pub saturn_deinterlace_bob: Option<bool>,
 
     /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
-    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "saturn_deinterlace_bob"
+    )]
     pub no_saturn_deinterlace_bob: bool,
 
     /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
@@ -533,8 +538,76 @@ pub struct RunArgs {
     pub no_sega32x_composite: bool,
 
     /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
-    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    #[arg(
+        long = "32x-wasm-jit",
+        default_value_t = false,
+        conflicts_with = "native_jit"
+    )]
     pub sega32x_wasm_jit: bool,
+
+    /// Neo Geo hardware mode (`aes` [default, 59.60 Hz] or `mvs` [59.19 Hz arcade]).
+    #[arg(long)]
+    pub neogeo_mode: Option<String>,
+
+    /// Enable or disable Neo Geo `304×224` horizontal overscan crop (`true` = `304×224`, `false` = full `320×224` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_crop_overscan: Option<bool>,
+
+    /// Disable Neo Geo horizontal overscan crop (emit full `320×224` LSPC2 frame).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_crop_overscan")]
+    pub no_neogeo_crop_overscan: bool,
+
+    /// Enable or disable authentic LSPC2 96-sprite/scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_sprite_limit: Option<bool>,
+
+    /// Disable authentic LSPC2 96-sprite/scanline limit (render all active sprites).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_sprite_limit")]
+    pub no_neogeo_sprite_limit: bool,
+
+    /// Neo Geo BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, or `bios`).
+    #[arg(long)]
+    pub neogeo_bios_mode: Option<String>,
+
+    /// Neo Geo MVS 8-bit hardware DIP switch bitmask (`0..=255` or `0x00..=0xFF`, default `0x00`).
+    #[arg(long, value_parser = parse_u8_radix)]
+    pub neogeo_dip: Option<u8>,
+
+    /// Capcom CPS board profile override (`auto` [default], `cps1`, `cps1-qsound`, `cps2`).
+    #[arg(long)]
+    pub cps_board: Option<String>,
+
+    /// Capcom CPS screen rotation (`normal` [default, `384×224`], `tate-cw` [90 deg CW `224×384`], `tate-ccw` [270 deg CCW `224×384`]).
+    #[arg(long)]
+    pub cps_rotation: Option<String>,
+
+    /// Enable or disable CPS automatic D-pad rotation in TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_tate_rotate_controls: Option<bool>,
+
+    /// Disable CPS automatic D-pad rotation in TATE mode (keep raw hardware directional bits).
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "cps_tate_rotate_controls"
+    )]
+    pub no_cps_tate_rotate_controls: bool,
+
+    /// Capcom CPS cabinet player layout (`2` [2P 6-button, default] or `4` [4P arcade]).
+    #[arg(long)]
+    pub cps_players: Option<u8>,
+
+    /// Enable or disable clean-room HLE QSound spatial echo/reverb (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_qsound_echo: Option<bool>,
+
+    /// Disable clean-room HLE QSound spatial echo/reverb.
+    #[arg(long, default_value_t = false, conflicts_with = "cps_qsound_echo")]
+    pub no_cps_qsound_echo: bool,
+
+    /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
+    #[arg(long)]
+    pub cps_dips: Option<String>,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -594,8 +667,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -604,7 +677,7 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -640,7 +713,7 @@ pub struct BenchArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1018,7 +1091,11 @@ pub struct BenchArgs {
     pub saturn_deinterlace_bob: Option<bool>,
 
     /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
-    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "saturn_deinterlace_bob"
+    )]
     pub no_saturn_deinterlace_bob: bool,
 
     /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
@@ -1062,8 +1139,76 @@ pub struct BenchArgs {
     pub no_sega32x_composite: bool,
 
     /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
-    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    #[arg(
+        long = "32x-wasm-jit",
+        default_value_t = false,
+        conflicts_with = "native_jit"
+    )]
     pub sega32x_wasm_jit: bool,
+
+    /// Neo Geo hardware mode (`aes` [default, 59.60 Hz] or `mvs` [59.19 Hz arcade]).
+    #[arg(long)]
+    pub neogeo_mode: Option<String>,
+
+    /// Enable or disable Neo Geo `304×224` horizontal overscan crop (`true` = `304×224`, `false` = full `320×224` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_crop_overscan: Option<bool>,
+
+    /// Disable Neo Geo horizontal overscan crop (emit full `320×224` LSPC2 frame).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_crop_overscan")]
+    pub no_neogeo_crop_overscan: bool,
+
+    /// Enable or disable authentic LSPC2 96-sprite/scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_sprite_limit: Option<bool>,
+
+    /// Disable authentic LSPC2 96-sprite/scanline limit (render all active sprites).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_sprite_limit")]
+    pub no_neogeo_sprite_limit: bool,
+
+    /// Neo Geo BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, or `bios`).
+    #[arg(long)]
+    pub neogeo_bios_mode: Option<String>,
+
+    /// Neo Geo MVS 8-bit hardware DIP switch bitmask (`0..=255` or `0x00..=0xFF`, default `0x00`).
+    #[arg(long, value_parser = parse_u8_radix)]
+    pub neogeo_dip: Option<u8>,
+
+    /// Capcom CPS board profile override (`auto` [default], `cps1`, `cps1-qsound`, `cps2`).
+    #[arg(long)]
+    pub cps_board: Option<String>,
+
+    /// Capcom CPS screen rotation (`normal` [default, `384×224`], `tate-cw` [90 deg CW `224×384`], `tate-ccw` [270 deg CCW `224×384`]).
+    #[arg(long)]
+    pub cps_rotation: Option<String>,
+
+    /// Enable or disable CPS automatic D-pad rotation in TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_tate_rotate_controls: Option<bool>,
+
+    /// Disable CPS automatic D-pad rotation in TATE mode (keep raw hardware directional bits).
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "cps_tate_rotate_controls"
+    )]
+    pub no_cps_tate_rotate_controls: bool,
+
+    /// Capcom CPS cabinet player layout (`2` [2P 6-button, default] or `4` [4P arcade]).
+    #[arg(long)]
+    pub cps_players: Option<u8>,
+
+    /// Enable or disable clean-room HLE QSound spatial echo/reverb (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_qsound_echo: Option<bool>,
+
+    /// Disable clean-room HLE QSound spatial echo/reverb.
+    #[arg(long, default_value_t = false, conflicts_with = "cps_qsound_echo")]
+    pub no_cps_qsound_echo: bool,
+
+    /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
+    #[arg(long)]
+    pub cps_dips: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1199,6 +1344,21 @@ impl Default for BenchArgs {
             sega32x_composite: None,
             no_sega32x_composite: false,
             sega32x_wasm_jit: false,
+            neogeo_mode: None,
+            neogeo_crop_overscan: None,
+            no_neogeo_crop_overscan: false,
+            neogeo_sprite_limit: None,
+            no_neogeo_sprite_limit: false,
+            neogeo_bios_mode: None,
+            neogeo_dip: None,
+            cps_board: None,
+            cps_rotation: None,
+            cps_tate_rotate_controls: None,
+            no_cps_tate_rotate_controls: false,
+            cps_players: None,
+            cps_qsound_echo: None,
+            no_cps_qsound_echo: false,
+            cps_dips: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1265,8 +1425,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1274,7 +1434,7 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1310,7 +1470,7 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1688,7 +1848,11 @@ pub struct DebugArgs {
     pub saturn_deinterlace_bob: Option<bool>,
 
     /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
-    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "saturn_deinterlace_bob"
+    )]
     pub no_saturn_deinterlace_bob: bool,
 
     /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
@@ -1732,8 +1896,76 @@ pub struct DebugArgs {
     pub no_sega32x_composite: bool,
 
     /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
-    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    #[arg(
+        long = "32x-wasm-jit",
+        default_value_t = false,
+        conflicts_with = "native_jit"
+    )]
     pub sega32x_wasm_jit: bool,
+
+    /// Neo Geo hardware mode (`aes` [default, 59.60 Hz] or `mvs` [59.19 Hz arcade]).
+    #[arg(long)]
+    pub neogeo_mode: Option<String>,
+
+    /// Enable or disable Neo Geo `304×224` horizontal overscan crop (`true` = `304×224`, `false` = full `320×224` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_crop_overscan: Option<bool>,
+
+    /// Disable Neo Geo horizontal overscan crop (emit full `320×224` LSPC2 frame).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_crop_overscan")]
+    pub no_neogeo_crop_overscan: bool,
+
+    /// Enable or disable authentic LSPC2 96-sprite/scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_sprite_limit: Option<bool>,
+
+    /// Disable authentic LSPC2 96-sprite/scanline limit (render all active sprites).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_sprite_limit")]
+    pub no_neogeo_sprite_limit: bool,
+
+    /// Neo Geo BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, or `bios`).
+    #[arg(long)]
+    pub neogeo_bios_mode: Option<String>,
+
+    /// Neo Geo MVS 8-bit hardware DIP switch bitmask (`0..=255` or `0x00..=0xFF`, default `0x00`).
+    #[arg(long, value_parser = parse_u8_radix)]
+    pub neogeo_dip: Option<u8>,
+
+    /// Capcom CPS board profile override (`auto` [default], `cps1`, `cps1-qsound`, `cps2`).
+    #[arg(long)]
+    pub cps_board: Option<String>,
+
+    /// Capcom CPS screen rotation (`normal` [default, `384×224`], `tate-cw` [90 deg CW `224×384`], `tate-ccw` [270 deg CCW `224×384`]).
+    #[arg(long)]
+    pub cps_rotation: Option<String>,
+
+    /// Enable or disable CPS automatic D-pad rotation in TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_tate_rotate_controls: Option<bool>,
+
+    /// Disable CPS automatic D-pad rotation in TATE mode (keep raw hardware directional bits).
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "cps_tate_rotate_controls"
+    )]
+    pub no_cps_tate_rotate_controls: bool,
+
+    /// Capcom CPS cabinet player layout (`2` [2P 6-button, default] or `4` [4P arcade]).
+    #[arg(long)]
+    pub cps_players: Option<u8>,
+
+    /// Enable or disable clean-room HLE QSound spatial echo/reverb (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_qsound_echo: Option<bool>,
+
+    /// Disable clean-room HLE QSound spatial echo/reverb.
+    #[arg(long, default_value_t = false, conflicts_with = "cps_qsound_echo")]
+    pub no_cps_qsound_echo: bool,
+
+    /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
+    #[arg(long)]
+    pub cps_dips: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1759,8 +1991,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1768,7 +2000,7 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1804,7 +2036,7 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -2182,7 +2414,11 @@ pub struct TuiArgs {
     pub saturn_deinterlace_bob: Option<bool>,
 
     /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
-    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "saturn_deinterlace_bob"
+    )]
     pub no_saturn_deinterlace_bob: bool,
 
     /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
@@ -2226,8 +2462,76 @@ pub struct TuiArgs {
     pub no_sega32x_composite: bool,
 
     /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
-    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    #[arg(
+        long = "32x-wasm-jit",
+        default_value_t = false,
+        conflicts_with = "native_jit"
+    )]
     pub sega32x_wasm_jit: bool,
+
+    /// Neo Geo hardware mode (`aes` [default, 59.60 Hz] or `mvs` [59.19 Hz arcade]).
+    #[arg(long)]
+    pub neogeo_mode: Option<String>,
+
+    /// Enable or disable Neo Geo `304×224` horizontal overscan crop (`true` = `304×224`, `false` = full `320×224` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_crop_overscan: Option<bool>,
+
+    /// Disable Neo Geo horizontal overscan crop (emit full `320×224` LSPC2 frame).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_crop_overscan")]
+    pub no_neogeo_crop_overscan: bool,
+
+    /// Enable or disable authentic LSPC2 96-sprite/scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub neogeo_sprite_limit: Option<bool>,
+
+    /// Disable authentic LSPC2 96-sprite/scanline limit (render all active sprites).
+    #[arg(long, default_value_t = false, conflicts_with = "neogeo_sprite_limit")]
+    pub no_neogeo_sprite_limit: bool,
+
+    /// Neo Geo BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, or `bios`).
+    #[arg(long)]
+    pub neogeo_bios_mode: Option<String>,
+
+    /// Neo Geo MVS 8-bit hardware DIP switch bitmask (`0..=255` or `0x00..=0xFF`, default `0x00`).
+    #[arg(long, value_parser = parse_u8_radix)]
+    pub neogeo_dip: Option<u8>,
+
+    /// Capcom CPS board profile override (`auto` [default], `cps1`, `cps1-qsound`, `cps2`).
+    #[arg(long)]
+    pub cps_board: Option<String>,
+
+    /// Capcom CPS screen rotation (`normal` [default, `384×224`], `tate-cw` [90 deg CW `224×384`], `tate-ccw` [270 deg CCW `224×384`]).
+    #[arg(long)]
+    pub cps_rotation: Option<String>,
+
+    /// Enable or disable CPS automatic D-pad rotation in TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_tate_rotate_controls: Option<bool>,
+
+    /// Disable CPS automatic D-pad rotation in TATE mode (keep raw hardware directional bits).
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "cps_tate_rotate_controls"
+    )]
+    pub no_cps_tate_rotate_controls: bool,
+
+    /// Capcom CPS cabinet player layout (`2` [2P 6-button, default] or `4` [4P arcade]).
+    #[arg(long)]
+    pub cps_players: Option<u8>,
+
+    /// Enable or disable clean-room HLE QSound spatial echo/reverb (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub cps_qsound_echo: Option<bool>,
+
+    /// Disable clean-room HLE QSound spatial echo/reverb.
+    #[arg(long, default_value_t = false, conflicts_with = "cps_qsound_echo")]
+    pub no_cps_qsound_echo: bool,
+
+    /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
+    #[arg(long)]
+    pub cps_dips: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2375,11 +2679,26 @@ pub fn resolve_sega32x_pad_mode(explicit: Option<bool>, disable: bool) -> Option
     })
 }
 
+/// Parses an 8-bit DIP switch byte in decimal (`0..=255`) or `0x`/`0X` hexadecimal.
+pub fn parse_u8_radix(raw: &str) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).map_err(|e| format!("invalid hex byte '{raw}': {e}"))
+    } else {
+        trimmed
+            .parse::<u8>()
+            .map_err(|e| format!("invalid byte '{raw}' (expected 0..=255 or 0x00..=0xFF): {e}"))
+    }
+}
+
 /// Parses a `--system` CLI flag into [`SystemId`].
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps)"
         ))
     })
 }
@@ -2486,8 +2805,7 @@ fn probe_bin_is_dc(path: &Path) -> bool {
     }
     buf.starts_with(b"SEGA SEGAKATANA")
         || buf.starts_with(b"SEGA DREAMCAST")
-        || (n >= 31
-            && (&buf[16..31] == b"SEGA SEGAKATANA" || &buf[16..30] == b"SEGA DREAMCAST"))
+        || (n >= 31 && (&buf[16..31] == b"SEGA SEGAKATANA" || &buf[16..30] == b"SEGA DREAMCAST"))
 }
 
 /// Probes an existing `.chd` file's metadata headers for Dreamcast GD-ROM (`CHGD` / `GDROM`).
@@ -2668,6 +2986,13 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || (ext.eq_ignore_ascii_case("bin") && probe_bin_is_dc(path))
     {
         Some(SystemId::Dc)
+    } else if ext.eq_ignore_ascii_case("neo") {
+        Some(SystemId::NeoGeo)
+    } else if ext.eq_ignore_ascii_case("cps")
+        || ext.eq_ignore_ascii_case("cps1")
+        || ext.eq_ignore_ascii_case("cps2")
+    {
+        Some(SystemId::Cps)
     } else {
         None
     }
@@ -2706,7 +3031,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2)",
     )))
 }
 
@@ -3274,6 +3599,45 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if system == SystemId::NeoGeo
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("mem")
+                    || e.eq_ignore_ascii_case("mcr")
+                    || e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("nv")
+                    || e.eq_ignore_ascii_case("nvram")
+                    || e.eq_ignore_ascii_case("srm")
+            })
+        {
+            let is_nvram = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("nv")
+                    || e.eq_ignore_ascii_case("nvram")
+                    || e.eq_ignore_ascii_case("srm")
+            });
+            let slot_id = if is_nvram { 2 } else { 1 };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::Cps
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("eep")
+                    || e.eq_ignore_ascii_case("nv")
+                    || e.eq_ignore_ascii_case("nvram")
+                    || e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("srm")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -3286,7 +3650,20 @@ pub fn collect_all_media_slots(
         // On Sharp X68000 / X68030, slots 0/1/2 are FDD0/FDD1/HDD0; `--save` carries the
         // CoW HDD `WCOV` overlay or 16 KiB SRAM path via `MachineLaunchConfig.x68k_save_path`.
         if system != SystemId::X68k {
-            let save_slot = if system == SystemId::Pce { 2 } else { 1 };
+            let save_slot = if system == SystemId::Pce
+                || (system == SystemId::NeoGeo
+                    && save_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("nv")
+                                || e.eq_ignore_ascii_case("nvram")
+                                || e.eq_ignore_ascii_case("srm")
+                        })) {
+                2
+            } else {
+                1
+            };
             if extra.iter().any(|&(s, _)| s == save_slot) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {save_slot} specified multiple times (conflict with --save '{}')",
@@ -3929,7 +4306,11 @@ mod tests {
         assert_eq!(parse_system_id("SATURN").unwrap(), SystemId::Saturn);
         assert_eq!(parse_system_id("32x").unwrap(), SystemId::Sega32x);
         assert_eq!(parse_system_id("32X").unwrap(), SystemId::Sega32x);
-        let err = parse_system_id("neogeo").unwrap_err().to_string();
+        assert_eq!(parse_system_id("neogeo").unwrap(), SystemId::NeoGeo);
+        assert_eq!(parse_system_id("NEOGEO").unwrap(), SystemId::NeoGeo);
+        assert_eq!(parse_system_id("cps").unwrap(), SystemId::Cps);
+        assert_eq!(parse_system_id("CPS").unwrap(), SystemId::Cps);
+        let err = parse_system_id("ws").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -3942,6 +4323,8 @@ mod tests {
         assert!(err.contains("n64"), "error should list n64: {err}");
         assert!(err.contains("dc"), "error should list dc: {err}");
         assert!(err.contains("saturn"), "error should list saturn: {err}");
+        assert!(err.contains("neogeo"), "error should list neogeo: {err}");
+        assert!(err.contains("cps"), "error should list cps: {err}");
     }
 
     #[test]
@@ -4951,13 +5334,8 @@ mod tests {
         assert!(b2.print_ready_json);
 
         // Explicit `--serve-web <dir>` and `--serve-web=<dir>`
-        let cli_dir = Cli::try_parse_from([
-            "wasmulator",
-            "serve",
-            "--serve-web",
-            "/tmp/custom_web",
-        ])
-        .unwrap();
+        let cli_dir =
+            Cli::try_parse_from(["wasmulator", "serve", "--serve-web", "/tmp/custom_web"]).unwrap();
         let Command::Serve(b3) = cli_dir.command else {
             panic!("expected Serve");
         };
@@ -5111,10 +5489,7 @@ mod tests {
         assert_eq!(primary, Some(PathBuf::from("demo.z64")));
         assert_eq!(
             extra,
-            vec![
-                (1, PathBuf::from("game.eep")),
-                (2, PathBuf::from("p1.mpk")),
-            ]
+            vec![(1, PathBuf::from("game.eep")), (2, PathBuf::from("p1.mpk")),]
         );
         assert_eq!(run.n64_scale, Some(2));
         assert_eq!(run.n64_rsp.as_deref(), Some("hle"));
@@ -5201,7 +5576,7 @@ mod tests {
         };
         assert_eq!(tui.n64_pak, vec!["1=none", "3=rumble"]);
 
-        // `--system` help docs on run/bench/debug/tui must list all 18 systems cleanly.
+        // `--system` help docs on run/bench/debug/tui must list all 20 systems cleanly.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
         for sub_name in ["run", "bench", "debug", "tui"] {
@@ -5212,7 +5587,7 @@ mod tests {
             let help = sub.render_long_help().to_string();
             for slug in [
                 "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "32x",
-                "sms", "x68k", "pc98", "n64", "dc", "saturn",
+                "sms", "x68k", "pc98", "n64", "dc", "saturn", "neogeo", "cps",
             ] {
                 assert!(
                     help.contains(slug),
@@ -5273,7 +5648,10 @@ mod tests {
         assert!(run.no_dc_oit);
         assert!(run.no_dc_modifier_volumes);
         assert!(run.no_dc_vmu_lcd);
-        assert_eq!(resolve_bool_override(run.dc_vmu_lcd, run.no_dc_vmu_lcd), Some(false));
+        assert_eq!(
+            resolve_bool_override(run.dc_vmu_lcd, run.no_dc_vmu_lcd),
+            Some(false)
+        );
         assert!(run.dc_widescreen);
         assert_eq!(
             run.dc_maple,
@@ -5282,14 +5660,9 @@ mod tests {
         assert!(run.dc_wasm_jit);
 
         // Verify `--no-dc-vmu-lcd` parses across bench/debug/tui and conflicts with `--dc-vmu-lcd`.
-        let cli_bench = Cli::try_parse_from([
-            "wasmulator",
-            "bench",
-            "--system",
-            "dc",
-            "--no-dc-vmu-lcd",
-        ])
-        .unwrap();
+        let cli_bench =
+            Cli::try_parse_from(["wasmulator", "bench", "--system", "dc", "--no-dc-vmu-lcd"])
+                .unwrap();
         let Command::Bench(bench) = cli_bench.command else {
             panic!("expected Bench");
         };
@@ -5299,27 +5672,17 @@ mod tests {
             Some(false)
         );
 
-        let cli_debug = Cli::try_parse_from([
-            "wasmulator",
-            "debug",
-            "--system",
-            "dc",
-            "--no-dc-vmu-lcd",
-        ])
-        .unwrap();
+        let cli_debug =
+            Cli::try_parse_from(["wasmulator", "debug", "--system", "dc", "--no-dc-vmu-lcd"])
+                .unwrap();
         let Command::Debug(debug) = cli_debug.command else {
             panic!("expected Debug");
         };
         assert!(debug.no_dc_vmu_lcd);
 
-        let cli_tui = Cli::try_parse_from([
-            "wasmulator",
-            "tui",
-            "--system",
-            "dc",
-            "--no-dc-vmu-lcd",
-        ])
-        .unwrap();
+        let cli_tui =
+            Cli::try_parse_from(["wasmulator", "tui", "--system", "dc", "--no-dc-vmu-lcd"])
+                .unwrap();
         let Command::Tui(tui) = cli_tui.command else {
             panic!("expected Tui");
         };
@@ -5352,16 +5715,9 @@ mod tests {
             }
         }
 
-        let (primary, extra) = collect_all_media_slots(
-            SystemId::Dc,
-            &run.media,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let (primary, extra) =
+            collect_all_media_slots(SystemId::Dc, &run.media, None, None, None, None, None)
+                .unwrap();
         assert_eq!(primary, Some(PathBuf::from("disc.gdi")));
         assert_eq!(
             extra,
@@ -5527,10 +5883,22 @@ mod tests {
                 "32x-g",
                 "32x-m",
                 "32x-s",
+                "neogeo-bios",
                 "--saturn-scale",
                 "--saturn-cart",
                 "--32x-six-button",
                 "--32x-composite",
+                "--neogeo-mode",
+                "--neogeo-crop-overscan",
+                "--neogeo-sprite-limit",
+                "--neogeo-bios-mode",
+                "--neogeo-dip",
+                "--cps-board",
+                "--cps-rotation",
+                "--cps-tate-rotate-controls",
+                "--cps-players",
+                "--cps-qsound-echo",
+                "--cps-dips",
             ] {
                 assert!(
                     help.contains(needle),
@@ -5538,5 +5906,166 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_neogeo_and_cps_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("neogeo").unwrap(), SystemId::NeoGeo);
+        assert_eq!(parse_system_id("neo-geo").unwrap(), SystemId::NeoGeo);
+        assert_eq!(parse_system_id("cps").unwrap(), SystemId::Cps);
+        assert_eq!(parse_system_id("cps1").unwrap(), SystemId::Cps);
+        assert_eq!(parse_system_id("cps-1").unwrap(), SystemId::Cps);
+        assert_eq!(parse_system_id("cps2").unwrap(), SystemId::Cps);
+        assert_eq!(parse_system_id("cps-2").unwrap(), SystemId::Cps);
+
+        assert_eq!(
+            infer_system_from_path(Path::new("smoke.neo")),
+            Some(SystemId::NeoGeo)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("arcade.cps")),
+            Some(SystemId::Cps)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("arcade.cps1")),
+            Some(SystemId::Cps)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("arcade.cps2")),
+            Some(SystemId::Cps)
+        );
+
+        let cli_ng = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "smoke.neo",
+            "--media",
+            "card.mem",
+            "--media",
+            "backup.nv",
+            "--firmware",
+            "neogeo-bios=bios.bin",
+            "--neogeo-mode",
+            "mvs",
+            "--region",
+            "jp",
+            "--neogeo-crop-overscan",
+            "--no-neogeo-sprite-limit",
+            "--neogeo-bios-mode",
+            "hle",
+            "--neogeo-dip",
+            "0x5A",
+        ])
+        .unwrap();
+        let Command::Run(run_ng) = cli_ng.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            resolve_system_id(run_ng.system.as_deref(), &run_ng.media, &[]).unwrap(),
+            SystemId::NeoGeo
+        );
+        assert_eq!(run_ng.neogeo_mode.as_deref(), Some("mvs"));
+        assert_eq!(
+            resolve_bool_override(run_ng.neogeo_crop_overscan, run_ng.no_neogeo_crop_overscan),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_bool_override(run_ng.neogeo_sprite_limit, run_ng.no_neogeo_sprite_limit),
+            Some(false)
+        );
+        assert_eq!(run_ng.neogeo_bios_mode.as_deref(), Some("hle"));
+        assert_eq!(run_ng.neogeo_dip, Some(0x5A));
+        let (ng_primary, ng_extra) = collect_all_media_slots(
+            SystemId::NeoGeo,
+            &run_ng.media,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ng_primary, Some(PathBuf::from("smoke.neo")));
+        assert_eq!(
+            ng_extra,
+            vec![
+                (1, PathBuf::from("card.mem")),
+                (2, PathBuf::from("backup.nv")),
+            ]
+        );
+
+        let cli_cps = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "smoke.cps2",
+            "--save",
+            "board.eep",
+            "--cps-board",
+            "cps2",
+            "--cps-rotation",
+            "tate-cw",
+            "--no-cps-tate-rotate-controls",
+            "--cps-players",
+            "4",
+            "--no-cps-qsound-echo",
+            "--cps-dips",
+            "0xAA,0xBB,0xCC",
+        ])
+        .unwrap();
+        let Command::Run(run_cps) = cli_cps.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            resolve_system_id(run_cps.system.as_deref(), &run_cps.media, &[]).unwrap(),
+            SystemId::Cps
+        );
+        assert_eq!(run_cps.cps_board.as_deref(), Some("cps2"));
+        assert_eq!(run_cps.cps_rotation.as_deref(), Some("tate-cw"));
+        assert_eq!(
+            resolve_bool_override(
+                run_cps.cps_tate_rotate_controls,
+                run_cps.no_cps_tate_rotate_controls
+            ),
+            Some(false)
+        );
+        assert_eq!(run_cps.cps_players, Some(4));
+        assert_eq!(
+            resolve_bool_override(run_cps.cps_qsound_echo, run_cps.no_cps_qsound_echo),
+            Some(false)
+        );
+        assert_eq!(run_cps.cps_dips.as_deref(), Some("0xAA,0xBB,0xCC"));
+        let (cps_primary, cps_extra) = collect_all_media_slots(
+            SystemId::Cps,
+            &run_cps.media,
+            run_cps.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cps_primary, Some(PathBuf::from("smoke.cps2")));
+        assert_eq!(cps_extra, vec![(1, PathBuf::from("board.eep"))]);
+
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "neogeo",
+            "--neogeo-crop-overscan",
+            "--no-neogeo-crop-overscan",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "cps",
+            "--cps-qsound-echo",
+            "--no-cps-qsound-echo",
+        ])
+        .is_err());
     }
 }

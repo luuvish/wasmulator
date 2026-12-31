@@ -262,7 +262,10 @@ impl LocalServerHandle {
         self.state.shutdown.store(true, Ordering::Release);
         // Nudge listener if blocked; harmless if already non-blocking.
         let _ = TcpStream::connect_timeout(
-            &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.state.bound_addr.port()),
+            &SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                self.state.bound_addr.port(),
+            ),
             Duration::from_millis(50),
         );
         if let Some(handle) = self.accept_thread.take() {
@@ -592,7 +595,11 @@ fn serve_static_asset(stream: &mut TcpStream, method: &str, raw_path: &str, jail
         ("X-Content-Type-Options", "nosniff"),
         ("Cache-Control", "no-cache"),
     ];
-    let body = if method == "HEAD" { &[][..] } else { &bytes[..] };
+    let body = if method == "HEAD" {
+        &[][..]
+    } else {
+        &bytes[..]
+    };
     write_http_response(stream, "200 OK", mime, &headers, body);
 }
 
@@ -732,8 +739,9 @@ pub fn ws_read_frame(
         let mut h2 = [0u8; 2];
         match reader.read_exact(&mut h2) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if assembled_opcode.is_none() {
                     return Ok(None);
@@ -938,7 +946,8 @@ fn run_websocket_session(stream: TcpStream, state: Arc<SharedServerState>) {
         prefer_cranelift: state.prefer_cranelift,
         media_manager: state.media_manager.clone(),
     });
-    session.set_remote_transport(Arc::clone(&broker) as Arc<dyn crate::media::RemoteBlockTransport>);
+    session
+        .set_remote_transport(Arc::clone(&broker) as Arc<dyn crate::media::RemoteBlockTransport>);
 
     let mut authenticated = false;
     let mut paired_this_conn = false;
@@ -1176,7 +1185,10 @@ mod tests {
         // 1. Bad Host header -> 403 Forbidden (DNS rebinding blocked)
         let bad_host = raw_http_exchange(
             addr,
-            &format!("GET /health HTTP/1.1\r\nHost: evil.example:{}\r\n\r\n", addr.port()),
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: evil.example:{}\r\n\r\n",
+                addr.port()
+            ),
         );
         assert!(bad_host.starts_with("HTTP/1.1 403"), "got: {bad_host}");
 
@@ -1321,7 +1333,10 @@ mod tests {
             other => panic!("expected ControlResp, got {other:?}"),
         };
         assert!(lib_resp.ok);
-        let items = lib_resp.result.unwrap()["items"].as_array().unwrap().clone();
+        let items = lib_resp.result.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["path"], "synthetic_test.nes");
         assert_eq!(items[0]["inferredSystem"], "nes");
@@ -1426,7 +1441,10 @@ mod tests {
         };
         assert!(rw_resp.ok);
         // Rewind emits restored VideoPacket right after ControlResp.
-        assert!(matches!(ws_recv_msg(&mut ws), ServerMessage::VideoPacket(_)));
+        assert!(matches!(
+            ws_recv_msg(&mut ws),
+            ServerMessage::VideoPacket(_)
+        ));
 
         // 7. Live WebSocket RemoteChunkBlockStorage (mount_drag_media mode="remote-chunks")!
         //    Mount our synthetic NES ROM as a remote-chunk media source; server will send
@@ -1496,7 +1514,9 @@ mod tests {
                 )),
             );
             match ws_recv_msg(&mut ws) {
-                ServerMessage::ControlResp(r) => assert!(r.ok, "NDS live load failed: {:?}", r.error),
+                ServerMessage::ControlResp(r) => {
+                    assert!(r.ok, "NDS live load failed: {:?}", r.error)
+                }
                 other => panic!("expected ControlResp, got {other:?}"),
             }
             ws_send_msg(
@@ -1517,7 +1537,10 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(saw_d0 && saw_d1, "expected both NDS displays 0 and 1 over WS");
+            assert!(
+                saw_d0 && saw_d1,
+                "expected both NDS displays 0 and 1 over WS"
+            );
         }
 
         // 8. Close cleanly and stop server.

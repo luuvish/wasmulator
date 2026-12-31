@@ -2535,6 +2535,7 @@ dependencies = [
  "wasmulator-32x",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
+ "wasmulator-cps",
  "wasmulator-dc",
  "wasmulator-gb",
  "wasmulator-gba",
@@ -2544,6 +2545,7 @@ dependencies = [
  "wasmulator-n64",
  "wasmulator-native-engine",
  "wasmulator-nds",
+ "wasmulator-neogeo",
  "wasmulator-nes",
  "wasmulator-pc88",
  "wasmulator-pc98",
@@ -2563,6 +2565,24 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "wasmulator-cps"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-z80",
+ "wasmulator-runtime",
+ "wasmulator-sound-okim6295",
+ "wasmulator-sound-opm",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2856,6 +2876,7 @@ dependencies = [
  "wasmulator-32x",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
+ "wasmulator-cps",
  "wasmulator-dc",
  "wasmulator-gb",
  "wasmulator-gba",
@@ -2864,6 +2885,7 @@ dependencies = [
  "wasmulator-msx",
  "wasmulator-n64",
  "wasmulator-nds",
+ "wasmulator-neogeo",
  "wasmulator-nes",
  "wasmulator-pc88",
  "wasmulator-pc98",
@@ -2887,6 +2909,23 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cpu-arm",
  "wasmulator-runtime",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-neogeo"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-z80",
+ "wasmulator-runtime",
+ "wasmulator-sound-opn",
  "wasmulator-wasm-abi",
 ]
 
@@ -3117,6 +3156,15 @@ dependencies = [
  "serde",
  "serde_json",
  "wasmulator-cpu-arm",
+]
+
+[[package]]
+name = "wasmulator-sound-okim6295"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

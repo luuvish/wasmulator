@@ -291,7 +291,11 @@ fn n64_test_suite_manifest_passes_all_required_and_determinism_offline() {
             .iter()
             .find(|o| o.name == expected)
             .unwrap_or_else(|| panic!("missing outcome '{expected}'"));
-        assert!(outcome.passed, "case '{expected}' failed: {}", outcome.detail);
+        assert!(
+            outcome.passed,
+            "case '{expected}' failed: {}",
+            outcome.detail
+        );
     }
     assert!(json_out.is_file());
 
@@ -396,7 +400,10 @@ fn n64_movie_conversion_v1_v2_and_replay_determinism() {
     let v1_mov = WmovMovie::decode(&v1_bytes).unwrap();
     assert_eq!(v1_mov.header.system_id, SystemId::N64);
     assert_eq!(v1_mov.total_frames(), 2);
-    assert_eq!(v1_mov.frame_at(0).unwrap().pad_buttons[0], f0.pad_buttons[0]);
+    assert_eq!(
+        v1_mov.frame_at(0).unwrap().pad_buttons[0],
+        f0.pad_buttons[0]
+    );
 
     // 3. Replay `.wmov` twice and verify bit-exact framebuffer hash.
     let run1 = execute_run(
@@ -680,7 +687,10 @@ fn n64_tui_renders_all_4_panels_graphics_protocols_hotkeys_savestate_and_rewind(
     assert!(screen.contains("IO  :"));
     assert!(screen.contains("RDRAM"));
 
-    let rgba = app.composite_viewport_rgba().unwrap().expect("N64 viewport");
+    let rgba = app
+        .composite_viewport_rgba()
+        .unwrap()
+        .expect("N64 viewport");
     assert_eq!((rgba.width, rgba.height), (320, 240));
     let kitty = encode_kitty_rgba(&rgba.pixels, rgba.width, rgba.height, 40, 15, true);
     assert!(kitty.starts_with("\x1b_G"));

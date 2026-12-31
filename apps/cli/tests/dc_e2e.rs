@@ -321,7 +321,11 @@ fn dc_test_suite_manifest_passes_all_6_required_and_determinism_offline() {
             .iter()
             .find(|o| o.name == expected)
             .unwrap_or_else(|| panic!("missing outcome '{expected}'"));
-        assert!(outcome.passed, "case '{expected}' failed: {}", outcome.detail);
+        assert!(
+            outcome.passed,
+            "case '{expected}' failed: {}",
+            outcome.detail
+        );
     }
     assert!(json_out.is_file());
 
@@ -426,7 +430,10 @@ fn dc_movie_conversion_v1_v2_and_replay_determinism() {
     let v1_mov = WmovMovie::decode(&v1_bytes).unwrap();
     assert_eq!(v1_mov.header.system_id, SystemId::Dc);
     assert_eq!(v1_mov.total_frames(), 2);
-    assert_eq!(v1_mov.frame_at(0).unwrap().pad_buttons[0], f0.pad_buttons[0]);
+    assert_eq!(
+        v1_mov.frame_at(0).unwrap().pad_buttons[0],
+        f0.pad_buttons[0]
+    );
 
     // 3. Replay `.wmov` twice and verify bit-exact framebuffer hash.
     let run1 = execute_run(
@@ -728,7 +735,10 @@ fn dc_tui_renders_all_4_panels_live_vmu_lcd_hotkeys_savestate_and_rewind() {
         (rgba.width, rgba.height),
         (u32::from(DC_DISPLAY_WIDTH), u32::from(DC_DISPLAY_HEIGHT))
     );
-    let vmu_lcd = app.vmu_lcd_rgba().unwrap().expect("DC VMU LCD display_id=1");
+    let vmu_lcd = app
+        .vmu_lcd_rgba()
+        .unwrap()
+        .expect("DC VMU LCD display_id=1");
     assert_eq!(
         (vmu_lcd.width, vmu_lcd.height),
         (u32::from(DC_VMU_LCD_WIDTH), u32::from(DC_VMU_LCD_HEIGHT))

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (18-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (20-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -17,14 +17,16 @@ use wasmulator_core_api::{
     CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_native_engine::{
-    allocate_framebuffer_for_descriptor, apply_dc_runtime_config, apply_n64_runtime_config,
-    apply_saturn_runtime_config, apply_sega32x_runtime_config, create_native_machine_with_jit,
-    inspect_dc_runtime_config, inspect_n64_runtime_config, inspect_saturn_runtime_config,
-    inspect_sega32x_runtime_config, mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke,
-    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, DcRuntimeConfigUpdate,
-    JitBackendKind, LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine,
-    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate, DEFAULT_REWIND_CAP_MB,
-    MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+    allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
+    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_saturn_runtime_config,
+    apply_sega32x_runtime_config, clear_neogeo_firmware, create_native_machine_with_jit,
+    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_n64_runtime_config,
+    inspect_neogeo_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
+    mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigUpdate,
+    DcRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine,
+    NeoGeoRuntimeConfigUpdate, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate,
+    DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
 use wasmulator_runtime::{
@@ -84,31 +86,29 @@ fn parse_controller_paks_param(
     val: &serde_json::Value,
     out: &mut Vec<(u8, String)>,
 ) -> Result<(), ServerError> {
-    let parse_obj = |obj: &serde_json::Map<String, serde_json::Value>| -> Result<(u8, String), ServerError> {
-        let port = obj
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| {
+    let parse_obj =
+        |obj: &serde_json::Map<String, serde_json::Value>| -> Result<(u8, String), ServerError> {
+            let port = obj.get("port").and_then(|v| v.as_u64()).ok_or_else(|| {
                 ServerError::Config(String::from(
                     "controllerPaks object requires integer 'port' (0..=3)",
                 ))
             })?;
-        if port >= 4 {
-            return Err(ServerError::Config(format!(
-                "invalid controllerPaks port '{port}' (expected 0..=3)"
-            )));
-        }
-        let kind = obj
-            .get("kind")
-            .or_else(|| obj.get("pak"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ServerError::Config(String::from(
-                    "controllerPaks object requires string 'kind' or 'pak'",
-                ))
-            })?;
-        Ok((port as u8, kind.to_string()))
-    };
+            if port >= 4 {
+                return Err(ServerError::Config(format!(
+                    "invalid controllerPaks port '{port}' (expected 0..=3)"
+                )));
+            }
+            let kind = obj
+                .get("kind")
+                .or_else(|| obj.get("pak"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ServerError::Config(String::from(
+                        "controllerPaks object requires string 'kind' or 'pak'",
+                    ))
+                })?;
+            Ok((port as u8, kind.to_string()))
+        };
 
     match val {
         serde_json::Value::Array(arr) => {
@@ -362,7 +362,11 @@ impl ServerSession {
 
         let core_start = Instant::now();
         let stats = {
-            let mut ctx = FrameContext::new(&self.last_input, &mut self.framebuffer, &mut self.audio_sink);
+            let mut ctx = FrameContext::new(
+                &self.last_input,
+                &mut self.framebuffer,
+                &mut self.audio_sink,
+            );
             if machine.descriptor().supports_gpu_3d {
                 ctx = ctx.with_gpu_commands(&mut self.gpu_commands);
             }
@@ -375,9 +379,11 @@ impl ServerSession {
 
         // Record into high-RAM Rewind ring (non-fatal if disabled or unsupported).
         if machine.descriptor().supports_save_state && self.rewind.config().enabled {
-            let _ = self
-                .rewind
-                .record_machine_frame(machine.as_mut(), stats.frame_number, self.last_input);
+            let _ = self.rewind.record_machine_frame(
+                machine.as_mut(),
+                stats.frame_number,
+                self.last_input,
+            );
         }
 
         let mut messages = Vec::with_capacity(4);
@@ -632,7 +638,9 @@ impl ServerSession {
         // Attach jailed save slot if requested and `--saves-dir` is configured.
         if let Some(ref save_rel) = load.save_path {
             let save_slot = resolve_media_slot_for_path(system, Path::new(save_rel));
-            let save_storage = self.media_manager.open_jailed_save(save_rel)?;
+            let save_storage = self
+                .media_manager
+                .open_jailed_save_for_slot(save_rel, system, save_slot)?;
             machine.mount_media(save_slot, save_storage)?;
         }
 
@@ -793,6 +801,20 @@ impl ServerSession {
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
 
+        let neogeo_video_obj = params
+            .get("neogeoVideoOptions")
+            .or_else(|| params.get("neogeo_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let cps_video_obj = params
+            .get("cpsVideoOptions")
+            .or_else(|| params.get("cps_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
         let mut scale_updated: Option<u8> = None;
         if let Some(scale) = params
             .get("internalScale")
@@ -875,9 +897,8 @@ impl ServerSession {
                 .or_else(|| params.get("vi_aa_divot"))
                 .or_else(|| params.get("n64_vi_aa_divot"))
                 .or_else(|| {
-                    n64_video_obj.and_then(|obj| {
-                        obj.get("viAaDivot").or_else(|| obj.get("vi_aa_divot"))
-                    })
+                    n64_video_obj
+                        .and_then(|obj| obj.get("viAaDivot").or_else(|| obj.get("vi_aa_divot")))
                 })
                 .and_then(|v| v.as_bool()),
             vi_gamma: params
@@ -886,8 +907,7 @@ impl ServerSession {
                 .or_else(|| params.get("vi_gamma"))
                 .or_else(|| params.get("n64_vi_gamma"))
                 .or_else(|| {
-                    n64_video_obj
-                        .and_then(|obj| obj.get("viGamma").or_else(|| obj.get("vi_gamma")))
+                    n64_video_obj.and_then(|obj| obj.get("viGamma").or_else(|| obj.get("vi_gamma")))
                 })
                 .and_then(|v| v.as_bool()),
             widescreen_16x9: params
@@ -1175,6 +1195,204 @@ impl ServerSession {
                 .and_then(|v| v.as_bool()),
         };
 
+        // Parse SNK Neo Geo runtime config RPC fields (all 6 locked camelCase keys + snake_case aliases).
+        let neogeo_update = NeoGeoRuntimeConfigUpdate {
+            machine_mode: params
+                .get("neogeoMachineMode")
+                .or_else(|| params.get("neogeo_machine_mode"))
+                .or_else(|| params.get("neogeoMode"))
+                .or_else(|| params.get("neogeo_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params
+                            .get("machineMode")
+                            .or_else(|| params.get("machine_mode"))
+                            .or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            region: params
+                .get("neogeoRegion")
+                .or_else(|| params.get("neogeo_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            crop_overscan: params
+                .get("neogeoCropOverscan")
+                .or_else(|| params.get("neogeo_crop_overscan"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params
+                            .get("cropOverscan")
+                            .or_else(|| params.get("crop_overscan"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    neogeo_video_obj.and_then(|obj| {
+                        obj.get("cropOverscan").or_else(|| obj.get("crop_overscan"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            sprite_limit: params
+                .get("neogeoSpriteLimit")
+                .or_else(|| params.get("neogeo_sprite_limit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params
+                            .get("spriteLimit")
+                            .or_else(|| params.get("sprite_limit"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    neogeo_video_obj
+                        .and_then(|obj| obj.get("spriteLimit").or_else(|| obj.get("sprite_limit")))
+                })
+                .and_then(|v| v.as_bool()),
+            bios_mode: params
+                .get("neogeoBiosMode")
+                .or_else(|| params.get("neogeo_bios_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params.get("biosMode").or_else(|| params.get("bios_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            dip_switches: params
+                .get("neogeoDipSwitches")
+                .or_else(|| params.get("neogeo_dip_switches"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::NeoGeo) {
+                        params
+                            .get("dipSwitches")
+                            .or_else(|| params.get("dip_switches"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| (v & 0xFF) as u8),
+        };
+
+        // Parse Capcom CPS-1 / CPS-2 runtime config RPC fields (all 9 locked camelCase keys + snake_case aliases).
+        let cps_update = CpsRuntimeConfigUpdate {
+            board: params
+                .get("cpsBoard")
+                .or_else(|| params.get("cps_board"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params.get("board").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            rotation: params
+                .get("cpsRotation")
+                .or_else(|| params.get("cps_rotation"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params.get("rotation")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| cps_video_obj.and_then(|obj| obj.get("rotation")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            tate_rotate_controls: params
+                .get("cpsTateRotateControls")
+                .or_else(|| params.get("cps_tate_rotate_controls"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params
+                            .get("tateRotateControls")
+                            .or_else(|| params.get("tate_rotate_controls"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    cps_video_obj.and_then(|obj| {
+                        obj.get("tateRotateControls")
+                            .or_else(|| obj.get("tate_rotate_controls"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            players: params
+                .get("cpsPlayers")
+                .or_else(|| params.get("cps_players"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params.get("players")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8),
+            region: params
+                .get("cpsRegion")
+                .or_else(|| params.get("cps_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            qsound_echo: params
+                .get("cpsQsoundEcho")
+                .or_else(|| params.get("cps_qsound_echo"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Cps) {
+                        params
+                            .get("qsoundEcho")
+                            .or_else(|| params.get("qsound_echo"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    cps_video_obj
+                        .and_then(|obj| obj.get("qsoundEcho").or_else(|| obj.get("qsound_echo")))
+                })
+                .and_then(|v| v.as_bool()),
+            dip_a: params
+                .get("cpsDipA")
+                .or_else(|| params.get("cps_dip_a"))
+                .and_then(|v| v.as_u64())
+                .map(|v| (v & 0xFF) as u8),
+            dip_b: params
+                .get("cpsDipB")
+                .or_else(|| params.get("cps_dip_b"))
+                .and_then(|v| v.as_u64())
+                .map(|v| (v & 0xFF) as u8),
+            dip_c: params
+                .get("cpsDipC")
+                .or_else(|| params.get("cps_dip_c"))
+                .and_then(|v| v.as_u64())
+                .map(|v| (v & 0xFF) as u8),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -1340,6 +1558,46 @@ impl ServerSession {
             }
         }
 
+        let mut neogeo_snapshot = None;
+        if self.active_system == Some(SystemId::NeoGeo) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !neogeo_update.is_empty() {
+                    if let Some(snap) =
+                        apply_neogeo_runtime_config(machine.as_mut(), &neogeo_update)?
+                    {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        neogeo_snapshot = Some(snap);
+                    }
+                } else {
+                    neogeo_snapshot = inspect_neogeo_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut cps_snapshot = None;
+        if self.active_system == Some(SystemId::Cps) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !cps_update.is_empty() {
+                    if let Some(snap) = apply_cps_runtime_config(machine.as_mut(), &cps_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        cps_snapshot = Some(snap);
+                    }
+                } else {
+                    cps_snapshot = inspect_cps_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -1362,6 +1620,12 @@ impl ServerSession {
         }
         if let Some(snap) = sega32x_snapshot {
             out["sega32xConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = neogeo_snapshot {
+            out["neogeoConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = cps_snapshot {
+            out["cpsConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -1408,6 +1672,7 @@ impl ServerSession {
             .machine
             .as_mut()
             .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
+
         let bytes = if let Some(b64) = params
             .get("wmltBase64")
             .or_else(|| params.get("wmlt_base64"))
@@ -1470,7 +1735,10 @@ impl ServerSession {
                     .get("compare")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as u32);
-                let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let enabled = item
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let name = item
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -1538,7 +1806,10 @@ impl ServerSession {
                     4 => CheatWidth::U32,
                     _ => CheatWidth::U8,
                 };
-                let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let enabled = item
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let name = item
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -1668,13 +1939,9 @@ impl ServerSession {
                             .renderer
                             .execute_wgp1(self.gpu_commands.as_bytes(), self.internal_3d_scale)
                         {
-                            let enc = self.encoder.encode_rgba(
-                                frame_seq,
-                                0,
-                                r3d.width,
-                                r3d.height,
-                                &r3d.rgba,
-                            )?;
+                            let enc = self
+                                .encoder
+                                .encode_rgba(frame_seq, 0, r3d.width, r3d.height, &r3d.rgba)?;
                             self.last_video_codec = enc.packet.header.codec;
                             self.cached_3d_frame = Some(Cached3dFrame {
                                 width: r3d.width,
@@ -1771,7 +2038,8 @@ impl ServerSession {
             "read_memory" => {
                 let region_id = params.get("regionId").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let length = (params.get("length").and_then(|v| v.as_u64()).unwrap_or(256) as usize)
+                let length = (params.get("length").and_then(|v| v.as_u64()).unwrap_or(256)
+                    as usize)
                     .min(64 * 1024);
                 let mut buf = vec![0u8; length];
                 let read = inspector.read_memory(region_id, offset, &mut buf);
@@ -1786,8 +2054,8 @@ impl ServerSession {
             "disassemble" => {
                 let cpu_id = params.get("cpuId").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 let addr = params.get("addr").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let count = (params.get("count").and_then(|v| v.as_u64()).unwrap_or(16) as usize)
-                    .min(256);
+                let count =
+                    (params.get("count").and_then(|v| v.as_u64()).unwrap_or(16) as usize).min(256);
                 Ok(serde_json::json!({
                     "lines": inspector.disassemble(cpu_id, addr, count),
                 }))
@@ -1839,6 +2107,26 @@ impl ServerSession {
                     "mount_firmware requires 'slotId' or 'slotKey'",
                 ))
             })?;
+
+        if params
+            .get("clear")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            if self.active_system == Some(SystemId::NeoGeo) {
+                clear_neogeo_firmware(machine.as_mut(), slot_id)?;
+                self.rewind.clear();
+                self.encoder.reset_all_displays();
+                return Ok(serde_json::json!({
+                    "mounted": false,
+                    "cleared": true,
+                    "slotId": slot_id,
+                }));
+            }
+            return Err(ServerError::Session(format!(
+                "clearing firmware slot '{slot_id}' is not supported on active system"
+            )));
+        }
 
         let bytes = if let Some(b64) = params
             .get("dataBase64")
@@ -2085,12 +2373,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_18_systems() {
+    fn native_factory_instantiates_all_20_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            18,
-            "all-systems default feature must compile all 18 systems"
+            20,
+            "all-systems default feature must compile all 20 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -2264,7 +2552,11 @@ mod tests {
                 "relPath": "web_test.nes"
             }),
         ));
-        assert!(r1b.ok, "load_system with path+relPath failed: {:?}", r1b.error);
+        assert!(
+            r1b.ok,
+            "load_system with path+relPath failed: {:?}",
+            r1b.error
+        );
 
         // Step 3 frames so SaveState + Rewind have live history.
         for i in 1..=3u32 {
@@ -2293,7 +2585,11 @@ mod tests {
             ControlOp::LoadState,
             serde_json::json!({ "dataBase64": b64 }),
         ));
-        assert!(load_r.ok, "load_state with dataBase64 failed: {:?}", load_r.error);
+        assert!(
+            load_r.ok,
+            "load_state with dataBase64 failed: {:?}",
+            load_r.error
+        );
 
         // 3. RewindOp with `action: "config"`, `maxMb`, and `step` with `steps`.
         let (rw_cfg, _) = session.handle_control_req(&ControlReqPayload::new(
@@ -2314,7 +2610,11 @@ mod tests {
             ControlOp::RewindOp,
             serde_json::json!({ "action": "step", "steps": 1 }),
         ));
-        assert!(rw_step.ok, "rewind step with steps failed: {:?}", rw_step.error);
+        assert!(
+            rw_step.ok,
+            "rewind step with steps failed: {:?}",
+            rw_step.error
+        );
         assert!(!extra.is_empty());
 
         // 4. SyncCheats with web `cheats` array (both `ram-write` and `rom-compare-replace`).
@@ -2346,7 +2646,11 @@ mod tests {
                 ]
             }),
         ));
-        assert!(cheat_r.ok, "sync_cheats with web cheats failed: {:?}", cheat_r.error);
+        assert!(
+            cheat_r.ok,
+            "sync_cheats with web cheats failed: {:?}",
+            cheat_r.error
+        );
         assert_eq!(cheat_r.result.unwrap()["activeCount"], 2);
 
         // 5. MountFirmware with `slotKey` + `dataBase64` on GBA.
@@ -2367,7 +2671,11 @@ mod tests {
                     "dataBase64": BASE64_STD.encode(&dummy_bios)
                 }),
             ));
-            assert!(fw_r.ok, "mount_firmware with slotKey failed: {:?}", fw_r.error);
+            assert!(
+                fw_r.ok,
+                "mount_firmware with slotKey failed: {:?}",
+                fw_r.error
+            );
             assert_eq!(fw_r.result.unwrap()["slotId"], "gba-bios");
         }
 
@@ -2404,10 +2712,9 @@ mod tests {
             }
         );
 
-        let stats_before = inspect_native_jit_stats(
-            jit_session.machine.as_deref().expect("PSP machine loaded"),
-        )
-        .expect("PSP exposes native JIT stats");
+        let stats_before =
+            inspect_native_jit_stats(jit_session.machine.as_deref().expect("PSP machine loaded"))
+                .expect("PSP exposes native JIT stats");
         assert_eq!(stats_before.enabled, supported);
         if supported {
             assert!(stats_before.active);
@@ -2459,10 +2766,9 @@ mod tests {
             serde_json::json!({ "system": "psp", "syntheticSmoke": true }),
         ));
         assert!(resp2.ok, "PSP IR load failed: {:?}", resp2.error);
-        let ir_stats = inspect_native_jit_stats(
-            ir_session.machine.as_deref().expect("PSP machine loaded"),
-        )
-        .expect("PSP exposes native JIT stats");
+        let ir_stats =
+            inspect_native_jit_stats(ir_session.machine.as_deref().expect("PSP machine loaded"))
+                .expect("PSP exposes native JIT stats");
         assert!(!ir_stats.enabled);
 
         let msgs = ir_session
@@ -2688,7 +2994,11 @@ mod tests {
                 "rewindStride": 1
             }),
         ));
-        assert!(cfg_resp2.ok, "N64 alias set_config failed: {:?}", cfg_resp2.error);
+        assert!(
+            cfg_resp2.ok,
+            "N64 alias set_config failed: {:?}",
+            cfg_resp2.error
+        );
         let cfg_res2 = cfg_resp2.result.unwrap();
         assert_eq!(cfg_res2["n64Config"]["rspMode"], "lle");
         assert_eq!(cfg_res2["n64Config"]["rdpMode"], "webgpu-lle");
@@ -2751,7 +3061,10 @@ mod tests {
             serde_json::json!({ "action": "step", "frames": 2 }),
         ));
         assert!(rw_resp.ok, "N64 rewind failed: {:?}", rw_resp.error);
-        assert!(!extra.is_empty(), "N64 rewind must emit restored video packet");
+        assert!(
+            !extra.is_empty(),
+            "N64 rewind must emit restored video packet"
+        );
     }
 
     #[cfg(feature = "sys-n64")]
@@ -2771,7 +3084,11 @@ mod tests {
                 "romBase64": BASE64_STD.encode(&rom),
             }),
         ));
-        assert!(load_resp.ok, "N64 static ROM load failed: {:?}", load_resp.error);
+        assert!(
+            load_resp.ok,
+            "N64 static ROM load failed: {:?}",
+            load_resp.error
+        );
 
         // Frame 1 executes RDP commands -> 1280x960 via execute_wgp1.
         let msgs1 = session
@@ -2985,8 +3302,15 @@ mod tests {
                 "rewindStride": 1
             }),
         ));
-        assert!(cfg_resp2.ok, "DC single-port set_config failed: {:?}", cfg_resp2.error);
-        assert_eq!(cfg_resp2.result.unwrap()["dcConfig"]["maplePorts"][2], "vmu-only");
+        assert!(
+            cfg_resp2.ok,
+            "DC single-port set_config failed: {:?}",
+            cfg_resp2.error
+        );
+        assert_eq!(
+            cfg_resp2.result.unwrap()["dcConfig"]["maplePorts"][2],
+            "vmu-only"
+        );
 
         let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             4,
@@ -3033,7 +3357,10 @@ mod tests {
             serde_json::json!({ "action": "step", "frames": 2 }),
         ));
         assert!(rw_resp.ok, "DC rewind failed: {:?}", rw_resp.error);
-        assert!(!extra.is_empty(), "DC rewind must emit restored video packet");
+        assert!(
+            !extra.is_empty(),
+            "DC rewind must emit restored video packet"
+        );
     }
 
     #[cfg(feature = "sys-dc")]
@@ -3070,10 +3397,9 @@ mod tests {
         assert!(load_resp.ok, "DC load failed: {:?}", load_resp.error);
         assert_eq!(session.internal_3d_scale, 4);
 
-        let snap = inspect_dc_runtime_config(
-            session.machine.as_deref().expect("DC machine loaded"),
-        )
-        .expect("DC runtime config");
+        let snap =
+            inspect_dc_runtime_config(session.machine.as_deref().expect("DC machine loaded"))
+                .expect("DC runtime config");
         assert_eq!(snap.region, "pal");
         assert_eq!(snap.internal_scale, 4);
 
@@ -3129,7 +3455,11 @@ mod tests {
             })
             .expect("expected rewound DC VMU LCD VideoPacket");
         assert_eq!(d0_rw, (2560, 1920), "DC Rewind@4x must preserve 2560x1920");
-        assert_eq!(d1_rw, (48, 32), "DC VMU LCD display_id=1 must stay native 48x32");
+        assert_eq!(
+            d1_rw,
+            (48, 32),
+            "DC VMU LCD display_id=1 must stay native 48x32"
+        );
         assert!(
             session.cached_3d_frame.is_some(),
             "rewound 3D frame should refresh cached_3d_frame"
@@ -3153,7 +3483,11 @@ mod tests {
                 "romBase64": BASE64_STD.encode(&rom),
             }),
         ));
-        assert!(load_resp.ok, "N64 static ROM load failed: {:?}", load_resp.error);
+        assert!(
+            load_resp.ok,
+            "N64 static ROM load failed: {:?}",
+            load_resp.error
+        );
 
         let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             2,
@@ -3270,7 +3604,11 @@ mod tests {
                 "rewindStride": 1
             }),
         ));
-        assert!(cfg_resp.ok, "Saturn set_config failed: {:?}", cfg_resp.error);
+        assert!(
+            cfg_resp.ok,
+            "Saturn set_config failed: {:?}",
+            cfg_resp.error
+        );
         let cfg_res = cfg_resp.result.unwrap();
         assert_eq!(cfg_res["internalScale"], 4);
         assert_eq!(cfg_res["saturnConfig"]["region"], "pal");
@@ -3346,7 +3684,11 @@ mod tests {
             ControlOp::SaveState,
             serde_json::json!({}),
         ));
-        assert!(save_resp.ok, "Saturn save_state failed: {:?}", save_resp.error);
+        assert!(
+            save_resp.ok,
+            "Saturn save_state failed: {:?}",
+            save_resp.error
+        );
         let save_res = save_resp.result.unwrap();
         assert_eq!(save_res["system"], "saturn");
         let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
@@ -3484,7 +3826,10 @@ mod tests {
             serde_json::json!({ "action": "step", "frames": 2 }),
         ));
         assert!(rw_resp.ok, "32X rewind failed: {:?}", rw_resp.error);
-        assert!(!extra.is_empty(), "32X rewind must emit restored video packet");
+        assert!(
+            !extra.is_empty(),
+            "32X rewind must emit restored video packet"
+        );
     }
 
     #[cfg(feature = "sys-saturn")]
@@ -3538,7 +3883,10 @@ mod tests {
                 "sizeBytes": raw_cue.len(),
             }),
         ));
-        assert!(!resp_remote.ok, "remote-chunks .cue upload must be rejected");
+        assert!(
+            !resp_remote.ok,
+            "remote-chunks .cue upload must be rejected"
+        );
 
         // 4. LoadSystem with inline romBase64 ASCII .cue must also be rejected cleanly.
         let (resp_load_b64, _) = session.handle_control_req(&ControlReqPayload::new(
@@ -3564,6 +3912,346 @@ mod tests {
                 "dataBase64": BASE64_STD.encode(&nes_rom),
             }),
         ));
-        assert!(resp_ok.ok, "valid binary drag media failed: {:?}", resp_ok.error);
+        assert!(
+            resp_ok.ok,
+            "valid binary drag media failed: {:?}",
+            resp_ok.error
+        );
+    }
+
+    #[cfg(feature = "sys-neogeo")]
+    #[test]
+    fn neogeo_session_runs_dynamic_overscan_crop_bios_upload_config_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. Load Neo Geo with AES US defaults (320×224) + syntheticSmoke.
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "neogeo",
+                "syntheticSmoke": true,
+                "neogeoMachineMode": "aes",
+                "neogeoRegion": "us"
+            }),
+        ));
+        assert!(load_resp.ok, "Neo Geo load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_778,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let mut saw_video = false;
+            let mut saw_audio = false;
+            for m in msgs {
+                match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                        assert_eq!((v.header.width, v.header.height), (320, 224));
+                        saw_video = true;
+                    }
+                    ServerMessage::AudioPacket(a) => {
+                        assert_eq!(a.sample_rate, 48_000);
+                        assert_eq!(a.channels, 2);
+                        saw_audio = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_video && saw_audio);
+        }
+
+        // 2. Forward ALL 6 locked camelCase Neo Geo config keys -> MVS JP 304×224 overscan crop!
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "neogeoMachineMode": "mvs",
+                "neogeoRegion": "jp",
+                "neogeoCropOverscan": true,
+                "neogeoSpriteLimit": false,
+                "neogeoBiosMode": "hle",
+                "neogeoDipSwitches": 42,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(
+            cfg_resp.ok,
+            "Neo Geo set_config failed: {:?}",
+            cfg_resp.error
+        );
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["neogeoConfig"]["machineMode"], "mvs");
+        assert_eq!(cfg_res["neogeoConfig"]["region"], "jp");
+        assert_eq!(cfg_res["neogeoConfig"]["cropOverscan"], true);
+        assert_eq!(cfg_res["neogeoConfig"]["spriteLimit"], false);
+        assert_eq!(cfg_res["neogeoConfig"]["biosMode"], "hle");
+        assert_eq!(cfg_res["neogeoConfig"]["dipSwitches"], 42);
+        assert_eq!(cfg_res["neogeoConfig"]["outputWidth"], 304);
+        assert_eq!(cfg_res["neogeoConfig"]["outputHeight"], 224);
+
+        // Next stepped frames MUST stream 304×224 cleanly!
+        for seq in 4..=8u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_896,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 304x224 Neo Geo VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (304, 224));
+        }
+
+        // 3. Reject invalid Neo Geo config key atomically.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "neogeoBiosMode": "bogus" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 4. Mount optional BYO neogeo-bios (128 KiB) via MountFirmware, then clear back to HLE.
+        let dummy_bios = vec![0u8; 128 * 1024];
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotKey": "neogeo-bios",
+                "dataBase64": BASE64_STD.encode(&dummy_bios)
+            }),
+        ));
+        assert!(
+            fw_resp.ok,
+            "Neo Geo mount_firmware failed: {:?}",
+            fw_resp.error
+        );
+        let (fw_clear, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotKey": "neogeo-bios",
+                "clear": true
+            }),
+        ));
+        assert!(
+            fw_clear.ok,
+            "Neo Geo clear_firmware failed: {:?}",
+            fw_clear.error
+        );
+
+        // 5. Dual-CPU DebugRPC (68000 + Z80), SaveState, LoadState, and Rewind round-trip.
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 2);
+
+        for seq in 9..=13u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_896,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "neogeo");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "neogeo");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            9,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "Neo Geo rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+    }
+
+    #[cfg(feature = "sys-cps")]
+    #[test]
+    fn cps_session_runs_dynamic_tate_rotation_all_9_config_keys_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. Load CPS-1 landscape (384×224) + syntheticSmoke.
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "cps",
+                "syntheticSmoke": true,
+                "cpsBoard": "cps1",
+                "cpsRotation": "normal",
+                "cpsRegion": "us"
+            }),
+        ));
+        assert!(load_resp.ok, "CPS load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_768,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 384x224 CPS VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (384, 224));
+        }
+
+        // 2. Forward ALL 9 locked camelCase CPS config keys -> CPS-2 TATE CW (224×384)!
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "cpsBoard": "cps2",
+                "cpsRotation": "tate-cw",
+                "cpsTateRotateControls": true,
+                "cpsPlayers": 4,
+                "cpsRegion": "jp",
+                "cpsQsoundEcho": false,
+                "cpsDipA": 0xAA,
+                "cpsDipB": 0xBB,
+                "cpsDipC": 0xCC,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "CPS set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["cpsConfig"]["board"], "cps2");
+        assert_eq!(cfg_res["cpsConfig"]["effectiveBoard"], "cps2");
+        assert_eq!(cfg_res["cpsConfig"]["rotation"], "tate-cw");
+        assert_eq!(cfg_res["cpsConfig"]["tateRotateControls"], true);
+        assert_eq!(cfg_res["cpsConfig"]["players"], 4);
+        assert_eq!(cfg_res["cpsConfig"]["region"], "jp");
+        assert_eq!(cfg_res["cpsConfig"]["qsoundEcho"], false);
+        assert_eq!(cfg_res["cpsConfig"]["dipA"], 0xAA);
+        assert_eq!(cfg_res["cpsConfig"]["dipB"], 0xBB);
+        assert_eq!(cfg_res["cpsConfig"]["dipC"], 0xCC);
+        assert_eq!(cfg_res["cpsConfig"]["outputWidth"], 224);
+        assert_eq!(cfg_res["cpsConfig"]["outputHeight"], 384);
+
+        // Next stepped frames MUST dynamically stream 224×384 TATE dimensions!
+        for seq in 4..=8u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_768,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 224x384 CPS TATE VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (224, 384));
+        }
+
+        // Rotate dynamically to tate-ccw (224×384) and back to normal (384×224).
+        let (ccw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "cpsRotation": "tate-ccw" }),
+        ));
+        assert!(ccw_resp.ok);
+        let msgs_ccw = session
+            .step_input_packet(InputPacket {
+                input_seq: 9,
+                client_ts_us: 9 * 16_768,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let vp_ccw = msgs_ccw
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                _ => None,
+            })
+            .expect("expected 224x384 CCW VideoPacket");
+        assert_eq!((vp_ccw.header.width, vp_ccw.header.height), (224, 384));
+
+        // Reject invalid CPS player count atomically.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SetConfig,
+            serde_json::json!({ "cpsPlayers": 3 }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // Dual-CPU DebugRPC (68000 + Z80), SaveState, LoadState, and Rewind round-trip.
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 2);
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "cps");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "cps");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "CPS rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
     }
 }

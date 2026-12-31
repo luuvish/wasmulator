@@ -5,23 +5,23 @@ use std::any::Any;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "sys-32x")]
+use wasmulator_32x::{
+    Sega32xConfig, Sega32xMachine, Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
+};
 #[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
 use wasmulator_cdrom_drive::parse_cue;
 #[cfg(feature = "sys-dc")]
 use wasmulator_cdrom_drive::parse_gdi;
 #[cfg(any(feature = "sys-psx", feature = "sys-saturn"))]
 use wasmulator_cdrom_drive::{parse_m3u, OpenedDisc};
-#[cfg(feature = "sys-32x")]
-use wasmulator_32x::{
-    Sega32xConfig, Sega32xMachine, Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
-};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
+#[cfg(feature = "sys-cps")]
+use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
 #[cfg(feature = "sys-dc")]
-use wasmulator_dc::{
-    DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions,
-};
+use wasmulator_dc::{DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{
     GbConfig, GbHardwareProfile, GbMachine, DMG_PALETTE_CLASSIC_OLIVE, DMG_PALETTE_GRAYSCALE,
@@ -41,6 +41,10 @@ use wasmulator_n64::{
 };
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::{crc16_nds, NdsConfig, NdsMachine, NDS_HEADER_BYTES};
+#[cfg(feature = "sys-neogeo")]
+use wasmulator_neogeo::{
+    NeoGeoBiosMode, NeoGeoConfig, NeoGeoMachine, NeoGeoMachineMode, NeoGeoRegion,
+};
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
 #[cfg(feature = "sys-pc88")]
@@ -56,13 +60,13 @@ use wasmulator_pce::{
 use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
+use wasmulator_runtime::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
+#[cfg(feature = "sys-x68k")]
+use wasmulator_runtime::{WCOV_HEADER_LEN, WCOV_MAGIC};
 #[cfg(feature = "sys-saturn")]
 use wasmulator_saturn::{
     SaturnCartSlot, SaturnConfig, SaturnMachine, SaturnPadMode, SaturnRegion, SaturnVideoOptions,
 };
-use wasmulator_runtime::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
-#[cfg(feature = "sys-x68k")]
-use wasmulator_runtime::{WCOV_HEADER_LEN, WCOV_MAGIC};
 #[cfg(feature = "sys-sms")]
 use wasmulator_sms::{SmsConfig, SmsFmMode, SmsMachine, SmsProfile, SmsVideoOptions};
 #[cfg(feature = "sys-snes")]
@@ -290,6 +294,24 @@ pub(crate) mod sega32x_firmware_ids {
     pub const BOOT_S: &str = "32x-s";
 }
 
+#[allow(dead_code)]
+pub(crate) mod neogeo_media_slots {
+    pub const CART: u8 = 0;
+    pub const MEMCARD: u8 = 1;
+    pub const NVRAM: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod neogeo_firmware_ids {
+    pub const BIOS: &str = "neogeo-bios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod cps_media_slots {
+    pub const ROMSET: u8 = 0;
+    pub const EEPROM: u8 = 1;
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -304,7 +326,8 @@ pub(crate) mod sega32x_firmware_ids {
     feature = "sys-pc98",
     feature = "sys-dc",
     feature = "sys-saturn",
-    feature = "sys-32x"
+    feature = "sys-32x",
+    feature = "sys-neogeo"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -498,6 +521,22 @@ const _: () = {
     assert!(const_str_eq(sega32x_firmware_ids::BOOT_S, fw::BOOT_S));
 };
 
+#[cfg(feature = "sys-neogeo")]
+const _: () = {
+    use wasmulator_neogeo::{firmware_ids as fw, media_slots as slots};
+    assert!(neogeo_media_slots::CART == slots::CART);
+    assert!(neogeo_media_slots::MEMCARD == slots::MEMCARD);
+    assert!(neogeo_media_slots::NVRAM == slots::NVRAM);
+    assert!(const_str_eq(neogeo_firmware_ids::BIOS, fw::NEOGEO_BIOS));
+};
+
+#[cfg(feature = "sys-cps")]
+const _: () = {
+    use wasmulator_cps::media_slots as slots;
+    assert!(cps_media_slots::ROMSET == slots::ROMSET);
+    assert!(cps_media_slots::EEPROM == slots::EEPROM);
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -516,7 +555,9 @@ const _: () = {
     feature = "sys-pc98",
     feature = "sys-n64",
     feature = "sys-dc",
-    feature = "sys-saturn"
+    feature = "sys-saturn",
+    feature = "sys-neogeo",
+    feature = "sys-cps"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -804,8 +845,19 @@ pub fn open_growable_save_storage(
     path: &Path,
     writable_file_backing: bool,
 ) -> Result<Box<dyn BlockStorage>, CliError> {
+    open_sized_save_storage(path, writable_file_backing, 0, 0x00)
+}
+
+/// Opens a writable save file with a minimum logical capacity and blank fill byte (deferred on
+/// disk until first dirty flush) for fixed-size slots such as Neo Geo MemCard/NVRAM & CPS EEPROM.
+pub fn open_sized_save_storage(
+    path: &Path,
+    writable_file_backing: bool,
+    default_len: u64,
+    fill_byte: u8,
+) -> Result<Box<dyn BlockStorage>, CliError> {
     if writable_file_backing {
-        match GrowableFileBlockStorage::open_or_create(path) {
+        match GrowableFileBlockStorage::open_or_create_with_capacity(path, default_len, fill_byte) {
             Ok(store) => Ok(Box::new(store)),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 open_media_storage(path)
@@ -813,11 +865,14 @@ pub fn open_growable_save_storage(
             Err(err) => Err(err.into()),
         }
     } else {
-        let initial = if path.exists() {
+        let mut initial = if path.exists() {
             fs::read(path)?
         } else {
             Vec::new()
         };
+        if (initial.len() as u64) < default_len {
+            initial.resize(default_len as usize, fill_byte);
+        }
         Ok(Box::new(GrowableMemoryBlockStorage::new(initial)))
     }
 }
@@ -1243,8 +1298,47 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::NeoGeo => match lowered.as_str() {
+            "neogeo-bios" | "neogeo_bios" | "neogeobios" | "ng-bios" | "sp-s2" | "uni-bios"
+            | "unibios" | "boot" => String::from(neogeo_firmware_ids::BIOS),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(neogeo_firmware_ids::BIOS)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
+}
+
+/// Parses `--cps-dips <A,B,C>` into `(dip_a, dip_b, dip_c)` (each decimal `0..=255`, `0x` hex,
+/// or 2-digit hex fallback such as `FF,FE,FF`).
+#[cfg(feature = "sys-cps")]
+pub fn parse_cps_dips(raw: &str) -> Result<(u8, u8, u8), CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --cps-dips '{raw}' (expected 3 comma-separated bytes A,B,C, e.g. 0xFF,0xFF,0xFF)"
+        )));
+    }
+    let parse_byte = |s: &str| -> Result<u8, CliError> {
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u8::from_str_radix(hex, 16)
+                .map_err(|_| CliError::InvalidArgument(format!("invalid hex CPS DIP byte '{s}'")))
+        } else if let Ok(v) = s.parse::<u8>() {
+            Ok(v)
+        } else {
+            u8::from_str_radix(s, 16).map_err(|_| {
+                CliError::InvalidArgument(format!(
+                    "invalid CPS DIP byte '{s}' (expected 0..=255 or 0x00..=0xFF)"
+                ))
+            })
+        }
+    };
+    Ok((
+        parse_byte(parts[0])?,
+        parse_byte(parts[1])?,
+        parse_byte(parts[2])?,
+    ))
 }
 
 /// Configuration passed into [`MachineFactory::create`] and [`mount_launch_assets`].
@@ -1402,6 +1496,28 @@ pub struct MachineLaunchConfig {
     pub sega32x_composite_blend: Option<bool>,
     /// Enable Stage 2A `Sh2WasmJitBackend` on Sega 32X (`false` = Stage 1 IR).
     pub sega32x_wasm_jit: bool,
+    /// Optional Neo Geo hardware mode (`aes` [default] or `mvs`).
+    pub neogeo_mode: Option<String>,
+    /// Optional Neo Geo `304×224` horizontal overscan crop override (`None` defaults to `false`).
+    pub neogeo_crop_overscan: Option<bool>,
+    /// Optional Neo Geo authentic 96-sprite/scanline LSPC2 limit override (`None` defaults to `true`).
+    pub neogeo_sprite_limit: Option<bool>,
+    /// Optional Neo Geo BIOS execution mode (`auto` [default], `hle`, or `bios`).
+    pub neogeo_bios_mode: Option<String>,
+    /// Optional Neo Geo MVS 8-bit DIP switch bitmask (`None` defaults to `0x00`).
+    pub neogeo_dip_switches: Option<u8>,
+    /// Optional Capcom CPS board override (`auto` [default], `cps1`, `cps1-qsound`, `cps2`).
+    pub cps_board: Option<String>,
+    /// Optional Capcom CPS screen rotation (`normal` [default], `tate-cw`, `tate-ccw`).
+    pub cps_rotation: Option<String>,
+    /// Optional Capcom CPS automatic TATE D-pad rotation override (`None` defaults to `true`).
+    pub cps_tate_rotate_controls: Option<bool>,
+    /// Optional Capcom CPS player count (`2` [default] or `4`).
+    pub cps_players: Option<u8>,
+    /// Optional Capcom CPS clean-room HLE QSound spatial echo override (`None` defaults to `true`).
+    pub cps_qsound_echo: Option<bool>,
+    /// Optional Capcom CPS-1 DIP switches (`A,B,C`, e.g. `0xFF,0xFF,0xFF`).
+    pub cps_dips: Option<String>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1493,6 +1609,17 @@ impl MachineLaunchConfig {
             sega32x_pad_mode: None,
             sega32x_composite_blend: None,
             sega32x_wasm_jit: false,
+            neogeo_mode: None,
+            neogeo_crop_overscan: None,
+            neogeo_sprite_limit: None,
+            neogeo_bios_mode: None,
+            neogeo_dip_switches: None,
+            cps_board: None,
+            cps_rotation: None,
+            cps_tate_rotate_controls: None,
+            cps_players: None,
+            cps_qsound_echo: None,
+            cps_dips: None,
             writable_file_backing: true,
         }
     }
@@ -2401,6 +2528,150 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Sega32x, "sys-32x"))
                 }
             }
+            SystemId::NeoGeo => {
+                #[cfg(feature = "sys-neogeo")]
+                {
+                    let machine_mode =
+                        match config.neogeo_mode.as_deref().or(config.profile.as_deref()) {
+                            None => NeoGeoMachineMode::Aes,
+                            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                                "aes" | "home" | "console" | "0" => NeoGeoMachineMode::Aes,
+                                "mvs" | "arcade" | "cabinet" | "1" => NeoGeoMachineMode::Mvs,
+                                _ => {
+                                    return Err(CliError::InvalidArgument(format!(
+                                        "unknown Neo Geo mode '{raw}' (expected one of: aes, mvs)"
+                                    )));
+                                }
+                            },
+                        };
+                    let region = match config.region.as_deref() {
+                        None => NeoGeoRegion::Us,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "us" | "usa" | "ntsc" | "ntsc-u" | "ntsc_u" | "u" | "1" => {
+                                NeoGeoRegion::Us
+                            }
+                            "jp" | "jpn" | "japan" | "ntsc-j" | "ntsc_j" | "j" | "0" => {
+                                NeoGeoRegion::Jp
+                            }
+                            "eu" | "eur" | "europe" | "pal" | "e" | "2" => NeoGeoRegion::Eu,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo region '{raw}' (expected one of: us, jp, eu)"
+                                )));
+                            }
+                        },
+                    };
+                    let bios_mode = match config.neogeo_bios_mode.as_deref() {
+                        None => NeoGeoBiosMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => NeoGeoBiosMode::Auto,
+                            "hle" | "clean-room" | "1" => NeoGeoBiosMode::Hle,
+                            "bios" | "byo" | "rom" | "2" => NeoGeoBiosMode::Bios,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo BIOS mode '{raw}' (expected one of: auto, hle, bios)"
+                                )));
+                            }
+                        },
+                    };
+                    let ng_cfg = NeoGeoConfig {
+                        machine_mode,
+                        region,
+                        crop_overscan: config.neogeo_crop_overscan.unwrap_or(false),
+                        sprite_limit: config.neogeo_sprite_limit.unwrap_or(true),
+                        bios_mode,
+                        dip_switches: config.neogeo_dip_switches.unwrap_or(0x00),
+                    };
+                    Ok(Box::new(NeoGeoMachine::with_config(ng_cfg)))
+                }
+                #[cfg(not(feature = "sys-neogeo"))]
+                {
+                    Err(disabled_system_error(SystemId::NeoGeo, "sys-neogeo"))
+                }
+            }
+            SystemId::Cps => {
+                #[cfg(feature = "sys-cps")]
+                {
+                    let board = match config.cps_board.as_deref().or(config.profile.as_deref()) {
+                        None => CpsBoardProfile::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => CpsBoardProfile::Auto,
+                            "cps1" | "cps-1" | "cps_1" | "1" => CpsBoardProfile::Cps1,
+                            "cps1-qsound" | "cps1_qsound" | "cps1qsound" | "qsound" | "dash"
+                            | "cps-1-qsound" | "2" => CpsBoardProfile::Cps1Qsound,
+                            "cps2" | "cps-2" | "cps_2" | "3" => CpsBoardProfile::Cps2,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown CPS board '{raw}' (expected one of: auto, cps1, cps1-qsound, cps2)"
+                                )));
+                            }
+                        },
+                    };
+                    let rotation = match config.cps_rotation.as_deref() {
+                        None => CpsRotation::Normal,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "normal" | "0" | "landscape" | "yoko" => CpsRotation::Normal,
+                            "tate-cw" | "tate_cw" | "cw" | "90" | "tate" | "tate90" => {
+                                CpsRotation::TateCw
+                            }
+                            "tate-ccw" | "tate_ccw" | "ccw" | "270" | "-90" | "tate270" => {
+                                CpsRotation::TateCcw
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown CPS rotation '{raw}' (expected one of: normal, tate-cw, tate-ccw)"
+                                )));
+                            }
+                        },
+                    };
+                    let players = match config.cps_players {
+                        None | Some(2) => 2,
+                        Some(4) => 4,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid CPS player count '{other}' (expected 2 or 4)"
+                            )));
+                        }
+                    };
+                    let region = match config.region.as_deref() {
+                        None => CpsRegion::Us,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "us" | "usa" | "ntsc" | "ntsc-u" | "ntsc_u" | "world" | "u" | "0" => {
+                                CpsRegion::Us
+                            }
+                            "jp" | "jpn" | "japan" | "ntsc-j" | "ntsc_j" | "j" | "1" => {
+                                CpsRegion::Jp
+                            }
+                            "eu" | "eur" | "europe" | "pal" | "e" | "2" => CpsRegion::Eu,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown CPS region '{raw}' (expected one of: us, jp, eu)"
+                                )));
+                            }
+                        },
+                    };
+                    let (dip_a, dip_b, dip_c) = match config.cps_dips.as_deref() {
+                        None => (0xFF, 0xFF, 0xFF),
+                        Some(raw) => parse_cps_dips(raw)?,
+                    };
+                    let cps_cfg = CpsConfig {
+                        board,
+                        rotation,
+                        tate_rotate_controls: config.cps_tate_rotate_controls.unwrap_or(true),
+                        players,
+                        region,
+                        qsound_echo: config.cps_qsound_echo.unwrap_or(true),
+                        dip_a,
+                        dip_b,
+                        dip_c,
+                    };
+                    Ok(Box::new(CpsMachine::with_config(cps_cfg)))
+                }
+                #[cfg(not(feature = "sys-cps"))]
+                {
+                    Err(disabled_system_error(SystemId::Cps, "sys-cps"))
+                }
+            }
         }
     }
 }
@@ -2709,7 +2980,10 @@ fn open_saturn_optical_entry(
     if ext == "cue" {
         let cue_text = fs::read_to_string(path)?;
         let sheet = parse_cue(&cue_text).map_err(|e| {
-            CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
+            CliError::InvalidArgument(format!(
+                "invalid Saturn .cue sheet '{}': {e}",
+                path.display()
+            ))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
@@ -2753,7 +3027,10 @@ fn mount_saturn_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(
     if ext == "cue" {
         let cue_text = fs::read_to_string(path)?;
         let sheet = parse_cue(&cue_text).map_err(|e| {
-            CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
+            CliError::InvalidArgument(format!(
+                "invalid Saturn .cue sheet '{}': {e}",
+                path.display()
+            ))
         })?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
@@ -3123,6 +3400,52 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::NeoGeo {
+            if slot_id == neogeo_media_slots::CART {
+                // Stream large >64 MiB Neo Geo ROM containers via `FileBlockStorage` directly into
+                // `sys-neogeo`'s built-in 64 KiB `LruBlockCache` so huge C-ROM/V-ROM sets never copy into RAM.
+                let meta = fs::metadata(path)?;
+                let storage: Box<dyn BlockStorage> = if meta.len() > SMALL_MEDIA_RAM_THRESHOLD {
+                    Box::new(FileBlockStorage::open_read_only(path)?)
+                } else {
+                    Box::new(MemoryBlockStorage::new_read_only(fs::read(path)?))
+                };
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if matches!(
+                slot_id,
+                neogeo_media_slots::MEMCARD | neogeo_media_slots::NVRAM
+            ) {
+                let (cap, fill) = wasmulator_native_engine::default_save_capacity_for_slot(
+                    SystemId::NeoGeo,
+                    slot_id,
+                )
+                .unwrap_or((0, 0x00));
+                let storage =
+                    open_sized_save_storage(path, config.writable_file_backing, cap, fill)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Cps {
+            if slot_id == cps_media_slots::ROMSET {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == cps_media_slots::EEPROM {
+                let (cap, fill) = wasmulator_native_engine::default_save_capacity_for_slot(
+                    SystemId::Cps,
+                    slot_id,
+                )
+                .unwrap_or((0, 0xFF));
+                let storage =
+                    open_sized_save_storage(path, config.writable_file_backing, cap, fill)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -3206,6 +3529,8 @@ pub fn mount_launch_assets(
             || (config.system == SystemId::Saturn && slot.slot_id == saturn_media_slots::DISC)
             || (config.system == SystemId::Sega32x
                 && slot.slot_id == sega32x_media_slots::CARTRIDGE)
+            || (config.system == SystemId::NeoGeo && slot.slot_id == neogeo_media_slots::CART)
+            || (config.system == SystemId::Cps && slot.slot_id == cps_media_slots::ROMSET)
         {
             continue;
         }
@@ -5705,11 +6030,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_dc_maple_specs(&[
-                String::from("1=vmu,2=rumble"),
-                String::from("4=none")
-            ])
-            .unwrap(),
+            parse_dc_maple_specs(&[String::from("1=vmu,2=rumble"), String::from("4=none")])
+                .unwrap(),
             [
                 DcMapleSlotKind::VmuOnly,
                 DcMapleSlotKind::RumbleOnly,
@@ -5753,7 +6075,13 @@ mod tests {
             normalize_firmware_slot_id(SystemId::Dc, "flash", Path::new("dc_flash.bin")),
             dc_firmware_ids::FLASH
         );
-        for disc in ["disc.gdi", "disc.chd", "disc.cdi", "demo.elf", "1st_read.bin"] {
+        for disc in [
+            "disc.gdi",
+            "disc.chd",
+            "disc.cdi",
+            "demo.elf",
+            "1st_read.bin",
+        ] {
             assert_eq!(
                 resolve_primary_media_slot(SystemId::Dc, Path::new(disc)),
                 dc_media_slots::DISC
@@ -5948,5 +6276,106 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sys-neogeo")]
+    #[test]
+    fn default_factory_creates_neogeo_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::NeoGeo, None);
+        cfg.neogeo_mode = Some(String::from("mvs"));
+        cfg.region = Some(String::from("jp"));
+        cfg.neogeo_crop_overscan = Some(true);
+        cfg.neogeo_sprite_limit = Some(false);
+        cfg.neogeo_bios_mode = Some(String::from("hle"));
+        cfg.neogeo_dip_switches = Some(0x3C);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::NeoGeo);
+        let ng = machine.as_any().downcast_ref::<NeoGeoMachine>().unwrap();
+        assert_eq!(ng.config().machine_mode, NeoGeoMachineMode::Mvs);
+        assert_eq!(ng.config().region, NeoGeoRegion::Jp);
+        assert!(ng.config().crop_overscan);
+        assert!(!ng.config().sprite_limit);
+        assert_eq!(ng.config().bios_mode, NeoGeoBiosMode::Hle);
+        assert_eq!(ng.config().dip_switches, 0x3C);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::NeoGeo, None);
+        bad.neogeo_mode = Some(String::from("bogus"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::NeoGeo, "neogeo-bios", Path::new("bios.bin")),
+            neogeo_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::NeoGeo, "bios", Path::new("bios.bin")),
+            neogeo_firmware_ids::BIOS
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::NeoGeo, Path::new("smoke.neo")),
+            neogeo_media_slots::CART
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::NeoGeo, Path::new("card.mem")),
+            neogeo_media_slots::MEMCARD
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::NeoGeo, Path::new("backup.nv")),
+            neogeo_media_slots::NVRAM
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::NeoGeo,
+            &[String::from("100100:99,100200:16:03E7,1:F810:8:55")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-cps")]
+    #[test]
+    fn default_factory_creates_cps_with_config_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Cps, None);
+        cfg.cps_board = Some(String::from("cps2"));
+        cfg.cps_rotation = Some(String::from("tate-cw"));
+        cfg.cps_tate_rotate_controls = Some(false);
+        cfg.cps_players = Some(4);
+        cfg.region = Some(String::from("jp"));
+        cfg.cps_qsound_echo = Some(false);
+        cfg.cps_dips = Some(String::from("0x12,0x34,0x56"));
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Cps);
+        let cps = machine.as_any().downcast_ref::<CpsMachine>().unwrap();
+        assert_eq!(cps.config().board, CpsBoardProfile::Cps2);
+        assert_eq!(cps.config().rotation, CpsRotation::TateCw);
+        assert!(!cps.config().tate_rotate_controls);
+        assert_eq!(cps.config().players, 4);
+        assert_eq!(cps.config().region, CpsRegion::Jp);
+        assert!(!cps.config().qsound_echo);
+        assert_eq!(
+            (cps.config().dip_a, cps.config().dip_b, cps.config().dip_c),
+            (0x12, 0x34, 0x56)
+        );
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Cps, None);
+        bad.cps_players = Some(3);
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Cps, Path::new("smoke.cps2")),
+            cps_media_slots::ROMSET
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Cps, Path::new("board.eep")),
+            cps_media_slots::EEPROM
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Cps,
+            &[String::from("FF0100:99,FF0200:16:CAFE,1:0010:8:55")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
     }
 }

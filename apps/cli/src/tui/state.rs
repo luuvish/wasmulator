@@ -8,11 +8,15 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+#[cfg(feature = "sys-32x")]
+use wasmulator_32x::{Sega32xEffectiveRegion, Sega32xMachine};
 use wasmulator_core_api::{
     button_bits, mic_flags, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
     OwnedFramebuffer, RegisterEntry, ResetKind, SystemId, VideoDebugSnapshot,
 };
+#[cfg(feature = "sys-cps")]
+use wasmulator_cps::{CpsEffectiveBoard, CpsMachine, CpsRotation};
 #[cfg(feature = "sys-dc")]
 use wasmulator_dc::{DcMachine, DcMapleSlotKind};
 #[cfg(feature = "sys-gb")]
@@ -29,6 +33,8 @@ use wasmulator_msx::MsxMachine;
 use wasmulator_n64::{N64Machine, N64PakKind, N64RdpMode, RspMode};
 #[cfg(feature = "sys-nds")]
 use wasmulator_nds::NdsMachine;
+#[cfg(feature = "sys-neogeo")]
+use wasmulator_neogeo::{NeoGeoMachine, NeoGeoMachineMode, NeoGeoRegion};
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::Pc88Machine;
 #[cfg(feature = "sys-pc98")]
@@ -41,14 +47,12 @@ use wasmulator_pce::{
 use wasmulator_psp::PspMachine;
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxControllerMode, PsxMachine};
-#[cfg(feature = "sys-saturn")]
-use wasmulator_saturn::{SaturnMachine, SaturnPadMode};
-#[cfg(feature = "sys-32x")]
-use wasmulator_32x::{Sega32xEffectiveRegion, Sega32xMachine};
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
 };
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::{SaturnMachine, SaturnPadMode};
 #[cfg(feature = "sys-sms")]
 use wasmulator_sms::{SmsEffectiveProfile, SmsFmMode, SmsMachine, VdpMode};
 #[cfg(feature = "sys-snes")]
@@ -171,6 +175,8 @@ pub struct InspectorCache {
     pub sega32x_z80_registers: Vec<RegisterEntry>,
     pub sega32x_msh2_registers: Vec<RegisterEntry>,
     pub sega32x_ssh2_registers: Vec<RegisterEntry>,
+    pub neogeo_z80_registers: Vec<RegisterEntry>,
+    pub cps_z80_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -217,6 +223,12 @@ pub struct InspectorCache {
     pub sega32x_mars_comm_summary: Option<String>,
     pub sega32x_vdp_summary: Option<String>,
     pub sega32x_audio_summary: Option<String>,
+    pub neogeo_cpu_summary: Option<String>,
+    pub neogeo_lspc2_summary: Option<String>,
+    pub neogeo_audio_summary: Option<String>,
+    pub cps_cpu_summary: Option<String>,
+    pub cps_ppu_summary: Option<String>,
+    pub cps_audio_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -451,6 +463,20 @@ pub struct TuiApp {
     pub sega32x_six_button: bool,
     pub sega32x_composite_blend: bool,
     pub sega32x_aden: bool,
+
+    /// SNK Neo Geo live hardware configuration badges & toggles (`F6`/`F11`).
+    pub neogeo_mode_label: String,
+    pub neogeo_region_label: String,
+    pub neogeo_crop_overscan: bool,
+    pub neogeo_sprite_limit: bool,
+    pub neogeo_byo_bios: bool,
+
+    /// Capcom CPS-1 / CPS-2 live hardware configuration badges & toggles (`F6`/`F11`).
+    pub cps_board_label: String,
+    pub cps_rotation_label: String,
+    pub cps_is_tate: bool,
+    pub cps_players: u8,
+    pub cps_qsound_echo: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -709,37 +735,25 @@ impl TuiApp {
         let (pc98_profile_label, pc98_sound_label, pc98_scanlines_24k) =
             (String::new(), String::new(), false);
         #[cfg(feature = "sys-n64")]
-        let (
-            n64_rsp_hle,
-            n64_rdp_hle,
-            n64_expansion_pak,
-            n64_scale,
-            n64_widescreen,
-            n64_is_pal,
-        ) = machine
-            .as_any()
-            .downcast_ref::<N64Machine>()
-            .map(|n64| {
-                let c = n64.config();
-                (
-                    c.rsp_mode == RspMode::Hle,
-                    c.video.rdp_mode == N64RdpMode::Hle,
-                    c.expansion_pak,
-                    c.video.internal_scale,
-                    c.video.widescreen_16x9,
-                    n64.effective_is_pal(),
-                )
-            })
-            .unwrap_or((false, false, true, 1, false, false));
+        let (n64_rsp_hle, n64_rdp_hle, n64_expansion_pak, n64_scale, n64_widescreen, n64_is_pal) =
+            machine
+                .as_any()
+                .downcast_ref::<N64Machine>()
+                .map(|n64| {
+                    let c = n64.config();
+                    (
+                        c.rsp_mode == RspMode::Hle,
+                        c.video.rdp_mode == N64RdpMode::Hle,
+                        c.expansion_pak,
+                        c.video.internal_scale,
+                        c.video.widescreen_16x9,
+                        n64.effective_is_pal(),
+                    )
+                })
+                .unwrap_or((false, false, true, 1, false, false));
         #[cfg(not(feature = "sys-n64"))]
-        let (
-            n64_rsp_hle,
-            n64_rdp_hle,
-            n64_expansion_pak,
-            n64_scale,
-            n64_widescreen,
-            n64_is_pal,
-        ) = (false, false, true, 1, false, false);
+        let (n64_rsp_hle, n64_rdp_hle, n64_expansion_pak, n64_scale, n64_widescreen, n64_is_pal) =
+            (false, false, true, 1, false, false);
         #[cfg(feature = "sys-dc")]
         let (
             dc_oit_enabled,
@@ -874,6 +888,73 @@ impl TuiApp {
         #[cfg(not(feature = "sys-32x"))]
         let (sega32x_region_label, sega32x_six_button, sega32x_composite_blend, sega32x_aden) =
             (String::from("NTSC-U"), true, false, true);
+        #[cfg(feature = "sys-neogeo")]
+        let (
+            neogeo_mode_label,
+            neogeo_region_label,
+            neogeo_crop_overscan,
+            neogeo_sprite_limit,
+            neogeo_byo_bios,
+        ) = machine
+            .as_any()
+            .downcast_ref::<NeoGeoMachine>()
+            .map(|ng| {
+                let c = ng.config();
+                let mode = match c.machine_mode {
+                    NeoGeoMachineMode::Aes => "AES",
+                    NeoGeoMachineMode::Mvs => "MVS",
+                };
+                let reg = match c.region {
+                    NeoGeoRegion::Us => "US",
+                    NeoGeoRegion::Jp => "JP",
+                    NeoGeoRegion::Eu => "EU",
+                };
+                (
+                    mode.to_string(),
+                    reg.to_string(),
+                    c.crop_overscan,
+                    c.sprite_limit,
+                    ng.bus().byo_bios.is_some(),
+                )
+            })
+            .unwrap_or_else(|| (String::from("AES"), String::from("US"), false, true, false));
+        #[cfg(not(feature = "sys-neogeo"))]
+        let (
+            neogeo_mode_label,
+            neogeo_region_label,
+            neogeo_crop_overscan,
+            neogeo_sprite_limit,
+            neogeo_byo_bios,
+        ) = (String::from("AES"), String::from("US"), false, true, false);
+        #[cfg(feature = "sys-cps")]
+        let (cps_board_label, cps_rotation_label, cps_is_tate, cps_players, cps_qsound_echo) =
+            machine
+                .as_any()
+                .downcast_ref::<CpsMachine>()
+                .map(|cps| {
+                    let c = cps.config();
+                    let board = match cps.effective_board() {
+                        CpsEffectiveBoard::Cps1 => "CPS-1",
+                        CpsEffectiveBoard::Cps1Qsound => "CPS-1Q",
+                        CpsEffectiveBoard::Cps2 => "CPS-2",
+                    };
+                    let rot = match c.rotation {
+                        CpsRotation::Normal => "0deg",
+                        CpsRotation::TateCw => "TATE-CW",
+                        CpsRotation::TateCcw => "TATE-CCW",
+                    };
+                    (
+                        board.to_string(),
+                        rot.to_string(),
+                        c.rotation.is_vertical(),
+                        c.players,
+                        c.qsound_echo,
+                    )
+                })
+                .unwrap_or_else(|| (String::from("CPS-1"), String::from("0deg"), false, 2, true));
+        #[cfg(not(feature = "sys-cps"))]
+        let (cps_board_label, cps_rotation_label, cps_is_tate, cps_players, cps_qsound_echo) =
+            (String::from("CPS-1"), String::from("0deg"), false, 2, true);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -1026,6 +1107,16 @@ impl TuiApp {
             sega32x_six_button,
             sega32x_composite_blend,
             sega32x_aden,
+            neogeo_mode_label,
+            neogeo_region_label,
+            neogeo_crop_overscan,
+            neogeo_sprite_limit,
+            neogeo_byo_bios,
+            cps_board_label,
+            cps_rotation_label,
+            cps_is_tate,
+            cps_players,
+            cps_qsound_echo,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -1425,6 +1516,85 @@ impl TuiApp {
                 "32X Composite Blend: {}",
                 if opts.composite_blend { "ON" } else { "OFF" }
             );
+        }
+    }
+
+    /// Toggles SNK Neo Geo horizontal overscan crop (`320×224` <-> `304×224`) live (`F6`).
+    pub fn toggle_neogeo_crop_overscan(&mut self) {
+        #[cfg(feature = "sys-neogeo")]
+        {
+            let Some(ng) = self.machine.as_any_mut().downcast_mut::<NeoGeoMachine>() else {
+                return;
+            };
+            let c = ng.config();
+            let next_crop = !c.crop_overscan;
+            ng.set_video_options(next_crop, c.sprite_limit);
+            self.neogeo_crop_overscan = next_crop;
+            self.refresh_inspector_cache();
+            self.status_message = if next_crop {
+                String::from("Neo Geo Overscan Crop: ON (304x224)")
+            } else {
+                String::from("Neo Geo Overscan Crop: OFF (320x224)")
+            };
+        }
+    }
+
+    /// Toggles SNK Neo Geo LSPC2 authentic 96-sprite/scanline limit live (`F11`).
+    pub fn toggle_neogeo_sprite_limit(&mut self) {
+        #[cfg(feature = "sys-neogeo")]
+        {
+            let Some(ng) = self.machine.as_any_mut().downcast_mut::<NeoGeoMachine>() else {
+                return;
+            };
+            let c = ng.config();
+            let next_limit = !c.sprite_limit;
+            ng.set_video_options(c.crop_overscan, next_limit);
+            self.neogeo_sprite_limit = next_limit;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Neo Geo 96-Sprite Limit: {}",
+                if next_limit { "ON" } else { "OFF (Unlimited)" }
+            );
+        }
+    }
+
+    /// Cycles Capcom CPS TATE rotation (`Normal 384×224` -> `TATE CW 224×384` -> `TATE CCW 224×384`) live (`F6`).
+    pub fn cycle_cps_rotation(&mut self) {
+        #[cfg(feature = "sys-cps")]
+        {
+            let Some(cps) = self.machine.as_any_mut().downcast_mut::<CpsMachine>() else {
+                return;
+            };
+            let c = cps.config();
+            let next = match c.rotation {
+                CpsRotation::Normal => CpsRotation::TateCw,
+                CpsRotation::TateCw => CpsRotation::TateCcw,
+                CpsRotation::TateCcw => CpsRotation::Normal,
+            };
+            cps.set_rotation(next, c.tate_rotate_controls);
+            self.cps_is_tate = next.is_vertical();
+            self.cps_rotation_label = match next {
+                CpsRotation::Normal => String::from("0deg"),
+                CpsRotation::TateCw => String::from("TATE-CW"),
+                CpsRotation::TateCcw => String::from("TATE-CCW"),
+            };
+            self.refresh_inspector_cache();
+            self.status_message = format!("CPS Rotation: {}", self.cps_rotation_label);
+        }
+    }
+
+    /// Toggles Capcom CPS clean-room HLE QSound spatial echo live (`F11`).
+    pub fn toggle_cps_qsound_echo(&mut self) {
+        #[cfg(feature = "sys-cps")]
+        {
+            let Some(cps) = self.machine.as_any_mut().downcast_mut::<CpsMachine>() else {
+                return;
+            };
+            let next = !cps.config().qsound_echo;
+            cps.set_qsound_echo(next);
+            self.cps_qsound_echo = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!("CPS QSound Echo: {}", if next { "ON" } else { "OFF" });
         }
     }
 
@@ -3297,6 +3467,130 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-neogeo")]
+        let (neogeo_cpu_summary, neogeo_lspc2_summary, neogeo_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<NeoGeoMachine>()
+            .map(|ng| {
+                let c = ng.config();
+                let bus = ng.bus();
+                self.neogeo_mode_label = match c.machine_mode {
+                    NeoGeoMachineMode::Aes => String::from("AES"),
+                    NeoGeoMachineMode::Mvs => String::from("MVS"),
+                };
+                self.neogeo_region_label = match c.region {
+                    NeoGeoRegion::Us => String::from("US"),
+                    NeoGeoRegion::Jp => String::from("JP"),
+                    NeoGeoRegion::Eu => String::from("EU"),
+                };
+                self.neogeo_crop_overscan = c.crop_overscan;
+                self.neogeo_sprite_limit = c.sprite_limit;
+                self.neogeo_byo_bios = bus.byo_bios.is_some();
+
+                let cpu_sum = format!(
+                    "68k:${:06X} Z80:${:04X} | PBnk:{} ZBnk:[{:02X},{:02X},{:02X},{:02X}] WD:{}",
+                    ng.m68k().pc & 0x00FF_FFFF,
+                    ng.z80().pc,
+                    bus.p_bank,
+                    bus.z80_banks[0],
+                    bus.z80_banks[1],
+                    bus.z80_banks[2],
+                    bus.z80_banks[3],
+                    bus.watchdog_kicks,
+                );
+                let lspc2_sum = format!(
+                    "LSPC2:{}x224 SprLim:{} {} {} DIP:${:02X} BIOS:{}",
+                    if c.crop_overscan { 304 } else { 320 },
+                    if c.sprite_limit { "96/SL" } else { "Unlim" },
+                    self.neogeo_mode_label,
+                    self.neogeo_region_label,
+                    c.dip_switches,
+                    if self.neogeo_byo_bios { "BYO" } else { "HLE" },
+                );
+                let audio_sum = format!(
+                    "YM2610 OPNB (4FM+3SSG+6A+1B) | Cmd:${:02X} Rep:${:02X} NMI:{}",
+                    bus.sound_cmd,
+                    bus.sound_reply,
+                    if bus.z80_nmi_enable { "EN" } else { "OFF" },
+                );
+                (Some(cpu_sum), Some(lspc2_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-neogeo"))]
+        let (neogeo_cpu_summary, neogeo_lspc2_summary, neogeo_audio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
+        #[cfg(feature = "sys-cps")]
+        let (cps_cpu_summary, cps_ppu_summary, cps_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<CpsMachine>()
+            .map(|cps| {
+                let c = cps.config();
+                let bus = cps.bus();
+                self.cps_board_label = match cps.effective_board() {
+                    CpsEffectiveBoard::Cps1 => String::from("CPS-1"),
+                    CpsEffectiveBoard::Cps1Qsound => String::from("CPS-1Q"),
+                    CpsEffectiveBoard::Cps2 => String::from("CPS-2"),
+                };
+                self.cps_rotation_label = match c.rotation {
+                    CpsRotation::Normal => String::from("0deg"),
+                    CpsRotation::TateCw => String::from("TATE-CW"),
+                    CpsRotation::TateCcw => String::from("TATE-CCW"),
+                };
+                self.cps_is_tate = c.rotation.is_vertical();
+                self.cps_players = c.players;
+                self.cps_qsound_echo = c.qsound_echo;
+
+                let cpu_sum = format!(
+                    "68k:${:06X} Z80:${:04X} | {} {}P ZBnk:{}",
+                    cps.m68k().pc & 0x00FF_FFFF,
+                    cps.z80().pc,
+                    self.cps_board_label,
+                    c.players,
+                    bus.z80_rom_bank,
+                );
+                let (w, h) = if c.rotation.is_vertical() {
+                    (224, 384)
+                } else {
+                    (384, 224)
+                };
+                let ppu_sum = format!(
+                    "PPU:{w}x{h} Rot:{} CtrlRot:{} DIP:[{:02X},{:02X},{:02X}]",
+                    self.cps_rotation_label,
+                    if c.tate_rotate_controls { "ON" } else { "OFF" },
+                    c.dip_a,
+                    c.dip_b,
+                    c.dip_c,
+                );
+                let audio_chip = match cps.effective_board() {
+                    CpsEffectiveBoard::Cps1 => "YM2151+OKI6295",
+                    CpsEffectiveBoard::Cps1Qsound | CpsEffectiveBoard::Cps2 => {
+                        if c.qsound_echo {
+                            "HLE QSound(Echo:ON)"
+                        } else {
+                            "HLE QSound(Echo:OFF)"
+                        }
+                    }
+                };
+                let audio_sum = format!(
+                    "{audio_chip} | Cmd:${:02X} Fade:${:02X} EEPROM:128B",
+                    bus.sound_cmd, bus.sound_fade,
+                );
+                (Some(cpu_sum), Some(ppu_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-cps"))]
+        let (cps_cpu_summary, cps_ppu_summary, cps_audio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -3383,6 +3677,16 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let neogeo_z80_registers = if system == SystemId::NeoGeo && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let cps_z80_registers = if system == SystemId::Cps && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -3429,6 +3733,10 @@ impl TuiApp {
             (SystemId::Sega32x, 1) => String::from("Z80 (Sound)"),
             (SystemId::Sega32x, 2) => String::from("Master SH-2"),
             (SystemId::Sega32x, 3) => String::from("Slave SH-2"),
+            (SystemId::NeoGeo, 0) => String::from("M68000"),
+            (SystemId::NeoGeo, 1) => String::from("Z80 (Sound)"),
+            (SystemId::Cps, 0) => String::from("M68000"),
+            (SystemId::Cps, 1) => String::from("Z80 (Sound)"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -3466,6 +3774,8 @@ impl TuiApp {
             sega32x_z80_registers,
             sega32x_msh2_registers,
             sega32x_ssh2_registers,
+            neogeo_z80_registers,
+            cps_z80_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -3512,6 +3822,12 @@ impl TuiApp {
             sega32x_mars_comm_summary,
             sega32x_vdp_summary,
             sega32x_audio_summary,
+            neogeo_cpu_summary,
+            neogeo_lspc2_summary,
+            neogeo_audio_summary,
+            cps_cpu_summary,
+            cps_ppu_summary,
+            cps_audio_summary,
         };
     }
 
@@ -3612,8 +3928,10 @@ impl TuiApp {
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
-        } else if (matches!(sys, SystemId::Snes | SystemId::Md | SystemId::Sega32x)
-            && self.selected_cpu_id != 1)
+        } else if (matches!(
+            sys,
+            SystemId::Snes | SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+        ) && self.selected_cpu_id != 1)
             || sys == SystemId::X68k
         {
             6
@@ -3738,7 +4056,10 @@ impl TuiApp {
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
-        } else if (matches!(sys, SystemId::Snes | SystemId::Md | SystemId::Sega32x) && cpu_id != 1)
+        } else if (matches!(
+            sys,
+            SystemId::Snes | SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+        ) && cpu_id != 1)
             || sys == SystemId::X68k
         {
             6
@@ -4815,6 +5136,8 @@ impl TuiApp {
         let is_dc = self.machine.descriptor().id == SystemId::Dc;
         let is_saturn = self.machine.descriptor().id == SystemId::Saturn;
         let is_sega32x = self.machine.descriptor().id == SystemId::Sega32x;
+        let is_neogeo = self.machine.descriptor().id == SystemId::NeoGeo;
+        let is_cps = self.machine.descriptor().id == SystemId::Cps;
 
         if is_saturn {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
@@ -4872,6 +5195,120 @@ impl TuiApp {
             if key.code == KeyCode::F(12) {
                 self.toggle_sega32x_composite_blend();
                 return Ok(());
+            }
+        }
+
+        if is_neogeo {
+            match key.code {
+                KeyCode::F(3) | KeyCode::Char('C') => {
+                    self.cycle_cpu_view();
+                    return Ok(());
+                }
+                KeyCode::F(6) => {
+                    self.toggle_neogeo_crop_overscan();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_neogeo_sprite_limit();
+                    return Ok(());
+                }
+                // Locked Neo Geo P1 arcade buttons (bits 4..=12: A,B,C,D,Start,Select,Coin,Service,Test)
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Char('a') => {
+                    self.press_gamepad_bit(6);
+                    return Ok(());
+                }
+                KeyCode::Char('d') => {
+                    self.press_gamepad_bit(7);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(8);
+                    return Ok(());
+                }
+                KeyCode::Char('s') => {
+                    self.press_gamepad_bit(9);
+                    return Ok(());
+                }
+                KeyCode::Char('w') => {
+                    self.press_gamepad_bit(10);
+                    return Ok(());
+                }
+                KeyCode::Char('e') => {
+                    self.press_gamepad_bit(11);
+                    return Ok(());
+                }
+                KeyCode::Char('5') => {
+                    self.press_gamepad_bit(12);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if is_cps {
+            match key.code {
+                KeyCode::F(3) | KeyCode::Char('C') => {
+                    self.cycle_cpu_view();
+                    return Ok(());
+                }
+                KeyCode::F(6) => {
+                    self.cycle_cps_rotation();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_cps_qsound_echo();
+                    return Ok(());
+                }
+                // Locked CPS P1 6-button arcade inputs (bits 4..=13: LP,MP,HP,LK,MK,HK,Start,Coin,Service,Test)
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Char('e') => {
+                    self.press_gamepad_bit(6);
+                    return Ok(());
+                }
+                KeyCode::Char('a') => {
+                    self.press_gamepad_bit(7);
+                    return Ok(());
+                }
+                KeyCode::Char('s') => {
+                    self.press_gamepad_bit(8);
+                    return Ok(());
+                }
+                KeyCode::Char('d') => {
+                    self.press_gamepad_bit(9);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(10);
+                    return Ok(());
+                }
+                KeyCode::Char('w') => {
+                    self.press_gamepad_bit(11);
+                    return Ok(());
+                }
+                KeyCode::Char('5') => {
+                    self.press_gamepad_bit(12);
+                    return Ok(());
+                }
+                KeyCode::Char('6') => {
+                    self.press_gamepad_bit(13);
+                    return Ok(());
+                }
+                _ => {}
             }
         }
 

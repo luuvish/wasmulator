@@ -29,6 +29,8 @@ sys-n64 = ["wasmulator-native-engine/sys-n64"]
 sys-dc = ["wasmulator-native-engine/sys-dc"]
 sys-saturn = ["wasmulator-native-engine/sys-saturn"]
 sys-32x = ["wasmulator-native-engine/sys-32x"]
+sys-neogeo = ["wasmulator-native-engine/sys-neogeo"]
+sys-cps = ["wasmulator-native-engine/sys-cps"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -48,6 +50,8 @@ all-systems = [
     "sys-dc",
     "sys-saturn",
     "sys-32x",
+    "sys-neogeo",
+    "sys-cps",
     "wasmulator-native-engine/all-systems",
 ]
 

@@ -189,7 +189,7 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[11] & 0xFF,
             rec.flags & 0xFF,
         ),
-        SystemId::Md | SystemId::Sega32x => format!(
+        SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -483,10 +483,7 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         n64_scale: args.n64_scale,
         n64_rsp_mode: args.n64_rsp.clone(),
         n64_rdp_mode: args.n64_rdp.clone(),
-        n64_expansion_pak: resolve_bool_override(
-            args.n64_expansion_pak,
-            args.no_n64_expansion_pak,
-        ),
+        n64_expansion_pak: resolve_bool_override(args.n64_expansion_pak, args.no_n64_expansion_pak),
         n64_vi_aa_divot: resolve_bool_override(args.n64_vi_aa_divot, args.no_n64_vi_aa_divot),
         n64_vi_gamma: resolve_bool_override(args.n64_vi_gamma, args.no_n64_vi_gamma),
         n64_widescreen: args.n64_widescreen,
@@ -524,6 +521,26 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             args.no_sega32x_composite,
         ),
         sega32x_wasm_jit: args.sega32x_wasm_jit,
+        neogeo_mode: args.neogeo_mode.clone(),
+        neogeo_crop_overscan: resolve_bool_override(
+            args.neogeo_crop_overscan,
+            args.no_neogeo_crop_overscan,
+        ),
+        neogeo_sprite_limit: resolve_bool_override(
+            args.neogeo_sprite_limit,
+            args.no_neogeo_sprite_limit,
+        ),
+        neogeo_bios_mode: args.neogeo_bios_mode.clone(),
+        neogeo_dip_switches: args.neogeo_dip,
+        cps_board: args.cps_board.clone(),
+        cps_rotation: args.cps_rotation.clone(),
+        cps_tate_rotate_controls: resolve_bool_override(
+            args.cps_tate_rotate_controls,
+            args.no_cps_tate_rotate_controls,
+        ),
+        cps_players: args.cps_players,
+        cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
+        cps_dips: args.cps_dips.clone(),
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -685,6 +702,8 @@ fn run_machine_inner(
             const MAX_DC_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_SATURN_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_SEGA32X_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_NEOGEO_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_CPS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -696,6 +715,8 @@ fn run_machine_inner(
                 SystemId::Dc => MAX_DC_TRACE_STEPS_PER_FRAME,
                 SystemId::Saturn => MAX_SATURN_TRACE_STEPS_PER_FRAME,
                 SystemId::Sega32x => MAX_SEGA32X_TRACE_STEPS_PER_FRAME,
+                SystemId::NeoGeo => MAX_NEOGEO_TRACE_STEPS_PER_FRAME,
+                SystemId::Cps => MAX_CPS_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -760,6 +781,8 @@ fn run_machine_inner(
                     | SystemId::Dc
                     | SystemId::Saturn
                     | SystemId::Sega32x
+                    | SystemId::NeoGeo
+                    | SystemId::Cps
             ) && !completed
             {
                 let stats = if capture_audio {

@@ -188,8 +188,9 @@ pub fn encode_envelope(
     channel: Channel,
     payload: &[u8],
 ) -> Result<Vec<u8>, ServerError> {
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| ServerError::Protocol(format!("payload too large: {} bytes", payload.len())))?;
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        ServerError::Protocol(format!("payload too large: {} bytes", payload.len()))
+    })?;
     let header = EnvelopeHeader {
         msg_type,
         flags,

@@ -4,7 +4,6 @@
 //! `.wmov` converter, GDB Remote Serial Protocol stub, and Full Terminal TUI.
 
 pub mod bench;
-pub mod serve_cmd;
 pub mod cli;
 pub mod compare;
 pub mod error;
@@ -14,6 +13,7 @@ pub mod media_io;
 pub mod mock;
 pub mod movie_cmd;
 pub mod run;
+pub mod serve_cmd;
 pub mod test_suite;
 pub mod tui;
 

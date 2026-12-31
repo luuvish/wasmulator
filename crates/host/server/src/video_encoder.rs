@@ -32,7 +32,11 @@ pub enum VideoModePreference {
     #[serde(rename = "auto")]
     Auto,
     /// Always use Tier A pixel-exact lossless Raw/LZ4 dirty-tile at any resolution.
-    #[serde(rename = "force-lossless", alias = "force_lossless", alias = "lossless")]
+    #[serde(
+        rename = "force-lossless",
+        alias = "force_lossless",
+        alias = "lossless"
+    )]
     ForceLossless,
     /// Prefer hardware H.264 when both host encoder and client WebCodecs support it.
     #[serde(rename = "prefer-h264", alias = "prefer_h264", alias = "h264")]
@@ -424,7 +428,8 @@ impl AdaptiveVideoEncoder {
 
                 if is_dirty {
                     dirty_tiles += 1;
-                    self.tile_stream_scratch.reserve(VIDEO_TILE_HEADER_LEN + th * row_bytes);
+                    self.tile_stream_scratch
+                        .reserve(VIDEO_TILE_HEADER_LEN + th * row_bytes);
                     self.tile_stream_scratch
                         .extend_from_slice(&(x0 as u16).to_le_bytes());
                     self.tile_stream_scratch
@@ -566,16 +571,16 @@ pub fn decode_tier_a_packet(
         }
         VideoCodec::RawDirtyTiles | VideoCodec::Lz4DirtyTiles => {
             let uncompressed_len = packet.header.uncompressed_len as usize;
-            let raw_tiles: std::borrow::Cow<'_, [u8]> =
-                if packet.header.codec == VideoCodec::Lz4DirtyTiles {
-                    let dec = lz4_flex::block::decompress(&packet.payload, uncompressed_len)
-                        .map_err(|e| {
-                            ServerError::VideoEncode(format!("LZ4 dirty-tile decode error: {e}"))
-                        })?;
-                    std::borrow::Cow::Owned(dec)
-                } else {
-                    std::borrow::Cow::Borrowed(&packet.payload)
-                };
+            let raw_tiles: std::borrow::Cow<'_, [u8]> = if packet.header.codec
+                == VideoCodec::Lz4DirtyTiles
+            {
+                let dec = lz4_flex::block::decompress(&packet.payload, uncompressed_len).map_err(
+                    |e| ServerError::VideoEncode(format!("LZ4 dirty-tile decode error: {e}")),
+                )?;
+                std::borrow::Cow::Owned(dec)
+            } else {
+                std::borrow::Cow::Borrowed(&packet.payload)
+            };
 
             let tiles = crate::protocol::decode_tile_records(&raw_tiles, packet.header.tile_count)?;
             let stride = w as usize * 4;
