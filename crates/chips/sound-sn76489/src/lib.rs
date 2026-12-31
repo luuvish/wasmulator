@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room TI SN76489 / Sega DCSG Programmable Sound Generator (PSG).
+//! Clean-room TI SN76489 / Sega DCSG / Toshiba T6W28 Programmable Sound Generator (PSG).
 //!
-//! Shared between Sega Mega Drive (`sys-md`) and Sega Master System / Game Gear (`sys-sms`).
-//! Implements 3 10-bit square-wave tone channels (with exact Sega zero/one period flat-high PCM
-//! playback behavior), 1 periodic/white LFSR noise channel (exact Sega 16-bit tapped feedback
-//! `0x0009` and TI 15-bit `0x0003` variant), 4-bit logarithmic volume attenuation (`2 dB/step`,
-//! `0xF = silence`), latch/data register write protocol, Game Gear stereo panning register (`$06`),
-//! deterministic stereo `f32`/`i16` sample generation, and guest-only SaveState snapshots.
+//! Shared between Sega Mega Drive (`sys-md`), Sega Master System / Game Gear (`sys-sms`),
+//! Sega 32X (`sys-32x`), and SNK Neo Geo Pocket / Color (`sys-ngp` via [`T6w28`]).
+//!
+//! - [`Sn76489`]: 3 10-bit square-wave tone channels (with exact Sega zero/one period flat-high
+//!   PCM playback behavior), 1 periodic/white LFSR noise channel (exact Sega 16-bit tapped
+//!   feedback `0x0009` and TI 15-bit `0x0003` variant), 4-bit logarithmic volume attenuation
+//!   (`2 dB/step`, `0xF = silence`), latch/data register write protocol, Game Gear stereo panning
+//!   register (`$06`), deterministic stereo `f32`/`i16` sample generation, and guest-only
+//!   SaveState snapshots.
+//! - [`T6w28`]: Toshiba T6W28 dual-port stereo PSG (`write_right` `$4000` for right-channel
+//!   volumes & 15-bit LFSR noise control, `write_left` `$4001` for left-channel volumes & 3
+//!   square-wave tone periods, independent L/R latches & soft-panning 4-bit attenuations).
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod t6w28;
+
+pub use t6w28::{
+    T6w28, T6w28Snapshot, T6W28_LFSR_BITS, T6W28_LFSR_SEED, T6W28_LFSR_TAPS, T6W28_STATE_BYTES,
+};
 
 /// Input clock prescaler divisor (`f_internal = f_clock / 16`).
 ///
