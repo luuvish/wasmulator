@@ -70,6 +70,16 @@ import {
   type ResetKind,
   type RewindStats,
   type RumbleState,
+  type Saturn3dScale,
+  type SaturnCartSlot,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type SaturnVideoOptions,
+  type Sega32xPadMode,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
+  type Sega32xVideoOptions,
   type SmsProfile,
   type SmsRuntimeConfig,
   type SmsVideoOptions,
@@ -152,6 +162,8 @@ export interface WorkerReadyEvent {
   readonly x68kCowStats?: X68kCowOverlayStats;
   readonly n64Config?: N64RuntimeConfig;
   readonly dcConfig?: DcRuntimeConfig;
+  readonly saturnConfig?: SaturnRuntimeConfig;
+  readonly sega32xConfig?: Sega32xRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -263,6 +275,43 @@ export interface DcDiscSwappedEvent {
   readonly byteLength: number;
 }
 
+export interface SaturnConfigUpdatedEvent {
+  readonly config: SaturnRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface SaturnRegionUpdatedEvent {
+  readonly region: SaturnRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface SaturnCartSlotUpdatedEvent {
+  readonly cartSlot: SaturnCartSlot;
+  readonly recommendedRewindStride: number;
+}
+
+export interface SaturnDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
+}
+
+export interface Sega32xConfigUpdatedEvent {
+  readonly config: Sega32xRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface Sega32xRegionUpdatedEvent {
+  readonly region: Sega32xRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -330,6 +379,18 @@ export interface WorkerClientCallbacks {
   onDcVideoOptionsUpdated?(options: DcVideoOptions): void;
   onDcMaplePortUpdated?(ev: DcMaplePortUpdatedEvent): void;
   onDcDiscSwapped?(ev: DcDiscSwappedEvent): void;
+  onSaturnConfigUpdated?(ev: SaturnConfigUpdatedEvent): void;
+  onSaturnRegionUpdated?(ev: SaturnRegionUpdatedEvent): void;
+  onSaturnCartSlotUpdated?(ev: SaturnCartSlotUpdatedEvent): void;
+  onSaturnPadModeUpdated?(padMode: SaturnPadMode): void;
+  onSaturnVideoOptionsUpdated?(options: SaturnVideoOptions): void;
+  onSaturnWasmJitUpdated?(enabled: boolean): void;
+  onSaturnDiscSwapped?(ev: SaturnDiscSwappedEvent): void;
+  onSega32xConfigUpdated?(ev: Sega32xConfigUpdatedEvent): void;
+  onSega32xRegionUpdated?(ev: Sega32xRegionUpdatedEvent): void;
+  onSega32xPadModeUpdated?(mode: Sega32xPadMode): void;
+  onSega32xVideoOptionsUpdated?(options: Sega32xVideoOptions): void;
+  onSega32xWasmJitUpdated?(enabled: boolean): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -354,6 +415,7 @@ export interface MainThreadFramePayload {
   readonly psx3dScale?: Psx3dScale;
   readonly n643dScale?: N643dScale;
   readonly dc3dScale?: Dc3dScale;
+  readonly saturn3dScale?: Saturn3dScale;
 }
 
 /**
@@ -367,6 +429,7 @@ export function presentMainThreadFrame(
 ): { readonly gpuMs: number; readonly backend: RendererBackendKind } {
   let extra3dMs = 0;
   const activeScale =
+    payload.saturn3dScale ??
     payload.dc3dScale ??
     payload.n643dScale ??
     payload.psx3dScale ??
@@ -382,6 +445,7 @@ export function presentMainThreadFrame(
       );
       extra3dMs = m3d.gpuMs;
     } else if (
+      payload.saturn3dScale !== undefined ||
       payload.dc3dScale !== undefined ||
       payload.n643dScale !== undefined ||
       payload.psx3dScale !== undefined ||
@@ -877,6 +941,66 @@ export class EmulatorWorkerClient {
     });
   }
 
+  setSaturnConfig(config: SaturnRuntimeConfig): void {
+    this.post({ type: "set-saturn-config", config });
+  }
+
+  setSaturnRegion(region: SaturnRegion): void {
+    this.post({ type: "set-saturn-region", region });
+  }
+
+  setSaturnCartSlot(cartSlot: SaturnCartSlot): void {
+    this.post({ type: "set-saturn-cart-slot", cartSlot });
+  }
+
+  setSaturnPadMode(padMode: SaturnPadMode): void {
+    this.post({ type: "set-saturn-pad-mode", padMode });
+  }
+
+  setSaturnVideoOptions(options: SaturnVideoOptions): void {
+    this.post({ type: "set-saturn-video-options", options });
+  }
+
+  setSaturnUseWasmJit(enabled: boolean): void {
+    this.post({ type: "set-saturn-wasm-jit", enabled });
+  }
+
+  swapSaturnDiscFile(file: File): void {
+    this.post({ type: "saturn-swap-disc", name: file.name, file });
+  }
+
+  swapSaturnDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "saturn-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapSaturnDiscPinned(name: string, pinnedKey: string): void {
+    this.post({ type: "saturn-swap-disc", name, pinnedKey });
+  }
+
+  setSega32xConfig(config: Sega32xRuntimeConfig): void {
+    this.post({ type: "set-32x-config", config });
+  }
+
+  setSega32xRegion(region: Sega32xRegion): void {
+    this.post({ type: "set-32x-region", region });
+  }
+
+  setSega32xPadMode(mode: Sega32xPadMode): void {
+    this.post({ type: "set-32x-pad-mode", mode });
+  }
+
+  setSega32xVideoOptions(options: Sega32xVideoOptions): void {
+    this.post({ type: "set-32x-video-options", options });
+  }
+
+  setSega32xUseWasmJit(enabled: boolean): void {
+    this.post({ type: "set-32x-wasm-jit", enabled });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1155,6 +1279,8 @@ export class EmulatorWorkerClient {
           x68kCowStats: msg.x68kCowStats,
           n64Config: msg.n64Config,
           dcConfig: msg.dcConfig,
+          saturnConfig: msg.saturnConfig,
+          sega32xConfig: msg.sega32xConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1188,6 +1314,7 @@ export class EmulatorWorkerClient {
             psx3dScale: msg.psx3dScale,
             n643dScale: msg.n643dScale,
             dc3dScale: msg.dc3dScale,
+            saturn3dScale: msg.saturn3dScale,
           });
           gpuMs = presented.gpuMs;
           backend = presented.backend;
@@ -1608,6 +1735,91 @@ export class EmulatorWorkerClient {
           backing: msg.backing,
           byteLength: msg.byteLength,
         });
+        break;
+      }
+
+      case "saturn-config-updated": {
+        this.callbacks.onSaturnConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "saturn-region-updated": {
+        this.callbacks.onSaturnRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "saturn-cart-slot-updated": {
+        this.callbacks.onSaturnCartSlotUpdated?.({
+          cartSlot: msg.cartSlot,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "saturn-pad-mode-updated": {
+        this.callbacks.onSaturnPadModeUpdated?.(msg.padMode);
+        break;
+      }
+
+      case "saturn-video-options-updated": {
+        this.callbacks.onSaturnVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "saturn-wasm-jit-updated": {
+        this.callbacks.onSaturnWasmJitUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "saturn-disc-swapped": {
+        this.callbacks.onSaturnDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
+        });
+        break;
+      }
+
+      case "32x-config-updated": {
+        this.callbacks.onSega32xConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "32x-region-updated": {
+        this.callbacks.onSega32xRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "32x-pad-mode-updated": {
+        this.callbacks.onSega32xPadModeUpdated?.(msg.mode);
+        break;
+      }
+
+      case "32x-video-options-updated": {
+        this.callbacks.onSega32xVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "32x-wasm-jit-updated": {
+        this.callbacks.onSega32xWasmJitUpdated?.(msg.enabled);
         break;
       }
 

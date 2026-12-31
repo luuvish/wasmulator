@@ -17,6 +17,8 @@ import {
   type PcePadConfig,
   type PcePadMode,
   type PsxControllerMode,
+  type SaturnPadMode,
+  type Sega32xPadMode,
   type SnesMousePort,
   type SystemDescriptor,
   type X68kJoypadMode,
@@ -49,6 +51,8 @@ export interface InputMapperExtraState {
   readonly x68kJoypadMode?: X68kJoypadMode;
   readonly n64ControllerPaks?: N64ControllerPaks;
   readonly dcMaplePorts?: DcMaplePorts;
+  readonly saturnPadMode?: SaturnPadMode;
+  readonly sega32xPadMode?: Sega32xPadMode;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -73,6 +77,8 @@ export class WmulInputMapperElement extends HTMLElement {
   private dcMaplePorts: DcMaplePorts = [
     ...DEFAULT_DC_RUNTIME_CONFIG.maplePorts,
   ] as DcMaplePorts;
+  private saturnPadMode: SaturnPadMode = "standard-6btn";
+  private sega32xPadMode: Sega32xPadMode = "6button";
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -104,6 +110,12 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.dcMaplePorts !== undefined) {
         this.dcMaplePorts = [...extra.dcMaplePorts] as DcMaplePorts;
+      }
+      if (extra.saturnPadMode !== undefined) {
+        this.saturnPadMode = extra.saturnPadMode;
+      }
+      if (extra.sega32xPadMode !== undefined) {
+        this.sega32xPadMode = extra.sega32xPadMode;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -481,6 +493,40 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isSaturn = this.descriptor?.slug === "saturn";
+    const saturnControlsHtml = isSaturn
+      ? `
+          <div class="wmul-port-card" data-el="saturn-controls-card">
+            <h4>Sega Saturn 2P Control Pad &amp; 3D Control Pad</h4>
+            <div class="wmul-field">
+              <label for="wmul-saturn-pad-mode">Controller Mode</label>
+              <select id="wmul-saturn-pad-mode" class="wmul-select" data-el="saturn-pad-mode">
+                <option value="standard-6btn" ${this.saturnPadMode === "standard-6btn" ? "selected" : ""}>Standard 6-Button Pad (A/B/C/X/Y/Z, L/R, Start)</option>
+                <option value="3d-pad" ${this.saturnPadMode === "3d-pad" ? "selected" : ""}>3D Control Pad (Analog LX/LY + Analog LT/RT)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Maps 2P D-Pad, 6 face buttons (A/B/C/X/Y/Z), L/R shoulders, Start, and <strong>3D Control Pad analog thumbstick + LT/RT triggers</strong> over the 128B InputFrame. Switching modes updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
+    const is32x = this.descriptor?.slug === "32x";
+    const sega32xControlsHtml = is32x
+      ? `
+          <div class="wmul-port-card" data-el="32x-controls-card">
+            <h4>Sega 32X 4P Multitap &amp; 3/6-Button Pad</h4>
+            <div class="wmul-field">
+              <label for="wmul-32x-pad-mode">Controller Mode</label>
+              <select id="wmul-32x-pad-mode" class="wmul-select" data-el="32x-pad-mode">
+                <option value="6button" ${this.sega32xPadMode === "6button" ? "selected" : ""}>6-Button Pad (A/B/C/X/Y/Z, Start, Mode)</option>
+                <option value="3button" ${this.sega32xPadMode === "3button" ? "selected" : ""}>3-Button Pad (A/B/C, Start)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Supports 2P/4P Mega Drive / 32X 3-button and 6-button pads over 128B InputFrame. Switching modes updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -544,6 +590,8 @@ export class WmulInputMapperElement extends HTMLElement {
         ${x68kControlsHtml}
         ${n64ControlsHtml}
         ${dcControlsHtml}
+        ${saturnControlsHtml}
+        ${sega32xControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -643,6 +691,18 @@ export class WmulInputMapperElement extends HTMLElement {
           this.emit("wmul:dc-maple-port-change", { port, slot });
         }
       });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-pad-mode"]')?.addEventListener("change", (ev) => {
+      const padMode = (ev.target as HTMLSelectElement).value as SaturnPadMode;
+      this.saturnPadMode = padMode;
+      this.emit("wmul:saturn-pad-mode-change", { padMode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="32x-pad-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as Sega32xPadMode;
+      this.sega32xPadMode = mode;
+      this.emit("wmul:32x-pad-mode-change", { mode });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {

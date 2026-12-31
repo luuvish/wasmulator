@@ -13,6 +13,11 @@ import {
   PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
   PSX_MEMORY_CARD_SIZE_BYTES,
+  SATURN_BIOS_SIZE_BYTES,
+  SATURN_BUP_INT_SIZE_BYTES,
+  SEGA32X_BOOT_G_SIZE_BYTES,
+  SEGA32X_BOOT_M_SIZE_BYTES,
+  SEGA32X_BOOT_S_SIZE_BYTES,
   X68K_CGROM_SIZE_BYTES,
   X68K_IPL_ROM_SIZE_BYTES,
   X68K_SCSI_ROM_SIZE_BYTES,
@@ -1903,4 +1908,142 @@ export function validateDcFirmwareBytes(
     };
   }
   return { ok: true };
+}
+
+/** Standard 16-byte Sega Saturn Backup RAM format header ("BackUpRam Format"). */
+export const SATURN_BUP_MAGIC_HEADER = "BackUpRam Format";
+
+/**
+ * Creates a clean-room formatted Sega Saturn Backup RAM image (32 KiB internal or
+ * 512 KiB / 4 MiB cartridge) initialized with the standard 4× `"BackUpRam Format"` header block.
+ */
+export function createFormattedSaturnBackupRam(
+  sizeBytes = SATURN_BUP_INT_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(SATURN_BUP_INT_SIZE_BYTES, sizeBytes | 0);
+  const out = new Uint8Array(len);
+  for (let rep = 0; rep < 4; rep++) {
+    const base = rep * 16;
+    for (let i = 0; i < SATURN_BUP_MAGIC_HEADER.length; i++) {
+      out[base + i] = SATURN_BUP_MAGIC_HEADER.charCodeAt(i);
+    }
+  }
+  return out;
+}
+
+/** Returns a concise clean-room size hint for Sega Saturn optional BYO firmware slots. */
+export function getSaturnFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "saturn-bios") {
+    return "512 KiB (Boot ROM, optional BYO override for Clean-Room HLE)";
+  }
+  return undefined;
+}
+
+/**
+ * Validates optional local BYO Sega Saturn BIOS image size (`saturn-bios`: exact 512 KiB).
+ */
+export function validateSaturnFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "saturn-bios" && bytes.byteLength !== SATURN_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Saturn BIOS ROM size (${bytes.byteLength} B). Expected exactly ${SATURN_BIOS_SIZE_BYTES} B (512 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for Sega 32X optional BYO boot ROM slots. */
+export function getSega32xFirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "32x-g":
+      return "256 B (68k Genesis Boot ROM, optional BYO override for Clean-Room HLE)";
+    case "32x-m":
+      return "2 KiB (Master SH-2 Boot ROM, optional BYO override)";
+    case "32x-s":
+      return "1 KiB (Slave SH-2 Boot ROM, optional BYO override)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO Sega 32X Boot ROM slot byte sizes:
+ * - `32x-g`: 256 B (68k security/adapter boot ROM)
+ * - `32x-m`: 2 KiB (`2,048` B Master SH-2 boot ROM)
+ * - `32x-s`: 1 KiB (`1,024` B Slave SH-2 boot ROM)
+ */
+export function validateSega32xFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  if (slotKey === "32x-g" && len !== SEGA32X_BOOT_G_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid 32X 68k Boot ROM size (${len} B). Expected exactly ${SEGA32X_BOOT_G_SIZE_BYTES} B (256 B).`,
+    };
+  }
+  if (slotKey === "32x-m" && len !== SEGA32X_BOOT_M_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid 32X Master SH-2 Boot ROM size (${len} B). Expected exactly ${SEGA32X_BOOT_M_SIZE_BYTES} B (2 KiB).`,
+    };
+  }
+  if (slotKey === "32x-s" && len !== SEGA32X_BOOT_S_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid 32X Slave SH-2 Boot ROM size (${len} B). Expected exactly ${SEGA32X_BOOT_S_SIZE_BYTES} B (1 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface Sega32xMediaHeaderInspection {
+  readonly format: "32x" | "unknown";
+  readonly hasSega32xHeader: boolean;
+  readonly hasMarsSecurityBlock: boolean;
+  readonly regionHint: "auto" | "ntsc-u" | "ntsc-j" | "pal";
+}
+
+/**
+ * Clean-room header inspector for Sega 32X cartridges (`.32x`), checking `"SEGA 32X"` at `$0100`,
+ * `"MARS CHECK MODE"` at `$03C0`, and `$01F0..$01FF` region flags (`U`/`J`/`E`).
+ */
+export function inspectSega32xMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): Sega32xMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (offset: number, ascii: string): boolean => {
+    if (offset + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  const hasSega32xHeader = matchAscii(0x100, "SEGA 32X");
+  const hasMarsSecurityBlock = matchAscii(0x3c0, "MARS CHECK MODE");
+
+  let regionHint: "auto" | "ntsc-u" | "ntsc-j" | "pal" = "auto";
+  if (bytes.byteLength >= 0x200) {
+    let regionStr = "";
+    for (let i = 0x1f0; i < 0x200; i++) {
+      const ch = bytes[i]!;
+      if (ch >= 0x20 && ch <= 0x7e) regionStr += String.fromCharCode(ch);
+    }
+    const upper = regionStr.trim().toUpperCase();
+    if (upper.includes("U")) regionHint = "ntsc-u";
+    else if (upper.includes("J")) regionHint = "ntsc-j";
+    else if (upper.includes("E")) regionHint = "pal";
+  }
+
+  return {
+    format: lower.endsWith(".32x") || hasSega32xHeader || hasMarsSecurityBlock ? "32x" : "unknown",
+    hasSega32xHeader,
+    hasMarsSecurityBlock,
+    regionHint,
+  };
 }

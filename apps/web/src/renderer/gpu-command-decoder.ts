@@ -57,12 +57,22 @@ export const DC_PVR2_UNIFORM_SLOT0_BYTES = 96; // fog_color, fog_vertex_color, b
 export const DC_PVR2_UNIFORM_SLOT1_BYTES = 512; // 128 x f32 LE PowerVR2 hardware fog table
 export const DC_PVR2_FOG_TABLE_ENTRIES = 128;
 
+export const SATURN_VDP1_BASE_WIDTH = 320;
+export const SATURN_VDP1_BASE_HEIGHT = 224;
+export const SATURN_VDP1_MIN_WIDTH = 16;
+export const SATURN_VDP1_MIN_HEIGHT = 16;
+export const SATURN_VDP1_MAX_WIDTH = 704;
+export const SATURN_VDP1_MAX_HEIGHT = 512;
+export const SATURN_VDP1_VERTEX_STRIDE_BYTES = 48; // 12 x f32 LE: pos(vec4), uv_tex(vec4), gouraud_color(vec4)
+export const SATURN_VDP1_UNIFORM_SLOT0_BYTES = 64; // viewport_params, clip_rect, color_offset, flags_ext(u32x4)
+
 export const NDS_VIRTUAL_RTT_POOL_SIZE = 4; // rtt_id 0..3 (NDS VRAM Banks A..D)
 export const PSP_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSP Virtual EDRAM RTTs)
 export const PSX_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (PSX 1 MiB VRAM Virtual RTTs)
 export const N64_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (N64 Virtual RDRAM RTTs)
 export const DC_VIRTUAL_RTT_POOL_SIZE = 8; // render_target_id 1..8 (DC PowerVR2 Virtual RTTs)
-export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP, PSX, N64 & DC RTTs)
+export const SATURN_VIRTUAL_RTT_POOL_SIZE = 4; // render_target_id 1..4 (Saturn VDP1 Virtual RTTs)
+export const VIRTUAL_RTT_POOL_SIZE = 8; // Shared pool capacity (>= 8 for PSP, PSX, N64, DC & Saturn RTTs)
 
 /** Exact wire opcodes matching `crates/core/api/src/video.rs::GpuCommandOpcode`. */
 export const enum GpuCommandOpcode {
@@ -451,6 +461,63 @@ export const DC_DISPLAY_CTRL_FLAG = {
   WIDESCREEN_16_9: 1 << 1,
   OIT_ENABLED: 1 << 2,
   MODIFIER_VOLUMES: 1 << 3,
+} as const;
+
+/** Locked Sega Saturn `SHADER_SATURN_VDP1` (`ShaderPipelineId = 6`) pass kinds (`flags_ext[0]`). */
+export const SATURN_PASS_KIND = {
+  VDP1_RTT: 0,
+  VDP2_COMPOSITE: 1,
+  DIRECT_PRESENT: 2,
+} as const;
+
+/** Locked Sega Saturn `SHADER_SATURN_VDP1` blend modes (`flags_ext[1]` & `BindPipeline.flags` bits 0..2). */
+export const SATURN_BLEND_MODE = {
+  OPAQUE: 0,
+  HALF_TRANS: 1,
+  ADDITIVE: 2,
+  RATIO_ALPHA: 3,
+  SHADOW: 4,
+} as const;
+
+/** Locked Sega Saturn vertex `uv_tex.z` (`tex_mode_f`) modes (`0..3`). */
+export const SATURN_TEX_MODE = {
+  UNTEXTURED: 0,
+  VDP1_TEXTURED: 1,
+  VDP2_LAYER: 2,
+  VDP1_RTT_BLIT: 3,
+} as const;
+
+/** Locked Sega Saturn vertex `uv_tex.w` (`mesh_flags_f`) bitmask (`0..5`). */
+export const SATURN_MESH_FLAG = {
+  MESH_DITHER: 1 << 0,
+  MESH_SMOOTH: 1 << 1,
+  HALF_LUM: 1 << 2,
+  HALF_TRANS: 1 << 3,
+  GOURAUD: 1 << 4,
+  SHADOW: 1 << 5,
+} as const;
+
+/** Locked Sega Saturn Slot 0 `flags_ext[2]` (`flags`) bitmask. */
+export const SATURN_UNIFORM_FLAG = {
+  CLIP_INSIDE: 1 << 0,
+  CLIP_OUTSIDE: 1 << 1,
+  VDP1_MESH_SMOOTH: 1 << 2,
+  CRAM_SHADOW: 1 << 3,
+} as const;
+
+/**
+ * Locked Sega Saturn `BindPipeline(ShaderPipelineId.SaturnVdp1 = 6, flags)` bit layout
+ * shared with `crates/chips/saturn-vdp`:
+ * - bits `0..=2`: `blend_mode` (`0=opaque, 1=half_trans, 2=additive, 3=ratio_alpha, 4=shadow`)
+ * - bits `3..=4`: `pass_kind` (`0=VDP1_RTT, 1=VDP2_COMPOSITE, 2=DIRECT_PRESENT`)
+ * - bits `5..=8`: `flags_ext[2]` (`clip_inside, clip_outside, vdp1_mesh_smooth, cram_shadow`)
+ */
+export const SATURN_PIPELINE_FLAG = {
+  BLEND_MODE_MASK: 0x0007,
+  PASS_KIND_SHIFT: 3,
+  PASS_KIND_MASK: 0x0018,
+  UNIFORM_FLAGS_SHIFT: 5,
+  UNIFORM_FLAGS_MASK: 0x01e0,
 } as const;
 
 /**
@@ -6150,6 +6217,686 @@ export function executeDcPvr2CpuReference(
       gpuMs: performance.now() - t0,
       oitResolved,
       modifierVolumesApplied,
+    },
+  };
+}
+
+// ============================================================================
+// Phase 16: Sega Saturn VDP1/VDP2 (`ShaderPipelineId.SaturnVdp1 = 6`) Helpers
+// ============================================================================
+
+export interface SaturnVdp1BindFlagsOptions {
+  blendMode?: 0 | 1 | 2 | 3 | 4;
+  passKind?: 0 | 1 | 2;
+  uniformFlags?: number;
+}
+
+export function packSaturnVdp1BindFlags(opts: SaturnVdp1BindFlagsOptions): number {
+  const blend = (opts.blendMode ?? SATURN_BLEND_MODE.OPAQUE) & 7;
+  const passKind = (opts.passKind ?? SATURN_PASS_KIND.VDP1_RTT) & 3;
+  const uFlags = (opts.uniformFlags ?? 0) & 0x0f;
+  return (
+    (blend |
+      (passKind << SATURN_PIPELINE_FLAG.PASS_KIND_SHIFT) |
+      (uFlags << SATURN_PIPELINE_FLAG.UNIFORM_FLAGS_SHIFT)) &
+    0xffff
+  );
+}
+
+export function unpackSaturnVdp1BindFlags(flags: number): Required<SaturnVdp1BindFlagsOptions> {
+  const f = flags & 0xffff;
+  return {
+    blendMode: (Math.min(4, f & 7) as 0 | 1 | 2 | 3 | 4),
+    passKind: (Math.min(2, (f >>> SATURN_PIPELINE_FLAG.PASS_KIND_SHIFT) & 3) as 0 | 1 | 2),
+    uniformFlags: (f >>> SATURN_PIPELINE_FLAG.UNIFORM_FLAGS_SHIFT) & 0x0f,
+  };
+}
+
+export interface SaturnVdp1UniformSlot0Data {
+  viewportParams: [number, number, number, number]; // [base_w, base_h, internal_scale, mesh_smooth_alpha]
+  clipRect: [number, number, number, number]; // [clip_x0, clip_y0, clip_x1, clip_y1]
+  colorOffset: [number, number, number, number]; // [off_r, off_g, off_b, cc_ratio]
+  flagsExt: [number, number, number, number]; // [pass_kind, blend_mode, flags, priority_level]
+}
+
+export function createDefaultSaturnVdp1Slot0(
+  internalScale: 1 | 2 | 3 | 4 = 1,
+  baseWidth = SATURN_VDP1_BASE_WIDTH,
+  baseHeight = SATURN_VDP1_BASE_HEIGHT,
+): SaturnVdp1UniformSlot0Data {
+  return {
+    viewportParams: [baseWidth, baseHeight, internalScale, 0.0],
+    clipRect: [-1.0, -1.0, 4096.0, 4096.0],
+    colorOffset: [0.0, 0.0, 0.0, 1.0],
+    flagsExt: [SATURN_PASS_KIND.VDP1_RTT, SATURN_BLEND_MODE.OPAQUE, 0, 0],
+  };
+}
+
+export function packSaturnVdp1UniformSlot0(
+  slot0: SaturnVdp1UniformSlot0Data,
+  out = new Uint8Array(SATURN_VDP1_UNIFORM_SLOT0_BYTES),
+): Uint8Array {
+  const view = new DataView(out.buffer, out.byteOffset, SATURN_VDP1_UNIFORM_SLOT0_BYTES);
+  const writeF4 = (off: number, v: readonly [number, number, number, number]): void => {
+    view.setFloat32(off, v[0], true);
+    view.setFloat32(off + 4, v[1], true);
+    view.setFloat32(off + 8, v[2], true);
+    view.setFloat32(off + 12, v[3], true);
+  };
+  const writeU4 = (off: number, v: readonly [number, number, number, number]): void => {
+    view.setUint32(off, v[0] >>> 0, true);
+    view.setUint32(off + 4, v[1] >>> 0, true);
+    view.setUint32(off + 8, v[2] >>> 0, true);
+    view.setUint32(off + 12, v[3] >>> 0, true);
+  };
+  writeF4(0, slot0.viewportParams);
+  writeF4(16, slot0.clipRect);
+  writeF4(32, slot0.colorOffset);
+  writeU4(48, slot0.flagsExt);
+  return out;
+}
+
+export function unpackSaturnVdp1UniformSlot0(bytes: Uint8Array): SaturnVdp1UniformSlot0Data {
+  if (bytes.byteLength < SATURN_VDP1_UNIFORM_SLOT0_BYTES) {
+    return createDefaultSaturnVdp1Slot0();
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, SATURN_VDP1_UNIFORM_SLOT0_BYTES);
+  const readF4 = (off: number): [number, number, number, number] => [
+    view.getFloat32(off, true),
+    view.getFloat32(off + 4, true),
+    view.getFloat32(off + 8, true),
+    view.getFloat32(off + 12, true),
+  ];
+  const readU4 = (off: number): [number, number, number, number] => [
+    view.getUint32(off, true),
+    view.getUint32(off + 4, true),
+    view.getUint32(off + 8, true),
+    view.getUint32(off + 12, true),
+  ];
+  return {
+    viewportParams: readF4(0),
+    clipRect: readF4(16),
+    colorOffset: readF4(32),
+    flagsExt: readU4(48),
+  };
+}
+
+/** Maps Saturn Virtual RTT `render_target_id` (`1..=4`) cleanly into 0-based pool index (`0..=3`). */
+export function resolveSaturnRttSlotIndex(rttId: number): number {
+  if (rttId >= 1 && rttId <= SATURN_VIRTUAL_RTT_POOL_SIZE) {
+    return rttId - 1;
+  }
+  return Math.max(0, rttId % SATURN_VIRTUAL_RTT_POOL_SIZE);
+}
+
+/**
+ * Probes a `WGP1` `SHADER_SATURN_VDP1` stream for its active 1x display dimensions
+ * (`viewport_params[0..1]`), defaulting cleanly to `320x224`.
+ */
+export function detectSaturnDisplayDimensions(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } {
+  for (const cmd of iterateGpuCommands(bytes)) {
+    if (
+      cmd.opcode === GpuCommandOpcode.SetUniforms &&
+      cmd.slot === 0 &&
+      cmd.data.byteLength >= SATURN_VDP1_UNIFORM_SLOT0_BYTES
+    ) {
+      const s0 = unpackSaturnVdp1UniformSlot0(cmd.data);
+      const w = Math.round(s0.viewportParams[0]);
+      const h = Math.round(s0.viewportParams[1]);
+      if (
+        w >= SATURN_VDP1_MIN_WIDTH &&
+        w <= SATURN_VDP1_MAX_WIDTH &&
+        h >= SATURN_VDP1_MIN_HEIGHT &&
+        h <= SATURN_VDP1_MAX_HEIGHT
+      ) {
+        return { width: w, height: h };
+      }
+    }
+  }
+  return { width: SATURN_VDP1_BASE_WIDTH, height: SATURN_VDP1_BASE_HEIGHT };
+}
+
+export interface CpuReferenceSaturnVdp1Result {
+  readonly width: number;
+  readonly height: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  readonly internalScale: 1 | 2 | 3 | 4;
+  readonly pixels: Uint8Array;
+  readonly rttPool: ReadonlyArray<Uint8Array | null>;
+  readonly slot0: SaturnVdp1UniformSlot0Data;
+  readonly metrics: Gpu3dExecutionMetrics;
+}
+
+/**
+ * Deterministic CPU reference rasterizer for `SHADER_SATURN_VDP1` (`ShaderPipelineId.SaturnVdp1 = 6`):
+ * - Locked 48-byte vertex layout (`pos`, `uv_tex`, `gouraud_color`) & 64-byte Slot-0 uniform
+ * - Distorted-quad projective UV recovery (`uv = uv_q / max(q_persp, 1e-6)`)
+ * - System/user clipping windows (`clip_inside` / `clip_outside` in base pixels)
+ * - Mesh transparency (authentic checkerboard dither vs smooth 50% alpha toggle)
+ * - Half-luminance, half-transparent, textured Gouraud signed tint, shadow sprites, VDP2 color offset,
+ *   ratio/additive/shadow blending, 1x-4x internal resolution scaling, and Virtual RTT `rt=1 -> rt=0`.
+ */
+export function executeSaturnVdp1CpuReference(
+  cmdBytes: Uint8Array,
+  internalScale: 1 | 2 | 3 | 4 = 1,
+): CpuReferenceSaturnVdp1Result {
+  const t0 = performance.now();
+  const scale = (Math.max(1, Math.min(4, internalScale | 0)) as 1 | 2 | 3 | 4);
+  const disp = detectSaturnDisplayDimensions(cmdBytes);
+  const width = disp.width * scale;
+  const height = disp.height * scale;
+  const pixelCount = width * height;
+
+  const pixels = new Uint8Array(pixelCount * 4);
+  const rttPool: Array<Uint8Array | null> = new Array(SATURN_VIRTUAL_RTT_POOL_SIZE).fill(null);
+  const texCache = new TextureHashCache<{
+    width: number;
+    height: number;
+    texFlags: number;
+    rgba: Uint8Array;
+  }>(512);
+
+  let slot0 = createDefaultSaturnVdp1Slot0(scale, disp.width, disp.height);
+  let activeTex: { width: number; height: number; texFlags: number; rgba: Uint8Array } | null = null;
+  let verticesF32 = new Float32Array(0);
+  let vertexStrideFloats = 12;
+  let indicesU16: Uint16Array | null = null;
+  let indicesU32: Uint32Array | null = null;
+  let viewport = { x: 0, y: 0, width, height };
+  let scissor = { x: 0, y: 0, width, height };
+  let activeRenderTargetId = 0;
+  let activeTargetPixels: Uint8Array = pixels;
+
+  let commandCount = 0;
+  let passCount = 0;
+  let drawCalls = 0;
+  let trianglesSubmitted = 0;
+  let texturesUploaded = 0;
+  let textureCacheHits = 0;
+  let rttCaptures = 0;
+  let rttBinds = 0;
+
+  const ensureRttBuffer = (rttIdx: number): Uint8Array => {
+    let buf = rttPool[rttIdx];
+    if (!buf) {
+      buf = new Uint8Array(pixelCount * 4);
+      rttPool[rttIdx] = buf;
+    }
+    return buf;
+  };
+
+  const sampleNearestClamp = (
+    tex: { width: number; height: number; rgba: Uint8Array },
+    u: number,
+    v: number,
+  ): [number, number, number, number] => {
+    const cu = Math.max(0, Math.min(0.999999, u));
+    const cv = Math.max(0, Math.min(0.999999, v));
+    const tx = Math.max(0, Math.min(tex.width - 1, Math.floor(cu * tex.width)));
+    const ty = Math.max(0, Math.min(tex.height - 1, Math.floor(cv * tex.height)));
+    const off = (ty * tex.width + tx) * 4;
+    return [
+      (tex.rgba[off] ?? 255) / 255,
+      (tex.rgba[off + 1] ?? 255) / 255,
+      (tex.rgba[off + 2] ?? 255) / 255,
+      (tex.rgba[off + 3] ?? 255) / 255,
+    ];
+  };
+
+  const shadeAndWritePixel = (
+    px: number,
+    py: number,
+    uvQx: number,
+    uvQy: number,
+    qPersp: number,
+    texMode: number,
+    meshFlags: number,
+    gr: number,
+    gg: number,
+    gb: number,
+    ga: number,
+  ): void => {
+    const uScale = Math.max(1, slot0.viewportParams[2] || scale);
+    const baseX = (px + 0.5) / uScale;
+    const baseY = (py + 0.5) / uScale;
+    const flags = slot0.flagsExt[2] >>> 0;
+    const clipInside = (flags & SATURN_UNIFORM_FLAG.CLIP_INSIDE) !== 0;
+    const clipOutside = (flags & SATURN_UNIFORM_FLAG.CLIP_OUTSIDE) !== 0;
+    const inClip =
+      baseX >= slot0.clipRect[0] &&
+      baseY >= slot0.clipRect[1] &&
+      baseX <= slot0.clipRect[2] &&
+      baseY <= slot0.clipRect[3];
+    if (clipInside && !inClip) return;
+    if (clipOutside && inClip) return;
+
+    const blendMode = slot0.flagsExt[1] >>> 0;
+    const clamp01 = (x: number): number => (x <= 0 ? 0 : x >= 1 ? 1 : x);
+
+    let r = clamp01(gr);
+    let g = clamp01(gg);
+    let b = clamp01(gb);
+    let a = clamp01(ga);
+
+    if (texMode !== SATURN_TEX_MODE.UNTEXTURED) {
+      const safeQ = Math.max(qPersp, 1e-6);
+      const u = uvQx / safeQ;
+      const v = uvQy / safeQ;
+      const sampled = activeTex
+        ? sampleNearestClamp(activeTex, u, v)
+        : [1, 1, 1, 1] as [number, number, number, number];
+      if (sampled[3] < 0.01) return;
+      r = sampled[0];
+      g = sampled[1];
+      b = sampled[2];
+      a = sampled[3] * clamp01(ga);
+    }
+
+    const smoothMesh =
+      (meshFlags & SATURN_MESH_FLAG.MESH_SMOOTH) !== 0 ||
+      slot0.viewportParams[3] >= 0.5 ||
+      (flags & SATURN_UNIFORM_FLAG.VDP1_MESH_SMOOTH) !== 0;
+
+    if ((meshFlags & SATURN_MESH_FLAG.MESH_DITHER) !== 0) {
+      if (smoothMesh) {
+        a *= 0.5;
+      } else if (((px + py) & 1) === 1) {
+        return;
+      }
+    }
+
+    if ((meshFlags & SATURN_MESH_FLAG.HALF_LUM) !== 0) {
+      r *= 0.5;
+      g *= 0.5;
+      b *= 0.5;
+    }
+
+    if ((meshFlags & SATURN_MESH_FLAG.GOURAUD) !== 0 && texMode !== SATURN_TEX_MODE.UNTEXTURED) {
+      r = clamp01(r + gr);
+      g = clamp01(g + gg);
+      b = clamp01(b + gb);
+    }
+
+    if ((meshFlags & SATURN_MESH_FLAG.HALF_TRANS) !== 0) {
+      a *= 0.5;
+    }
+
+    if (blendMode === SATURN_BLEND_MODE.RATIO_ALPHA) {
+      a *= clamp01(slot0.colorOffset[3]);
+    }
+
+    const isShadow =
+      (meshFlags & SATURN_MESH_FLAG.SHADOW) !== 0 || blendMode === SATURN_BLEND_MODE.SHADOW;
+
+    const off = (py * width + px) * 4;
+    const dr = (activeTargetPixels[off] ?? 0) / 255;
+    const dg = (activeTargetPixels[off + 1] ?? 0) / 255;
+    const db = (activeTargetPixels[off + 2] ?? 0) / 255;
+    const da = (activeTargetPixels[off + 3] ?? 0) / 255;
+
+    let outR: number;
+    let outG: number;
+    let outB: number;
+    let outA: number;
+
+    if (isShadow) {
+      outR = dr * 0.5;
+      outG = dg * 0.5;
+      outB = db * 0.5;
+      outA = da;
+    } else {
+      r = clamp01(r + slot0.colorOffset[0]);
+      g = clamp01(g + slot0.colorOffset[1]);
+      b = clamp01(b + slot0.colorOffset[2]);
+      if ((flags & SATURN_UNIFORM_FLAG.CRAM_SHADOW) !== 0) {
+        r *= 0.5;
+        g *= 0.5;
+        b *= 0.5;
+      }
+
+      const useSmoothOpaqueBlend =
+        blendMode === SATURN_BLEND_MODE.OPAQUE &&
+        (smoothMesh && (meshFlags & SATURN_MESH_FLAG.MESH_DITHER) !== 0 ||
+          (flags & SATURN_UNIFORM_FLAG.VDP1_MESH_SMOOTH) !== 0);
+
+      if (blendMode === SATURN_BLEND_MODE.ADDITIVE) {
+        outR = clamp01(r * a + dr);
+        outG = clamp01(g * a + dg);
+        outB = clamp01(b * a + db);
+        outA = clamp01(a + da * (1 - a));
+      } else if (
+        blendMode === SATURN_BLEND_MODE.HALF_TRANS ||
+        blendMode === SATURN_BLEND_MODE.RATIO_ALPHA ||
+        useSmoothOpaqueBlend
+      ) {
+        outR = clamp01(r * a + dr * (1 - a));
+        outG = clamp01(g * a + dg * (1 - a));
+        outB = clamp01(b * a + db * (1 - a));
+        outA = clamp01(a + da * (1 - a));
+      } else {
+        outR = r;
+        outG = g;
+        outB = b;
+        outA = a;
+      }
+    }
+
+    activeTargetPixels[off] = Math.round(clamp01(outR) * 255);
+    activeTargetPixels[off + 1] = Math.round(clamp01(outG) * 255);
+    activeTargetPixels[off + 2] = Math.round(clamp01(outB) * 255);
+    activeTargetPixels[off + 3] = Math.round(clamp01(outA) * 255);
+  };
+
+  const readVertex = (idx: number) => {
+    const base = idx * vertexStrideFloats;
+    if (base + 11 >= verticesF32.length) return null;
+    const ndcX = verticesF32[base]!;
+    const ndcY = verticesF32[base + 1]!;
+    return {
+      sx: viewport.x + (ndcX * 0.5 + 0.5) * viewport.width,
+      sy: viewport.y + (0.5 - ndcY * 0.5) * viewport.height,
+      q: Math.max(verticesF32[base + 3]!, 1e-6),
+      uvQx: verticesF32[base + 4]!,
+      uvQy: verticesF32[base + 5]!,
+      texMode: Math.max(0, Math.floor(verticesF32[base + 6]! + 0.5)) >>> 0,
+      meshFlags: Math.max(0, Math.floor(verticesF32[base + 7]! + 0.5)) >>> 0,
+      r: verticesF32[base + 8]!,
+      g: verticesF32[base + 9]!,
+      b: verticesF32[base + 10]!,
+      a: verticesF32[base + 11]!,
+    };
+  };
+
+  const rasterizeTri = (i0: number, i1: number, i2: number): void => {
+    let v0 = readVertex(i0);
+    let v1 = readVertex(i1);
+    let v2 = readVertex(i2);
+    if (!v0 || !v1 || !v2) return;
+
+    let area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+    if (Math.abs(area) < 1e-5) return;
+    if (area < 0) {
+      const tmp = v1;
+      v1 = v2;
+      v2 = tmp;
+      area = -area;
+    }
+    const invArea = 1 / area;
+    const isTopLeft = (a: typeof v0, b: typeof v0): boolean =>
+      b.sy < a.sy || (b.sy === a.sy && b.sx > a.sx);
+    const tl0 = isTopLeft(v1, v2);
+    const tl1 = isTopLeft(v2, v0);
+    const tl2 = isTopLeft(v0, v1);
+
+    const minX = Math.max(scissor.x, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+    const maxX = Math.min(scissor.x + scissor.width - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+    const minY = Math.max(scissor.y, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+    const maxY = Math.min(scissor.y + scissor.height - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+
+    for (let py = minY; py <= maxY; py++) {
+      if (py < 0 || py >= height) continue;
+      for (let px = minX; px <= maxX; px++) {
+        if (px < 0 || px >= width) continue;
+        const cx = px + 0.5;
+        const cy = py + 0.5;
+        // Bit-exact antisymmetric edge cross products + top-left fill convention
+        // so shared quad diagonals are never double-blended or cracked.
+        const e0 = (v1.sx - cx) * (v2.sy - cy) - (v1.sy - cy) * (v2.sx - cx);
+        const e1 = (v2.sx - cx) * (v0.sy - cy) - (v2.sy - cy) * (v0.sx - cx);
+        const e2 = (v0.sx - cx) * (v1.sy - cy) - (v0.sy - cy) * (v1.sx - cx);
+        if (e0 < 0 || (e0 === 0 && !tl0)) continue;
+        if (e1 < 0 || (e1 === 0 && !tl1)) continue;
+        if (e2 < 0 || (e2 === 0 && !tl2)) continue;
+        const w0 = e0 * invArea;
+        const w1 = e1 * invArea;
+        const w2 = e2 * invArea;
+
+        const q = w0 * v0.q + w1 * v1.q + w2 * v2.q;
+        const uvQx = w0 * v0.uvQx + w1 * v1.uvQx + w2 * v2.uvQx;
+        const uvQy = w0 * v0.uvQy + w1 * v1.uvQy + w2 * v2.uvQy;
+        const gr = w0 * v0.r + w1 * v1.r + w2 * v2.r;
+        const gg = w0 * v0.g + w1 * v1.g + w2 * v2.g;
+        const gb = w0 * v0.b + w1 * v1.b + w2 * v2.b;
+        const ga = w0 * v0.a + w1 * v1.a + w2 * v2.a;
+
+        shadeAndWritePixel(px, py, uvQx, uvQy, q, v0.texMode, v0.meshFlags, gr, gg, gb, ga);
+      }
+    }
+  };
+
+  const rasterizeLine = (i0: number, i1: number): void => {
+    const v0 = readVertex(i0);
+    const v1 = readVertex(i1);
+    if (!v0 || !v1) return;
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(v1.sx - v0.sx), Math.abs(v1.sy - v0.sy))));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const px = Math.floor(v0.sx + (v1.sx - v0.sx) * t);
+      const py = Math.floor(v0.sy + (v1.sy - v0.sy) * t);
+      if (
+        px < scissor.x ||
+        px >= scissor.x + scissor.width ||
+        py < scissor.y ||
+        py >= scissor.y + scissor.height ||
+        px < 0 ||
+        px >= width ||
+        py < 0 ||
+        py >= height
+      ) {
+        continue;
+      }
+      shadeAndWritePixel(
+        px,
+        py,
+        v0.uvQx + (v1.uvQx - v0.uvQx) * t,
+        v0.uvQy + (v1.uvQy - v0.uvQy) * t,
+        v0.q + (v1.q - v0.q) * t,
+        v0.texMode,
+        v0.meshFlags,
+        v0.r + (v1.r - v0.r) * t,
+        v0.g + (v1.g - v0.g) * t,
+        v0.b + (v1.b - v0.b) * t,
+        v0.a + (v1.a - v0.a) * t,
+      );
+    }
+  };
+
+  for (const cmd of iterateGpuCommands(cmdBytes)) {
+    commandCount++;
+    switch (cmd.opcode) {
+      case GpuCommandOpcode.BeginPass: {
+        passCount++;
+        activeRenderTargetId = cmd.renderTargetId;
+        activeTargetPixels =
+          cmd.renderTargetId >= 1 && cmd.renderTargetId <= SATURN_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(cmd.renderTargetId - 1)
+            : pixels;
+        if ((cmd.clearFlags & 1) !== 0) {
+          const r = cmd.clearRgba & 0xff;
+          const g = (cmd.clearRgba >>> 8) & 0xff;
+          const b = (cmd.clearRgba >>> 16) & 0xff;
+          const a = (cmd.clearRgba >>> 24) & 0xff;
+          for (let i = 0; i < activeTargetPixels.length; i += 4) {
+            activeTargetPixels[i] = r;
+            activeTargetPixels[i + 1] = g;
+            activeTargetPixels[i + 2] = b;
+            activeTargetPixels[i + 3] = a;
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindPipeline: {
+        const dec = unpackSaturnVdp1BindFlags(cmd.flags);
+        slot0.flagsExt[0] = dec.passKind;
+        slot0.flagsExt[1] = dec.blendMode;
+        slot0.flagsExt[2] = dec.uniformFlags;
+        break;
+      }
+      case GpuCommandOpcode.SetViewport:
+        viewport = {
+          x: Math.round(cmd.x * scale),
+          y: Math.round(cmd.y * scale),
+          width: Math.max(1, Math.round(cmd.width * scale)),
+          height: Math.max(1, Math.round(cmd.height * scale)),
+        };
+        break;
+      case GpuCommandOpcode.SetScissor:
+        scissor = {
+          x: cmd.x * scale,
+          y: cmd.y * scale,
+          width: cmd.width * scale,
+          height: cmd.height * scale,
+        };
+        break;
+      case GpuCommandOpcode.UploadTexture: {
+        const existing = texCache.get(cmd.contentHash);
+        if (existing) {
+          textureCacheHits++;
+        } else {
+          texturesUploaded++;
+          texCache.set(cmd.contentHash, {
+            width: Math.max(1, cmd.width),
+            height: Math.max(1, cmd.height),
+            texFlags: cmd.texFlags,
+            rgba: new Uint8Array(cmd.data),
+          });
+        }
+        break;
+      }
+      case GpuCommandOpcode.BindTexture:
+        activeTex = texCache.get(cmd.contentHash) ?? null;
+        break;
+      case GpuCommandOpcode.SetUniforms:
+        if (cmd.slot === 0 && cmd.data.byteLength >= SATURN_VDP1_UNIFORM_SLOT0_BYTES) {
+          slot0 = unpackSaturnVdp1UniformSlot0(cmd.data);
+          slot0.viewportParams[2] = scale;
+        }
+        break;
+      case GpuCommandOpcode.UploadVertices: {
+        vertexStrideFloats = Math.max(12, Math.floor(cmd.strideBytes / 4));
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        verticesF32 = new Float32Array(aligned.buffer, 0, Math.floor(aligned.byteLength / 4));
+        break;
+      }
+      case GpuCommandOpcode.UploadIndices: {
+        const aligned = new Uint8Array(cmd.data.byteLength);
+        aligned.set(cmd.data);
+        if (cmd.indexFormat === GpuIndexFormat.Uint32) {
+          indicesU32 = new Uint32Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU16 = null;
+        } else {
+          indicesU16 = new Uint16Array(aligned.buffer, 0, cmd.indexCount);
+          indicesU32 = null;
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawArrays: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i += 3) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.vertexCount; i++) {
+            rasterizeTri(cmd.firstVertex + i, cmd.firstVertex + i + 1, cmd.firstVertex + i + 2);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.LineList) {
+          for (let i = 0; i + 1 < cmd.vertexCount; i += 2) {
+            rasterizeLine(cmd.firstVertex + i, cmd.firstVertex + i + 1);
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.LineStrip) {
+          for (let i = 0; i + 1 < cmd.vertexCount; i++) {
+            rasterizeLine(cmd.firstVertex + i, cmd.firstVertex + i + 1);
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.DrawIndexed: {
+        drawCalls++;
+        trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+        const getIdx = (pos: number): number =>
+          (indicesU32 ? (indicesU32[pos] ?? 0) : (indicesU16?.[pos] ?? 0)) + cmd.baseVertex;
+        if (cmd.topology === GpuPrimitiveTopology.TriangleList) {
+          for (let i = 0; i + 2 < cmd.indexCount; i += 3) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.TriangleStrip) {
+          for (let i = 0; i + 2 < cmd.indexCount; i++) {
+            rasterizeTri(
+              getIdx(cmd.firstIndex + i),
+              getIdx(cmd.firstIndex + i + 1),
+              getIdx(cmd.firstIndex + i + 2),
+            );
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.LineList) {
+          for (let i = 0; i + 1 < cmd.indexCount; i += 2) {
+            rasterizeLine(getIdx(cmd.firstIndex + i), getIdx(cmd.firstIndex + i + 1));
+          }
+        } else if (cmd.topology === GpuPrimitiveTopology.LineStrip) {
+          for (let i = 0; i + 1 < cmd.indexCount; i++) {
+            rasterizeLine(getIdx(cmd.firstIndex + i), getIdx(cmd.firstIndex + i + 1));
+          }
+        }
+        break;
+      }
+      case GpuCommandOpcode.CaptureVirtualRtt: {
+        rttCaptures++;
+        const rttIdx = resolveSaturnRttSlotIndex(cmd.rttId);
+        const srcBuf =
+          activeRenderTargetId >= 1 && activeRenderTargetId <= SATURN_VIRTUAL_RTT_POOL_SIZE
+            ? ensureRttBuffer(activeRenderTargetId - 1)
+            : pixels;
+        const dstBuf = ensureRttBuffer(rttIdx);
+        if (dstBuf !== srcBuf) dstBuf.set(srcBuf);
+        break;
+      }
+      case GpuCommandOpcode.BindVirtualRtt: {
+        rttBinds++;
+        const rttIdx = resolveSaturnRttSlotIndex(cmd.rttId);
+        const captured = rttPool[rttIdx];
+        if (captured) {
+          activeTex = { width, height, texFlags: 0, rgba: captured };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    width,
+    height,
+    displayWidth: disp.width,
+    displayHeight: disp.height,
+    internalScale: scale,
+    pixels,
+    rttPool,
+    slot0,
+    metrics: {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: width,
+      targetHeight: height,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: texCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
     },
   };
 }

@@ -70,10 +70,17 @@ export class WmulCheatPanelElement extends HTMLElement {
                   ? "Run a search to inspect live N64 4/8 MiB RDRAM (0x80000000–0x807FFFFF; mock core stores P1 X/Y at $000000/$000001)."
                   : this.systemSlug === "dc"
                     ? "Run a search to inspect live Dreamcast 16 MiB SH-4 Main RAM (0x8C000000–0x8CFFFFFF; mock core stores P1 X/Y at $000000/$000001)."
-                    : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                    : this.systemSlug === "saturn"
+                      ? "Run a search to inspect live Sega Saturn 2 MiB SH-2 Work RAM (0x06000000–0x060FFFFF High + 0x00200000–0x002FFFFF Low; mock core stores P1 X/Y at $000000/$000001)."
+                      : this.systemSlug === "32x"
+                        ? "Run a search to inspect live Sega 32X 68k Work RAM ($FF0000–$FFFFFF) & SH-2 SDRAM (mock core stores P1 X/Y at $0000/$0001)."
+                        : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
-      this.systemSlug === "x68k" || this.systemSlug === "n64" || this.systemSlug === "dc"
+      this.systemSlug === "x68k" ||
+      this.systemSlug === "n64" ||
+      this.systemSlug === "dc" ||
+      this.systemSlug === "saturn"
         ? 6
         : this.systemSlug === "pc98"
           ? 5
@@ -179,7 +186,10 @@ export class WmulCheatPanelElement extends HTMLElement {
         const width =
           addr > 0xffffff
             ? 8
-            : this.systemSlug === "x68k" || this.systemSlug === "n64" || this.systemSlug === "dc"
+            : this.systemSlug === "x68k" ||
+                this.systemSlug === "n64" ||
+                this.systemSlug === "dc" ||
+                this.systemSlug === "saturn"
               ? 6
               : 4;
         const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");

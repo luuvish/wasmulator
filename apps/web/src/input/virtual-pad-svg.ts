@@ -8,6 +8,8 @@
 import type {
   MdPadMode,
   PcePadMode,
+  SaturnPadMode,
+  Sega32xPadMode,
   SmsProfile,
   SystemDescriptor,
   X68kJoypadMode,
@@ -16,6 +18,8 @@ import type {
 export interface VirtualPadOptions {
   readonly pcePadMode?: PcePadMode;
   readonly mdPadMode?: MdPadMode;
+  readonly sega32xPadMode?: Sega32xPadMode;
+  readonly saturnPadMode?: SaturnPadMode;
   readonly smsProfile?: SmsProfile;
   readonly x68kJoypadMode?: X68kJoypadMode;
 }
@@ -100,9 +104,39 @@ export function deriveVirtualPadLayout(
     };
   }
 
-  const isMd = descriptor.slug === "md" || (has("C") && has("Z") && has("MODE"));
+  if (descriptor.slug === "saturn") {
+    const mode: SaturnPadMode =
+      options?.saturnPadMode === "3d-pad" ? "3d-pad" : "standard-6btn";
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: true,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: mode === "3d-pad",
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "X", label: "X", cx: 30, cy: 52, r: 20 },
+        { id: "Y", label: "Y", cx: 80, cy: 52, r: 20 },
+        { id: "Z", label: "Z", cx: 130, cy: 52, r: 20 },
+        { id: "A", label: "A", cx: 30, cy: 108, r: 20 },
+        { id: "B", label: "B", cx: 80, cy: 108, r: 20 },
+        { id: "C", label: "C", cx: 130, cy: 108, r: 20 },
+      ],
+      centerButtons: has("START") ? ["START"] : [],
+    };
+  }
+
+  const isMd =
+    descriptor.slug === "md" ||
+    descriptor.slug === "32x" ||
+    (has("C") && has("Z") && has("MODE"));
   if (isMd) {
-    const mode: MdPadMode = options?.mdPadMode === "3button" ? "3button" : "6button";
+    const rawMode =
+      descriptor.slug === "32x"
+        ? (options?.sega32xPadMode ?? options?.mdPadMode)
+        : options?.mdPadMode;
+    const mode: MdPadMode = rawMode === "3button" ? "3button" : "6button";
     const actionButtons: VirtualPadButtonSpec[] =
       mode === "6button"
         ? [

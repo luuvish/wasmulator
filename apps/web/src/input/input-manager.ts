@@ -426,6 +426,45 @@ const DC_ANALOG_KEYS: AnalogKeyBindings = {
   right: "KeyD",
 };
 
+const SATURN_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  C: "KeyC",
+  X: "KeyF",
+  Y: "KeyG",
+  Z: "KeyH",
+  L: "KeyQ",
+  R: "KeyE",
+  START: "Enter",
+};
+
+const SATURN_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+  C: "KeyP",
+  X: "Digit7",
+  Y: "Digit8",
+  Z: "Digit9",
+  L: "BracketLeft",
+  R: "BracketRight",
+  START: "KeyM",
+};
+
+const SATURN_ANALOG_KEYS: AnalogKeyBindings = {
+  up: "KeyW",
+  down: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -501,29 +540,35 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
   for (const port of descriptor.inputPorts) {
     if (port.device.kind !== "gamepad") continue;
     const defaults =
-      descriptor.slug === "md"
+      descriptor.slug === "md" || descriptor.slug === "32x"
         ? gamepadIndex === 0
           ? MD_P1_KEYS
           : gamepadIndex === 1
             ? MD_P2_KEYS
             : {}
-        : descriptor.slug === "n64"
+        : descriptor.slug === "saturn"
           ? gamepadIndex === 0
-            ? N64_P1_KEYS
+            ? SATURN_P1_KEYS
             : gamepadIndex === 1
-              ? N64_P2_KEYS
+              ? SATURN_P2_KEYS
               : {}
-          : descriptor.slug === "dc"
+          : descriptor.slug === "n64"
             ? gamepadIndex === 0
-              ? DC_P1_KEYS
+              ? N64_P1_KEYS
               : gamepadIndex === 1
-                ? DC_P2_KEYS
+                ? N64_P2_KEYS
                 : {}
-            : gamepadIndex === 0
-              ? DEFAULT_P1_KEYS
-              : gamepadIndex === 1
-                ? DEFAULT_P2_KEYS
-                : {};
+            : descriptor.slug === "dc"
+              ? gamepadIndex === 0
+                ? DC_P1_KEYS
+                : gamepadIndex === 1
+                  ? DC_P2_KEYS
+                  : {}
+              : gamepadIndex === 0
+                ? DEFAULT_P1_KEYS
+                : gamepadIndex === 1
+                  ? DEFAULT_P2_KEYS
+                  : {};
     const buttons: Record<string, string> = {};
     for (const btn of port.device.buttons) {
       buttons[btn] = defaults[btn] ?? "";
@@ -543,7 +588,9 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
       ? N64_ANALOG_KEYS
       : descriptor.slug === "dc"
         ? DC_ANALOG_KEYS
-        : DEFAULT_ANALOG_KEYS;
+        : descriptor.slug === "saturn"
+          ? SATURN_ANALOG_KEYS
+          : DEFAULT_ANALOG_KEYS;
   return {
     systemSlug: descriptor.slug,
     ports,
@@ -652,6 +699,16 @@ export function analogAxisToDcU8(axisI16: number): number {
 export function analogTriggerToDcU8(triggerI16: number): number {
   const clamped = Math.max(0, Math.min(32767, triggerI16 | 0));
   return Math.max(0, Math.min(255, Math.round((clamped / 32767) * 255)));
+}
+
+/** Converts a signed 16-bit `InputFrame` axis (`-32768..32767`) to Saturn 3D Control Pad SMPC 8-bit axis (`0..255`, center `128`). */
+export function analogAxisToSaturnU8(axisI16: number): number {
+  return analogAxisToPspU8(axisI16);
+}
+
+/** Converts a signed 16-bit `InputFrame` trigger axis (`0..32767`) to Saturn 3D Control Pad SMPC 8-bit analog trigger (`0..255`). */
+export function analogTriggerToSaturnU8(triggerI16: number): number {
+  return analogTriggerToDcU8(triggerI16);
 }
 
 export interface DualRumbleEffectParams {
@@ -1211,7 +1268,7 @@ export class InputManager {
   }
 
   setVirtualButton(buttonName: string, pressed: boolean): void {
-    const bit = padButtonBit(buttonName);
+    const bit = padButtonBit(buttonName, this.descriptor.slug);
     if (bit === 0) return;
     if (pressed) {
       this.virtualPad0Mask |= bit;
@@ -1416,7 +1473,7 @@ export class InputManager {
         let mask = 0;
         for (const [btn, code] of Object.entries(port.buttons)) {
           if (code && this.pressedKeys.has(code)) {
-            mask |= padButtonBit(btn);
+            mask |= padButtonBit(btn, this.descriptor.slug);
           }
         }
         padButtons[idx] = (padButtons[idx]! | mask) >>> 0;
@@ -1470,10 +1527,11 @@ export class InputManager {
       axes[AXIS_INDEX.RT] = port === 0 ? Math.max(axes[AXIS_INDEX.RT]!, r.rt) : r.rt;
     }
 
-    // Dreamcast Maple analog L/R triggers: mirror digital L/R (keyboard or virtual touch pad)
-    // onto LT/RT analog axes (0..32767) whenever an analog trigger isn't already pulling harder,
-    // and mirror analog trigger pull >= 50% onto digital L/R bits for compatibility.
-    if (this.descriptor.slug === "dc") {
+    // Dreamcast Maple & Saturn 3D Control Pad analog L/R triggers: mirror digital L/R
+    // (keyboard or virtual touch pad) onto LT/RT analog axes (0..32767) whenever an analog
+    // trigger isn't already pulling harder, and mirror analog trigger pull >= 50% onto digital
+    // L/R bits for compatibility.
+    if (this.descriptor.slug === "dc" || this.descriptor.slug === "saturn") {
       for (let p = 0; p < INPUT_PORT_COUNT; p++) {
         const axes = padAxes[p]!;
         const btns = padButtons[p]!;
@@ -1684,7 +1742,7 @@ export class InputManager {
           else if (idx === 2) btnName = "W";
           else if (idx === 3) btnName = "N";
         }
-        mask |= padButtonBit(btnName);
+        mask |= padButtonBit(btnName, this.descriptor.slug);
       }
     }
 
@@ -1742,7 +1800,12 @@ export class InputManager {
         if (rawRY < -0.45) mask |= BUTTON_BITS.C_UP;
         else if (rawRY > 0.45) mask |= BUTTON_BITS.C_DOWN;
       }
-      if (btnSet.includes("Z") && !btnSet.includes("L2") && (mask & BUTTON_BITS.L2) !== 0) {
+      if (
+        this.descriptor.slug !== "saturn" &&
+        btnSet.includes("Z") &&
+        !btnSet.includes("L2") &&
+        (mask & BUTTON_BITS.L2) !== 0
+      ) {
         mask |= BUTTON_BITS.Z;
       }
       if (btnSet.includes("Z") && !btnSet.includes("L") && (mask & BUTTON_BITS.L) !== 0) {

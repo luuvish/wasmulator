@@ -25,6 +25,8 @@ import {
   PCE_MEDIA_SLOT,
   PSP_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
+  SATURN_MEDIA_SLOT,
+  SEGA32X_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
@@ -80,6 +82,15 @@ import {
   type PsxRuntimeConfig,
   type PsxVideoOptions,
   type RendererBackendKind,
+  type SaturnCartSlot,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type SaturnVideoOptions,
+  type Sega32xPadMode,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
+  type Sega32xVideoOptions,
   type SmsProfile,
   type SmsRuntimeConfig,
   type SmsVideoOptions,
@@ -182,7 +193,12 @@ import {
   buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  buildSaturnServerConfigPayload,
+  buildSaturnVideoOptionsServerPatch,
+  buildSega32xServerConfigPayload,
+  buildSega32xVideoOptionsServerPatch,
   createInitialDcVmuSlotEntries,
+  createInitialSaturnBupSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
@@ -198,6 +214,8 @@ import {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSaturnFirmwareStatus,
+  formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   formatX68kFirmwareStatus,
@@ -248,10 +266,19 @@ import {
   resolvePceRuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
+  resolveSaturnRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
+  resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveX68kRuntimeConfig,
+  SATURN_CONFIG_STORAGE_KEY,
+  SATURN_HLE_BIOS_BADGE,
+  saturnCartBupFilename,
+  saturnInternalBupFilename,
+  SEGA32X_CONFIG_STORAGE_KEY,
+  SEGA32X_HLE_BOOT_BADGE,
+  sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
@@ -276,7 +303,11 @@ import {
   type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
+  type SaturnFirmwareStatusSummary,
+  type SaturnServerConfigPatch,
   type SecondaryDisplayUiPolicy,
+  type Sega32xFirmwareStatusSummary,
+  type Sega32xServerConfigPatch,
   type SmsFirmwareStatusSummary,
   type X68kFirmwareStatusSummary,
 } from "./shell-policy.js";
@@ -287,7 +318,12 @@ export {
   buildDcVideoOptionsServerPatch,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
+  buildSaturnServerConfigPayload,
+  buildSaturnVideoOptionsServerPatch,
+  buildSega32xServerConfigPayload,
+  buildSega32xVideoOptionsServerPatch,
   createInitialDcVmuSlotEntries,
+  createInitialSaturnBupSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
@@ -303,6 +339,8 @@ export {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSaturnFirmwareStatus,
+  formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   formatX68kFirmwareStatus,
@@ -353,10 +391,19 @@ export {
   resolvePceRuntimeConfig,
   resolvePspRuntimeConfig,
   resolvePsxRuntimeConfig,
+  resolveSaturnRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
+  resolveSega32xRuntimeConfig,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveX68kRuntimeConfig,
+  SATURN_CONFIG_STORAGE_KEY,
+  SATURN_HLE_BIOS_BADGE,
+  saturnCartBupFilename,
+  saturnInternalBupFilename,
+  SEGA32X_CONFIG_STORAGE_KEY,
+  SEGA32X_HLE_BOOT_BADGE,
+  sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
@@ -381,7 +428,11 @@ export {
   type N64ServerConfigPatch,
   type Pc88FirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
+  type SaturnFirmwareStatusSummary,
+  type SaturnServerConfigPatch,
   type SecondaryDisplayUiPolicy,
+  type Sega32xFirmwareStatusSummary,
+  type Sega32xServerConfigPatch,
   type SmsFirmwareStatusSummary,
   type X68kFirmwareStatusSummary,
 };
@@ -474,6 +525,8 @@ export class WasmulatorApp {
   private x68kCowStats: X68kCowOverlayStats | null = null;
   private n64Config: N64RuntimeConfig = resolveN64RuntimeConfig(null);
   private dcConfig: DcRuntimeConfig = resolveDcRuntimeConfig(null);
+  private saturnConfig: SaturnRuntimeConfig = resolveSaturnRuntimeConfig(null);
+  private sega32xConfig: Sega32xRuntimeConfig = resolveSega32xRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -639,6 +692,18 @@ export class WasmulatorApp {
     if (savedDcConfig) {
       this.dcConfig = resolveDcRuntimeConfig(savedDcConfig);
     }
+    const savedSaturnConfig = await this.opfs.loadJson<SaturnRuntimeConfig>(
+      SATURN_CONFIG_STORAGE_KEY,
+    );
+    if (savedSaturnConfig) {
+      this.saturnConfig = resolveSaturnRuntimeConfig(savedSaturnConfig);
+    }
+    const saved32xConfig = await this.opfs.loadJson<Sega32xRuntimeConfig>(
+      SEGA32X_CONFIG_STORAGE_KEY,
+    );
+    if (saved32xConfig) {
+      this.sega32xConfig = resolveSega32xRuntimeConfig(saved32xConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -743,6 +808,12 @@ export class WasmulatorApp {
         }
         if (ev.dcConfig && this.systemSlug !== "dc") {
           this.dcConfig = resolveDcRuntimeConfig(ev.dcConfig);
+        }
+        if (ev.saturnConfig && this.systemSlug !== "saturn") {
+          this.saturnConfig = resolveSaturnRuntimeConfig(ev.saturnConfig);
+        }
+        if (ev.sega32xConfig && this.systemSlug !== "32x") {
+          this.sega32xConfig = resolveSega32xRuntimeConfig(ev.sega32xConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -1236,6 +1307,171 @@ export class WasmulatorApp {
         );
         void this.refreshStoragePanel();
       },
+      onSaturnConfigUpdated: (ev) => {
+        this.saturnConfig = resolveSaturnRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.calibration = {
+          ...this.calibration,
+          scale3d: this.saturnConfig.videoOptions.internalScale,
+          deinterlace: this.saturnConfig.videoOptions.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          saturnConfig: this.saturnConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onSaturnRegionUpdated: (ev) => {
+        this.saturnConfig = { ...this.saturnConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          saturnConfig: this.saturnConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onSaturnCartSlotUpdated: (ev) => {
+        this.saturnConfig = { ...this.saturnConfig, cartSlot: ev.cartSlot };
+        this.descriptor = {
+          ...this.descriptor,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          saturnConfig: this.saturnConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onSaturnPadModeUpdated: (padMode) => {
+        this.saturnConfig = { ...this.saturnConfig, padMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          saturnConfig: this.saturnConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onSaturnVideoOptionsUpdated: (options) => {
+        this.saturnConfig = { ...this.saturnConfig, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          scale3d: options.internalScale,
+          deinterlace: options.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          saturnConfig: this.saturnConfig,
+        });
+      },
+      onSaturnWasmJitUpdated: (enabled) => {
+        this.saturnConfig = { ...this.saturnConfig, useWasmJit: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          saturnConfig: this.saturnConfig,
+        });
+      },
+      onSaturnDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(SATURN_MEDIA_SLOT.DISC, {
+          slotId: SATURN_MEDIA_SLOT.DISC,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `saturn-disc-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Swapped Sega Saturn disc to '${ev.name}' (${ev.backing}).`,
+          "info",
+          3200,
+        );
+        void this.refreshStoragePanel();
+      },
+      onSega32xConfigUpdated: (ev) => {
+        this.sega32xConfig = resolveSega32xRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          sega32xConfig: this.sega32xConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onSega32xRegionUpdated: (ev) => {
+        this.sega32xConfig = { ...this.sega32xConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          sega32xConfig: this.sega32xConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onSega32xPadModeUpdated: (mode) => {
+        this.sega32xConfig = { ...this.sega32xConfig, padMode: mode };
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      },
+      onSega32xVideoOptionsUpdated: (options) => {
+        this.sega32xConfig = { ...this.sega32xConfig, videoOptions: options };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          sega32xConfig: this.sega32xConfig,
+        });
+      },
+      onSega32xWasmJitUpdated: (enabled) => {
+        this.sega32xConfig = { ...this.sega32xConfig, useWasmJit: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          sega32xConfig: this.sega32xConfig,
+        });
+      },
       onPsxDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -1614,7 +1850,7 @@ export class WasmulatorApp {
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -2099,6 +2335,16 @@ export class WasmulatorApp {
             videoOptions: { ...this.dcConfig.videoOptions, internalScale },
           };
           void this.opfs.saveJson(DC_CONFIG_STORAGE_KEY, this.dcConfig);
+        }
+      } else if (this.systemSlug === "saturn") {
+        const rawScale = this.calibration.scale3d;
+        const internalScale = rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+        if (internalScale !== this.saturnConfig.videoOptions.internalScale) {
+          this.saturnConfig = {
+            ...this.saturnConfig,
+            videoOptions: { ...this.saturnConfig.videoOptions, internalScale },
+          };
+          void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
         }
       }
       if (this.calibration.scale3d !== prevScale3d) {
@@ -2651,6 +2897,171 @@ export class WasmulatorApp {
       }
       this.workerClient?.swapDcDiscFile(file);
     });
+    this.root.addEventListener("wmul:saturn-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: SaturnRegion }>).detail;
+      this.saturnConfig = { ...this.saturnConfig, region };
+      void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
+      this.workerClient?.setSaturnRegion(region);
+      this.forwardServerConfig({ saturnRegion: region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        saturnConfig: this.saturnConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Sega Saturn region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:saturn-cart-slot-change", (ev) => {
+      const { cartSlot } = (ev as CustomEvent<{ cartSlot: SaturnCartSlot }>).detail;
+      this.saturnConfig = { ...this.saturnConfig, cartSlot };
+      void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
+      this.workerClient?.setSaturnCartSlot(cartSlot);
+      this.forwardServerConfig({ saturnCartSlot: cartSlot });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        saturnConfig: this.saturnConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Sega Saturn cartridge slot set to ${cartSlot}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:saturn-pad-mode-change", (ev) => {
+      const { padMode } = (ev as CustomEvent<{ padMode: SaturnPadMode }>).detail;
+      this.saturnConfig = { ...this.saturnConfig, padMode };
+      void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
+      this.workerClient?.setSaturnPadMode(padMode);
+      this.forwardServerConfig({ saturnPadMode: padMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        saturnConfig: this.saturnConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      this.toast.show(
+        padMode === "3d-pad"
+          ? "Sega Saturn pad set to 3D Control Pad (Analog LX/LY + LT/RT)."
+          : "Sega Saturn pad set to Standard 6-Button Control Pad.",
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:saturn-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: SaturnVideoOptions }>).detail;
+      this.saturnConfig = resolveSaturnRuntimeConfig({
+        ...this.saturnConfig,
+        videoOptions: options,
+      });
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.saturnConfig.videoOptions.internalScale,
+        deinterlace: this.saturnConfig.videoOptions.deinterlace,
+      };
+      void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setSaturnVideoOptions(this.saturnConfig.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.forwardServerConfig(buildSaturnVideoOptionsServerPatch(this.saturnConfig.videoOptions));
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        saturnConfig: this.saturnConfig,
+      });
+    });
+    this.root.addEventListener("wmul:saturn-wasm-jit-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.saturnConfig = { ...this.saturnConfig, useWasmJit: Boolean(enabled) };
+      void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
+      this.workerClient?.setSaturnUseWasmJit(this.saturnConfig.useWasmJit);
+      this.forwardServerConfig({ useWasmJit: this.saturnConfig.useWasmJit });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        saturnConfig: this.saturnConfig,
+      });
+    });
+    this.root.addEventListener("wmul:saturn-disc-swap", (ev) => {
+      const { file } = (ev as CustomEvent<{ file: File }>).detail;
+      if (!file) return;
+      this.currentFile = file;
+      if (this.serverConnected && this.serverCore) {
+        this.syncServerCanvases();
+        void this.serverCore
+          .mountDragFile(SATURN_MEDIA_SLOT.DISC, file, "saturn")
+          .then((mode) => {
+            this.serverSystemLoaded = true;
+            this.hasMountedMedia = true;
+            this.currentMediaName = file.name;
+            this.pacer.resetClock();
+            this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
+            this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
+            this.toast.show(
+              mode === "remote-chunks"
+                ? `Swapped Saturn disc '${file.name}' on Local Server via 64 KiB on-demand chunks.`
+                : `Swapped Saturn disc '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+              "info",
+              3200,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Local Server Saturn disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          });
+        return;
+      }
+      this.workerClient?.swapSaturnDiscFile(file);
+    });
+    this.root.addEventListener("wmul:32x-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: Sega32xRegion }>).detail;
+      this.sega32xConfig = { ...this.sega32xConfig, region };
+      void this.opfs.saveJson(SEGA32X_CONFIG_STORAGE_KEY, this.sega32xConfig);
+      this.workerClient?.setSega32xRegion(region);
+      this.forwardServerConfig({ sega32xRegion: region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        sega32xConfig: this.sega32xConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Sega 32X region set to ${region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:32x-pad-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: Sega32xPadMode }>).detail;
+      this.sega32xConfig = { ...this.sega32xConfig, padMode: mode };
+      void this.opfs.saveJson(SEGA32X_CONFIG_STORAGE_KEY, this.sega32xConfig);
+      this.workerClient?.setSega32xPadMode(mode);
+      this.forwardServerConfig({ sega32xPadMode: mode });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      this.toast.show(
+        mode === "6button" ? "Sega 32X pad set to 6-Button." : "Sega 32X pad set to 3-Button.",
+        "info",
+        2000,
+      );
+    });
+    this.root.addEventListener("wmul:32x-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: Sega32xVideoOptions }>).detail;
+      this.sega32xConfig = resolveSega32xRuntimeConfig({
+        ...this.sega32xConfig,
+        videoOptions: options,
+      });
+      void this.opfs.saveJson(SEGA32X_CONFIG_STORAGE_KEY, this.sega32xConfig);
+      this.workerClient?.setSega32xVideoOptions(this.sega32xConfig.videoOptions);
+      this.forwardServerConfig(buildSega32xVideoOptionsServerPatch(this.sega32xConfig.videoOptions));
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        sega32xConfig: this.sega32xConfig,
+      });
+    });
+    this.root.addEventListener("wmul:32x-wasm-jit-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.sega32xConfig = { ...this.sega32xConfig, useWasmJit: Boolean(enabled) };
+      void this.opfs.saveJson(SEGA32X_CONFIG_STORAGE_KEY, this.sega32xConfig);
+      this.workerClient?.setSega32xUseWasmJit(this.sega32xConfig.useWasmJit);
+      this.forwardServerConfig({ useWasmJit: this.sega32xConfig.useWasmJit });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        sega32xConfig: this.sega32xConfig,
+      });
+    });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
       this.toast.show(
@@ -3169,6 +3580,10 @@ export class WasmulatorApp {
       this.systemSlug === "dc" &&
       slotId >= DC_MEDIA_SLOT.VMU_A1 &&
       slotId <= DC_MEDIA_SLOT.VMU_D1;
+    const isSaturnBup =
+      this.systemSlug === "saturn" &&
+      (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART);
+    const is32xSave = this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
@@ -3187,6 +3602,7 @@ export class WasmulatorApp {
       isGbSave ||
       isPceBram ||
       isMdSave ||
+      is32xSave ||
       isSmsSave ||
       isN64Save ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
@@ -3195,13 +3611,14 @@ export class WasmulatorApp {
       (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "pce" &&
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
       await this.flushCtrl.flushNow("eject");
-    } else if (isN64Mempak || isDcVmu || (slotInfo?.writable && slotInfo.dirty)) {
+    } else if (isN64Mempak || isDcVmu || isSaturnBup || (slotInfo?.writable && slotInfo.dirty)) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     this.workerClient?.ejectMedia(slotId);
@@ -3235,6 +3652,10 @@ export class WasmulatorApp {
     if (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(MD_MEDIA_SLOT.SAVE);
       this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
+    }
+    if (this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) {
+      this.mountedSlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
+      this.dirtyFloppySlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
     }
     if (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
       this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
@@ -3274,7 +3695,9 @@ export class WasmulatorApp {
                     this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
                   : this.systemSlug === "md"
                     ? this.mountedSlots.has(MD_MEDIA_SLOT.CARTRIDGE)
-                    : this.systemSlug === "sms"
+                    : this.systemSlug === "32x"
+                      ? this.mountedSlots.has(SEGA32X_MEDIA_SLOT.CARTRIDGE)
+                      : this.systemSlug === "sms"
                       ? this.mountedSlots.has(SMS_MEDIA_SLOT.CARTRIDGE)
                       : this.systemSlug === "n64"
                         ? this.mountedSlots.has(N64_MEDIA_SLOT.CARTRIDGE)
@@ -3310,6 +3733,10 @@ export class WasmulatorApp {
       this.systemSlug === "dc" &&
       slotId >= DC_MEDIA_SLOT.VMU_A1 &&
       slotId <= DC_MEDIA_SLOT.VMU_D1;
+    const isSaturnBup =
+      this.systemSlug === "saturn" &&
+      (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART);
+    const is32xSave = this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE;
     const isPsxMc =
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
@@ -3317,7 +3744,16 @@ export class WasmulatorApp {
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       (!bytes || bytes.byteLength === 0) &&
-      (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave || isN64Save)
+      (isSnesSram ||
+        isNdsSave ||
+        isPspMs ||
+        isGbaSave ||
+        isGbSave ||
+        isPceBram ||
+        isMdSave ||
+        is32xSave ||
+        isSmsSave ||
+        isN64Save)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
@@ -3339,17 +3775,21 @@ export class WasmulatorApp {
                       ? "No PCE 2 KiB BRAM backup data available to export."
                       : isMdSave
                         ? "No Mega Drive SRAM / EEPROM save data available to export."
-                        : isSmsSave
-                          ? "No SMS / Game Gear SRAM / EEPROM save data available to export."
-                          : isN64Save
-                            ? "No N64 cartridge save (EEPROM / SRAM / FlashRAM) data available to export."
-                            : isN64Mempak
-                              ? `No N64 Controller Pak P${slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} data available to export.`
-                              : isDcVmu
-                                ? `No Dreamcast VMU ${["A1", "B1", "C1", "D1"][slotId - DC_MEDIA_SLOT.VMU_A1]} data available to export.`
-                                : isPc98Hdd
-                                ? "No PC-98 CoW HDD overlay data available to export."
-                                : "No disk image data available to export.",
+                        : is32xSave
+                          ? "No Sega 32X SRAM / EEPROM save data available to export."
+                          : isSmsSave
+                            ? "No SMS / Game Gear SRAM / EEPROM save data available to export."
+                            : isN64Save
+                              ? "No N64 cartridge save (EEPROM / SRAM / FlashRAM) data available to export."
+                              : isN64Mempak
+                                ? `No N64 Controller Pak P${slotId - N64_MEDIA_SLOT.MEMPAK1 + 1} data available to export.`
+                                : isDcVmu
+                                  ? `No Dreamcast VMU ${["A1", "B1", "C1", "D1"][slotId - DC_MEDIA_SLOT.VMU_A1]} data available to export.`
+                                  : isSaturnBup
+                                    ? `No Sega Saturn ${slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL ? "Internal" : "Cartridge"} Backup RAM data available to export.`
+                                    : isPc98Hdd
+                                      ? "No PC-98 CoW HDD overlay data available to export."
+                                      : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -3369,18 +3809,20 @@ export class WasmulatorApp {
                 ? "pce-bram"
                 : isMdSave
                   ? "md-save"
-                  : isSmsSave
-                    ? "sms-save"
-                    : isN64Save
-                      ? "n64-save"
-                      : isPc98Hdd
-                        ? "pc98-hdd0"
-                        : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|sms|gg|sg|hdi|nhd|thd|z64|n64|v64)$/i, "");
+                  : is32xSave
+                    ? "32x-save"
+                    : isSmsSave
+                      ? "sms-save"
+                      : isN64Save
+                        ? "n64-save"
+                        : isPc98Hdd
+                          ? "pc98-hdd0"
+                          : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64)$/i, "");
     const name = isPc98Hdd
       ? `${baseStem}.wcov`
       : (slotInfo?.name ??
-        (isSnesSram || isMdSave
+        (isSnesSram || isMdSave || is32xSave
           ? `${baseStem}.srm`
           : isPceBram
             ? `${baseStem}.brm`
@@ -3390,15 +3832,19 @@ export class WasmulatorApp {
                 ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
                 : isDcVmu
                   ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
-                  : isPsxMc
-                  ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
-                  : this.systemSlug === "pc88"
-                    ? `pc88-drive${slotId + 1}.d88`
-                    : this.systemSlug === "pc98"
-                      ? `pc98-fdd${slotId}.fdi`
-                      : this.systemSlug === "x68k"
-                        ? `x68k-fdd${slotId}.xdf`
-                        : `msx-slot${slotId}.dsk`));
+                  : isSaturnBup
+                    ? slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+                      ? saturnInternalBupFilename()
+                      : saturnCartBupFilename()
+                    : isPsxMc
+                      ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+                      : this.systemSlug === "pc88"
+                        ? `pc88-drive${slotId + 1}.d88`
+                        : this.systemSlug === "pc98"
+                          ? `pc98-fdd${slotId}.fdi`
+                          : this.systemSlug === "x68k"
+                            ? `x68k-fdd${slotId}.xdf`
+                            : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -3455,6 +3901,10 @@ export class WasmulatorApp {
           this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
         } else if (slug === "dc") {
           this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
+        } else if (slug === "saturn") {
+          this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
+        } else if (slug === "32x") {
+          this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
         }
         this.pacer.resetClock();
         this.toolbarEl.update({ systemSlug: slug, mediaName: null, serverConnected: true });
@@ -3611,6 +4061,14 @@ export class WasmulatorApp {
       this.systemSlug === "dc" &&
       slotId >= DC_MEDIA_SLOT.VMU_A1 &&
       slotId <= DC_MEDIA_SLOT.VMU_D1;
+    const isSaturnBup =
+      this.systemSlug === "saturn" &&
+      (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART);
+    const isSaturnDiscHotSwap =
+      this.systemSlug === "saturn" &&
+      slotId === SATURN_MEDIA_SLOT.DISC &&
+      this.mountedSlots.has(SATURN_MEDIA_SLOT.DISC);
+    const is32xSave = this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
@@ -3625,6 +4083,12 @@ export class WasmulatorApp {
     if (isPsxDiscHotSwap) {
       this.currentFile = file;
       this.workerClient?.swapPsxDiscFile(file);
+      return;
+    }
+
+    if (isSaturnDiscHotSwap) {
+      this.currentFile = file;
+      this.workerClient?.swapSaturnDiscFile(file);
       return;
     }
 
@@ -3766,7 +4230,42 @@ export class WasmulatorApp {
       return;
     }
 
-    if (isSnesSram || isNdsSave || isPspMs || isGbaSave || isGbSave || isPceBram || isMdSave || isSmsSave || isN64Save) {
+    if (isSaturnBup) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const isInternal = slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL;
+      const opfsKey = isInternal ? saturnInternalBupFilename() : saturnCartBupFilename();
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded Sega Saturn ${isInternal ? "Internal" : "Cartridge"} Backup RAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
+    if (
+      isSnesSram ||
+      isNdsSave ||
+      isPspMs ||
+      isGbaSave ||
+      isGbSave ||
+      isPceBram ||
+      isMdSave ||
+      is32xSave ||
+      isSmsSave ||
+      isN64Save
+    ) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
       const saveKey = isSnesSram
@@ -3781,13 +4280,15 @@ export class WasmulatorApp {
                 ? pceBramSaveFilename(this.currentMediaKey)
                 : isMdSave
                   ? mdBatterySaveFilename(this.currentMediaKey)
-                  : isSmsSave
-                    ? smsBatterySaveFilename(this.currentMediaKey)
-                    : isN64Save
-                      ? n64SaveFilename(this.currentMediaKey)
-                      : isGbRtcFile
-                        ? gbRtcSaveFilename(this.currentMediaKey)
-                        : gbBatterySaveFilename(this.currentMediaKey);
+                  : is32xSave
+                    ? sega32xBatterySaveFilename(this.currentMediaKey)
+                    : isSmsSave
+                      ? smsBatterySaveFilename(this.currentMediaKey)
+                      : isN64Save
+                        ? n64SaveFilename(this.currentMediaKey)
+                        : isGbRtcFile
+                          ? gbRtcSaveFilename(this.currentMediaKey)
+                          : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -3816,11 +4317,13 @@ export class WasmulatorApp {
                   ? `Loaded PCE 2 KiB BRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
                   : isMdSave
                     ? `Loaded Mega Drive Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                    : isSmsSave
-                      ? `Loaded SMS / Game Gear Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                      : isN64Save
-                        ? `Loaded N64 Cartridge Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                        : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+                    : is32xSave
+                      ? `Loaded Sega 32X Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                      : isSmsSave
+                        ? `Loaded SMS / Game Gear Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                        : isN64Save
+                          ? `Loaded N64 Cartridge Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                          : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -3928,7 +4431,12 @@ export class WasmulatorApp {
             : this.systemSlug === "md"
               ? ((await this.opfs.readBytes("saves", mdBatterySaveFilename(this.currentMediaKey))) ??
                 (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
-              : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+              : this.systemSlug === "32x"
+                ? ((await this.opfs.readBytes(
+                    "saves",
+                    sega32xBatterySaveFilename(this.currentMediaKey),
+                  )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
       if (savedBattery) {
         this.workerClient?.loadBattery(savedBattery);
         if (this.systemSlug === "snes") {
@@ -4000,6 +4508,16 @@ export class WasmulatorApp {
             writable: true,
             dirty: false,
             opfsKey: mdBatterySaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "32x") {
+          const srmName = `${file.name.replace(/\.(32x|md|gen|bin)$/i, "")}.srm`;
+          this.mountedSlots.set(SEGA32X_MEDIA_SLOT.SAVE, {
+            slotId: SEGA32X_MEDIA_SLOT.SAVE,
+            name: srmName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: sega32xBatterySaveFilename(this.currentMediaKey),
           });
         } else if (this.systemSlug === "sms") {
           const savName = `${file.name.replace(/\.(sms|gg|sg)$/i, "")}.sav`;
@@ -4208,6 +4726,10 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "dc") {
           this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
           this.syncVmuBezelVisibility();
+        } else if (this.systemSlug === "saturn") {
+          this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
+        } else if (this.systemSlug === "32x") {
+          this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
         }
         this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
         this.toast.show(
@@ -4329,6 +4851,7 @@ export class WasmulatorApp {
     if (!this.workerClient || this.readOnlyConflict) return;
     const bytes = await this.workerClient.flushBattery(reason);
     let flushedDcVmuA1 = false;
+    let flushedSaturnBupInt = false;
     if (bytes) {
       const saveKey = resolveBatteryFlushFilename(this.systemSlug, this.currentMediaKey);
       try {
@@ -4341,6 +4864,21 @@ export class WasmulatorApp {
             vmuA1.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(DC_MEDIA_SLOT.VMU_A1);
+        } else if (this.systemSlug === "saturn") {
+          flushedSaturnBupInt = true;
+          const bupInt = this.mountedSlots.get(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+          if (bupInt) {
+            bupInt.dirty = false;
+            bupInt.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+        } else if (this.systemSlug === "32x") {
+          const saveInfo = this.mountedSlots.get(SEGA32X_MEDIA_SLOT.SAVE);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
         } else if (this.systemSlug === "snes") {
           const sramInfo = this.mountedSlots.get(SNES_MEDIA_SLOT.SRAM);
           if (sramInfo) {
@@ -4430,9 +4968,15 @@ export class WasmulatorApp {
         !(this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) &&
         !(this.systemSlug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) &&
         !(this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.SAVE) &&
+        !(this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.SAVE) &&
         !(this.systemSlug === "dc" && flushedDcVmuA1 && slotId === DC_MEDIA_SLOT.VMU_A1) &&
+        !(
+          this.systemSlug === "saturn" &&
+          flushedSaturnBupInt &&
+          slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+        ) &&
         !(this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
         !(this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0),
     );
@@ -4462,7 +5006,9 @@ export class WasmulatorApp {
           slotId <= N64_MEDIA_SLOT.MEMPAK4) ||
         (this.systemSlug === "dc" &&
           slotId >= DC_MEDIA_SLOT.VMU_A1 &&
-          slotId <= DC_MEDIA_SLOT.VMU_D1)
+          slotId <= DC_MEDIA_SLOT.VMU_D1) ||
+        (this.systemSlug === "saturn" &&
+          (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART))
       ) {
         await this.opfs.writeBytes("saves", info.opfsKey, bytes);
       } else {
@@ -4550,6 +5096,12 @@ export class WasmulatorApp {
         widescreen16x9: this.dcConfig.videoOptions.widescreen16x9,
         parMode: this.dcConfig.videoOptions.widescreen16x9 ? "16:9" : "4:3",
       };
+    } else if (descriptor.slug === "saturn") {
+      this.calibration = {
+        ...this.calibration,
+        scale3d: this.saturnConfig.videoOptions.internalScale,
+        deinterlace: this.saturnConfig.videoOptions.deinterlace,
+      };
     }
     this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
@@ -4573,6 +5125,8 @@ export class WasmulatorApp {
       x68kConfig: this.x68kConfig,
       n64Config: this.n64Config,
       dcConfig: this.dcConfig,
+      saturnConfig: this.saturnConfig,
+      sega32xConfig: this.sega32xConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -4777,6 +5331,33 @@ export class WasmulatorApp {
       }
       this.syncVmuBezelVisibility();
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "saturn") {
+      this.workerClient?.setSaturnConfig(this.saturnConfig);
+      const persistedSizes = new Map<number, number>();
+      for (const [slotId, opfsKey] of [
+        [SATURN_MEDIA_SLOT.BUP_INTERNAL, saturnInternalBupFilename()],
+        [SATURN_MEDIA_SLOT.BUP_CART, saturnCartBupFilename()],
+      ] as const) {
+        const savedBup = await this.opfs.readBytes("saves", opfsKey);
+        if (savedBup) {
+          this.workerClient?.mountMediaBytes(slotId, opfsKey, savedBup, true);
+          persistedSizes.set(slotId, savedBup.byteLength);
+        }
+      }
+      for (const entry of createInitialSaturnBupSlotEntries(persistedSizes)) {
+        this.mountedSlots.set(entry.slotId, {
+          slotId: entry.slotId,
+          name: entry.name,
+          sizeBytes: entry.sizeBytes,
+          writable: true,
+          dirty: false,
+          opfsKey: entry.opfsKey,
+        });
+      }
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "32x") {
+      this.workerClient?.setSega32xConfig(this.sega32xConfig);
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -4863,6 +5444,8 @@ export class WasmulatorApp {
     this.vpadEl.innerHTML = renderVirtualPadSvgMarkup(this.descriptor, {
       pcePadMode: this.pceConfig.padConfig.mode,
       mdPadMode: this.mdConfig.padMode,
+      sega32xPadMode: this.sega32xConfig.padMode,
+      saturnPadMode: this.saturnConfig.padMode,
       smsProfile: this.smsConfig.profile,
       x68kJoypadMode: this.x68kConfig.joypadMode,
     });
@@ -4907,6 +5490,8 @@ export class WasmulatorApp {
       x68kConfig: this.x68kConfig,
       n64Config: this.n64Config,
       dcConfig: this.dcConfig,
+      saturnConfig: this.saturnConfig,
+      sega32xConfig: this.sega32xConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.syncServerCanvases();
@@ -4935,6 +5520,8 @@ export class WasmulatorApp {
         x68kJoypadMode: this.x68kConfig.joypadMode,
         n64ControllerPaks: this.n64Config.controllerPaks,
         dcMaplePorts: this.dcConfig.maplePorts,
+        saturnPadMode: this.saturnConfig.padMode,
+        sega32xPadMode: this.sega32xConfig.padMode,
       },
     );
   }
@@ -5027,6 +5614,8 @@ export class WasmulatorApp {
       x68kCowReadOnly: this.systemSlug === "x68k" ? this.x68kCow.isReadOnly() : false,
       n64Config: this.systemSlug === "n64" ? this.n64Config : null,
       dcConfig: this.systemSlug === "dc" ? this.dcConfig : null,
+      saturnConfig: this.systemSlug === "saturn" ? this.saturnConfig : null,
+      sega32xConfig: this.systemSlug === "32x" ? this.sega32xConfig : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -5248,6 +5837,11 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "dc") {
           promptEl.textContent =
             "Drop a .gdi / .chd / .cdi GD-ROM image or .elf / .bin homebrew here or click Open ROM";
+        } else if (this.systemSlug === "saturn") {
+          promptEl.textContent =
+            "Drop a .cue / .chd / .iso / .bin Saturn CD-ROM disc image here or click Open ROM";
+        } else if (this.systemSlug === "32x") {
+          promptEl.textContent = "Drop a .32x Sega 32X cartridge ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -5377,7 +5971,11 @@ export class WasmulatorApp {
   }
 
   private forwardServerConfig(
-    patch: Record<string, unknown> & N64ServerConfigPatch & DcServerConfigPatch,
+    patch: Record<string, unknown> &
+      N64ServerConfigPatch &
+      DcServerConfigPatch &
+      SaturnServerConfigPatch &
+      Sega32xServerConfigPatch,
   ): void {
     if (!this.serverConnected || !this.serverCore) return;
     void this.serverCore.setConfig(patch).catch((err) => {
@@ -5430,6 +6028,10 @@ export class WasmulatorApp {
         this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
       } else if (desc.slug === "dc") {
         this.forwardServerConfig(buildDcServerConfigPayload(this.dcConfig));
+      } else if (desc.slug === "saturn") {
+        this.forwardServerConfig(buildSaturnServerConfigPayload(this.saturnConfig));
+      } else if (desc.slug === "32x") {
+        this.forwardServerConfig(buildSega32xServerConfigPayload(this.sega32xConfig));
       }
       this.toolbarEl.update({
         systemSlug: desc.slug,

@@ -1235,6 +1235,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports N64 GameShark / Pro Action Replay (80/81/A0/A1/D0/D1/D2/D3/50, e.g. 8033B21E 0008, 8133B21E 03E7) and Raw RDRAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "dc":
       return "Supports Dreamcast CodeBreaker / Action Replay (00/01/02/03/04/0C/0D/0E, e.g. 01012340 000003E7, 02012340 12345678) and Raw 16 MiB Main RAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "saturn":
+      return "Supports Saturn Action Replay (160XXXXX VVVV 16-bit, 360XXXXX 00VV 8-bit, D0/D1 conditionals) and Raw 2 MiB Work RAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "32x":
+      return "Supports Sega 32X / Mega Drive Pro Action Replay (AAAAAA:VVVV / AAAAAA:VV), Game Genie (XXXX-XXXX), and Raw 68k/SH-2 RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1271,6 +1275,10 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 8033B21E 0008, 8133B21E 03E7, D033B21E 0000, 0010:FF)";
     case "dc":
       return "Code (e.g. 00012340 00000063, 01012340 000003E7, 02012340 12345678, 001000:FF)";
+    case "saturn":
+      return "Code (e.g. 16012340 03E7, 36012345 0063, 06012340:2:03E7, 001000:FF)";
+    case "32x":
+      return "Code (e.g. FF1234:0099, REBT-A6XJ, 0010:99)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1329,8 +1337,12 @@ export function parseCheatCode(
 
   const cleaned = trimmedUpper.replace(/\s+/g, "");
 
-  // Mega Drive explicit PAR routing (strict 6-hex + ':'|'-' + 2|4-hex without '=' takes priority over generic ADDR:VAL)
-  if (systemSlug === "md" && !cleaned.includes("=") && MdParDecoder.STRICT_RE.test(cleaned)) {
+  // Mega Drive / Sega 32X explicit PAR routing (strict 6-hex + ':'|'-' + 2|4-hex without '=' takes priority over generic ADDR:VAL)
+  if (
+    (systemSlug === "md" || systemSlug === "32x") &&
+    !cleaned.includes("=") &&
+    MdParDecoder.STRICT_RE.test(cleaned)
+  ) {
     return MdParDecoder.decode(rawCode, name);
   }
 
@@ -1566,8 +1578,13 @@ export function parseCheatCode(
     return DcCodeBreakerDecoder.decode(rawCode, name);
   }
 
-  // Mega Drive explicit mode: non-raw codes route to MdGameGenieDecoder (matching Rust 100%)
-  if (systemSlug === "md") {
+  // Sega Saturn explicit mode: route non-raw Action Replay codes (`160XXXXX VVVV`, `360XXXXX 00VV`, `060XXXXX VVVV`)
+  if (systemSlug === "saturn") {
+    return SaturnActionReplayDecoder.decode(rawCode, name);
+  }
+
+  // Mega Drive & Sega 32X explicit mode: non-raw codes route to MdGameGenieDecoder (matching Rust 100%)
+  if (systemSlug === "md" || systemSlug === "32x") {
     return MdGameGenieDecoder.decode(rawCode, name);
   }
 
@@ -2445,6 +2462,151 @@ export class DcCodeBreakerDecoder {
           writes++;
         }
       }
+    }
+    return writes;
+  }
+}
+
+export const SATURN_WORK_RAM_H_MASK = 0x000fffff; // 1 MiB Work RAM High (0x06000000..0x060FFFFF)
+
+export interface SaturnActionReplayCondition {
+  readonly addr: number;
+  readonly size: 1 | 2;
+  readonly op: "eq" | "ne";
+  readonly value: number;
+}
+
+export interface SaturnActionReplayStep {
+  readonly conditions: readonly SaturnActionReplayCondition[];
+  readonly addr: number;
+  readonly size: 1 | 2;
+  readonly value: number;
+}
+
+export interface SaturnActionReplayProgram {
+  readonly normalizedCode: string;
+  readonly steps: readonly SaturnActionReplayStep[];
+}
+
+/**
+ * Clean-room Sega Saturn Action Replay decoder (`160XXXXX VVVV` 16-bit BE write,
+ * `360XXXXX 00VV` 8-bit write, `060XXXXX VVVV` 16-bit write, `D0`/`D1` conditionals).
+ */
+export class SaturnActionReplayDecoder {
+  static decodeProgram(rawCode: string): SaturnActionReplayProgram {
+    const pairs = tokenizePsxGameSharkLines(rawCode);
+    const normalizedCode = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+    const steps: SaturnActionReplayStep[] = [];
+    let pendingConds: SaturnActionReplayCondition[] = [];
+
+    for (let i = 0; i < pairs.length; i++) {
+      const [w0, w1, w0Hex, w1Hex] = pairs[i]!;
+      const tt = (w0 >>> 24) & 0xff;
+      const addr = (w0 & SATURN_WORK_RAM_H_MASK) >>> 0;
+      if (tt === 0xd0) {
+        pendingConds.push({
+          addr: (addr & ~1) >>> 0,
+          size: 2,
+          op: "eq",
+          value: w1 & 0xffff,
+        });
+        continue;
+      }
+      if (tt === 0xd1) {
+        pendingConds.push({
+          addr: (addr & ~1) >>> 0,
+          size: 2,
+          op: "ne",
+          value: w1 & 0xffff,
+        });
+        continue;
+      }
+      if (tt === 0x16 || tt === 0x06 || tt === 0x10) {
+        steps.push({
+          conditions: pendingConds,
+          addr: (addr & ~1) >>> 0,
+          size: 2,
+          value: w1 & 0xffff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x36 || tt === 0x30) {
+        steps.push({
+          conditions: pendingConds,
+          addr,
+          size: 1,
+          value: w1 & 0xff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      throw new Error(
+        `Unsupported Saturn Action Replay opcode 0x${tt.toString(16).toUpperCase().padStart(2, "0")} in '${w0Hex} ${w1Hex}'.`,
+      );
+    }
+    if (pendingConds.length > 0) {
+      throw new Error(
+        `Saturn Action Replay conditional code '${normalizedCode}' has no following write operation.`,
+      );
+    }
+    if (steps.length === 0) {
+      throw new Error(`Saturn Action Replay code '${rawCode}' produced no write operations.`);
+    }
+    return { normalizedCode, steps };
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const prog = SaturnActionReplayDecoder.decodeProgram(rawCode);
+    const first = prog.steps[0]!;
+    const firstCond = first.conditions[0];
+    const compare =
+      first.conditions.length === 1 && firstCond?.op === "eq" ? firstCond.value : undefined;
+    return {
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `Saturn AR $${first.addr.toString(16).toUpperCase().padStart(6, "0")}`,
+      code: prog.normalizedCode,
+      kind: "ram-write",
+      enabled: true,
+      addr: first.addr,
+      size: first.size,
+      value: first.value,
+      ...(compare !== undefined ? { compare } : {}),
+    };
+  }
+
+  /**
+   * Executes a decoded Saturn Action Replay program against SH-2 big-endian Work RAM.
+   */
+  static applyToRam(program: SaturnActionReplayProgram, ram: Uint8Array): number {
+    const len = ram.byteLength;
+    if (len === 0) return 0;
+    const readBe = (addr: number, size: 1 | 2): number => {
+      if (size === 1) return ram[addr % len]!;
+      return ((ram[addr % len]! << 8) | ram[(addr + 1) % len]!) & 0xffff;
+    };
+    const writeBe = (addr: number, size: 1 | 2, val: number): void => {
+      if (size === 1) {
+        ram[addr % len] = val & 0xff;
+      } else {
+        ram[addr % len] = (val >>> 8) & 0xff;
+        ram[(addr + 1) % len] = val & 0xff;
+      }
+    };
+    let writes = 0;
+    for (const step of program.steps) {
+      let ok = true;
+      for (const cond of step.conditions) {
+        const cur = readBe(cond.addr, cond.size);
+        if (cond.op === "eq" && cur !== cond.value) ok = false;
+        else if (cond.op === "ne" && cur === cond.value) ok = false;
+        if (!ok) break;
+      }
+      if (!ok) continue;
+      writeBe(step.addr, step.size, step.value);
+      writes++;
     }
     return writes;
   }

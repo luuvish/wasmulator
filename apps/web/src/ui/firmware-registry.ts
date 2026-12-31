@@ -8,6 +8,12 @@ import {
   DC_FLASH_SIZE_BYTES,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
+  SATURN_BIOS_SIZE_BYTES,
+  SATURN_FIRMWARE_KEYS,
+  SEGA32X_BOOT_G_SIZE_BYTES,
+  SEGA32X_BOOT_M_SIZE_BYTES,
+  SEGA32X_BOOT_S_SIZE_BYTES,
+  SEGA32X_FIRMWARE_KEYS,
   type FirmwareSlotDescriptor,
   type SystemSlug,
 } from "../abi/types.js";
@@ -16,9 +22,13 @@ import {
   getDcFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
+  getSaturnFirmwareSlotHint,
+  getSega32xFirmwareSlotHint,
   validateDcFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
+  validateSaturnFirmwareBytes,
+  validateSega32xFirmwareBytes,
 } from "../storage/opfs-store.js";
 
 export {
@@ -29,11 +39,21 @@ export {
   getDcFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
+  getSaturnFirmwareSlotHint,
+  getSega32xFirmwareSlotHint,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
+  SATURN_BIOS_SIZE_BYTES,
+  SATURN_FIRMWARE_KEYS,
+  SEGA32X_BOOT_G_SIZE_BYTES,
+  SEGA32X_BOOT_M_SIZE_BYTES,
+  SEGA32X_BOOT_S_SIZE_BYTES,
+  SEGA32X_FIRMWARE_KEYS,
   validateDcFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
+  validateSaturnFirmwareBytes,
+  validateSega32xFirmwareBytes,
 };
 
 export const PC98_HLE_DEFAULT_BADGE =
@@ -106,6 +126,12 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "dc") {
     return getDcFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "saturn") {
+    return getSaturnFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "32x") {
+    return getSega32xFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -209,6 +235,125 @@ export function formatPc98FirmwareStatus(
     badgeText: `BYO PC-98 ROMs Loaded (${loadedKeys.length}/${PC98_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
     noticeText:
       "Optional local BYO PC-98 ROMs override HLE cleanly per slot while unpopulated slots continue running Clean-Room HLE BIOS + embedded JIS font.",
+    loadedKeys,
+  };
+}
+
+export const SATURN_HLE_BIOS_BADGE =
+  "Clean-Room HLE Saturn BIOS Active (IP.BIN / SYS / Backup RAM)";
+
+export interface SaturnFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getSaturnFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "saturn-bios",
+      label: "Saturn Boot BIOS ROM (512 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: SATURN_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatSaturnFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): SaturnFirmwareStatusSummary {
+  const loadedKeys = SATURN_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Saturn BIOS Loaded (512 KiB)",
+      noticeText:
+        "Local BYO Sega Saturn Boot BIOS (512 KiB) is active in OPFS (strictly local, never uploaded). Clear saturn-bios below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: SATURN_HLE_BIOS_BADGE,
+    noticeText:
+      "Clean-Room HLE Saturn BIOS implements IP.BIN bootstrap, CD Block, SYS_*, SMPC, and Backup RAM vectors out of the box (zero proprietary BIOS shipped). Optional local 512 KiB saturn-bios stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+export const SEGA32X_HLE_BOOT_BADGE =
+  "Clean-Room HLE 32X MARS Boot Active (Zero Proprietary Boot ROMs)";
+
+export interface Sega32xFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getSega32xFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "32x-g",
+      label: "32X 68k Genesis Boot ROM (256 B, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: SEGA32X_BOOT_G_SIZE_BYTES,
+      category: "bios",
+    },
+    {
+      slotId: 1,
+      key: "32x-m",
+      label: "32X Master SH-2 Boot ROM (2 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: SEGA32X_BOOT_M_SIZE_BYTES,
+      category: "bios",
+    },
+    {
+      slotId: 2,
+      key: "32x-s",
+      label: "32X Slave SH-2 Boot ROM (1 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: SEGA32X_BOOT_S_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatSega32xFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): Sega32xFirmwareStatusSummary {
+  const loadedKeys = SEGA32X_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: SEGA32X_HLE_BOOT_BADGE,
+      noticeText:
+        "Clean-Room HLE 32X MARS bootstrap runs deterministic 68k adapter handoff and Master/Slave SH-2 entry out of the box (zero proprietary boot ROMs shipped). Optional local BYO 32x-g (256 B), 32x-m (2 KiB) & 32x-s (1 KiB) stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === SEGA32X_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO 32X Boot ROMs Loaded (${loadedKeys.length}/${SEGA32X_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO 32X 68k, Master SH-2, and Slave SH-2 boot ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE Boot.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO 32X Boot ROMs Loaded (${loadedKeys.length}/${SEGA32X_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
+    noticeText:
+      "Optional local BYO 32x-g / 32x-m / 32x-s override HLE per slot while unpopulated slots continue running Clean-Room HLE MARS boot.",
     loadedKeys,
   };
 }

@@ -7,6 +7,10 @@ import {
   DC_VMU_SIZE_BYTES,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SATURN_VIDEO_OPTIONS,
+  DEFAULT_SEGA32X_RUNTIME_CONFIG,
+  DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_RUNTIME_CONFIG,
   DEFAULT_MD_RUNTIME_CONFIG,
@@ -38,6 +42,9 @@ import {
   PCE_MEDIA_SLOT,
   PSP_FIRMWARE_KEYS,
   PSX_FIRMWARE_KEYS,
+  SATURN_BUP_CART_512K_BYTES,
+  SATURN_BUP_INT_SIZE_BYTES,
+  SATURN_MEDIA_SLOT,
   SMS_FIRMWARE_KEYS,
   SNES_DSP_FIRMWARE_KEYS,
   X68K_FIRMWARE_KEYS,
@@ -88,6 +95,17 @@ import {
   type PsxDeinterlaceMode,
   type PsxRegion,
   type PsxRuntimeConfig,
+  type Saturn3dScale,
+  type SaturnCartSlot,
+  type SaturnDeinterlaceMode,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type SaturnVideoOptions,
+  type Sega32xPadMode,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
+  type Sega32xVideoOptions,
   type SmsFmMode,
   type SmsProfile,
   type SmsRuntimeConfig,
@@ -104,18 +122,30 @@ import {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
   formatPc98FirmwareStatus,
+  formatSaturnFirmwareStatus,
+  formatSega32xFirmwareStatus,
   PC98_HLE_DEFAULT_BADGE,
+  SATURN_HLE_BIOS_BADGE,
+  SEGA32X_HLE_BOOT_BADGE,
   type DcFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
+  type SaturnFirmwareStatusSummary,
+  type Sega32xFirmwareStatusSummary,
 } from "./firmware-registry.js";
 
 export {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
   formatPc98FirmwareStatus,
+  formatSaturnFirmwareStatus,
+  formatSega32xFirmwareStatus,
   PC98_HLE_DEFAULT_BADGE,
+  SATURN_HLE_BIOS_BADGE,
+  SEGA32X_HLE_BOOT_BADGE,
   type DcFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
+  type SaturnFirmwareStatusSummary,
+  type Sega32xFirmwareStatusSummary,
 };
 
 export const MSX_EXPANSION_AUDIO_STORAGE_KEY = "msx-expansion-audio";
@@ -572,15 +602,210 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "md") return mdBatterySaveFilename(mediaKey);
   if (systemSlug === "sms") return smsBatterySaveFilename(mediaKey);
   if (systemSlug === "dc") return dcVmuFilename(0);
+  if (systemSlug === "saturn") return saturnInternalBupFilename();
+  if (systemSlug === "32x") return sega32xBatterySaveFilename(mediaKey);
   return `${mediaKey}.sav`;
 }
 
 /**
  * Returns whether mounting a primary ROM/disc should load a per-game `${mediaKey}.sav` via
- * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`) loaded at boot.
+ * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`) and Saturn uses
+ * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`) loaded at boot.
  */
 export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
-  return systemSlug !== "dc";
+  return systemSlug !== "dc" && systemSlug !== "saturn";
+}
+
+export const SATURN_CONFIG_STORAGE_KEY = "wasmulator.saturn.config.v1";
+export const SEGA32X_CONFIG_STORAGE_KEY = "wasmulator.32x.config.v1";
+
+export function saturnInternalBupFilename(): string {
+  return "saturn-bup-int.sav";
+}
+
+export function saturnCartBupFilename(): string {
+  return "saturn-bup-cart.sav";
+}
+
+export function sega32xBatterySaveFilename(mediaKey: string): string {
+  return `${mediaKey}.srm`;
+}
+
+export interface InitialSaturnBupSlotEntry {
+  readonly slotId: number;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly writable: true;
+  readonly dirty: false;
+  readonly opfsKey: string;
+}
+
+/**
+ * Builds the initial Sega Saturn Internal (32 KiB) & Cart Backup RAM slot entries
+ * (`saturn-bup-int.sav` / `saturn-bup-cart.sav`) so first-boot writes flush to OPFS cleanly.
+ */
+export function createInitialSaturnBupSlotEntries(
+  persistedSizes?: ReadonlyMap<number, number>,
+): InitialSaturnBupSlotEntry[] {
+  return [
+    {
+      slotId: SATURN_MEDIA_SLOT.BUP_INTERNAL,
+      name: saturnInternalBupFilename(),
+      sizeBytes: persistedSizes?.get(SATURN_MEDIA_SLOT.BUP_INTERNAL) ?? SATURN_BUP_INT_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: saturnInternalBupFilename(),
+    },
+    {
+      slotId: SATURN_MEDIA_SLOT.BUP_CART,
+      name: saturnCartBupFilename(),
+      sizeBytes: persistedSizes?.get(SATURN_MEDIA_SLOT.BUP_CART) ?? SATURN_BUP_CART_512K_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: saturnCartBupFilename(),
+    },
+  ];
+}
+
+export function resolveSaturnRuntimeConfig(
+  persisted: Partial<SaturnRuntimeConfig> | null | undefined,
+): SaturnRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_SATURN_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
+    };
+  }
+  const region: SaturnRegion =
+    persisted.region === "ntsc-j" || persisted.region === "ntsc-u" || persisted.region === "pal"
+      ? persisted.region
+      : "auto";
+  const rawCart = persisted.cartSlot;
+  const cartSlot: SaturnCartSlot =
+    rawCart === "none" ||
+    rawCart === "ram-1m" ||
+    rawCart === "ram-4m" ||
+    rawCart === "bup-512k" ||
+    rawCart === "bup-4m"
+      ? rawCart
+      : "auto";
+  const padMode: SaturnPadMode =
+    persisted.padMode === "3d-pad" ? "3d-pad" : "standard-6btn";
+  const useWasmJit =
+    typeof persisted.useWasmJit === "boolean"
+      ? persisted.useWasmJit
+      : DEFAULT_SATURN_RUNTIME_CONFIG.useWasmJit;
+  const rawScale = persisted.videoOptions?.internalScale;
+  const internalScale: Saturn3dScale =
+    rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+  const meshSmoothAlpha =
+    typeof persisted.videoOptions?.meshSmoothAlpha === "boolean"
+      ? persisted.videoOptions.meshSmoothAlpha
+      : DEFAULT_SATURN_VIDEO_OPTIONS.meshSmoothAlpha;
+  const deinterlace: SaturnDeinterlaceMode =
+    persisted.videoOptions?.deinterlace === "bob" ? "bob" : "weave";
+  return {
+    region,
+    cartSlot,
+    padMode,
+    useWasmJit,
+    videoOptions: {
+      internalScale,
+      meshSmoothAlpha,
+      deinterlace,
+    },
+  };
+}
+
+export interface SaturnServerConfigPatch {
+  saturnRegion?: SaturnRegion;
+  saturnCartSlot?: SaturnCartSlot;
+  saturnPadMode?: SaturnPadMode;
+  saturnMeshSmoothAlpha?: boolean;
+  saturnDeinterlace?: SaturnDeinterlaceMode;
+  useWasmJit?: boolean;
+  internalScale?: Saturn3dScale;
+}
+
+export function buildSaturnVideoOptionsServerPatch(
+  options: SaturnVideoOptions,
+): SaturnServerConfigPatch & Record<string, unknown> {
+  return {
+    saturnMeshSmoothAlpha: Boolean(options.meshSmoothAlpha),
+    saturnDeinterlace: options.deinterlace,
+    internalScale: options.internalScale,
+  };
+}
+
+export function buildSaturnServerConfigPayload(
+  config: SaturnRuntimeConfig,
+): SaturnServerConfigPatch & Record<string, unknown> {
+  return {
+    saturnRegion: config.region,
+    saturnCartSlot: config.cartSlot,
+    saturnPadMode: config.padMode,
+    saturnMeshSmoothAlpha: Boolean(config.videoOptions.meshSmoothAlpha),
+    saturnDeinterlace: config.videoOptions.deinterlace,
+    useWasmJit: Boolean(config.useWasmJit),
+    internalScale: config.videoOptions.internalScale,
+  };
+}
+
+export function resolveSega32xRuntimeConfig(
+  persisted: Partial<Sega32xRuntimeConfig> | null | undefined,
+): Sega32xRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
+    };
+  }
+  const region: Sega32xRegion =
+    persisted.region === "ntsc-u" || persisted.region === "ntsc-j" || persisted.region === "pal"
+      ? persisted.region
+      : "auto";
+  const padMode: Sega32xPadMode =
+    persisted.padMode === "3button" ? "3button" : "6button";
+  const useWasmJit =
+    typeof persisted.useWasmJit === "boolean"
+      ? persisted.useWasmJit
+      : DEFAULT_SEGA32X_RUNTIME_CONFIG.useWasmJit;
+  const compositeBlend =
+    typeof persisted.videoOptions?.compositeBlend === "boolean"
+      ? persisted.videoOptions.compositeBlend
+      : DEFAULT_SEGA32X_VIDEO_OPTIONS.compositeBlend;
+  return {
+    region,
+    padMode,
+    useWasmJit,
+    videoOptions: { compositeBlend },
+  };
+}
+
+export interface Sega32xServerConfigPatch {
+  sega32xRegion?: Sega32xRegion;
+  sega32xPadMode?: Sega32xPadMode;
+  sega32xCompositeBlend?: boolean;
+  useWasmJit?: boolean;
+}
+
+export function buildSega32xVideoOptionsServerPatch(
+  options: Sega32xVideoOptions,
+): Sega32xServerConfigPatch & Record<string, unknown> {
+  return {
+    sega32xCompositeBlend: Boolean(options.compositeBlend),
+  };
+}
+
+export function buildSega32xServerConfigPayload(
+  config: Sega32xRuntimeConfig,
+): Sega32xServerConfigPatch & Record<string, unknown> {
+  return {
+    sega32xRegion: config.region,
+    sega32xPadMode: config.padMode,
+    sega32xCompositeBlend: Boolean(config.videoOptions.compositeBlend),
+    useWasmJit: Boolean(config.useWasmJit),
+  };
 }
 
 export interface InitialDcVmuSlotEntry {
@@ -1622,6 +1847,54 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     if (
       (detectedSlug === "psx" || detectedSlug === "psp") &&
       (lower.endsWith(".cue") || lower.endsWith(".iso") || lower.endsWith(".chd"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+        for (const off of pvdOffsets) {
+          if (
+            off + 40 <= headerBytes.byteLength &&
+            headerBytes[off] === 0x01 &&
+            hasAsciiAt(headerBytes, off + 1, "CD001") &&
+            (hasAsciiAt(headerBytes, off + 8, psxSysId) ||
+              hasAsciiAt(headerBytes, off + 8, "PSP GAME") ||
+              hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "saturn") {
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".cue") ||
+        lower.endsWith(".chd") ||
+        lower.endsWith(".iso") ||
+        lower.endsWith(".bin") ||
+        lower.endsWith(".m3u"))
     ) {
       if (headerBytes && headerBytes.byteLength >= 8) {
         if (

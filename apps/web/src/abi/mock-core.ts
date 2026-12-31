@@ -11,14 +11,18 @@ import {
   mdCram9ToRgb888,
   pceVceGrb333ToRgb888,
   resolveGbDmgPalette,
+  resolveSaturnNativeFps,
+  resolveSega32xNativeFps,
   smsCram6ToRgb888,
 } from "../renderer/calibration.js";
 import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   createFormattedPceBram,
+  createFormattedSaturnBackupRam,
   inspectGbCartridgeHeader,
   inspectMdMediaHeader,
+  inspectSega32xMediaHeader,
   inspectSmsMediaHeader,
   normalizePceBramBytes,
   packGbBatteryAndRtc,
@@ -30,6 +34,8 @@ import {
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateSaturnFirmwareBytes,
+  validateSega32xFirmwareBytes,
   validateSmsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
@@ -50,6 +56,7 @@ import {
   createDefaultNds3dSlot1,
   createDefaultPspGuSlot0,
   createDefaultPsx3dSlot0,
+  createDefaultSaturnVdp1Slot0,
   DC_BLEND_FACTOR,
   DC_DEPTH_FUNC,
   DC_FOG_MODE,
@@ -86,6 +93,8 @@ import {
   packPspGuVertexAttr,
   packPsx3dUniformSlot0,
   packPsx3dVertexAttr,
+  packSaturnVdp1BindFlags,
+  packSaturnVdp1UniformSlot0,
   PSP_ALPHA_FUNC,
   PSP_GU_BASE_HEIGHT,
   PSP_GU_BASE_WIDTH,
@@ -102,9 +111,20 @@ import {
   PSX_BLEND_MODE,
   PSX_TEX_DEPTH,
   PSX_TEX_FLAG,
+  SATURN_BLEND_MODE,
+  SATURN_MESH_FLAG,
+  SATURN_PASS_KIND,
+  SATURN_TEX_MODE,
+  SATURN_UNIFORM_FLAG,
+  SATURN_VDP1_VERTEX_STRIDE_BYTES,
 } from "../renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../renderer/types.js";
-import { DcCodeBreakerDecoder, N64GameSharkDecoder, PsxGameSharkDecoder } from "./cheats.js";
+import {
+  DcCodeBreakerDecoder,
+  N64GameSharkDecoder,
+  PsxGameSharkDecoder,
+  SaturnActionReplayDecoder,
+} from "./cheats.js";
 import {
   AXIS_INDEX,
   createEmptyInputFrame,
@@ -139,6 +159,10 @@ import {
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SATURN_VIDEO_OPTIONS,
+  DEFAULT_SEGA32X_RUNTIME_CONFIG,
+  DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   DEFAULT_X68K_RUNTIME_CONFIG,
@@ -198,6 +222,24 @@ import {
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
   PSX_PAL_FPS,
+  SATURN_BIOS_SIZE_BYTES,
+  SATURN_BUP_CART_4M_BYTES,
+  SATURN_BUP_CART_512K_BYTES,
+  SATURN_BUP_INT_SIZE_BYTES,
+  SATURN_DISPLAY_HEIGHT,
+  SATURN_DISPLAY_MAX_HEIGHT,
+  SATURN_DISPLAY_MAX_WIDTH,
+  SATURN_DISPLAY_WIDTH,
+  SATURN_MEDIA_SLOT,
+  SATURN_NTSC_FPS,
+  SEGA32X_BOOT_G_SIZE_BYTES,
+  SEGA32X_BOOT_M_SIZE_BYTES,
+  SEGA32X_BOOT_S_SIZE_BYTES,
+  SEGA32X_DISPLAY_HEIGHT,
+  SEGA32X_DISPLAY_WIDTH,
+  SEGA32X_MEDIA_SLOT,
+  SEGA32X_NTSC_FPS,
+  SEGA32X_PAL_FPS,
   SMS_DISPLAY_HEIGHT,
   SMS_DISPLAY_MAX_HEIGHT,
   SMS_DISPLAY_MAX_WIDTH,
@@ -248,6 +290,16 @@ import {
   type N64PakKind,
   type N64RdpMode,
   type N64Region,
+  type Saturn3dScale,
+  type SaturnCartSlot,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type SaturnVideoOptions,
+  type Sega32xPadMode,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
+  type Sega32xVideoOptions,
   type N64RspMode,
   type N64RuntimeConfig,
   type N64VideoOptions,
@@ -2022,6 +2074,200 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 8,
       };
+    case "saturn": {
+      const saturnButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "X",
+        "Y",
+        "Z",
+        "L",
+        "R",
+        "START",
+      ];
+      return {
+        id: SystemId.Saturn,
+        slug: "saturn",
+        displayName: "Sega Saturn",
+        nativeFpsNum: SATURN_NTSC_FPS.num,
+        nativeFpsDen: SATURN_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VDP1 / VDP2 Output",
+            maxWidth: SATURN_DISPLAY_MAX_WIDTH,
+            maxHeight: SATURN_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [0, 1].map((portId) => ({
+          portId,
+          label: `Player ${portId + 1} Saturn Pad`,
+          device: {
+            kind: "gamepad" as const,
+            buttons: saturnButtons,
+            axes: ["LX", "LY", "LT", "RT"],
+          },
+        })),
+        mediaSlots: [
+          {
+            slotId: SATURN_MEDIA_SLOT.DISC,
+            label: "CD-ROM Disc (.cue/.chd/.iso)",
+            extensions: [".cue", ".chd", ".iso", ".bin", ".m3u"],
+            writable: false,
+            required: true,
+            hotSwappable: true,
+          },
+          {
+            slotId: SATURN_MEDIA_SLOT.BUP_INTERNAL,
+            label: "Internal Backup RAM (32 KiB)",
+            extensions: [".bup", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: SATURN_MEDIA_SLOT.BUP_CART,
+            label: "Cartridge Backup RAM (512 KiB / 4 MiB)",
+            extensions: [".bup", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "saturn-bios",
+            label: "Sega Saturn BIOS (Optional BYO · 512 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: SATURN_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: true,
+        supportsSaveState: true,
+        defaultRewindStride: 8,
+      };
+    }
+    case "32x": {
+      const s32xButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "X",
+        "Y",
+        "Z",
+        "START",
+        "MODE",
+      ];
+      return {
+        id: SystemId.Sega32x,
+        slug: "32x",
+        displayName: "Sega 32X",
+        nativeFpsNum: SEGA32X_NTSC_FPS.num,
+        nativeFpsDen: SEGA32X_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "32X SuperVDP + MD VDP",
+            maxWidth: SEGA32X_DISPLAY_WIDTH,
+            maxHeight: SEGA32X_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 6-Button Pad",
+            device: { kind: "gamepad", buttons: s32xButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 6-Button Pad",
+            device: { kind: "gamepad", buttons: s32xButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Player 3 6-Button Pad (Multitap)",
+            device: { kind: "gamepad", buttons: s32xButtons, axes: [] },
+          },
+          {
+            portId: 3,
+            label: "Player 4 6-Button Pad (Multitap)",
+            device: { kind: "gamepad", buttons: s32xButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: SEGA32X_MEDIA_SLOT.CARTRIDGE,
+            label: "32X Cartridge (.32x)",
+            extensions: [".32x", ".md", ".gen", ".bin"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: SEGA32X_MEDIA_SLOT.SAVE,
+            label: "Battery Save (SRAM / EEPROM)",
+            extensions: [".srm", ".sav", ".eep", ".ram"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "32x-g",
+            label: "32X 68k Boot ROM (Optional BYO · 256 B)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: SEGA32X_BOOT_G_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "32x-m",
+            label: "32X Master SH-2 Boot ROM (Optional BYO · 2 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: SEGA32X_BOOT_M_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "32x-s",
+            label: "32X Slave SH-2 Boot ROM (Optional BYO · 1 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: SEGA32X_BOOT_S_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 2,
+      };
+    }
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -2277,6 +2523,20 @@ export class MockCore implements CoreInstance {
   private readonly dcGdiTracks = new Map<string, Uint8Array>();
   private dcGdiManifestText: string | null = null;
   private readonly dcFogTable = createDefaultDcPvr2FogTable();
+  private saturnConfig: SaturnRuntimeConfig = {
+    ...DEFAULT_SATURN_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
+  };
+  private saturnAnalogX = 0;
+  private saturnAnalogY = 0;
+  private saturnTriggerL = 0;
+  private saturnTriggerR = 0;
+  private saturnDiscSwapCount = 0;
+  private sega32xConfig: Sega32xRuntimeConfig = {
+    ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
+  };
+  private sega32xLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -2388,6 +2648,24 @@ export class MockCore implements CoreInstance {
           dirty: false,
         });
       }
+    } else if (slug === "saturn") {
+      this.width = SATURN_DISPLAY_WIDTH;
+      this.height = SATURN_DISPLAY_HEIGHT;
+      this.mediaSlots.set(SATURN_MEDIA_SLOT.BUP_INTERNAL, {
+        name: "saturn-bup-int.sav",
+        bytes: createFormattedSaturnBackupRam(SATURN_BUP_INT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+      this.mediaSlots.set(SATURN_MEDIA_SLOT.BUP_CART, {
+        name: "saturn-bup-cart.sav",
+        bytes: createFormattedSaturnBackupRam(SATURN_BUP_CART_512K_BYTES),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "32x") {
+      this.width = SEGA32X_DISPLAY_WIDTH;
+      this.height = SEGA32X_DISPLAY_HEIGHT;
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -2500,6 +2778,7 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       this.batteryRam.fill(0);
@@ -2554,6 +2833,36 @@ export class MockCore implements CoreInstance {
           nativeFpsDen: MD_PAL_FPS.den,
         };
       }
+    }
+
+    if (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) {
+      const info = inspectSega32xMediaHeader(name, copy);
+      if (this.sega32xConfig.region === "auto" && info.regionHint === "pal") {
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: SEGA32X_PAL_FPS.num,
+          nativeFpsDen: SEGA32X_PAL_FPS.den,
+        };
+      }
+    }
+
+    if (
+      this.descriptor.slug === "saturn" &&
+      (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART)
+    ) {
+      const defaultSize =
+        slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+          ? SATURN_BUP_INT_SIZE_BYTES
+          : this.saturnConfig.cartSlot === "bup-4m"
+            ? SATURN_BUP_CART_4M_BYTES
+            : SATURN_BUP_CART_512K_BYTES;
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: copy.byteLength > 0 ? copy : createFormattedSaturnBackupRam(defaultSize),
+        writable: true,
+        dirty: false,
+      });
+      return;
     }
 
     if (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
@@ -2653,6 +2962,7 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       this.batteryRam.fill(0);
@@ -2724,6 +3034,16 @@ export class MockCore implements CoreInstance {
       const check = validateDcFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Dreamcast firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "saturn") {
+      const check = validateSaturnFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Saturn firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "32x") {
+      const check = validateSega32xFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Sega 32X firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -3178,6 +3498,185 @@ export class MockCore implements CoreInstance {
       manifest: this.dcGdiManifestText,
       trackNames: Array.from(this.dcGdiTracks.keys()),
     };
+  }
+
+  setSaturnRegion(region: SaturnRegion): void {
+    const norm: SaturnRegion =
+      region === "ntsc-j" || region === "ntsc-u" || region === "pal" ? region : "auto";
+    this.saturnConfig = { ...this.saturnConfig, region: norm };
+    if (this.descriptor.slug === "saturn") {
+      const fps = resolveSaturnNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getSaturnRegion(): SaturnRegion {
+    return this.saturnConfig.region;
+  }
+
+  setSaturnCartSlot(cartSlot: SaturnCartSlot): void {
+    const norm: SaturnCartSlot =
+      cartSlot === "none" ||
+      cartSlot === "ram-1m" ||
+      cartSlot === "ram-4m" ||
+      cartSlot === "bup-512k" ||
+      cartSlot === "bup-4m"
+        ? cartSlot
+        : "auto";
+    this.saturnConfig = { ...this.saturnConfig, cartSlot: norm };
+    if (this.descriptor.slug === "saturn") {
+      const nextStride =
+        norm === "ram-4m" ? 10 : norm === "none" || norm === "bup-512k" || norm === "bup-4m" ? 6 : 8;
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: nextStride,
+      };
+    }
+  }
+
+  setSaturnPadMode(padMode: SaturnPadMode): void {
+    this.saturnConfig = {
+      ...this.saturnConfig,
+      padMode: padMode === "3d-pad" ? "3d-pad" : "standard-6btn",
+    };
+  }
+
+  setSaturnUseWasmJit(enabled: boolean): void {
+    this.saturnConfig = {
+      ...this.saturnConfig,
+      useWasmJit: Boolean(enabled),
+    };
+  }
+
+  setSaturnVideoOptions(options: SaturnVideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: Saturn3dScale =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    this.saturnConfig = {
+      ...this.saturnConfig,
+      videoOptions: {
+        internalScale,
+        meshSmoothAlpha: Boolean(options.meshSmoothAlpha),
+        deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+      },
+    };
+  }
+
+  setSaturnConfig(config: SaturnRuntimeConfig): void {
+    this.setSaturnRegion(config.region);
+    this.setSaturnCartSlot(config.cartSlot);
+    this.setSaturnPadMode(config.padMode);
+    this.setSaturnUseWasmJit(config.useWasmJit);
+    this.setSaturnVideoOptions(config.videoOptions);
+  }
+
+  getSaturnConfig(): SaturnRuntimeConfig {
+    return {
+      region: this.saturnConfig.region,
+      cartSlot: this.saturnConfig.cartSlot,
+      padMode: this.saturnConfig.padMode,
+      useWasmJit: this.saturnConfig.useWasmJit,
+      videoOptions: { ...this.saturnConfig.videoOptions },
+    };
+  }
+
+  swapSaturnDisc(name: string, bytes: Uint8Array, _totalSize?: number): void {
+    this.saturnDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(SATURN_MEDIA_SLOT.DISC, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    // Hot-swap updates fingerprint/seed WITHOUT resetting CPU/RAM state
+    let hash = 0x811c9dc5 ^ this.saturnDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    const sampleLimit = Math.min(copy.byteLength, 4096);
+    for (let i = 0; i < sampleLimit; i++) {
+      hash = Math.imul(hash ^ copy[i]!, 0x01000193) >>> 0;
+      this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ copy[i]!) & 0xff;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+  }
+
+  getSaturnDiscSwapCount(): number {
+    return this.saturnDiscSwapCount;
+  }
+
+  setSega32xRegion(region: Sega32xRegion): void {
+    const norm: Sega32xRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    this.sega32xConfig = { ...this.sega32xConfig, region: norm };
+    if (this.descriptor.slug === "32x") {
+      const fps = resolveSega32xNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getSega32xRegion(): Sega32xRegion {
+    return this.sega32xConfig.region;
+  }
+
+  setSega32xPadMode(mode: Sega32xPadMode): void {
+    this.sega32xConfig = {
+      ...this.sega32xConfig,
+      padMode: mode === "3button" ? "3button" : "6button",
+    };
+  }
+
+  getSega32xPadMode(): Sega32xPadMode {
+    return this.sega32xConfig.padMode;
+  }
+
+  setSega32xUseWasmJit(enabled: boolean): void {
+    this.sega32xConfig = {
+      ...this.sega32xConfig,
+      useWasmJit: Boolean(enabled),
+    };
+  }
+
+  setSega32xVideoOptions(options: Sega32xVideoOptions): void {
+    this.sega32xConfig = {
+      ...this.sega32xConfig,
+      videoOptions: {
+        compositeBlend: Boolean(options.compositeBlend),
+      },
+    };
+  }
+
+  getSega32xVideoOptions(): Sega32xVideoOptions {
+    return { ...this.sega32xConfig.videoOptions };
+  }
+
+  setSega32xConfig(config: Sega32xRuntimeConfig): void {
+    this.setSega32xRegion(config.region);
+    this.setSega32xPadMode(config.padMode);
+    this.setSega32xUseWasmJit(config.useWasmJit);
+    this.setSega32xVideoOptions(config.videoOptions);
+  }
+
+  getSega32xConfig(): Sega32xRuntimeConfig {
+    return {
+      region: this.sega32xConfig.region,
+      padMode: this.sega32xConfig.padMode,
+      useWasmJit: this.sega32xConfig.useWasmJit,
+      videoOptions: { ...this.sega32xConfig.videoOptions },
+    };
+  }
+
+  getSega32xLastEffectiveButtons(port = 0): number {
+    return this.sega32xLastEffectiveButtons[port & 3] ?? 0;
   }
 
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
@@ -3795,6 +4294,7 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "nds" && slotId === NDS_MEDIA_SLOT.SAVE_BACKUP) ||
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
     ) {
       return new Uint8Array(this.batteryRam);
@@ -3978,6 +4478,16 @@ export class MockCore implements CoreInstance {
       if (vmuA1) {
         return new Uint8Array(vmuA1.bytes);
       }
+    } else if (this.descriptor.slug === "saturn") {
+      const bupInt = this.mediaSlots.get(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+      if (bupInt) {
+        return new Uint8Array(bupInt.bytes);
+      }
+    } else if (this.descriptor.slug === "32x") {
+      const saveSlot = this.mediaSlots.get(SEGA32X_MEDIA_SLOT.SAVE);
+      if (saveSlot) {
+        return new Uint8Array(saveSlot.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -4056,6 +4566,22 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "saturn") {
+      const padded = createFormattedSaturnBackupRam(SATURN_BUP_INT_SIZE_BYTES);
+      padded.set(bytes.subarray(0, SATURN_BUP_INT_SIZE_BYTES));
+      this.mediaSlots.set(SATURN_MEDIA_SLOT.BUP_INTERNAL, {
+        name: "saturn-bup-int.sav",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "32x") {
+      this.mediaSlots.set(SEGA32X_MEDIA_SLOT.SAVE, {
+        name: "save-backup.srm",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -4105,8 +4631,14 @@ export class MockCore implements CoreInstance {
           base = (base - 0xc000) % this.wram.length;
         } else if (this.descriptor.slug === "pce" && base >= 0x2000 && base <= 0x9fff) {
           base = (base - 0x2000) % this.wram.length;
-        } else if (this.descriptor.slug === "md" && base >= 0xff0000 && base <= 0xffffff) {
+        } else if (
+          (this.descriptor.slug === "md" || this.descriptor.slug === "32x") &&
+          base >= 0xff0000 &&
+          base <= 0xffffff
+        ) {
           base = (base & 0xffff) % this.wram.length;
+        } else if (this.descriptor.slug === "saturn" && base >= 0x06000000 && base <= 0x060fffff) {
+          base = (base - 0x06000000) % this.wram.length;
         } else if (this.descriptor.slug === "sms" && base >= 0xc000 && base <= 0xdfff) {
           base = (base & 0x1fff) % this.wram.length;
         } else if (this.descriptor.slug === "x68k" && base >= 0x01000000 && base < 0x02000000) {
@@ -4125,6 +4657,14 @@ export class MockCore implements CoreInstance {
             try {
               const prog = DcCodeBreakerDecoder.decodeProgram(cheat.code);
               DcCodeBreakerDecoder.applyToRam(prog, this.wram);
+              continue;
+            } catch {
+              // Fall back to standard WRAM freeze below
+            }
+          } else if (this.descriptor.slug === "saturn" && !cheat.code.includes(":")) {
+            try {
+              const prog = SaturnActionReplayDecoder.decodeProgram(cheat.code);
+              SaturnActionReplayDecoder.applyToRam(prog, this.wram);
               continue;
             } catch {
               // Fall back to standard WRAM freeze below
@@ -4251,6 +4791,22 @@ export class MockCore implements CoreInstance {
           this.rumbleState[p] = [low, high];
         }
       }
+    } else if (this.descriptor.slug === "saturn") {
+      if (this.saturnConfig.padMode === "3d-pad") {
+        this.saturnAnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+        this.saturnAnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+        this.saturnTriggerL = Math.max(0, this.decodedInput.padAxes[0][AXIS_INDEX.LT] ?? 0);
+        this.saturnTriggerR = Math.max(0, this.decodedInput.padAxes[0][AXIS_INDEX.RT] ?? 0);
+        const axStep = Math.round((this.saturnAnalogX / 32767) * 3);
+        const ayStep = Math.round((this.saturnAnalogY / 32767) * 3);
+        if (axStep !== 0) this.p1X = (this.p1X + axStep + this.width) % this.width;
+        if (ayStep !== 0) this.p1Y = (this.p1Y + ayStep + this.height) % this.height;
+      } else {
+        this.saturnAnalogX = 0;
+        this.saturnAnalogY = 0;
+        this.saturnTriggerL = (p1 & PAD_BIT.L) !== 0 ? 32767 : 0;
+        this.saturnTriggerR = (p1 & PAD_BIT.R) !== 0 ? 32767 : 0;
+      }
     }
 
     if (this.descriptor.slug === "x68k") {
@@ -4322,6 +4878,29 @@ export class MockCore implements CoreInstance {
         maskMdPad(p2),
         maskMdPad(p3),
         maskMdPad(p4),
+      ];
+    } else if (this.descriptor.slug === "32x") {
+      if ((p3 & PAD_BIT.LEFT) !== 0) this.p3X = (this.p3X - 2 + this.width) % this.width;
+      if ((p3 & PAD_BIT.RIGHT) !== 0) this.p3X = (this.p3X + 2) % this.width;
+      if ((p3 & PAD_BIT.UP) !== 0) this.p3Y = (this.p3Y - 2 + this.height) % this.height;
+      if ((p3 & PAD_BIT.DOWN) !== 0) this.p3Y = (this.p3Y + 2) % this.height;
+
+      if ((p4 & PAD_BIT.LEFT) !== 0) this.p4X = (this.p4X - 2 + this.width) % this.width;
+      if ((p4 & PAD_BIT.RIGHT) !== 0) this.p4X = (this.p4X + 2) % this.width;
+      if ((p4 & PAD_BIT.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
+      if ((p4 & PAD_BIT.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
+
+      const mask32xPad = (raw: number): number => {
+        if (this.sega32xConfig.padMode === "3button") {
+          return (raw & ~(PAD_BIT.X | PAD_BIT.Y | PAD_BIT.Z | PAD_BIT.MODE)) >>> 0;
+        }
+        return raw >>> 0;
+      };
+      this.sega32xLastEffectiveButtons = [
+        mask32xPad(p1),
+        mask32xPad(p2),
+        mask32xPad(p3),
+        mask32xPad(p4),
       ];
     }
 
@@ -4446,6 +5025,29 @@ export class MockCore implements CoreInstance {
             vmuA1.dirty = true;
           }
         }
+      } else if (this.descriptor.slug === "saturn") {
+        const bupInt = this.mediaSlots.get(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+        if (bupInt && bupInt.writable && bupInt.bytes.byteLength >= 128) {
+          bupInt.bytes[64] = this.batteryRam[0]!;
+          bupInt.dirty = true;
+        }
+        if (
+          this.saturnConfig.cartSlot === "bup-512k" ||
+          this.saturnConfig.cartSlot === "bup-4m" ||
+          (p1 & PAD_BIT.R) !== 0
+        ) {
+          const bupCart = this.mediaSlots.get(SATURN_MEDIA_SLOT.BUP_CART);
+          if (bupCart && bupCart.writable && bupCart.bytes.byteLength >= 128) {
+            bupCart.bytes[64] = this.batteryRam[0]!;
+            bupCart.dirty = true;
+          }
+        }
+      } else if (this.descriptor.slug === "32x") {
+        const saveSlot = this.mediaSlots.get(SEGA32X_MEDIA_SLOT.SAVE);
+        if (saveSlot && saveSlot.writable && saveSlot.bytes.byteLength > 0) {
+          saveSlot.bytes[0] = this.batteryRam[0]!;
+          saveSlot.dirty = true;
+        }
       }
     }
 
@@ -4489,6 +5091,13 @@ export class MockCore implements CoreInstance {
           this.mdLastEffectiveButtons[2],
           this.mdLastEffectiveButtons[3],
         );
+      } else if (this.descriptor.slug === "32x") {
+        this.renderSega32xScreen(
+          this.sega32xLastEffectiveButtons[0],
+          this.sega32xLastEffectiveButtons[1],
+          this.sega32xLastEffectiveButtons[2],
+          this.sega32xLastEffectiveButtons[3],
+        );
       } else if (this.descriptor.slug === "sms") {
         this.renderSmsScreen(p1, p2);
       } else if (this.descriptor.slug === "x68k") {
@@ -4510,6 +5119,9 @@ export class MockCore implements CoreInstance {
           this.renderDcHudOverlay(p1);
           this.renderDcVmuLcd(p1);
           this.emitDcPvr2Commands();
+        } else if (this.descriptor.slug === "saturn") {
+          this.renderSaturnHudOverlay(p1);
+          this.emitSaturnVdp1Commands();
         }
       }
     }
@@ -4649,6 +5261,13 @@ export class MockCore implements CoreInstance {
         this.mdLastEffectiveButtons[2],
         this.mdLastEffectiveButtons[3],
       );
+    } else if (this.descriptor.slug === "32x") {
+      this.renderSega32xScreen(
+        this.sega32xLastEffectiveButtons[0],
+        this.sega32xLastEffectiveButtons[1],
+        this.sega32xLastEffectiveButtons[2],
+        this.sega32xLastEffectiveButtons[3],
+      );
     } else if (this.descriptor.slug === "sms") {
       this.renderSmsScreen(p1, p2);
     } else {
@@ -4668,6 +5287,9 @@ export class MockCore implements CoreInstance {
         this.renderDcHudOverlay(p1);
         this.renderDcVmuLcd(p1);
         this.emitDcPvr2Commands();
+      } else if (this.descriptor.slug === "saturn") {
+        this.renderSaturnHudOverlay(p1);
+        this.emitSaturnVdp1Commands();
       }
     }
   }
@@ -6792,5 +7414,307 @@ export class MockCore implements CoreInstance {
     cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
 
     cmd.pushEndPass();
+  }
+
+  /**
+   * Renders a clean-room Sega Saturn HUD overlay showing all 13 digital Control Pad buttons
+   * (UP/DOWN/LEFT/RIGHT/A/B/C/X/Y/Z/L/R/START) and 3D Control Pad analog stick + LT/RT gauges.
+   */
+  private renderSaturnHudOverlay(p1Buttons: number): void {
+    const w = this.width;
+    const h = this.height;
+    if (h >= 400) {
+      this.interlacedField = (this.frameIndex & 1) === 0 ? "even" : "odd";
+    }
+    const saturnButtons = [
+      PAD_BIT.UP,
+      PAD_BIT.DOWN,
+      PAD_BIT.LEFT,
+      PAD_BIT.RIGHT,
+      PAD_BIT.A,
+      PAD_BIT.B,
+      PAD_BIT.C_RIGHT, // Saturn C
+      PAD_BIT.X,
+      PAD_BIT.Y,
+      PAD_BIT.Z,
+      PAD_BIT.L,
+      PAD_BIT.R,
+      PAD_BIT.START,
+    ];
+    for (let i = 0; i < saturnButtons.length; i++) {
+      const pressed = (p1Buttons & saturnButtons[i]!) !== 0;
+      this.drawSquare(10 + i * 12, h - 14, 8, pressed ? 0x2a : 0x00, pressed ? 0x30 : 0x01);
+    }
+
+    if (this.saturnConfig.padMode === "3d-pad") {
+      // Analog stick gauge + LT/RT pressure bars
+      const r = 12;
+      const cx = w - 24;
+      const cy = h - 24;
+      this.drawSquare(cx - r, cy - r, r * 2, 0x0f, 0x2c);
+      const kx = cx + Math.round((this.saturnAnalogX / 32767) * (r - 3));
+      const ky = cy + Math.round((this.saturnAnalogY / 32767) * (r - 3));
+      this.drawSquare(kx - 2, ky - 2, 5, 0x28, 0x30);
+
+      const ltFill = Math.round((this.saturnTriggerL / 32767) * 32);
+      const rtFill = Math.round((this.saturnTriggerR / 32767) * 32);
+      this.drawRectRgb(w - 116, h - 14, 34, 8, [18, 28, 42], [180, 200, 224]);
+      if (ltFill > 0) this.drawRectRgb(w - 115, h - 13, ltFill, 6, [84, 212, 255]);
+      this.drawRectRgb(w - 78, h - 14, 34, 8, [18, 28, 42], [180, 200, 224]);
+      if (rtFill > 0) this.drawRectRgb(w - 77, h - 13, rtFill, 6, [255, 168, 72]);
+    }
+  }
+
+  /**
+   * Emits a deterministic locked `WGP1` `SHADER_SATURN_VDP1` (`ShaderPipelineId.SaturnVdp1 = 6`)
+   * 2-pass command stream:
+   * - Pass 0 (`rt=1`, `pass_kind=0` VDP1_RTT): distorted textured quad (non-unit `q_persp` on corners)
+   *   with Gouraud shading + mesh dither/smooth toggle + `clip_inside` clipping window, captured to
+   *   Virtual RTT slot 1.
+   * - Pass 1 (`rt=0`, `pass_kind=1` VDP2_COMPOSITE): VDP2 backdrop quad + Virtual RTT slot 1 blit.
+   */
+  private emitSaturnVdp1Commands(): void {
+    const cmd = this.gpuCmdBuilder;
+    if (!cmd) return;
+    cmd.clear();
+
+    const opts = this.saturnConfig.videoOptions;
+    const scale = opts.internalScale;
+    const smoothMesh = opts.meshSmoothAlpha;
+    const texHash = 0x5341545644503131n; // "SATVDP11"
+
+    const packQuad48 = (
+      corners: ReadonlyArray<
+        readonly [
+          xNdc: number,
+          yNdc: number,
+          z: number,
+          q: number,
+          u: number,
+          v: number,
+          texMode: number,
+          meshFlags: number,
+          r: number,
+          g: number,
+          b: number,
+          a: number,
+        ]
+      >,
+    ): Uint8Array => {
+      // Two triangles (0,1,2) and (0,2,3) -> 6 vertices * 48 bytes
+      const idxs = [0, 1, 2, 0, 2, 3];
+      const out = new Uint8Array(idxs.length * SATURN_VDP1_VERTEX_STRIDE_BYTES);
+      const f = new Float32Array(out.buffer);
+      for (let i = 0; i < idxs.length; i++) {
+        const c = corners[idxs[i]!]!;
+        const o = i * 12;
+        const q = c[3];
+        f[o] = c[0];
+        f[o + 1] = c[1];
+        f[o + 2] = c[2];
+        f[o + 3] = q;
+        f[o + 4] = c[4] * q;
+        f[o + 5] = c[5] * q;
+        f[o + 6] = c[6];
+        f[o + 7] = c[7];
+        f[o + 8] = c[8];
+        f[o + 9] = c[9];
+        f[o + 10] = c[10];
+        f[o + 11] = c[11];
+      }
+      return out;
+    };
+
+    const sway = Math.sin(this.frameIndex * 0.04 + (this.saturnAnalogX / 32767) * 0.5) * 0.1;
+
+    // Pass 0: VDP1 Virtual RTT (rt=1)
+    const vdp1UniformFlags =
+      SATURN_UNIFORM_FLAG.CLIP_INSIDE | (smoothMesh ? SATURN_UNIFORM_FLAG.VDP1_MESH_SMOOTH : 0);
+    const vdp1Slot0 = createDefaultSaturnVdp1Slot0(scale, this.width, this.height);
+    vdp1Slot0.viewportParams = [this.width, this.height, scale, smoothMesh ? 1.0 : 0.0];
+    vdp1Slot0.clipRect = [8, 8, this.width - 8, this.height - 8];
+    vdp1Slot0.colorOffset = [0, 0, 0, 1.0];
+    vdp1Slot0.flagsExt = [
+      SATURN_PASS_KIND.VDP1_RTT,
+      SATURN_BLEND_MODE.OPAQUE,
+      vdp1UniformFlags,
+      4,
+    ];
+    const vdp1BindFlags = packSaturnVdp1BindFlags({
+      blendMode: SATURN_BLEND_MODE.OPAQUE,
+      passKind: SATURN_PASS_KIND.VDP1_RTT,
+      uniformFlags: vdp1UniformFlags,
+    });
+
+    const vdp1QuadFlags =
+      SATURN_MESH_FLAG.GOURAUD |
+      SATURN_MESH_FLAG.MESH_DITHER |
+      (smoothMesh ? SATURN_MESH_FLAG.MESH_SMOOTH : 0);
+
+    // Distorted trapezoid quad with varying projective q_persp (top narrows with q=0.72, bottom widens with q=1.28)
+    const vdp1Verts = packQuad48([
+      [-0.45 + sway, 0.55, 0.5, 0.72, 0, 0, SATURN_TEX_MODE.VDP1_TEXTURED, vdp1QuadFlags, 0.25, 0.1, -0.1, 1.0],
+      [0.45 + sway, 0.52, 0.5, 0.78, 1, 0, SATURN_TEX_MODE.VDP1_TEXTURED, vdp1QuadFlags, -0.1, 0.25, 0.1, 1.0],
+      [0.68 - sway, -0.58, 0.5, 1.28, 1, 1, SATURN_TEX_MODE.VDP1_TEXTURED, vdp1QuadFlags, 0.1, -0.1, 0.25, 1.0],
+      [-0.68 - sway, -0.55, 0.5, 1.22, 0, 1, SATURN_TEX_MODE.VDP1_TEXTURED, vdp1QuadFlags, -0.15, -0.05, 0.2, 1.0],
+    ]);
+
+    cmd.pushBeginPass(1, 3, 0x00000000, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.SaturnVdp1, vdp1BindFlags);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushUploadTexture(texHash, 16, 16, 0, 0, this.ndsTex16x16);
+    cmd.pushBindTexture(0, texHash);
+    cmd.pushSetUniforms(0, packSaturnVdp1UniformSlot0(vdp1Slot0));
+    cmd.pushUploadVertices(SATURN_VDP1_VERTEX_STRIDE_BYTES, 6, vdp1Verts);
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    cmd.pushCaptureVirtualRtt(1, 0, 0, this.width, this.height);
+    cmd.pushEndPass();
+
+    // Pass 1: VDP2 Composite (rt=0) — untextured VDP2 backdrop + VDP1 Virtual RTT blit
+    const compSlot0 = createDefaultSaturnVdp1Slot0(scale, this.width, this.height);
+    compSlot0.viewportParams = [this.width, this.height, scale, smoothMesh ? 1.0 : 0.0];
+    compSlot0.clipRect = [0, 0, this.width, this.height];
+    compSlot0.colorOffset = [0, 0, 0, 1.0];
+    compSlot0.flagsExt = [
+      SATURN_PASS_KIND.VDP2_COMPOSITE,
+      SATURN_BLEND_MODE.RATIO_ALPHA,
+      0,
+      0,
+    ];
+    const compBindFlags = packSaturnVdp1BindFlags({
+      blendMode: SATURN_BLEND_MODE.RATIO_ALPHA,
+      passKind: SATURN_PASS_KIND.VDP2_COMPOSITE,
+    });
+
+    const backdropVerts = packQuad48([
+      [-1, 1, 0.9, 1.0, 0, 0, SATURN_TEX_MODE.UNTEXTURED, 0, 0.06, 0.1, 0.2, 1.0],
+      [1, 1, 0.9, 1.0, 1, 0, SATURN_TEX_MODE.UNTEXTURED, 0, 0.08, 0.14, 0.26, 1.0],
+      [1, -1, 0.9, 1.0, 1, 1, SATURN_TEX_MODE.UNTEXTURED, 0, 0.04, 0.07, 0.14, 1.0],
+      [-1, -1, 0.9, 1.0, 0, 1, SATURN_TEX_MODE.UNTEXTURED, 0, 0.04, 0.07, 0.14, 1.0],
+    ]);
+    const blitVerts = packQuad48([
+      [-1, 1, 0.2, 1.0, 0, 0, SATURN_TEX_MODE.VDP1_RTT_BLIT, 0, 0, 0, 0, 1.0],
+      [1, 1, 0.2, 1.0, 1, 0, SATURN_TEX_MODE.VDP1_RTT_BLIT, 0, 0, 0, 0, 1.0],
+      [1, -1, 0.2, 1.0, 1, 1, SATURN_TEX_MODE.VDP1_RTT_BLIT, 0, 0, 0, 0, 1.0],
+      [-1, -1, 0.2, 1.0, 0, 1, SATURN_TEX_MODE.VDP1_RTT_BLIT, 0, 0, 0, 0, 1.0],
+    ]);
+
+    cmd.pushBeginPass(0, 3, 0xff140c08, 1.0);
+    cmd.pushBindPipeline(ShaderPipelineId.SaturnVdp1, compBindFlags);
+    cmd.pushSetViewport(0, 0, this.width, this.height, 0, 1);
+    cmd.pushSetScissor(0, 0, this.width, this.height);
+    cmd.pushSetUniforms(0, packSaturnVdp1UniformSlot0(compSlot0));
+    cmd.pushUploadVertices(SATURN_VDP1_VERTEX_STRIDE_BYTES, 6, backdropVerts);
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    cmd.pushBindVirtualRtt(0, 1);
+    cmd.pushUploadVertices(SATURN_VDP1_VERTEX_STRIDE_BYTES, 6, blitVerts);
+    cmd.pushDrawArrays(GpuPrimitiveTopology.TriangleList, 0, 6);
+    cmd.pushEndPass();
+  }
+
+  /**
+   * Renders a clean-room Sega 32X SuperVDP + Mega Drive VDP composite test pattern:
+   * - Top band: 32X RGB555 direct-color 32,768-color smooth gradient
+   * - Middle band: MD VDP background grid + optional composite dither horizontal blend
+   * - 4P controllable sprites + live 3-button / 6-button status bar.
+   */
+  private renderSega32xScreen(p1: number, p2: number, p3: number, p4: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 44) {
+          // 32X RGB555 direct-color ramp
+          const r5 = Math.min(31, Math.floor((x * 32) / w));
+          const g5 = Math.min(31, Math.floor(((y - 8) * 32) / 36));
+          const b5 = (r5 ^ g5 ^ (this.mediaColorSeed & 31)) & 31;
+          this.setPixelRgb(
+            x,
+            y,
+            (r5 << 3) | (r5 >> 2),
+            (g5 << 3) | (g5 >> 2),
+            (b5 << 3) | (b5 >> 2),
+          );
+        } else if (y === 48 || y === h - 18) {
+          this.setPixelRgb(x, y, 240, 246, 255);
+        } else if (y >= 54 && y < 78) {
+          // Vertical dither calibration strip for Composite Blend toggle
+          const odd = (x & 1) !== 0;
+          this.setPixelRgb(x, y, odd ? 48 : 220, odd ? 192 : 96, odd ? 248 : 64);
+        } else {
+          const isGrid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          this.setPixelRgb(
+            x,
+            y,
+            isGrid ? 36 : 14,
+            isGrid ? 58 : 22,
+            isGrid ? 104 : 44,
+          );
+        }
+      }
+    }
+
+    if (this.sega32xConfig.videoOptions.compositeBlend) {
+      for (let y = 54; y < 78; y++) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x + 1 < w; x++) {
+          const a = rowOff + x * 4;
+          const b = a + 4;
+          this.rgba[a] = ((this.rgba[a]! + this.rgba[b]!) >> 1) & 0xff;
+          this.rgba[a + 1] = ((this.rgba[a + 1]! + this.rgba[b + 1]!) >> 1) & 0xff;
+          this.rgba[a + 2] = ((this.rgba[a + 2]! + this.rgba[b + 2]!) >> 1) & 0xff;
+        }
+      }
+    }
+
+    // 4P controllable sprites
+    const drawMarker = (cx: number, cy: number, rgb: readonly [number, number, number]): void => {
+      this.drawRectRgb(cx - 5, cy - 5, 10, 10, rgb, [255, 255, 255]);
+    };
+    drawMarker(this.p1X, this.p1Y, (p1 & PAD_BIT.A) !== 0 ? [84, 240, 255] : [255, 148, 56]);
+    drawMarker(this.p2X, this.p2Y, (p2 & PAD_BIT.A) !== 0 ? [120, 255, 224] : [80, 232, 112]);
+    drawMarker(this.p3X, this.p3Y, (p3 & PAD_BIT.A) !== 0 ? [255, 240, 80] : [240, 96, 176]);
+    drawMarker(this.p4X, this.p4Y, (p4 & PAD_BIT.A) !== 0 ? [255, 180, 80] : [168, 112, 248]);
+
+    // 3-button or 6-button live status strip along bottom edge
+    const buttons32x =
+      this.sega32xConfig.padMode === "6button"
+        ? [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R, // C
+            PAD_BIT.X,
+            PAD_BIT.Y,
+            PAD_BIT.Z,
+            PAD_BIT.START,
+            PAD_BIT.MODE,
+          ]
+        : [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R, // C
+            PAD_BIT.START,
+          ];
+    for (let i = 0; i < buttons32x.length; i++) {
+      const pressed = (p1 & buttons32x[i]!) !== 0;
+      this.drawRectRgb(
+        12 + i * 18,
+        h - 14,
+        12,
+        8,
+        pressed ? [80, 240, 144] : [48, 36, 44],
+      );
+    }
   }
 }

@@ -9,6 +9,10 @@ import {
   DC_VGA_FPS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
+  SATURN_NTSC_FPS,
+  SATURN_PAL_FPS,
+  SEGA32X_NTSC_FPS,
+  SEGA32X_PAL_FPS,
   X68K_FPS_15KHZ,
   X68K_FPS_31KHZ,
   type DcCableKind,
@@ -19,7 +23,10 @@ import {
   type GbRgbTriple,
   type InterlaceField,
   type NdsDualScreenLayout,
+  type SaturnDeinterlaceMode,
+  type SaturnRegion,
   type SecondaryDisplayMeta,
+  type Sega32xRegion,
   type SnesDeinterlaceMode,
   type SystemSlug,
   type VideoSurfaceView,
@@ -238,6 +245,24 @@ export function createCalibrationForSystem(
         lcdColorCorrection: false,
         widescreen16x9: false,
         scale3d: 1,
+        ...overrides,
+      };
+    case "saturn":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
+        scale3d: 1,
+        ...overrides,
+      };
+    case "32x":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
         ...overrides,
       };
     case "nes":
@@ -1015,4 +1040,64 @@ export function describeDcDisplayMode(
     nativeFpsDen: fps.den,
     label: `${w}×${h} (${flags.join(" · ")})`,
   };
+}
+
+export interface SaturnDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly region: SaturnRegion;
+  readonly deinterlace: SaturnDeinterlaceMode;
+  readonly interlaced: boolean;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves native Sega Saturn frame rate: PAL `50.00 Hz`, NTSC/Auto `59.94 Hz`. */
+export function resolveSaturnNativeFps(
+  region: SaturnRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "pal" ? SATURN_PAL_FPS : SATURN_NTSC_FPS;
+}
+
+export function describeSaturnDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly region?: SaturnRegion;
+    readonly deinterlace?: SaturnDeinterlaceMode;
+    readonly meshSmoothAlpha?: boolean;
+  },
+): SaturnDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const region: SaturnRegion = options?.region ?? "auto";
+  const deinterlace: SaturnDeinterlaceMode = options?.deinterlace ?? "weave";
+  const interlaced = h >= 448;
+  const fps = resolveSaturnNativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    region === "pal" ? "PAL" : "NTSC",
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (interlaced) flags.push(deinterlace === "bob" ? "Bob" : "Weave");
+  if (options?.meshSmoothAlpha) flags.push("Smooth Mesh");
+  return {
+    width: w,
+    height: h,
+    region,
+    deinterlace,
+    interlaced,
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+/** Resolves native Sega 32X frame rate: PAL `49.7015 Hz`, NTSC/Auto `59.9227 Hz`. */
+export function resolveSega32xNativeFps(
+  region: Sega32xRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "pal" ? SEGA32X_PAL_FPS : SEGA32X_NTSC_FPS;
 }

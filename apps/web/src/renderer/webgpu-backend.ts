@@ -24,6 +24,7 @@ import {
   createDefaultN64RdpSlot0,
   createDefaultPspGuSlot0,
   createDefaultPsx3dSlot0,
+  createDefaultSaturnVdp1Slot0,
   DC_BLEND_FACTOR,
   DC_CULL_MODE,
   DC_DEPTH_FUNC,
@@ -43,6 +44,7 @@ import {
   detectGpuStreamPipeline,
   detectN64DisplayDimensions,
   detectPsxDisplayDimensions,
+  detectSaturnDisplayDimensions,
   GpuCommandOpcode,
   GpuIndexFormat,
   GpuPrimitiveTopology,
@@ -73,6 +75,7 @@ import {
   packNds3dUniformSlot1,
   packPspGuUniformSlot0,
   packPsx3dUniformSlot0,
+  packSaturnVdp1UniformSlot0,
   PSP_ALPHA_FUNC,
   PSP_BLEND_FACTOR,
   PSP_BLEND_OP,
@@ -97,7 +100,16 @@ import {
   resolveN64RttSlotIndex,
   resolvePspRttSlotIndex,
   resolvePsxRttSlotIndex,
+  resolveSaturnRttSlotIndex,
+  SATURN_BLEND_MODE,
+  SATURN_UNIFORM_FLAG,
+  SATURN_VDP1_BASE_HEIGHT,
+  SATURN_VDP1_BASE_WIDTH,
+  SATURN_VDP1_UNIFORM_SLOT0_BYTES,
+  SATURN_VDP1_VERTEX_STRIDE_BYTES,
+  SATURN_VIRTUAL_RTT_POOL_SIZE,
   unpackRgba32ToFloat4,
+  unpackSaturnVdp1BindFlags,
   VIRTUAL_RTT_POOL_SIZE,
   WGP1_HEADER_BYTES,
 } from "./gpu-command-decoder.js";
@@ -110,6 +122,7 @@ import {
 import { NDS_3D_COMPOSITE_WGSL, NDS_3D_WGSL } from "./nds-3d-shaders.js";
 import { PSP_GU_COMPOSITE_WGSL, PSP_GU_WGSL } from "./psp-gu-shaders.js";
 import { PSX_3D_COMPOSITE_WGSL, PSX_3D_WGSL } from "./psx-3d-shaders.js";
+import { SATURN_VDP1_COMPOSITE_WGSL, SATURN_VDP1_WGSL } from "./saturn-vdp1-shaders.js";
 import {
   buildCustomWgslSource,
   getBuiltInShaderMeta,
@@ -380,6 +393,48 @@ interface DcGpu3dResources {
   stagingReadbackInFlight: boolean;
 }
 
+const SATURN_SLOT0_INITIAL_SLOTS = 256;
+
+interface SaturnGpu3dResources {
+  readonly bindGroupLayout: GPUBindGroupLayout;
+  readonly pipelineLayout: GPUPipelineLayout;
+  readonly shaderModule: GPUShaderModule;
+  readonly vertexBuffers: GPUVertexBufferLayout[];
+  readonly pipelineCache: Map<string, GPURenderPipeline>;
+  slot0Buffer: GPUBuffer;
+  readonly slot0Stride: number;
+  slot0CapacitySlots: number;
+  readonly samplerNearest: GPUSampler;
+  readonly samplerLinear: GPUSampler;
+  readonly defaultWhiteTex: GPUTexture;
+  readonly defaultWhiteView: GPUTextureView;
+  defaultWhiteBg: GPUBindGroup;
+  readonly overlayBindGroupLayout: GPUBindGroupLayout;
+  readonly overlayPipelineLayout: GPUPipelineLayout;
+  readonly overlayPipeline: GPURenderPipeline;
+  readonly overlayUniformBuffer: GPUBuffer;
+  vertexBuffer: GPUBuffer;
+  vertexCapacityBytes: number;
+  indexBuffer: GPUBuffer;
+  indexCapacityBytes: number;
+  scale: 1 | 2 | 3 | 4;
+  baseWidth: number;
+  baseHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  colorTarget: GPUTexture;
+  colorTargetView: GPUTextureView;
+  overlayBg: GPUBindGroup;
+  depthTarget: GPUTexture;
+  depthTargetView: GPUTextureView;
+  rttTextures: GPUTexture[];
+  rttViews: GPUTextureView[];
+  rttBindGroups: GPUBindGroup[];
+  stagingReadbackBuf: GPUBuffer | null;
+  stagingReadbackBytesPerRow: number;
+  stagingReadbackInFlight: boolean;
+}
+
 export class WebGpuBackend implements RenderBackend {
   readonly kind = "webgpu" as const;
 
@@ -420,6 +475,7 @@ export class WebGpuBackend implements RenderBackend {
   private psx3d: PsxGpu3dResources | null = null;
   private n64Rdp: N64Gpu3dResources | null = null;
   private dcPvr2: DcGpu3dResources | null = null;
+  private saturnVdp1: SaturnGpu3dResources | null = null;
   private readonly tex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
     entry.texture.destroy();
   });
@@ -435,6 +491,9 @@ export class WebGpuBackend implements RenderBackend {
   private readonly dcTex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
     entry.texture.destroy();
   });
+  private readonly saturnTex3dCache = new TextureHashCache<CachedGpu3dTexture>(512, (entry) => {
+    entry.texture.destroy();
+  });
   private readonly rttReadback = new AsyncVirtualRttReadbackCache(VIRTUAL_RTT_POOL_SIZE + 1);
   private readonly slot0Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT0_BYTES);
   private readonly slot1Scratch = new Uint8Array(NDS_3D_UNIFORM_SLOT1_BYTES);
@@ -443,6 +502,7 @@ export class WebGpuBackend implements RenderBackend {
   private readonly n64Slot0Scratch = new Uint8Array(N64_RDP_UNIFORM_SLOT0_BYTES);
   private readonly dcSlot0Scratch = new Uint8Array(DC_PVR2_UNIFORM_SLOT0_BYTES);
   private readonly dcSlot1Scratch = new Uint8Array(DC_PVR2_UNIFORM_SLOT1_BYTES);
+  private readonly saturnSlot0Scratch = new Uint8Array(SATURN_VDP1_UNIFORM_SLOT0_BYTES);
   private n64ViMode = 3; // bit0=VI AA/divot, bit1=VI gamma
   private pspCurrentGuFlags =
     PSP_GU_FLAG_BIT.TEX | PSP_GU_FLAG_BIT.DEPTH_TEST | PSP_GU_FLAG_BIT.ALPHA_BLEND;
@@ -741,6 +801,10 @@ export class WebGpuBackend implements RenderBackend {
       this.hasActive3dFrame &&
       this.active3dPipeline === ShaderPipelineId.DcPvr2 &&
       this.dcPvr2 !== null;
+    const compositeSaturnVdp1 =
+      this.hasActive3dFrame &&
+      this.active3dPipeline === ShaderPipelineId.SaturnVdp1 &&
+      this.saturnVdp1 !== null;
     if (compositePsp3d && this.psp3d) {
       this.packPresentUniforms(
         this.uniformF32Overlay,
@@ -786,6 +850,21 @@ export class WebGpuBackend implements RenderBackend {
         surface.interlacedField,
       );
       this.device.queue.writeBuffer(this.dcPvr2.overlayUniformBuffer, 0, this.uniformDataOverlay);
+    } else if (compositeSaturnVdp1 && this.saturnVdp1) {
+      this.packPresentUniforms(
+        this.uniformF32Overlay,
+        this.uniformU32Overlay,
+        vp,
+        this.saturnVdp1.targetWidth,
+        this.saturnVdp1.targetHeight,
+        frameIndex,
+        surface.interlacedField,
+      );
+      this.device.queue.writeBuffer(
+        this.saturnVdp1.overlayUniformBuffer,
+        0,
+        this.uniformDataOverlay,
+      );
     }
 
     const encoder = this.device.createCommandEncoder({ label: "wmul-frame" });
@@ -827,6 +906,12 @@ export class WebGpuBackend implements RenderBackend {
       // Present 1x-4x SHADER_DC_PVR2 (OIT + Modifier Volume resolved) target onto 4:3 / 16:9 viewport
       pass.setPipeline(this.dcPvr2.overlayPipeline);
       pass.setBindGroup(0, this.dcPvr2.overlayBg);
+      pass.setViewport(vp.x, vp.y, vp.width, vp.height, 0, 1);
+      pass.draw(3, 1, 0, 0);
+    } else if (compositeSaturnVdp1 && this.saturnVdp1) {
+      // Present 1x-4x SHADER_SATURN_VDP1 (VDP1 Virtual RTT + VDP2 composited) target onto 4:3 viewport
+      pass.setPipeline(this.saturnVdp1.overlayPipeline);
+      pass.setBindGroup(0, this.saturnVdp1.overlayBg);
       pass.setViewport(vp.x, vp.y, vp.width, vp.height, 0, 1);
       pass.draw(3, 1, 0, 0);
     }
@@ -1012,24 +1097,29 @@ export class WebGpuBackend implements RenderBackend {
       const isPsx = this.active3dPipeline === ShaderPipelineId.Psx3d;
       const isN64 = this.active3dPipeline === ShaderPipelineId.N64Rdp;
       const isDc = this.active3dPipeline === ShaderPipelineId.DcPvr2;
-      const baseW = isDc
-        ? (this.dcPvr2?.baseWidth ?? DC_PVR2_BASE_WIDTH)
-        : isN64
-          ? (this.n64Rdp?.baseWidth ?? N64_RDP_BASE_WIDTH)
-          : isPsx
-            ? (this.psx3d?.baseWidth ?? PSX_3D_BASE_WIDTH)
-            : isPsp
-              ? PSP_GU_BASE_WIDTH
-              : NDS_3D_BASE_WIDTH;
-      const baseH = isDc
-        ? (this.dcPvr2?.baseHeight ?? DC_PVR2_BASE_HEIGHT)
-        : isN64
-          ? (this.n64Rdp?.baseHeight ?? N64_RDP_BASE_HEIGHT)
-          : isPsx
-            ? (this.psx3d?.baseHeight ?? PSX_3D_BASE_HEIGHT)
-            : isPsp
-              ? PSP_GU_BASE_HEIGHT
-              : NDS_3D_BASE_HEIGHT;
+      const isSaturn = this.active3dPipeline === ShaderPipelineId.SaturnVdp1;
+      const baseW = isSaturn
+        ? (this.saturnVdp1?.baseWidth ?? SATURN_VDP1_BASE_WIDTH)
+        : isDc
+          ? (this.dcPvr2?.baseWidth ?? DC_PVR2_BASE_WIDTH)
+          : isN64
+            ? (this.n64Rdp?.baseWidth ?? N64_RDP_BASE_WIDTH)
+            : isPsx
+              ? (this.psx3d?.baseWidth ?? PSX_3D_BASE_WIDTH)
+              : isPsp
+                ? PSP_GU_BASE_WIDTH
+                : NDS_3D_BASE_WIDTH;
+      const baseH = isSaturn
+        ? (this.saturnVdp1?.baseHeight ?? SATURN_VDP1_BASE_HEIGHT)
+        : isDc
+          ? (this.dcPvr2?.baseHeight ?? DC_PVR2_BASE_HEIGHT)
+          : isN64
+            ? (this.n64Rdp?.baseHeight ?? N64_RDP_BASE_HEIGHT)
+            : isPsx
+              ? (this.psx3d?.baseHeight ?? PSX_3D_BASE_HEIGHT)
+              : isPsp
+                ? PSP_GU_BASE_HEIGHT
+                : NDS_3D_BASE_HEIGHT;
       const metrics: Gpu3dExecutionMetrics = {
         backend: "webgpu",
         internalScale: scale,
@@ -1041,15 +1131,17 @@ export class WebGpuBackend implements RenderBackend {
         trianglesSubmitted: 0,
         texturesUploaded: 0,
         textureCacheHits: 0,
-        textureCacheSize: isDc
-          ? this.dcTex3dCache.size
-          : isN64
-            ? this.n64Tex3dCache.size
-            : isPsx
-              ? this.psxTex3dCache.size
-              : isPsp
-                ? this.pspTex3dCache.size
-                : this.tex3dCache.size,
+        textureCacheSize: isSaturn
+          ? this.saturnTex3dCache.size
+          : isDc
+            ? this.dcTex3dCache.size
+            : isN64
+              ? this.n64Tex3dCache.size
+              : isPsx
+                ? this.psxTex3dCache.size
+                : isPsp
+                  ? this.pspTex3dCache.size
+                  : this.tex3dCache.size,
         rttCaptures: 0,
         rttBinds: 0,
         gpuMs: performance.now() - t0,
@@ -1070,6 +1162,9 @@ export class WebGpuBackend implements RenderBackend {
     }
     if (detectedPipeline === ShaderPipelineId.DcPvr2) {
       return this.executeDcPvr2Commands(cmdBytes, scale, frameIndex, t0);
+    }
+    if (detectedPipeline === ShaderPipelineId.SaturnVdp1) {
+      return this.executeSaturnVdp1Commands(cmdBytes, scale, frameIndex, t0);
     }
 
     this.active3dPipeline = ShaderPipelineId.Nds3D;
@@ -1434,11 +1529,13 @@ export class WebGpuBackend implements RenderBackend {
     this.disposePsx3dResources();
     this.disposeN64RdpResources();
     this.disposeDcPvr2Resources();
+    this.disposeSaturnVdp1Resources();
     this.tex3dCache.clear();
     this.pspTex3dCache.clear();
     this.psxTex3dCache.clear();
     this.n64Tex3dCache.clear();
     this.dcTex3dCache.clear();
+    this.saturnTex3dCache.clear();
     this.rttReadback.clear();
     this.uniformBuffer.destroy();
     this.uniformBufferSecondary?.destroy();
@@ -6520,5 +6617,907 @@ export class WebGpuBackend implements RenderBackend {
     this.dcPvr2.indexBuffer.destroy();
     this.dcPvr2.pipelineCache.clear();
     this.dcPvr2 = null;
+  }
+
+  /**
+   * Executes a locked `WGP1` `SHADER_SATURN_VDP1` (`ShaderPipelineId.SaturnVdp1 = 6`) stream:
+   * - 48-byte `SaturnVdp1Vertex` layout (`pos`, `uv_tex`, `gouraud_color`)
+   * - 64-byte Slot-0 uniform ring (`viewport_params`, `clip_rect`, `color_offset`, `flags_ext`)
+   * - Distorted-quad projective UV recovery, clipping windows, mesh dither vs smooth 50% alpha,
+   *   half-luminance, half-transparent, Gouraud shading, shadow sprites, VDP2 color offset,
+   *   Virtual RTT `rt=1 -> rt=0` compositing at `1x-4x` scale, and async 1-frame readback.
+   */
+  private executeSaturnVdp1Commands(
+    cmdBytes: Uint8Array,
+    scale: 1 | 2 | 3 | 4,
+    frameIndex: number,
+    t0: number,
+  ): Gpu3dExecutionMetrics {
+    this.active3dPipeline = ShaderPipelineId.SaturnVdp1;
+    const disp = detectSaturnDisplayDimensions(cmdBytes);
+    const res = this.ensureSaturnVdp1Resources(scale, disp.width, disp.height);
+
+    let slot0WritesNeeded = 2;
+    let totalVertexUploadBytes = 0;
+    let totalIndexUploadBytes = 0;
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      if (
+        (cmd.opcode === GpuCommandOpcode.SetUniforms && cmd.slot === 0) ||
+        cmd.opcode === GpuCommandOpcode.BindPipeline
+      ) {
+        slot0WritesNeeded++;
+      } else if (cmd.opcode === GpuCommandOpcode.UploadVertices) {
+        totalVertexUploadBytes += Math.max(4, (cmd.data.byteLength + 3) & ~3);
+      } else if (cmd.opcode === GpuCommandOpcode.UploadIndices) {
+        totalIndexUploadBytes += Math.max(4, (cmd.data.byteLength + 3) & ~3);
+      }
+    }
+    this.ensureSaturnSlot0Capacity(res, slot0WritesNeeded);
+    if (totalVertexUploadBytes > res.vertexCapacityBytes) {
+      res.vertexBuffer.destroy();
+      res.vertexCapacityBytes = Math.max(totalVertexUploadBytes, res.vertexCapacityBytes * 2);
+      res.vertexBuffer = this.device.createBuffer({
+        label: "wmul-saturn-vdp1-vbo",
+        size: res.vertexCapacityBytes,
+        usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
+      });
+    }
+    if (totalIndexUploadBytes > res.indexCapacityBytes) {
+      res.indexBuffer.destroy();
+      res.indexCapacityBytes = Math.max(totalIndexUploadBytes, res.indexCapacityBytes * 2);
+      res.indexBuffer = this.device.createBuffer({
+        label: "wmul-saturn-vdp1-ibo",
+        size: res.indexCapacityBytes,
+        usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
+      });
+    }
+
+    let commandCount = 0;
+    let passCount = 0;
+    let drawCalls = 0;
+    let trianglesSubmitted = 0;
+    let texturesUploaded = 0;
+    let textureCacheHits = 0;
+    let rttCaptures = 0;
+    let rttBinds = 0;
+
+    let activeBindGroup: GPUBindGroup = res.defaultWhiteBg;
+    let activeIndexFormat: "uint16" | "uint32" = "uint16";
+    let activeRenderTargetId = 0;
+    let activeBlendMode = new DataView(this.saturnSlot0Scratch.buffer).getUint32(52, true);
+    let activeUniformFlags = new DataView(this.saturnSlot0Scratch.buffer).getUint32(56, true);
+    let activeMeshSmooth =
+      new DataView(this.saturnSlot0Scratch.buffer).getFloat32(12, true) >= 0.5;
+    let nextSlot0Index = 0;
+    let activeSlot0Offset = 0;
+    let nextVertexOffset = 0;
+    let activeVertexOffset = 0;
+    let nextIndexOffset = 0;
+    let activeIndexOffset = 0;
+    let wroteSlot0ThisFrame = false;
+    let pendingReadback: {
+      rttId: number;
+      staging: GPUBuffer;
+      bpr: number;
+      w: number;
+      h: number;
+    } | null = null;
+    const passRef: { current: GPURenderPassEncoder | null } = { current: null };
+    const encoder = this.device.createCommandEncoder({ label: "wmul-saturn-vdp1" });
+
+    const commitSaturnSlot0 = (): void => {
+      const slotIdx = nextSlot0Index++;
+      activeSlot0Offset = slotIdx * res.slot0Stride;
+      wroteSlot0ThisFrame = true;
+      this.device.queue.writeBuffer(res.slot0Buffer, activeSlot0Offset, this.saturnSlot0Scratch);
+    };
+
+    const ensureSlot0WrittenForDraw = (): void => {
+      if (!wroteSlot0ThisFrame) {
+        commitSaturnSlot0();
+      }
+    };
+
+    const closePassIfOpen = (): void => {
+      if (passRef.current) {
+        passRef.current.end();
+        passRef.current = null;
+      }
+    };
+
+    const effectiveBlendKey = (): number => {
+      if (activeBlendMode === SATURN_BLEND_MODE.OPAQUE) {
+        return activeMeshSmooth || (activeUniformFlags & SATURN_UNIFORM_FLAG.VDP1_MESH_SMOOTH) !== 0
+          ? SATURN_BLEND_MODE.HALF_TRANS
+          : SATURN_BLEND_MODE.OPAQUE;
+      }
+      return Math.min(4, activeBlendMode);
+    };
+
+    const ensurePassOpen = (
+      renderTargetId = activeRenderTargetId,
+      clearFlags = 0,
+      clearRgba = 0,
+      clearDepth = 1.0,
+    ): GPURenderPassEncoder => {
+      if (passRef.current) return passRef.current;
+      const [r, g, b, a] = unpackRgba32ToFloat4(clearRgba);
+      const isRtt = renderTargetId >= 1 && renderTargetId <= SATURN_VIRTUAL_RTT_POOL_SIZE;
+      const colorView = isRtt
+        ? (res.rttViews[renderTargetId - 1] ?? res.colorTargetView)
+        : res.colorTargetView;
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: colorView,
+            clearValue: { r, g, b, a },
+            loadOp: (clearFlags & 1) !== 0 ? "clear" : "load",
+            storeOp: "store",
+          },
+        ],
+        depthStencilAttachment: {
+          view: res.depthTargetView,
+          depthClearValue: clearDepth,
+          depthLoadOp: (clearFlags & 2) !== 0 ? "clear" : "load",
+          depthStoreOp: "store",
+        },
+      });
+      ensureSlot0WrittenForDraw();
+      const pipeline = this.resolveSaturnVdp1Pipeline(
+        res,
+        GpuPrimitiveTopology.TriangleList,
+        effectiveBlendKey(),
+        null,
+      );
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+      pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
+      pass.setViewport(0, 0, res.targetWidth, res.targetHeight, 0, 1);
+      passRef.current = pass;
+      return pass;
+    };
+
+    for (const cmd of iterateGpuCommands(cmdBytes)) {
+      commandCount++;
+      switch (cmd.opcode) {
+        case GpuCommandOpcode.BeginPass: {
+          closePassIfOpen();
+          passCount++;
+          activeRenderTargetId = cmd.renderTargetId;
+          if (cmd.renderTargetId === 0) {
+            this.hasActive3dFrame = true;
+          }
+          ensurePassOpen(cmd.renderTargetId, cmd.clearFlags, cmd.clearRgba, cmd.clearDepth);
+          break;
+        }
+        case GpuCommandOpcode.EndPass: {
+          closePassIfOpen();
+          break;
+        }
+        case GpuCommandOpcode.BindPipeline: {
+          const dec = unpackSaturnVdp1BindFlags(cmd.flags);
+          activeBlendMode = dec.blendMode;
+          activeUniformFlags = dec.uniformFlags;
+          const view = new DataView(this.saturnSlot0Scratch.buffer);
+          view.setFloat32(8, scale, true);
+          view.setUint32(48, dec.passKind >>> 0, true);
+          view.setUint32(52, dec.blendMode >>> 0, true);
+          view.setUint32(56, dec.uniformFlags >>> 0, true);
+          commitSaturnSlot0();
+          if (passRef.current) {
+            const pipeline = this.resolveSaturnVdp1Pipeline(
+              res,
+              GpuPrimitiveTopology.TriangleList,
+              effectiveBlendKey(),
+              null,
+            );
+            passRef.current.setPipeline(pipeline);
+            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          }
+          break;
+        }
+        case GpuCommandOpcode.SetViewport: {
+          const pass = ensurePassOpen();
+          pass.setViewport(
+            cmd.x * scale,
+            cmd.y * scale,
+            Math.max(1, cmd.width * scale),
+            Math.max(1, cmd.height * scale),
+            cmd.minDepth,
+            cmd.maxDepth,
+          );
+          break;
+        }
+        case GpuCommandOpcode.SetScissor: {
+          const pass = ensurePassOpen();
+          const sx = Math.max(0, Math.min(res.targetWidth, Math.round(cmd.x * scale)));
+          const sy = Math.max(0, Math.min(res.targetHeight, Math.round(cmd.y * scale)));
+          const sw = Math.max(0, Math.min(res.targetWidth - sx, Math.round(cmd.width * scale)));
+          const sh = Math.max(0, Math.min(res.targetHeight - sy, Math.round(cmd.height * scale)));
+          pass.setScissorRect?.(sx, sy, sw, sh);
+          break;
+        }
+        case GpuCommandOpcode.UploadTexture: {
+          const cached = this.saturnTex3dCache.get(cmd.contentHash);
+          if (cached) {
+            textureCacheHits++;
+          } else {
+            texturesUploaded++;
+            const tw = Math.max(1, cmd.width);
+            const th = Math.max(1, cmd.height);
+            const texture = this.device.createTexture({
+              label: `wmul-saturn-vdp1-tex-${tw}x${th}`,
+              size: [tw, th],
+              format: "rgba8unorm",
+              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            this.device.queue.writeTexture(
+              { texture },
+              cmd.data as unknown as BufferSource,
+              { bytesPerRow: tw * 4, rowsPerImage: th },
+              [tw, th],
+            );
+            const view = texture.createView();
+            const sampler = (cmd.texFlags & 1) !== 0 ? res.samplerLinear : res.samplerNearest;
+            const bindGroup = this.createSaturnTextureBindGroup(
+              res,
+              sampler,
+              view,
+              "wmul-saturn-vdp1-tex-bg",
+            );
+            this.saturnTex3dCache.set(cmd.contentHash, {
+              width: tw,
+              height: th,
+              texFlags: cmd.texFlags,
+              texture,
+              view,
+              bindGroup,
+            });
+          }
+          break;
+        }
+        case GpuCommandOpcode.BindTexture: {
+          const entry = this.saturnTex3dCache.get(cmd.contentHash);
+          activeBindGroup = entry ? entry.bindGroup : res.defaultWhiteBg;
+          if (passRef.current) {
+            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          }
+          break;
+        }
+        case GpuCommandOpcode.SetUniforms: {
+          if (cmd.slot === 0 && cmd.data.byteLength >= SATURN_VDP1_UNIFORM_SLOT0_BYTES) {
+            this.saturnSlot0Scratch.set(cmd.data.subarray(0, SATURN_VDP1_UNIFORM_SLOT0_BYTES));
+            const view = new DataView(this.saturnSlot0Scratch.buffer);
+            view.setFloat32(8, scale, true);
+            activeMeshSmooth = view.getFloat32(12, true) >= 0.5;
+            activeBlendMode = view.getUint32(52, true);
+            activeUniformFlags = view.getUint32(56, true);
+            commitSaturnSlot0();
+            if (passRef.current) {
+              passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+            }
+          }
+          break;
+        }
+        case GpuCommandOpcode.UploadVertices: {
+          const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
+          activeVertexOffset = nextVertexOffset;
+          if (cmd.data.byteLength > 0) {
+            this.writeBufferAligned4At(res.vertexBuffer, activeVertexOffset, cmd.data);
+          }
+          nextVertexOffset += alignedLen;
+          if (passRef.current) {
+            passRef.current.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
+          }
+          break;
+        }
+        case GpuCommandOpcode.UploadIndices: {
+          activeIndexFormat = cmd.indexFormat === GpuIndexFormat.Uint32 ? "uint32" : "uint16";
+          const alignedLen = Math.max(4, (cmd.data.byteLength + 3) & ~3);
+          activeIndexOffset = nextIndexOffset;
+          if (cmd.data.byteLength > 0) {
+            this.writeBufferAligned4At(res.indexBuffer, activeIndexOffset, cmd.data);
+          }
+          nextIndexOffset += alignedLen;
+          if (passRef.current) {
+            passRef.current.setIndexBuffer?.(res.indexBuffer, activeIndexFormat, activeIndexOffset);
+          }
+          break;
+        }
+        case GpuCommandOpcode.DrawArrays: {
+          ensureSlot0WrittenForDraw();
+          const pass = ensurePassOpen();
+          const pipeline = this.resolveSaturnVdp1Pipeline(
+            res,
+            cmd.topology,
+            effectiveBlendKey(),
+            null,
+          );
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
+          pass.draw(cmd.vertexCount, 1, cmd.firstVertex, 0);
+          drawCalls++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.vertexCount);
+          break;
+        }
+        case GpuCommandOpcode.DrawIndexed: {
+          ensureSlot0WrittenForDraw();
+          const pass = ensurePassOpen();
+          const pipeline = this.resolveSaturnVdp1Pipeline(
+            res,
+            cmd.topology,
+            effectiveBlendKey(),
+            activeIndexFormat,
+          );
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          pass.setVertexBuffer?.(0, res.vertexBuffer, activeVertexOffset);
+          pass.setIndexBuffer?.(res.indexBuffer, activeIndexFormat, activeIndexOffset);
+          pass.drawIndexed?.(cmd.indexCount, 1, cmd.firstIndex, cmd.baseVertex, 0);
+          drawCalls++;
+          trianglesSubmitted += countSubmittedTriangles(cmd.topology, cmd.indexCount);
+          break;
+        }
+        case GpuCommandOpcode.BindVirtualRtt: {
+          const rttIdx = resolveSaturnRttSlotIndex(cmd.rttId);
+          rttBinds++;
+          activeBindGroup = res.rttBindGroups[rttIdx] ?? res.defaultWhiteBg;
+          if (passRef.current) {
+            passRef.current.setBindGroup(0, activeBindGroup, [activeSlot0Offset]);
+          }
+          break;
+        }
+        case GpuCommandOpcode.CaptureVirtualRtt: {
+          closePassIfOpen();
+          const rttIdx = resolveSaturnRttSlotIndex(cmd.rttId);
+          rttCaptures++;
+          const srcTex =
+            activeRenderTargetId >= 1 && activeRenderTargetId <= SATURN_VIRTUAL_RTT_POOL_SIZE
+              ? (res.rttTextures[activeRenderTargetId - 1] ?? res.colorTarget)
+              : res.colorTarget;
+          const dstTex = res.rttTextures[rttIdx];
+          if (dstTex) {
+            if (srcTex !== dstTex) {
+              encoder.copyTextureToTexture?.(
+                { texture: srcTex },
+                { texture: dstTex },
+                [res.targetWidth, res.targetHeight],
+              );
+            }
+            if (
+              (cmd.flags & CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK) !== 0 &&
+              !res.stagingReadbackInFlight &&
+              res.stagingReadbackBuf &&
+              encoder.copyTextureToBuffer
+            ) {
+              res.stagingReadbackInFlight = true;
+              const staging = res.stagingReadbackBuf;
+              const bpr = res.stagingReadbackBytesPerRow;
+              encoder.copyTextureToBuffer(
+                { texture: dstTex },
+                { buffer: staging, bytesPerRow: bpr, rowsPerImage: res.targetHeight },
+                [res.targetWidth, res.targetHeight],
+              );
+              pendingReadback = {
+                rttId: cmd.rttId,
+                staging,
+                bpr,
+                w: res.targetWidth,
+                h: res.targetHeight,
+              };
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    closePassIfOpen();
+    this.device.queue.submit([encoder.finish()]);
+    if (pendingReadback) {
+      const rb = pendingReadback;
+      this.rttReadback.scheduleReadback(rb.rttId, frameIndex, scale, rb.w, rb.h, async () => {
+        try {
+          if (
+            this.saturnVdp1?.stagingReadbackBuf !== rb.staging ||
+            !rb.staging.mapAsync ||
+            !rb.staging.getMappedRange ||
+            !rb.staging.unmap
+          ) {
+            return null;
+          }
+          const mapReadMode = typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1;
+          await rb.staging.mapAsync(mapReadMode);
+          if (this.saturnVdp1?.stagingReadbackBuf !== rb.staging) {
+            return null;
+          }
+          try {
+            const mapped = new Uint8Array(rb.staging.getMappedRange());
+            const tight = new Uint8Array(rb.w * rb.h * 4);
+            const rowBytes = rb.w * 4;
+            for (let y = 0; y < rb.h; y++) {
+              tight.set(mapped.subarray(y * rb.bpr, y * rb.bpr + rowBytes), y * rowBytes);
+            }
+            return tight;
+          } finally {
+            rb.staging.unmap();
+          }
+        } finally {
+          if (this.saturnVdp1 && this.saturnVdp1.stagingReadbackBuf === rb.staging) {
+            this.saturnVdp1.stagingReadbackInFlight = false;
+          }
+        }
+      });
+    }
+
+    const metrics: Gpu3dExecutionMetrics = {
+      backend: "webgpu",
+      internalScale: scale,
+      targetWidth: res.targetWidth,
+      targetHeight: res.targetHeight,
+      commandCount,
+      passCount,
+      drawCalls,
+      trianglesSubmitted,
+      texturesUploaded,
+      textureCacheHits,
+      textureCacheSize: this.saturnTex3dCache.size,
+      rttCaptures,
+      rttBinds,
+      gpuMs: performance.now() - t0,
+    };
+    this.last3dMetrics = metrics;
+    return metrics;
+  }
+
+  private createSaturnTextureBindGroup(
+    res: Pick<SaturnGpu3dResources, "bindGroupLayout" | "slot0Buffer">,
+    sampler: GPUSampler,
+    view: GPUTextureView,
+    label: string,
+  ): GPUBindGroup {
+    return this.device.createBindGroup({
+      label,
+      layout: res.bindGroupLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            buffer: res.slot0Buffer,
+            offset: 0,
+            size: SATURN_VDP1_UNIFORM_SLOT0_BYTES,
+          },
+        },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: view },
+      ],
+    });
+  }
+
+  private rebuildSaturnMainBindGroups(res: SaturnGpu3dResources): void {
+    res.defaultWhiteBg = this.createSaturnTextureBindGroup(
+      res,
+      res.samplerNearest,
+      res.defaultWhiteView,
+      "wmul-saturn-vdp1-white-bg",
+    );
+    for (let i = 0; i < res.rttViews.length; i++) {
+      res.rttBindGroups[i] = this.createSaturnTextureBindGroup(
+        res,
+        res.samplerNearest,
+        res.rttViews[i]!,
+        `wmul-saturn-rtt-bg-${i + 1}-${res.targetWidth}x${res.targetHeight}`,
+      );
+    }
+    for (const entry of this.saturnTex3dCache.values()) {
+      const sampler = (entry.texFlags & 1) !== 0 ? res.samplerLinear : res.samplerNearest;
+      entry.bindGroup = this.createSaturnTextureBindGroup(
+        res,
+        sampler,
+        entry.view,
+        "wmul-saturn-vdp1-tex-bg",
+      );
+    }
+  }
+
+  private ensureSaturnSlot0Capacity(res: SaturnGpu3dResources, neededSlots: number): void {
+    if (neededSlots <= res.slot0CapacitySlots) return;
+    let nextSlots = Math.max(SATURN_SLOT0_INITIAL_SLOTS, res.slot0CapacitySlots);
+    while (nextSlots < neededSlots) {
+      nextSlots *= 2;
+    }
+    res.slot0Buffer.destroy();
+    res.slot0CapacitySlots = nextSlots;
+    res.slot0Buffer = this.device.createBuffer({
+      label: `wmul-saturn-vdp1-slot0-ring-${nextSlots}`,
+      size: nextSlots * res.slot0Stride,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.rebuildSaturnMainBindGroups(res);
+  }
+
+  private resolveSaturnVdp1Pipeline(
+    res: SaturnGpu3dResources,
+    topology: GpuPrimitiveTopology,
+    blendMode: number,
+    indexFormat: "uint16" | "uint32" | null,
+  ): GPURenderPipeline {
+    const topoStr: "point-list" | "line-list" | "line-strip" | "triangle-list" | "triangle-strip" =
+      topology === GpuPrimitiveTopology.PointList
+        ? "point-list"
+        : topology === GpuPrimitiveTopology.LineList
+          ? "line-list"
+          : topology === GpuPrimitiveTopology.LineStrip
+            ? "line-strip"
+            : topology === GpuPrimitiveTopology.TriangleStrip
+              ? "triangle-strip"
+              : "triangle-list";
+    const isStrip = topoStr === "line-strip" || topoStr === "triangle-strip";
+    const stripFmt = isStrip && indexFormat ? indexFormat : "none";
+    const key = `${topoStr}:${blendMode}:${stripFmt}`;
+    const cached = res.pipelineCache.get(key);
+    if (cached) return cached;
+
+    let blend: GPUBlendState | undefined;
+    if (blendMode === SATURN_BLEND_MODE.ADDITIVE) {
+      blend = {
+        color: { operation: "add", srcFactor: "src-alpha", dstFactor: "one" },
+        alpha: { operation: "add", srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+      };
+    } else if (blendMode === SATURN_BLEND_MODE.SHADOW) {
+      blend = {
+        color: { operation: "add", srcFactor: "zero", dstFactor: "one-minus-src-alpha" },
+        alpha: { operation: "add", srcFactor: "zero", dstFactor: "one" },
+      };
+    } else if (
+      blendMode === SATURN_BLEND_MODE.HALF_TRANS ||
+      blendMode === SATURN_BLEND_MODE.RATIO_ALPHA
+    ) {
+      blend = {
+        color: { operation: "add", srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
+        alpha: { operation: "add", srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+      };
+    }
+
+    const pipeline = this.device.createRenderPipeline({
+      label: `wmul-saturn-vdp1-${key}`,
+      layout: res.pipelineLayout,
+      vertex: {
+        module: res.shaderModule,
+        entryPoint: "vs_saturn_vdp1",
+        buffers: res.vertexBuffers,
+      },
+      fragment: {
+        module: res.shaderModule,
+        entryPoint: "fs_saturn_vdp1",
+        targets: [
+          {
+            format: "rgba8unorm",
+            ...(blend ? { blend } : {}),
+          },
+        ],
+      },
+      primitive: {
+        topology: topoStr,
+        cullMode: "none",
+        ...(isStrip && indexFormat ? { stripIndexFormat: indexFormat } : {}),
+      },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: false,
+        depthCompare: "always",
+      },
+    });
+    res.pipelineCache.set(key, pipeline);
+    return pipeline;
+  }
+
+  private ensureSaturnVdp1Resources(
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+  ): SaturnGpu3dResources {
+    const targetWidth = baseWidth * scale;
+    const targetHeight = baseHeight * scale;
+    if (
+      this.saturnVdp1 &&
+      this.saturnVdp1.scale === scale &&
+      this.saturnVdp1.baseWidth === baseWidth &&
+      this.saturnVdp1.baseHeight === baseHeight
+    ) {
+      return this.saturnVdp1;
+    }
+    if (this.saturnVdp1) {
+      this.rebuildSaturnVdp1Targets(
+        this.saturnVdp1,
+        scale,
+        baseWidth,
+        baseHeight,
+        targetWidth,
+        targetHeight,
+      );
+      return this.saturnVdp1;
+    }
+
+    const shaderModule = this.device.createShaderModule({
+      label: "wmul-saturn-vdp1-wgsl",
+      code: SATURN_VDP1_WGSL,
+    });
+    const bindGroupLayout = this.device.createBindGroupLayout({
+      label: "wmul-saturn-vdp1-bgl",
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true,
+            minBindingSize: SATURN_VDP1_UNIFORM_SLOT0_BYTES,
+          },
+        },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      ],
+    });
+    const pipelineLayout = this.device.createPipelineLayout({
+      label: "wmul-saturn-vdp1-pl",
+      bindGroupLayouts: [bindGroupLayout],
+    });
+    const vertexBuffers: GPUVertexBufferLayout[] = [
+      {
+        arrayStride: SATURN_VDP1_VERTEX_STRIDE_BYTES,
+        stepMode: "vertex",
+        attributes: [
+          { format: "float32x4", offset: 0, shaderLocation: 0 },
+          { format: "float32x4", offset: 16, shaderLocation: 1 },
+          { format: "float32x4", offset: 32, shaderLocation: 2 },
+        ],
+      },
+    ];
+
+    const alignRaw = this.device.limits?.minUniformBufferOffsetAlignment ?? 256;
+    const slot0Stride = Math.max(256, Math.ceil(SATURN_VDP1_UNIFORM_SLOT0_BYTES / alignRaw) * alignRaw);
+    const slot0Buffer = this.device.createBuffer({
+      label: `wmul-saturn-vdp1-slot0-ring-${SATURN_SLOT0_INITIAL_SLOTS}`,
+      size: SATURN_SLOT0_INITIAL_SLOTS * slot0Stride,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    packSaturnVdp1UniformSlot0(
+      createDefaultSaturnVdp1Slot0(scale, baseWidth, baseHeight),
+      this.saturnSlot0Scratch,
+    );
+    this.device.queue.writeBuffer(slot0Buffer, 0, this.saturnSlot0Scratch);
+
+    const samplerNearest = this.device.createSampler({
+      label: "wmul-saturn-nearest",
+      magFilter: "nearest",
+      minFilter: "nearest",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
+    const samplerLinear = this.device.createSampler({
+      label: "wmul-saturn-linear",
+      magFilter: "linear",
+      minFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+    });
+
+    const defaultWhiteTex = this.device.createTexture({
+      label: "wmul-saturn-default-white",
+      size: [1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: defaultWhiteTex },
+      new Uint8Array([255, 255, 255, 255]),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      [1, 1],
+    );
+    const defaultWhiteView = defaultWhiteTex.createView();
+
+    const overlayModule = this.device.createShaderModule({
+      label: "wmul-saturn-vdp1-composite",
+      code: SATURN_VDP1_COMPOSITE_WGSL,
+    });
+    const overlayBindGroupLayout = this.device.createBindGroupLayout({
+      label: "wmul-saturn-vdp1-overlay-bgl",
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      ],
+    });
+    const overlayPipelineLayout = this.device.createPipelineLayout({
+      label: "wmul-saturn-vdp1-overlay-pl",
+      bindGroupLayouts: [overlayBindGroupLayout],
+    });
+    const overlayPipeline = this.device.createRenderPipeline({
+      label: "wmul-saturn-vdp1-overlay-pipe",
+      layout: overlayPipelineLayout,
+      vertex: { module: overlayModule, entryPoint: "vs_main" },
+      fragment: {
+        module: overlayModule,
+        entryPoint: "fs_main",
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: "triangle-list" },
+    });
+    const overlayUniformBuffer = this.device.createBuffer({
+      label: "wmul-saturn-vdp1-overlay-u",
+      size: UNIFORM_BUFFER_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const vertexCapacityBytes = 256 * 1024;
+    const vertexBuffer = this.device.createBuffer({
+      label: "wmul-saturn-vdp1-vbo",
+      size: vertexCapacityBytes,
+      usage: (GPUBufferUsage.VERTEX ?? 0x20) | GPUBufferUsage.COPY_DST,
+    });
+    const indexCapacityBytes = 64 * 1024;
+    const indexBuffer = this.device.createBuffer({
+      label: "wmul-saturn-vdp1-ibo",
+      size: indexCapacityBytes,
+      usage: (GPUBufferUsage.INDEX ?? 0x10) | GPUBufferUsage.COPY_DST,
+    });
+
+    const res: SaturnGpu3dResources = {
+      bindGroupLayout,
+      pipelineLayout,
+      shaderModule,
+      vertexBuffers,
+      pipelineCache: new Map(),
+      slot0Buffer,
+      slot0Stride,
+      slot0CapacitySlots: SATURN_SLOT0_INITIAL_SLOTS,
+      samplerNearest,
+      samplerLinear,
+      defaultWhiteTex,
+      defaultWhiteView,
+      defaultWhiteBg: null as unknown as GPUBindGroup,
+      overlayBindGroupLayout,
+      overlayPipelineLayout,
+      overlayPipeline,
+      overlayUniformBuffer,
+      vertexBuffer,
+      vertexCapacityBytes,
+      indexBuffer,
+      indexCapacityBytes,
+      scale,
+      baseWidth,
+      baseHeight,
+      targetWidth,
+      targetHeight,
+      colorTarget: null as unknown as GPUTexture,
+      colorTargetView: null as unknown as GPUTextureView,
+      overlayBg: null as unknown as GPUBindGroup,
+      depthTarget: null as unknown as GPUTexture,
+      depthTargetView: null as unknown as GPUTextureView,
+      rttTextures: [],
+      rttViews: [],
+      rttBindGroups: [],
+      stagingReadbackBuf: null,
+      stagingReadbackBytesPerRow: 0,
+      stagingReadbackInFlight: false,
+    };
+
+    this.createSaturnVdp1Targets(res, scale, baseWidth, baseHeight, targetWidth, targetHeight);
+    this.saturnVdp1 = res;
+    return res;
+  }
+
+  private createSaturnVdp1Targets(
+    res: SaturnGpu3dResources,
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+    width: number,
+    height: number,
+  ): void {
+    res.scale = scale;
+    res.baseWidth = baseWidth;
+    res.baseHeight = baseHeight;
+    res.targetWidth = width;
+    res.targetHeight = height;
+
+    const colorUsage =
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.TEXTURE_BINDING |
+      (GPUTextureUsage.COPY_SRC ?? 0x01) |
+      GPUTextureUsage.COPY_DST;
+
+    res.colorTarget = this.device.createTexture({
+      label: `wmul-saturn-vdp1-color-${width}x${height}`,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: colorUsage,
+    });
+    res.colorTargetView = res.colorTarget.createView();
+
+    res.overlayBg = this.device.createBindGroup({
+      label: `wmul-saturn-vdp1-overlay-bg-${width}x${height}`,
+      layout: res.overlayBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: res.overlayUniformBuffer } },
+        { binding: 1, resource: this.nearestSampler },
+        { binding: 2, resource: res.colorTargetView },
+      ],
+    });
+
+    res.depthTarget = this.device.createTexture({
+      label: `wmul-saturn-vdp1-depth-${width}x${height}`,
+      size: [width, height],
+      format: "depth24plus",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    res.depthTargetView = res.depthTarget.createView();
+
+    res.rttTextures = [];
+    res.rttViews = [];
+    res.rttBindGroups = [];
+    for (let i = 0; i < SATURN_VIRTUAL_RTT_POOL_SIZE; i++) {
+      const rttTex = this.device.createTexture({
+        label: `wmul-saturn-rtt-${i + 1}-${width}x${height}`,
+        size: [width, height],
+        format: "rgba8unorm",
+        usage: colorUsage,
+      });
+      const rttView = rttTex.createView();
+      res.rttTextures.push(rttTex);
+      res.rttViews.push(rttView);
+    }
+
+    this.rebuildSaturnMainBindGroups(res);
+
+    const bpr = Math.ceil((width * 4) / 256) * 256;
+    res.stagingReadbackBytesPerRow = bpr;
+    res.stagingReadbackInFlight = false;
+    res.stagingReadbackBuf =
+      typeof GPUBufferUsage.MAP_READ === "number"
+        ? this.device.createBuffer({
+            label: `wmul-saturn-rtt-readback-${width}x${height}`,
+            size: bpr * height,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+          })
+        : null;
+  }
+
+  private rebuildSaturnVdp1Targets(
+    res: SaturnGpu3dResources,
+    scale: 1 | 2 | 3 | 4,
+    baseWidth: number,
+    baseHeight: number,
+    width: number,
+    height: number,
+  ): void {
+    res.colorTarget.destroy();
+    res.depthTarget.destroy();
+    for (const rtt of res.rttTextures) {
+      rtt.destroy();
+    }
+    res.stagingReadbackBuf?.destroy();
+    this.createSaturnVdp1Targets(res, scale, baseWidth, baseHeight, width, height);
+  }
+
+  private disposeSaturnVdp1Resources(): void {
+    if (!this.saturnVdp1) return;
+    this.saturnVdp1.colorTarget.destroy();
+    this.saturnVdp1.depthTarget.destroy();
+    for (const rtt of this.saturnVdp1.rttTextures) {
+      rtt.destroy();
+    }
+    this.saturnVdp1.stagingReadbackBuf?.destroy();
+    this.saturnVdp1.defaultWhiteTex.destroy();
+    this.saturnVdp1.overlayUniformBuffer.destroy();
+    this.saturnVdp1.slot0Buffer.destroy();
+    this.saturnVdp1.vertexBuffer.destroy();
+    this.saturnVdp1.indexBuffer.destroy();
+    this.saturnVdp1.pipelineCache.clear();
+    this.saturnVdp1 = null;
   }
 }

@@ -18,6 +18,8 @@ export const enum SystemId {
   Pc98 = 14,
   N64 = 15,
   Dc = 16,
+  Saturn = 17,
+  Sega32x = 30,
 }
 
 export type SystemSlug =
@@ -36,7 +38,9 @@ export type SystemSlug =
   | "x68k"
   | "pc98"
   | "n64"
-  | "dc";
+  | "dc"
+  | "saturn"
+  | "32x";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1013,6 +1017,113 @@ export const DEFAULT_DC_RUNTIME_CONFIG: DcRuntimeConfig = {
   maplePorts: ["vmu-rumble", "vmu-rumble", "vmu-rumble", "vmu-rumble"],
   videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
 };
+
+export const SATURN_DISPLAY_WIDTH = 320;
+export const SATURN_DISPLAY_HEIGHT = 224;
+export const SATURN_DISPLAY_MAX_WIDTH = 704;
+export const SATURN_DISPLAY_MAX_HEIGHT = 512;
+
+/** Sega Saturn NTSC native refresh rate (`59.94 Hz`). */
+export const SATURN_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+/** Sega Saturn PAL native refresh rate (`50.00 Hz`). */
+export const SATURN_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
+
+export const SATURN_MEDIA_SLOT = {
+  DISC: 0,
+  BUP_INTERNAL: 1,
+  BUP_CART: 2,
+} as const;
+
+export const SATURN_FIRMWARE_KEYS = ["saturn-bios"] as const;
+export const SATURN_BIOS_SIZE_BYTES = 512 * 1024; // 512 KiB
+export const SATURN_BUP_INT_SIZE_BYTES = 32 * 1024; // 32 KiB Internal Backup RAM
+export const SATURN_BUP_CART_512K_BYTES = 512 * 1024; // 512 KiB Cart Backup RAM
+export const SATURN_BUP_CART_4M_BYTES = 4 * 1024 * 1024; // 4 MiB Cart Backup RAM
+
+export type SaturnRegion = "auto" | "ntsc-j" | "ntsc-u" | "pal";
+export type SaturnCartSlot = "auto" | "none" | "ram-1m" | "ram-4m" | "bup-512k" | "bup-4m";
+export type SaturnPadMode = "standard-6btn" | "3d-pad";
+export type SaturnDeinterlaceMode = "weave" | "bob";
+export type Saturn3dScale = 1 | 2 | 3 | 4;
+
+export interface SaturnVideoOptions {
+  readonly internalScale: Saturn3dScale;
+  readonly meshSmoothAlpha: boolean;
+  readonly deinterlace: SaturnDeinterlaceMode;
+}
+
+export const DEFAULT_SATURN_VIDEO_OPTIONS: SaturnVideoOptions = {
+  internalScale: 1,
+  meshSmoothAlpha: false,
+  deinterlace: "weave",
+};
+
+export interface SaturnRuntimeConfig {
+  readonly region: SaturnRegion;
+  readonly cartSlot: SaturnCartSlot;
+  readonly padMode: SaturnPadMode;
+  readonly useWasmJit: boolean;
+  readonly videoOptions: SaturnVideoOptions;
+}
+
+export const DEFAULT_SATURN_RUNTIME_CONFIG: SaturnRuntimeConfig = {
+  region: "auto",
+  cartSlot: "auto",
+  padMode: "standard-6btn",
+  useWasmJit: true,
+  videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
+};
+
+export const SEGA32X_DISPLAY_WIDTH = 320;
+export const SEGA32X_DISPLAY_HEIGHT = 224;
+
+/** Sega 32X NTSC native refresh rate (`53693175 / (3420 * 262) ≈ 59.9227 Hz`). */
+export const SEGA32X_NTSC_FPS = MD_NTSC_FPS;
+
+/** Sega 32X PAL native refresh rate (`53203424 / (3420 * 313) ≈ 49.7015 Hz`). */
+export const SEGA32X_PAL_FPS = MD_PAL_FPS;
+
+export const SEGA32X_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+} as const;
+
+export const SEGA32X_FIRMWARE_KEYS = ["32x-g", "32x-m", "32x-s"] as const;
+export const SEGA32X_BOOT_G_SIZE_BYTES = 256; // 256 B 68k Genesis boot ROM
+export const SEGA32X_BOOT_M_SIZE_BYTES = 2048; // 2 KiB Master SH-2 boot ROM
+export const SEGA32X_BOOT_S_SIZE_BYTES = 1024; // 1 KiB Slave SH-2 boot ROM
+
+export type Sega32xRegion = "auto" | "ntsc-u" | "ntsc-j" | "pal";
+export type Sega32xPadMode = "3button" | "6button";
+
+export interface Sega32xVideoOptions {
+  readonly compositeBlend: boolean;
+}
+
+export const DEFAULT_SEGA32X_VIDEO_OPTIONS: Sega32xVideoOptions = {
+  compositeBlend: false,
+};
+
+export interface Sega32xRuntimeConfig {
+  readonly region: Sega32xRegion;
+  readonly padMode: Sega32xPadMode;
+  readonly useWasmJit: boolean;
+  readonly videoOptions: Sega32xVideoOptions;
+}
+
+export const DEFAULT_SEGA32X_RUNTIME_CONFIG: Sega32xRuntimeConfig = {
+  region: "auto",
+  padMode: "6button",
+  useWasmJit: true,
+  videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1400,6 +1511,25 @@ export interface CoreInstance {
   swapDcHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountDcGdiTrack?(name: string, bytes: Uint8Array): boolean;
   loadDcGdiManifest?(gdiText: string): boolean;
+  setSaturnRegion?(region: SaturnRegion): void;
+  getSaturnRegion?(): SaturnRegion;
+  setSaturnCartSlot?(cartSlot: SaturnCartSlot): void;
+  setSaturnPadMode?(padMode: SaturnPadMode): void;
+  setSaturnUseWasmJit?(enabled: boolean): void;
+  setSaturnVideoOptions?(options: SaturnVideoOptions): void;
+  setSaturnConfig?(config: SaturnRuntimeConfig): void;
+  getSaturnConfig?(): SaturnRuntimeConfig;
+  swapSaturnDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapSaturnHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  setSega32xRegion?(region: Sega32xRegion): void;
+  getSega32xRegion?(): Sega32xRegion;
+  setSega32xPadMode?(mode: Sega32xPadMode): void;
+  getSega32xPadMode?(): Sega32xPadMode;
+  setSega32xUseWasmJit?(enabled: boolean): void;
+  setSega32xVideoOptions?(options: Sega32xVideoOptions): void;
+  getSega32xVideoOptions?(): Sega32xVideoOptions;
+  setSega32xConfig?(config: Sega32xRuntimeConfig): void;
+  getSega32xConfig?(): Sega32xRuntimeConfig;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1451,6 +1581,8 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "pc98",
   "n64",
   "dc",
+  "saturn",
+  "32x",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1487,6 +1619,10 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "n64";
     case SystemId.Dc:
       return "dc";
+    case SystemId.Saturn:
+      return "saturn";
+    case SystemId.Sega32x:
+      return "32x";
   }
 }
 
@@ -1524,6 +1660,10 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.N64;
     case "dc":
       return SystemId.Dc;
+    case "saturn":
+      return SystemId.Saturn;
+    case "32x":
+      return SystemId.Sega32x;
   }
 }
 
@@ -1557,6 +1697,14 @@ export function detectSystemFromMedia(
 
   // Explicit header magic checks take priority when header bytes are supplied
   if (headerBytes && headerBytes.byteLength >= 8) {
+    // Sega Saturn IP.BIN ("SEGA SEGASATURN") at ISO 0x00, Mode 1 +0x10, or Mode 2 Form 1 +0x18
+    if (
+      asciiMatchAt(headerBytes, 0, "SEGA SEGASATURN") ||
+      asciiMatchAt(headerBytes, 16, "SEGA SEGASATURN") ||
+      asciiMatchAt(headerBytes, 24, "SEGA SEGASATURN")
+    ) {
+      return "saturn";
+    }
     // Sega Dreamcast IP.BIN ("SEGA SEGAKATANA") at raw 0x00, Mode 1 +0x10, or Mode 2 Form 1 +0x18
     if (
       asciiMatchAt(headerBytes, 0, "SEGA SEGAKATANA") ||
@@ -1564,6 +1712,13 @@ export function detectSystemFromMedia(
       asciiMatchAt(headerBytes, 24, "SEGA SEGAKATANA")
     ) {
       return "dc";
+    }
+    // Sega 32X cartridge header at $0100 ("SEGA 32X") or MARS security block at $03C0
+    if (
+      asciiMatchAt(headerBytes, 0x100, "SEGA 32X") ||
+      asciiMatchAt(headerBytes, 0x3c0, "MARS CHECK MODE")
+    ) {
+      return "32x";
     }
     // Sega Dreamcast Hitachi SH-4 ELF executable ("\x7fELF", e_machine = EM_SH = 42 = 0x2A LE)
     if (
@@ -1612,6 +1767,9 @@ export function detectSystemFromMedia(
       ) {
         if (asciiMatchAt(headerBytes, pvdOff + 8, "PSP GAME")) {
           return "psp";
+        }
+        if (asciiMatchAt(headerBytes, pvdOff + 8, "SEGA SEGASATURN")) {
+          return "saturn";
         }
         // Standard PSX disc ISO9660 system identifier or CD-XA001 marker at PVD+0x400
         const psxSysId = String.fromCharCode(
@@ -1760,6 +1918,9 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".gdi") || lower.endsWith(".cdi")) {
     return "dc";
+  }
+  if (lower.endsWith(".32x")) {
+    return "32x";
   }
   return null;
 }
@@ -1971,6 +2132,33 @@ export function detectMediaSlotForFilename(
       return DC_MEDIA_SLOT.VMU_A1;
     }
     return DC_MEDIA_SLOT.DISC;
+  }
+  if (slug === "saturn") {
+    if (lower.endsWith(".bup") || lower.endsWith(".sav") || lower.endsWith(".srm")) {
+      if (/(?:^|[._-])(?:cart|bup-cart|bupcart|ext)(?:[._-]|$)/.test(lower)) {
+        return SATURN_MEDIA_SLOT.BUP_CART;
+      }
+      if (
+        occupiedSlots?.has(SATURN_MEDIA_SLOT.BUP_INTERNAL) &&
+        !occupiedSlots.has(SATURN_MEDIA_SLOT.BUP_CART) &&
+        !lower.includes("int")
+      ) {
+        return SATURN_MEDIA_SLOT.BUP_CART;
+      }
+      return SATURN_MEDIA_SLOT.BUP_INTERNAL;
+    }
+    return SATURN_MEDIA_SLOT.DISC;
+  }
+  if (slug === "32x") {
+    if (
+      lower.endsWith(".srm") ||
+      lower.endsWith(".sav") ||
+      lower.endsWith(".eep") ||
+      lower.endsWith(".ram")
+    ) {
+      return SEGA32X_MEDIA_SLOT.SAVE;
+    }
+    return SEGA32X_MEDIA_SLOT.CARTRIDGE;
   }
   return 0;
 }

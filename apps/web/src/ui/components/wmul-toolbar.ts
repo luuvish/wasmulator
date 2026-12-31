@@ -104,7 +104,11 @@ export class WmulToolbarElement extends HTMLElement {
                       ? "PC-9801 / 9821"
                       : slug === "dc"
                         ? "Dreamcast"
-                        : slug.toUpperCase();
+                        : slug === "saturn"
+                          ? "Saturn"
+                          : slug === "32x"
+                            ? "Sega 32X"
+                            : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 

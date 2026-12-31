@@ -18,6 +18,10 @@ import {
   DEFAULT_PCE_RUNTIME_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SATURN_VIDEO_OPTIONS,
+  DEFAULT_SEGA32X_RUNTIME_CONFIG,
+  DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_SMS_RUNTIME_CONFIG,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
@@ -59,6 +63,14 @@ import {
   type PsxDeinterlaceMode,
   type PsxRegion,
   type PsxVideoOptions,
+  type Saturn3dScale,
+  type SaturnCartSlot,
+  type SaturnDeinterlaceMode,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
   type SmsFmMode,
   type SmsProfile,
   type SmsRuntimeConfig,
@@ -103,6 +115,8 @@ export interface DisplayPanelState {
   x68kConfig: X68kRuntimeConfig;
   n64Config: N64RuntimeConfig;
   dcConfig: DcRuntimeConfig;
+  saturnConfig: SaturnRuntimeConfig;
+  sega32xConfig: Sega32xRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -160,6 +174,14 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...DEFAULT_DC_RUNTIME_CONFIG,
       maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
       videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
+    },
+    saturnConfig: {
+      ...DEFAULT_SATURN_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
+    },
+    sega32xConfig: {
+      ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
     },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
@@ -240,6 +262,18 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.dcConfig.videoOptions },
           }
         : this.state.dcConfig,
+      saturnConfig: patch.saturnConfig
+        ? {
+            ...patch.saturnConfig,
+            videoOptions: { ...patch.saturnConfig.videoOptions },
+          }
+        : this.state.saturnConfig,
+      sega32xConfig: patch.sega32xConfig
+        ? {
+            ...patch.sega32xConfig,
+            videoOptions: { ...patch.sega32xConfig.videoOptions },
+          }
+        : this.state.sega32xConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -737,6 +771,84 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>Show 48×32 VMU Secondary LCD Bezel (display_id = 1)</span>
           </label>
           <p class="wmul-hint">WebGPU First-Class per-pixel OIT &amp; 2-volume modifier shadows with clean approximate WebGL2 multi-pass alpha fallback.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="saturn-video-card" hidden>
+          <h4>Sega Saturn VDP1 / VDP2 (SHADER_SATURN_VDP1 · 4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-saturn-region">Console Region</label>
+            <select id="wmul-saturn-region" class="wmul-select" data-el="saturn-region">
+              <option value="auto">Auto (IP.BIN Header)</option>
+              <option value="ntsc-j">NTSC-J (Japan · 59.94 Hz)</option>
+              <option value="ntsc-u">NTSC-U (USA · 59.94 Hz)</option>
+              <option value="pal">PAL (Europe · 50.00 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-saturn-cart-slot">Cartridge Slot</label>
+            <select id="wmul-saturn-cart-slot" class="wmul-select" data-el="saturn-cart-slot">
+              <option value="auto">Auto (Game-Detected)</option>
+              <option value="none">None (Empty Slot)</option>
+              <option value="ram-1m">1 MiB Extended RAM Cart</option>
+              <option value="ram-4m">4 MiB Extended RAM Cart</option>
+              <option value="bup-512k">512 KiB Backup Memory Cart</option>
+              <option value="bup-4m">4 MiB Backup Memory Cart</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-saturn-display-pad-mode">Controller Mode</label>
+            <select id="wmul-saturn-display-pad-mode" class="wmul-select" data-el="saturn-display-pad-mode">
+              <option value="standard-6btn">Standard 6-Button Control Pad</option>
+              <option value="3d-pad">3D Control Pad (Analog LX/LY + LT/RT)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-saturn-3d-scale">VDP1 Internal Scale (1×–4×)</label>
+            <select id="wmul-saturn-3d-scale" class="wmul-select" data-el="saturn-3d-scale">
+              <option value="1">1× Native (320×224 – 704×480)</option>
+              <option value="2">2× HD (640×448 – 1408×960)</option>
+              <option value="3">3× (960×672 – 2112×1440)</option>
+              <option value="4">4× Ultra (1280×896 – 2816×1920)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="saturn-mesh-smooth" />
+            <span>VDP1 Mesh Smooth 50% Alpha (replaces checkerboard dither)</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-saturn-deinterlace">Deinterlace (448i / 480i Hi-Res)</label>
+            <select id="wmul-saturn-deinterlace" class="wmul-select" data-el="saturn-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <label class="wmul-check wmul-mt">
+            <input type="checkbox" data-el="saturn-wasm-jit" />
+            <span>Dual-SH-2 WASM JIT (disable for pure interpreter)</span>
+          </label>
+          <p class="wmul-hint">Unified WebGPU + WebGL2 SHADER_SATURN_VDP1 with distorted-quad projective UVs, Gouraud tint, VDP1 Virtual RTT compositing, and VDP2 scroll/RBG0 layers.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="32x-video-card" hidden>
+          <h4>Sega 32X SuperVDP + Mega Drive VDP (320×224 · 4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-32x-region">Console Region</label>
+            <select id="wmul-32x-region" class="wmul-select" data-el="32x-region">
+              <option value="auto">Auto (Cartridge Header)</option>
+              <option value="ntsc-u">NTSC-U (59.92 Hz · Export)</option>
+              <option value="ntsc-j">NTSC-J (59.92 Hz · Domestic)</option>
+              <option value="pal">PAL (49.70 Hz · Europe)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="32x-composite-blend" />
+            <span>Composite / Dither Horizontal Blend</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="32x-wasm-jit" />
+            <span>Dual-SH-2 WASM JIT (disable for pure interpreter)</span>
+          </label>
+          <p class="wmul-hint">Composites 32X SuperVDP (RGB555 Direct / Packed / RLE) with Mega Drive VDP &amp; PWM stereo audio at 4:3 DAR.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -1321,6 +1433,91 @@ export class WmulDisplayPanelElement extends HTMLElement {
       emitDcVideo();
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as SaturnRegion;
+      this.state.saturnConfig = { ...this.state.saturnConfig, region };
+      this.emit("wmul:saturn-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-cart-slot"]')?.addEventListener("change", (ev) => {
+      const cartSlot = (ev.target as HTMLSelectElement).value as SaturnCartSlot;
+      this.state.saturnConfig = { ...this.state.saturnConfig, cartSlot };
+      this.emit("wmul:saturn-cart-slot-change", { cartSlot });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-display-pad-mode"]')?.addEventListener("change", (ev) => {
+      const padMode = (ev.target as HTMLSelectElement).value as SaturnPadMode;
+      this.state.saturnConfig = { ...this.state.saturnConfig, padMode };
+      this.emit("wmul:saturn-pad-mode-change", { padMode });
+    });
+
+    const emitSaturnVideo = (): void => {
+      this.emit("wmul:saturn-video-options-change", {
+        options: { ...this.state.saturnConfig.videoOptions },
+      });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-3d-scale"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const internalScale: Saturn3dScale = raw === 2 || raw === 3 || raw === 4 ? raw : 1;
+      this.state.saturnConfig = {
+        ...this.state.saturnConfig,
+        videoOptions: { ...this.state.saturnConfig.videoOptions, internalScale },
+      };
+      this.state.calibration.scale3d = internalScale;
+      emitSaturnVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="saturn-mesh-smooth"]')?.addEventListener("change", (ev) => {
+      const meshSmoothAlpha = (ev.target as HTMLInputElement).checked;
+      this.state.saturnConfig = {
+        ...this.state.saturnConfig,
+        videoOptions: { ...this.state.saturnConfig.videoOptions, meshSmoothAlpha },
+      };
+      emitSaturnVideo();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as SaturnDeinterlaceMode;
+      this.state.saturnConfig = {
+        ...this.state.saturnConfig,
+        videoOptions: { ...this.state.saturnConfig.videoOptions, deinterlace },
+      };
+      this.state.calibration.deinterlace = deinterlace;
+      emitSaturnVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="saturn-wasm-jit"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.saturnConfig = { ...this.state.saturnConfig, useWasmJit: enabled };
+      this.emit("wmul:saturn-wasm-jit-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="32x-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as Sega32xRegion;
+      this.state.sega32xConfig = { ...this.state.sega32xConfig, region };
+      this.emit("wmul:32x-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="32x-composite-blend"]')?.addEventListener("change", (ev) => {
+      const compositeBlend = (ev.target as HTMLInputElement).checked;
+      this.state.sega32xConfig = {
+        ...this.state.sega32xConfig,
+        videoOptions: { ...this.state.sega32xConfig.videoOptions, compositeBlend },
+      };
+      this.emit("wmul:32x-video-options-change", {
+        options: { ...this.state.sega32xConfig.videoOptions },
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="32x-wasm-jit"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.sega32xConfig = { ...this.state.sega32xConfig, useWasmJit: enabled };
+      this.emit("wmul:32x-wasm-jit-change", { enabled });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -1386,6 +1583,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isX68k = this.state.systemSlug === "x68k";
     const isN64 = this.state.systemSlug === "n64";
     const isDc = this.state.systemSlug === "dc";
+    const isSaturn = this.state.systemSlug === "saturn";
+    const is32x = this.state.systemSlug === "32x";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -1634,8 +1833,62 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (dcVmu) dcVmu.checked = this.state.dcConfig.videoOptions.showVmuLcd;
     }
 
+    const saturnCard = this.querySelector<HTMLElement>('[data-el="saturn-video-card"]');
+    if (saturnCard) saturnCard.hidden = !isSaturn;
+
+    if (isSaturn) {
+      const satReg = this.querySelector<HTMLSelectElement>('[data-el="saturn-region"]');
+      if (satReg) satReg.value = this.state.saturnConfig.region;
+
+      const satCart = this.querySelector<HTMLSelectElement>('[data-el="saturn-cart-slot"]');
+      if (satCart) satCart.value = this.state.saturnConfig.cartSlot;
+
+      const satPad = this.querySelector<HTMLSelectElement>('[data-el="saturn-display-pad-mode"]');
+      if (satPad) satPad.value = this.state.saturnConfig.padMode;
+
+      const satScale = this.querySelector<HTMLSelectElement>('[data-el="saturn-3d-scale"]');
+      if (satScale) satScale.value = String(this.state.saturnConfig.videoOptions.internalScale);
+
+      const satMesh = this.querySelector<HTMLInputElement>('[data-el="saturn-mesh-smooth"]');
+      if (satMesh) satMesh.checked = this.state.saturnConfig.videoOptions.meshSmoothAlpha;
+
+      const satDeint = this.querySelector<HTMLSelectElement>('[data-el="saturn-deinterlace"]');
+      if (satDeint) satDeint.value = this.state.saturnConfig.videoOptions.deinterlace;
+
+      const satJit = this.querySelector<HTMLInputElement>('[data-el="saturn-wasm-jit"]');
+      if (satJit) satJit.checked = this.state.saturnConfig.useWasmJit;
+    }
+
+    const s32xCard = this.querySelector<HTMLElement>('[data-el="32x-video-card"]');
+    if (s32xCard) s32xCard.hidden = !is32x;
+
+    if (is32x) {
+      const reg32x = this.querySelector<HTMLSelectElement>('[data-el="32x-region"]');
+      if (reg32x) reg32x.value = this.state.sega32xConfig.region;
+
+      const comp32x = this.querySelector<HTMLInputElement>('[data-el="32x-composite-blend"]');
+      if (comp32x) comp32x.checked = this.state.sega32xConfig.videoOptions.compositeBlend;
+
+      const jit32x = this.querySelector<HTMLInputElement>('[data-el="32x-wasm-jit"]');
+      if (jit32x) jit32x.checked = this.state.sega32xConfig.useWasmJit;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
-    if (lcdGammaWrap) lcdGammaWrap.hidden = isGb || isGba || isPsx || isPce || isMd || isSms || isX68k || isPc98 || isN64 || isDc;
+    if (lcdGammaWrap) {
+      lcdGammaWrap.hidden =
+        isGb ||
+        isGba ||
+        isPsx ||
+        isPce ||
+        isMd ||
+        isSms ||
+        isX68k ||
+        isPc98 ||
+        isN64 ||
+        isDc ||
+        isSaturn ||
+        is32x;
+    }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');
     if (pspScaleSel) pspScaleSel.value = String(this.state.calibration.scale3d);

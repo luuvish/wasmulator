@@ -25,6 +25,7 @@ import {
   type Nds3dScale,
   type Psp3dScale,
   type Psx3dScale,
+  type Saturn3dScale,
   type SystemSlug,
   type TransportMode,
 } from "../abi/types.js";
@@ -105,6 +106,18 @@ import {
   swapPsxDiscBytes,
   swapPsxDiscDevice,
 } from "./psx-control.js";
+import {
+  dispatchSaturnControlMessage,
+  getSaturnRuntimeConfig,
+  recommendedSaturnRewindStride,
+  swapSaturnDiscBytes,
+  swapSaturnDiscDevice,
+} from "./saturn-control.js";
+import {
+  dispatchSega32xControlMessage,
+  getSega32xRuntimeConfig,
+  recommendedSega32xRewindStride,
+} from "./sega32x-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -255,6 +268,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
       activeScale3d = curCfg.videoOptions.internalScale;
     }
     pspMpegPrefetcher?.reset();
+  } else if (core.descriptor.slug === "saturn") {
+    const curCfg = getSaturnRuntimeConfig(core);
+    if (curCfg) {
+      activeScale3d = curCfg.videoOptions.internalScale;
+    }
+    pspMpegPrefetcher?.reset();
   } else {
     pspMpegPrefetcher?.reset();
   }
@@ -269,6 +288,11 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     );
   } else if (core.descriptor.slug === "dc") {
     rewindBuffer.setStride(recommendedDcRewindStride());
+  } else if (core.descriptor.slug === "saturn") {
+    const curCfg = getSaturnRuntimeConfig(core);
+    rewindBuffer.setStride(recommendedSaturnRewindStride(curCfg?.cartSlot));
+  } else if (core.descriptor.slug === "32x") {
+    rewindBuffer.setStride(recommendedSega32xRewindStride());
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -302,6 +326,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     x68kCowStats: getX68kCowStats(core),
     n64Config: getN64RuntimeConfig(core),
     dcConfig: getDcRuntimeConfig(core),
+    saturnConfig: getSaturnRuntimeConfig(core),
+    sega32xConfig: getSega32xRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -1203,6 +1229,146 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-saturn-config":
+    case "set-saturn-region":
+    case "set-saturn-cart-slot":
+    case "set-saturn-pad-mode":
+    case "set-saturn-video-options":
+    case "set-saturn-wasm-jit": {
+      if (msg.type === "set-saturn-video-options") {
+        activeScale3d = (Math.max(1, Math.min(4, msg.options.internalScale | 0)) as Saturn3dScale);
+      } else if (msg.type === "set-saturn-config") {
+        activeScale3d = (Math.max(
+          1,
+          Math.min(4, msg.config.videoOptions.internalScale | 0),
+        ) as Saturn3dScale);
+      }
+      if (!core) return;
+      const result = dispatchSaturnControlMessage(core, msg);
+      if (result.scale3d !== undefined) {
+        activeScale3d = result.scale3d;
+      }
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "saturn-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapSaturnDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "saturn-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapSaturnDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "saturn-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapSaturnDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "saturn-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapSaturnDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "saturn-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+        } else {
+          post({
+            type: "error",
+            message: `Saturn CD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      break;
+    }
+
+    case "set-32x-config":
+    case "set-32x-region":
+    case "set-32x-pad-mode":
+    case "set-32x-video-options":
+    case "set-32x-wasm-jit": {
+      if (!core) return;
+      const result = dispatchSega32xControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
     case "set-x68k-profile":
     case "set-x68k-ram-mb":
     case "set-x68k-video-options":
@@ -1409,6 +1575,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
           dc3dScale: core.descriptor.slug === "dc" ? (activeScale3d as Dc3dScale) : undefined,
+          saturn3dScale: core.descriptor.slug === "saturn" ? (activeScale3d as Saturn3dScale) : undefined,
           pspUtilityDialog,
           pc98CowStats,
           pc98JitStats,
@@ -1478,6 +1645,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           psx3dScale: core.descriptor.slug === "psx" ? (activeScale3d as Psx3dScale) : undefined,
           n643dScale: core.descriptor.slug === "n64" ? (activeScale3d as N643dScale) : undefined,
           dc3dScale: core.descriptor.slug === "dc" ? (activeScale3d as Dc3dScale) : undefined,
+          saturn3dScale: core.descriptor.slug === "saturn" ? (activeScale3d as Saturn3dScale) : undefined,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );
@@ -1502,6 +1670,15 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cur = core.getDcConfig().videoOptions;
         if (cur.internalScale !== activeScale3d) {
           core.setDcVideoOptions({ ...cur, internalScale: activeScale3d as Dc3dScale });
+        }
+      } else if (
+        core?.descriptor.slug === "saturn" &&
+        core.getSaturnConfig &&
+        core.setSaturnVideoOptions
+      ) {
+        const cur = core.getSaturnConfig().videoOptions;
+        if (cur.internalScale !== activeScale3d) {
+          core.setSaturnVideoOptions({ ...cur, internalScale: activeScale3d as Saturn3dScale });
         }
       }
       const effectiveCalibration = resolveRendererCalibration(

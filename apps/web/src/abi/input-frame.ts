@@ -2,7 +2,7 @@
 // Fixed-size 128-byte binary InputFrame encoder/decoder matching crates/core/api/src/input.rs
 // bit-for-bit, plus backward-compatible 64-byte v1 InputFrame decoder (WMOV v1 compat).
 
-import type { KeyboardLayoutId } from "./types.js";
+import type { KeyboardLayoutId, SystemSlug } from "./types.js";
 
 /** Exact Phase 4.5+ little-endian binary wire size of InputFrame (2x cache-line aligned). */
 export const INPUT_FRAME_BYTES = 128;
@@ -383,8 +383,13 @@ export function upgradeInputFrameV1Bytes(
   return target;
 }
 
-export function padButtonBit(name: string): number {
+export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
   const upper = name.toUpperCase();
+  if (upper === "C" && systemSlug === "saturn") {
+    // Sega Saturn has 13 distinct digital buttons (A/B/C/X/Y/Z + L/R shoulders):
+    // route Saturn face button C to C_RIGHT (bit 22) so it never collides with R shoulder (bit 9).
+    return BUTTON_BITS.C_RIGHT;
+  }
   if (upper in BUTTON_BITS) {
     return BUTTON_BITS[upper as PadButtonName];
   }

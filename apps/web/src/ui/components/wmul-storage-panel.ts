@@ -17,6 +17,8 @@ import {
   PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   PSX_MEDIA_SLOT,
+  SATURN_MEDIA_SLOT,
+  SEGA32X_MEDIA_SLOT,
   SMS_MEDIA_SLOT,
   SNES_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
@@ -46,6 +48,12 @@ import {
   type PceHardwareProfile,
   type PsxControllerMode,
   type PsxRegion,
+  type SaturnCartSlot,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
   type SmsProfile,
   type SnesRegion,
   type SystemSlug,
@@ -74,6 +82,8 @@ import {
   formatPceFirmwareStatus,
   formatPspFirmwareStatus,
   formatPsxFirmwareStatus,
+  formatSaturnFirmwareStatus,
+  formatSega32xFirmwareStatus,
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   formatX68kFirmwareStatus,
@@ -124,6 +134,8 @@ export interface StoragePanelState {
   x68kCowReadOnly?: boolean;
   n64Config?: N64RuntimeConfig | null;
   dcConfig?: DcRuntimeConfig | null;
+  saturnConfig?: SaturnRuntimeConfig | null;
+  sega32xConfig?: Sega32xRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -178,6 +190,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     x68kCowReadOnly: false,
     n64Config: null,
     dcConfig: null,
+    saturnConfig: null,
+    sega32xConfig: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -214,6 +228,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isX68k = this.state.systemSlug === "x68k";
     const isN64 = this.state.systemSlug === "n64";
     const isDc = this.state.systemSlug === "dc";
+    const isSaturn = this.state.systemSlug === "saturn";
+    const is32x = this.state.systemSlug === "32x";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -249,6 +265,12 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const dcFwStatus = isDc
       ? formatDcFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const saturnFwStatus = isSaturn
+      ? formatSaturnFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const sega32xFwStatus = is32x
+      ? formatSega32xFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const x68kFwStatus = isX68k
       ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
@@ -738,6 +760,80 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const saturnRegionVal = this.state.saturnConfig?.region ?? "auto";
+    const saturnCartVal = this.state.saturnConfig?.cartSlot ?? "auto";
+    const saturnPadVal = this.state.saturnConfig?.padMode ?? "standard-6btn";
+    const saturnConfigHtml =
+      isSaturn && saturnFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="saturn-config-card">
+            <h4>Sega Saturn CD-ROM, Cartridge Slot &amp; Backup RAM</h4>
+            <div class="wmul-field">
+              <label for="wmul-saturn-storage-region">Console Region</label>
+              <select id="wmul-saturn-storage-region" class="wmul-select" data-el="saturn-storage-region">
+                <option value="auto" ${saturnRegionVal === "auto" ? "selected" : ""}>Auto (IP.BIN Header)</option>
+                <option value="ntsc-j" ${saturnRegionVal === "ntsc-j" ? "selected" : ""}>NTSC-J (Japan · 59.94 Hz)</option>
+                <option value="ntsc-u" ${saturnRegionVal === "ntsc-u" ? "selected" : ""}>NTSC-U (USA · 59.94 Hz)</option>
+                <option value="pal" ${saturnRegionVal === "pal" ? "selected" : ""}>PAL (Europe · 50.00 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-saturn-storage-cart">Cartridge Slot</label>
+              <select id="wmul-saturn-storage-cart" class="wmul-select" data-el="saturn-storage-cart">
+                <option value="auto" ${saturnCartVal === "auto" ? "selected" : ""}>Auto</option>
+                <option value="none" ${saturnCartVal === "none" ? "selected" : ""}>None</option>
+                <option value="ram-1m" ${saturnCartVal === "ram-1m" ? "selected" : ""}>1 MiB Extended RAM Cart</option>
+                <option value="ram-4m" ${saturnCartVal === "ram-4m" ? "selected" : ""}>4 MiB Extended RAM Cart</option>
+                <option value="bup-512k" ${saturnCartVal === "bup-512k" ? "selected" : ""}>512 KiB Backup Memory Cart</option>
+                <option value="bup-4m" ${saturnCartVal === "bup-4m" ? "selected" : ""}>4 MiB Backup Memory Cart</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-saturn-storage-pad">Controller Mode</label>
+              <select id="wmul-saturn-storage-pad" class="wmul-select" data-el="saturn-storage-pad">
+                <option value="standard-6btn" ${saturnPadVal === "standard-6btn" ? "selected" : ""}>Standard 6-Button Control Pad</option>
+                <option value="3d-pad" ${saturnPadVal === "3d-pad" ? "selected" : ""}>3D Control Pad (Analog LX/LY + LT/RT)</option>
+              </select>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn wmul-btn--accent" title="Hot-swap multi-disc Saturn CD-ROM image (.cue/.chd/.iso/.bin) without resetting">
+                Swap Saturn Disc (.cue/.chd/.iso)
+                <input type="file" hidden accept=".cue,.chd,.iso,.bin,.m3u" data-el="saturn-disc-swap-input" />
+              </label>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${saturnFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="saturn-hle-badge" role="status">
+              ${escapeHtml(saturnFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(saturnFwStatus.noticeText)}</p>
+            <p class="wmul-hint">CD-ROM discs (&gt;64 MiB) stream instantaneously via Worker <code>FileReaderSync</code>. Internal 32 KiB (<code>saturn-bup-int.sav</code>) and Cartridge Backup RAM (<code>saturn-bup-cart.sav</code>) persist automatically to OPFS with 2s debounced flush.</p>
+          </div>
+        `
+        : "";
+
+    const s32xRegionVal = this.state.sega32xConfig?.region ?? "auto";
+    const sega32xConfigHtml =
+      is32x && sega32xFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="32x-config-card">
+            <h4>Sega 32X Region, Boot ROMs &amp; Cartridge Saves</h4>
+            <div class="wmul-field">
+              <label for="wmul-32x-storage-region">Console Region</label>
+              <select id="wmul-32x-storage-region" class="wmul-select" data-el="32x-storage-region">
+                <option value="auto" ${s32xRegionVal === "auto" ? "selected" : ""}>Auto (Cartridge Header)</option>
+                <option value="ntsc-u" ${s32xRegionVal === "ntsc-u" ? "selected" : ""}>NTSC-U (59.92 Hz)</option>
+                <option value="ntsc-j" ${s32xRegionVal === "ntsc-j" ? "selected" : ""}>NTSC-J (59.92 Hz)</option>
+                <option value="pal" ${s32xRegionVal === "pal" ? "selected" : ""}>PAL (49.70 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${sega32xFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="32x-hle-badge" role="status">
+              ${escapeHtml(sega32xFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(sega32xFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Cartridge <code>.32x</code> SRAM and serial EEPROM saves persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -769,7 +865,11 @@ export class WmulStoragePanelElement extends HTMLElement {
                         slot.slotId <= N64_MEDIA_SLOT.MEMPAK4))) ||
                   (isDc &&
                     slot.slotId >= DC_MEDIA_SLOT.VMU_A1 &&
-                    slot.slotId <= DC_MEDIA_SLOT.VMU_D1));
+                    slot.slotId <= DC_MEDIA_SLOT.VMU_D1) ||
+                  (isSaturn &&
+                    (slot.slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL ||
+                      slot.slotId === SATURN_MEDIA_SLOT.BUP_CART)) ||
+                  (is32x && slot.slotId === SEGA32X_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -808,6 +908,14 @@ export class WmulStoragePanelElement extends HTMLElement {
                                           slot.slotId >= DC_MEDIA_SLOT.VMU_A1 &&
                                           slot.slotId <= DC_MEDIA_SLOT.VMU_D1
                                         ? `Auto OPFS 128 KiB VMU ${["A1", "B1", "C1", "D1"][slot.slotId - DC_MEDIA_SLOT.VMU_A1]} (.vmu)`
+                                        : isSaturn && slot.slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+                                          ? `Auto OPFS 32 KiB Internal Backup RAM (saturn-bup-int.sav)`
+                                          : isSaturn && slot.slotId === SATURN_MEDIA_SLOT.BUP_CART
+                                            ? `Auto OPFS Cart Backup RAM (saturn-bup-cart.sav)`
+                                            : is32x &&
+                                                slot.slotId === SEGA32X_MEDIA_SLOT.SAVE &&
+                                                this.state.mediaName
+                                              ? `Auto OPFS 32X Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1098,6 +1206,26 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const saturnFwNoticeHtml =
+      isSaturn && saturnFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${saturnFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="saturn-fw-hle-notice" role="status">
+            ${escapeHtml(saturnFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(saturnFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const sega32xFwNoticeHtml =
+      is32x && sega32xFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${sega32xFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="32x-fw-hle-notice" role="status">
+            ${escapeHtml(sega32xFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(sega32xFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1152,6 +1280,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${x68kConfigHtml}
         ${n64ConfigHtml}
         ${dcConfigHtml}
+        ${saturnConfigHtml}
+        ${sega32xConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1194,6 +1324,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${smsFwNoticeHtml}
         ${x68kFwNoticeHtml}
         ${dcFwNoticeHtml}
+        ${saturnFwNoticeHtml}
+        ${sega32xFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -1342,6 +1474,34 @@ export class WmulStoragePanelElement extends HTMLElement {
       if (!file) return;
       this.emit("wmul:dc-disc-swap", { file, files });
       input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as SaturnRegion;
+      this.emit("wmul:saturn-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-storage-cart"]')?.addEventListener("change", (ev) => {
+      const cartSlot = (ev.target as HTMLSelectElement).value as SaturnCartSlot;
+      this.emit("wmul:saturn-cart-slot-change", { cartSlot });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="saturn-storage-pad"]')?.addEventListener("change", (ev) => {
+      const padMode = (ev.target as HTMLSelectElement).value as SaturnPadMode;
+      this.emit("wmul:saturn-pad-mode-change", { padMode });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="saturn-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      this.emit("wmul:saturn-disc-swap", { file });
+      input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="32x-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as Sega32xRegion;
+      this.emit("wmul:32x-region-change", { region });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

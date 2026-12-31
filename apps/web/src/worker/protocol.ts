@@ -68,6 +68,16 @@ import type {
   ResetKind,
   RewindStats,
   RumbleState,
+  Saturn3dScale,
+  SaturnCartSlot,
+  SaturnPadMode,
+  SaturnRegion,
+  SaturnRuntimeConfig,
+  SaturnVideoOptions,
+  Sega32xPadMode,
+  Sega32xRegion,
+  Sega32xRuntimeConfig,
+  Sega32xVideoOptions,
   SmsProfile,
   SmsRuntimeConfig,
   SmsVideoOptions,
@@ -202,6 +212,24 @@ export type MainToWorkerMessage =
       }>;
       swap?: boolean;
     }
+  | { type: "set-saturn-config"; config: SaturnRuntimeConfig }
+  | { type: "set-saturn-region"; region: SaturnRegion }
+  | { type: "set-saturn-cart-slot"; cartSlot: SaturnCartSlot }
+  | { type: "set-saturn-pad-mode"; padMode: SaturnPadMode }
+  | { type: "set-saturn-video-options"; options: SaturnVideoOptions }
+  | { type: "set-saturn-wasm-jit"; enabled: boolean }
+  | {
+      type: "saturn-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
+  | { type: "set-32x-config"; config: Sega32xRuntimeConfig }
+  | { type: "set-32x-region"; region: Sega32xRegion }
+  | { type: "set-32x-pad-mode"; mode: Sega32xPadMode }
+  | { type: "set-32x-video-options"; options: Sega32xVideoOptions }
+  | { type: "set-32x-wasm-jit"; enabled: boolean }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -278,6 +306,8 @@ export type WorkerToMainMessage =
       x68kCowStats?: X68kCowOverlayStats;
       n64Config?: N64RuntimeConfig;
       dcConfig?: DcRuntimeConfig;
+      saturnConfig?: SaturnRuntimeConfig;
+      sega32xConfig?: Sega32xRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -314,6 +344,7 @@ export type WorkerToMainMessage =
       psx3dScale?: Psx3dScale;
       n643dScale?: N643dScale;
       dc3dScale?: Dc3dScale;
+      saturn3dScale?: Saturn3dScale;
       pspUtilityDialog?: PspUtilityDialogRequest;
       pc98CowStats?: Pc98CowStats | null;
       pc98JitStats?: Pc98JitStats | null;
@@ -561,6 +592,67 @@ export type WorkerToMainMessage =
       name: string;
       backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
       byteLength: number;
+    }
+  | {
+      type: "saturn-config-updated";
+      config: SaturnRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "saturn-region-updated";
+      region: SaturnRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "saturn-cart-slot-updated";
+      cartSlot: SaturnCartSlot;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "saturn-pad-mode-updated";
+      padMode: SaturnPadMode;
+    }
+  | {
+      type: "saturn-video-options-updated";
+      options: SaturnVideoOptions;
+    }
+  | {
+      type: "saturn-wasm-jit-updated";
+      enabled: boolean;
+    }
+  | {
+      type: "saturn-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
+    }
+  | {
+      type: "32x-config-updated";
+      config: Sega32xRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "32x-region-updated";
+      region: Sega32xRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "32x-pad-mode-updated";
+      mode: Sega32xPadMode;
+    }
+  | {
+      type: "32x-video-options-updated";
+      options: Sega32xVideoOptions;
+    }
+  | {
+      type: "32x-wasm-jit-updated";
+      enabled: boolean;
     }
   | {
       type: "psp-utility-dialog";

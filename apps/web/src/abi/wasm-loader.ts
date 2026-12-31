@@ -10,6 +10,8 @@ import {
   packGbDmgPaletteRgb12,
   resolveDcNativeFps,
   resolveGbDmgPalette,
+  resolveSaturnNativeFps,
+  resolveSega32xNativeFps,
 } from "../renderer/calibration.js";
 import {
   validateDcFirmwareBytes,
@@ -18,6 +20,8 @@ import {
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
   validatePsxBiosBytes,
+  validateSaturnFirmwareBytes,
+  validateSega32xFirmwareBytes,
   validateSmsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
@@ -46,6 +50,10 @@ import {
   DEFAULT_PCE_PAD_CONFIG,
   DEFAULT_PCE_VIDEO_OPTIONS,
   DEFAULT_PSX_VIDEO_OPTIONS,
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SATURN_VIDEO_OPTIONS,
+  DEFAULT_SEGA32X_RUNTIME_CONFIG,
+  DEFAULT_SEGA32X_VIDEO_OPTIONS,
   DEFAULT_SMS_VIDEO_OPTIONS,
   DEFAULT_SNES_VIDEO_OPTIONS,
   DEFAULT_X68K_RUNTIME_CONFIG,
@@ -74,6 +82,8 @@ import {
   PSX_MEDIA_SLOT,
   PSX_NTSC_FPS,
   PSX_PAL_FPS,
+  SATURN_MEDIA_SLOT,
+  SEGA32X_MEDIA_SLOT,
   SMS_FM_MODE_CODE,
   SMS_MEDIA_SLOT,
   SMS_NTSC_FPS,
@@ -146,6 +156,16 @@ import {
   type RewindStats,
   type RumblePair,
   type RumbleState,
+  type Saturn3dScale,
+  type SaturnCartSlot,
+  type SaturnPadMode,
+  type SaturnRegion,
+  type SaturnRuntimeConfig,
+  type SaturnVideoOptions,
+  type Sega32xPadMode,
+  type Sega32xRegion,
+  type Sega32xRuntimeConfig,
+  type Sega32xVideoOptions,
   type SmsFmMode,
   type SmsProfile,
   type SmsVideoOptions,
@@ -298,6 +318,30 @@ export interface WasmBridgeMachineInstance {
     widescreen16x9: boolean,
     showVmuLcd: boolean,
   ): void;
+  set_saturn_cart_slot?(cartSlot: string): void;
+  set_saturn_pad_mode?(padMode: string): void;
+  set_saturn_video_options?(
+    scale: number,
+    meshSmoothAlpha: boolean,
+    deinterlaceBob: boolean,
+  ): void;
+  set_saturn_config?(
+    region: string,
+    cartSlot: string,
+    padMode: string,
+    scale: number,
+    meshSmoothAlpha: boolean,
+    deinterlaceBob: boolean,
+    useWasmJit: boolean,
+  ): void;
+  set_use_wasm_jit?(enabled: boolean): void;
+  set_32x_video_options?(compositeBlend: boolean): void;
+  set_32x_config?(
+    region: string,
+    sixButton: boolean,
+    compositeBlend: boolean,
+    useWasmJit: boolean,
+  ): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -426,7 +470,13 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "sms-bios" ||
     key === "gg-bios" ||
     key === "x68k-ipl" ||
-    key === "x68k-scsi"
+    key === "x68k-scsi" ||
+    key === "dc-bios" ||
+    key === "dc-flash" ||
+    key === "saturn-bios" ||
+    key === "32x-g" ||
+    key === "32x-m" ||
+    key === "32x-s"
   ) {
     return "bios";
   }
@@ -650,6 +700,14 @@ export class WasmHybridCore implements CoreInstance {
     maplePorts: [...DEFAULT_DC_RUNTIME_CONFIG.maplePorts] as DcMaplePorts,
     videoOptions: { ...DEFAULT_DC_VIDEO_OPTIONS },
   };
+  private saturnConfig: SaturnRuntimeConfig = {
+    ...DEFAULT_SATURN_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
+  };
+  private sega32xConfig: Sega32xRuntimeConfig = {
+    ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
+  };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -673,6 +731,11 @@ export class WasmHybridCore implements CoreInstance {
       this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_B1);
       this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_C1);
       this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_D1);
+    } else if (slug === "saturn") {
+      // Register Internal 32 KiB + Cartridge Backup RAM slots at boot so first-boot
+      // Backup RAM writes are reported by consumeDirtyMediaSlots() and flushed to OPFS.
+      this.activeWritableSlotIds.add(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+      this.activeWritableSlotIds.add(SATURN_MEDIA_SLOT.BUP_CART);
     }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
@@ -930,6 +993,16 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateDcFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Dreamcast firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "saturn") {
+      const check = validateSaturnFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Saturn firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "32x") {
+      const check = validateSega32xFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Sega 32X firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -2037,6 +2110,203 @@ export class WasmHybridCore implements CoreInstance {
     return true;
   }
 
+  setSaturnRegion(region: SaturnRegion): void {
+    const norm: SaturnRegion =
+      region === "ntsc-j" || region === "ntsc-u" || region === "pal" ? region : "auto";
+    this.saturnConfig = { ...this.saturnConfig, region: norm };
+    this.bridge.set_region?.(norm);
+    if (this.descriptor.slug === "saturn") {
+      const fps = resolveSaturnNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSaturnRegion(): SaturnRegion {
+    return this.saturnConfig.region;
+  }
+
+  setSaturnCartSlot(cartSlot: SaturnCartSlot): void {
+    const norm: SaturnCartSlot =
+      cartSlot === "none" ||
+      cartSlot === "ram-1m" ||
+      cartSlot === "ram-4m" ||
+      cartSlot === "bup-512k" ||
+      cartSlot === "bup-4m"
+        ? cartSlot
+        : "auto";
+    this.saturnConfig = { ...this.saturnConfig, cartSlot: norm };
+    this.bridge.set_saturn_cart_slot?.(norm);
+    if (this.descriptor.slug === "saturn") {
+      const nextStride = norm === "ram-4m" ? 10 : norm === "none" || norm === "bup-512k" || norm === "bup-4m" ? 6 : 8;
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: nextStride,
+      };
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setSaturnPadMode(padMode: SaturnPadMode): void {
+    const norm: SaturnPadMode = padMode === "3d-pad" ? "3d-pad" : "standard-6btn";
+    this.saturnConfig = { ...this.saturnConfig, padMode: norm };
+    this.bridge.set_saturn_pad_mode?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setSaturnUseWasmJit(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.saturnConfig = { ...this.saturnConfig, useWasmJit: norm };
+    this.bridge.set_use_wasm_jit?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setSaturnVideoOptions(options: SaturnVideoOptions): void {
+    const rawScale = options.internalScale;
+    const internalScale: Saturn3dScale =
+      rawScale === 2 || rawScale === 3 || rawScale === 4 ? rawScale : 1;
+    const next: SaturnVideoOptions = {
+      internalScale,
+      meshSmoothAlpha: Boolean(options.meshSmoothAlpha),
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+    };
+    this.saturnConfig = { ...this.saturnConfig, videoOptions: next };
+    this.bridge.set_saturn_video_options?.(
+      next.internalScale,
+      next.meshSmoothAlpha,
+      next.deinterlace === "bob",
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setSaturnConfig(config: SaturnRuntimeConfig): void {
+    this.setSaturnRegion(config.region);
+    this.setSaturnCartSlot(config.cartSlot);
+    this.setSaturnPadMode(config.padMode);
+    this.setSaturnUseWasmJit(config.useWasmJit);
+    this.setSaturnVideoOptions(config.videoOptions);
+    this.bridge.set_saturn_config?.(
+      this.saturnConfig.region,
+      this.saturnConfig.cartSlot,
+      this.saturnConfig.padMode,
+      this.saturnConfig.videoOptions.internalScale,
+      this.saturnConfig.videoOptions.meshSmoothAlpha,
+      this.saturnConfig.videoOptions.deinterlace === "bob",
+      this.saturnConfig.useWasmJit,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSaturnConfig(): SaturnRuntimeConfig {
+    return {
+      region: this.saturnConfig.region,
+      cartSlot: this.saturnConfig.cartSlot,
+      padMode: this.saturnConfig.padMode,
+      useWasmJit: this.saturnConfig.useWasmJit,
+      videoOptions: { ...this.saturnConfig.videoOptions },
+    };
+  }
+
+  swapSaturnDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(SATURN_MEDIA_SLOT.DISC, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapSaturnHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(SATURN_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
+  setSega32xRegion(region: Sega32xRegion): void {
+    const norm: Sega32xRegion =
+      region === "ntsc-u" || region === "ntsc-j" || region === "pal" ? region : "auto";
+    this.sega32xConfig = { ...this.sega32xConfig, region: norm };
+    this.bridge.set_region?.(norm);
+    if (this.descriptor.slug === "32x") {
+      const fps = resolveSega32xNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSega32xRegion(): Sega32xRegion {
+    return this.sega32xConfig.region;
+  }
+
+  setSega32xPadMode(mode: Sega32xPadMode): void {
+    const norm: Sega32xPadMode = mode === "3button" ? "3button" : "6button";
+    this.sega32xConfig = { ...this.sega32xConfig, padMode: norm };
+    this.bridge.set_pad_mode?.(norm === "6button");
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSega32xPadMode(): Sega32xPadMode {
+    return this.sega32xConfig.padMode;
+  }
+
+  setSega32xUseWasmJit(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.sega32xConfig = { ...this.sega32xConfig, useWasmJit: norm };
+    this.bridge.set_use_wasm_jit?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setSega32xVideoOptions(options: Sega32xVideoOptions): void {
+    const next: Sega32xVideoOptions = {
+      compositeBlend: Boolean(options.compositeBlend),
+    };
+    this.sega32xConfig = { ...this.sega32xConfig, videoOptions: next };
+    if (typeof this.bridge.set_32x_video_options === "function") {
+      this.bridge.set_32x_video_options(next.compositeBlend);
+    } else {
+      this.bridge.set_video_options?.(next.compositeBlend);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSega32xVideoOptions(): Sega32xVideoOptions {
+    return { ...this.sega32xConfig.videoOptions };
+  }
+
+  setSega32xConfig(config: Sega32xRuntimeConfig): void {
+    this.setSega32xRegion(config.region);
+    this.setSega32xPadMode(config.padMode);
+    this.setSega32xUseWasmJit(config.useWasmJit);
+    this.setSega32xVideoOptions(config.videoOptions);
+    this.bridge.set_32x_config?.(
+      this.sega32xConfig.region,
+      this.sega32xConfig.padMode === "6button",
+      this.sega32xConfig.videoOptions.compositeBlend,
+      this.sega32xConfig.useWasmJit,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getSega32xConfig(): Sega32xRuntimeConfig {
+    return {
+      region: this.sega32xConfig.region,
+      padMode: this.sega32xConfig.padMode,
+      useWasmJit: this.sega32xConfig.useWasmJit,
+      videoOptions: { ...this.sega32xConfig.videoOptions },
+    };
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2423,6 +2693,12 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "dc") {
       return this.getMediaBytes(DC_MEDIA_SLOT.VMU_A1);
     }
+    if (this.descriptor.slug === "saturn") {
+      return this.getMediaBytes(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+    }
+    if (this.descriptor.slug === "32x") {
+      return this.getMediaBytes(SEGA32X_MEDIA_SLOT.SAVE);
+    }
     return null;
   }
 
@@ -2480,6 +2756,15 @@ export class WasmHybridCore implements CoreInstance {
       this.activeWritableSlotIds.add(DC_MEDIA_SLOT.VMU_A1);
       this.mountedWritableSlots.set(DC_MEDIA_SLOT.VMU_A1, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "saturn" && bytes.byteLength > 0) {
+      this.bridge.mount_media(SATURN_MEDIA_SLOT.BUP_INTERNAL, bytes, true);
+      this.activeWritableSlotIds.add(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+      this.mountedWritableSlots.set(SATURN_MEDIA_SLOT.BUP_INTERNAL, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "32x" && bytes.byteLength > 0) {
+      this.bridge.mount_media(SEGA32X_MEDIA_SLOT.SAVE, bytes, true);
+      this.mountedWritableSlots.set(SEGA32X_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
     }
   }
 
@@ -2526,7 +2811,9 @@ export class WasmHybridCore implements CoreInstance {
             ? 16 * 1024 * 1024
             : this.descriptor.slug === "n64"
               ? 8 * 1024 * 1024
-              : 1024 * 1024;
+              : this.descriptor.slug === "saturn"
+                ? 6 * 1024 * 1024
+                : 1024 * 1024;
         this.ramRegionSize = Math.min(regions[0].size, cap);
       }
     } catch {
@@ -2560,6 +2847,8 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   pc98: "WasmulatorPc98",
   n64: "WasmulatorN64",
   dc: "WasmulatorDc",
+  saturn: "WasmulatorSaturn",
+  "32x": "Wasmulator32x",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {
