@@ -40,6 +40,7 @@ members = [
     "crates/chips/psp-ge",
     "crates/chips/n64-rcp",
     "crates/chips/dc-pvr2",
+    "crates/chips/saturn-vdp",
     "crates/systems/sys-nes",
     "crates/systems/sys-msx",
     "crates/systems/sys-snes",
@@ -116,6 +117,7 @@ wasmulator-snes-coproc = { path = "crates/chips/snes-coproc" }
 wasmulator-psp-ge = { path = "crates/chips/psp-ge" }
 wasmulator-n64-rcp = { path = "crates/chips/n64-rcp" }
 wasmulator-dc-pvr2 = { path = "crates/chips/dc-pvr2" }
+wasmulator-saturn-vdp = { path = "crates/chips/saturn-vdp" }
 
 # Internal system engines
 wasmulator-nes = { path = "crates/systems/sys-nes" }
