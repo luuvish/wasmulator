@@ -1,4 +1,4 @@
-# wasmulator
+# Wasmulator
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/Rust-1.97%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
