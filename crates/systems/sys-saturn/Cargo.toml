@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-saturn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Saturn system engine (Dual Hitachi SH-2 @ 28.636/26.874 MHz with MINIT/SINIT FTI sync & Stage 1 IR / Stage 2A wasm-jit / Stage 2B Cranelift native-jit, SCU 3-level DMA + 14.3 MHz Clean-Room SCU DSP + Timers + INTC, SMPC + RTC + 2P 6-Button & 3D Control Pad, Reused Motorola 68EC000 @ 11.2896 MHz + Yamaha YMF292-F SCSP + 48 kHz Sinc DRC, VDP1/VDP2 + locked WGP1 SHADER_SATURN_VDP1 Virtual RTT, HLE CD-ROM Block .cue/.chd/.iso + CD-DA, 32 KiB Internal Backup RAM + 1/4 MiB RAM & Backup Carts, Clean-Room HLE BIOS + Optional BYO saturn-bios, Action Replay Cheats, Dirty-Page Rewind, Quad-CPU DebugInspector, WasmulatorSaturn) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-jit"]
+wasm-jit = ["wasmulator-cpu-sh2/wasm-jit"]
+native-jit = ["wasm-jit", "wasmulator-cpu-sh2/native-jit"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-cpu-sh2 = { workspace = true, features = ["serde", "std"] }
+wasmulator-cpu-m68k = { workspace = true, features = ["serde", "std"] }
+wasmulator-saturn-vdp = { workspace = true, features = ["serde", "std"] }
+wasmulator-sound-scsp = { workspace = true, features = ["serde", "std"] }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+miniz_oxide = { workspace = true }
