@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Yamaha OPN 4-Operator FM synthesis engine (`YM2203` / `YM2608` / `YM2612`).
+//! Clean-room Yamaha OPN 4-Operator FM synthesis engine (`YM2203` / `YM2608` / `YM2610` / `YM2612`).
 //!
 //! Pure integer fixed-point synthesis with zero heap allocations and zero `dyn`:
-//! - 6 channels × 4 operators (channels `0..3` active on YM2203; `0..6` on YM2608/YM2612)
+//! - 6 channels × 4 operators (channels `0..3` active on YM2203; `0..6` on YM2608/YM2612;
+//!   slots `[1, 2, 4, 5]` active on YM2610)
 //! - 20-bit Phase Generator (11-bit F-Number, 3-bit Block, 4-bit Multiple `0.5x..15x`,
 //!   3-bit signed Detune table indexed by 5-bit Keycode)
 //! - 10-bit Envelope Generator (`0..=1023`, 0.09375 dB/step) with Attack, Decay 1,
@@ -529,8 +530,21 @@ impl FmEngine {
 
     /// Write an FM operator or channel register (`$30..=$B6`) on `port` (`0` = Ch `0..3`, `1` = Ch `3..6`).
     ///
-    /// `allow_pan_lfo` is `true` for YM2608/YM2612 and `false` for YM2203 (which ignores `$B4..$B6`).
+    /// `allow_pan_lfo` is `true` for YM2608/YM2610/YM2612 and `false` for YM2203 (which ignores `$B4..$B6`).
     pub fn write_port_reg(&mut self, port: usize, reg: u8, val: u8, allow_pan_lfo: bool) {
+        self.write_port_reg_masked(port, reg, val, allow_pan_lfo, 0x3F);
+    }
+
+    /// Write an FM operator or channel register (`$30..=$B6`) on `port`, ignoring channel slots
+    /// whose bit is `0` in `channel_mask` (e.g. `0b0011_0110` for YM2610 slots `[1, 2, 4, 5]`).
+    pub fn write_port_reg_masked(
+        &mut self,
+        port: usize,
+        reg: u8,
+        val: u8,
+        allow_pan_lfo: bool,
+        channel_mask: u8,
+    ) {
         let base_ch = port * 3;
         match reg {
             0x30..=0x9F => {
@@ -539,6 +553,9 @@ impl FmEngine {
                     return;
                 }
                 let ch = base_ch + ch_off;
+                if (channel_mask & (1u8 << ch)) == 0 {
+                    return;
+                }
                 let op_idx = REG_SLOT_TO_OP[usize::from((reg >> 2) & 0x03)];
                 let op = &mut self.channels[ch].ops[op_idx];
                 match reg & 0xF0 {
@@ -572,17 +589,23 @@ impl FmEngine {
             }
             0xA0..=0xA2 => {
                 let ch = base_ch + usize::from(reg - 0xA0);
+                if (channel_mask & (1u8 << ch)) == 0 {
+                    return;
+                }
                 let hi = self.channels[ch].fnum_hi_latch;
                 self.channels[ch].block = (hi >> 3) & 0x07;
                 self.channels[ch].fnum = (u16::from(hi & 0x07) << 8) | u16::from(val);
             }
             0xA4..=0xA6 => {
                 let ch = base_ch + usize::from(reg - 0xA4);
+                if (channel_mask & (1u8 << ch)) == 0 {
+                    return;
+                }
                 self.channels[ch].fnum_hi_latch = val & 0x3F;
             }
-            // Channel 3 Special Mode frequency registers (Port 0 only):
+            // Channel 3 / YM2610 Port 0 Ch2 (internal slot 2) Special Mode frequency registers:
             // $A8/$AC -> OP3 (idx 2), $A9/$AD -> OP1 (idx 0), $AA/$AE -> OP2 (idx 1).
-            0xA8..=0xAA if port == 0 => {
+            0xA8..=0xAA if port == 0 && (channel_mask & (1u8 << 2)) != 0 => {
                 let slot = match reg {
                     0xA9 => 0, // OP1
                     0xAA => 1, // OP2
@@ -592,7 +615,7 @@ impl FmEngine {
                 self.ch3_op_block[slot] = (hi >> 3) & 0x07;
                 self.ch3_op_fnum[slot] = (u16::from(hi & 0x07) << 8) | u16::from(val);
             }
-            0xAC..=0xAE if port == 0 => {
+            0xAC..=0xAE if port == 0 && (channel_mask & (1u8 << 2)) != 0 => {
                 let slot = match reg {
                     0xAD => 0, // OP1
                     0xAE => 1, // OP2
@@ -602,11 +625,17 @@ impl FmEngine {
             }
             0xB0..=0xB2 => {
                 let ch = base_ch + usize::from(reg - 0xB0);
+                if (channel_mask & (1u8 << ch)) == 0 {
+                    return;
+                }
                 self.channels[ch].feedback = (val >> 3) & 0x07;
                 self.channels[ch].algorithm = val & 0x07;
             }
             0xB4..=0xB6 if allow_pan_lfo => {
                 let ch = base_ch + usize::from(reg - 0xB4);
+                if (channel_mask & (1u8 << ch)) == 0 {
+                    return;
+                }
                 self.channels[ch].pan_left = (val & 0x80) != 0;
                 self.channels[ch].pan_right = (val & 0x40) != 0;
                 self.channels[ch].ams = (val >> 4) & 0x03;
@@ -670,6 +699,20 @@ impl FmEngine {
         stereo_pan: bool,
         ym2612_dac: Option<(bool, i32, bool)>,
     ) -> (i32, i32) {
+        let mask = (1u8 << active_channels.min(6)) - 1;
+        self.step_sample_masked(mask, stereo_pan, ym2612_dac)
+    }
+
+    /// Advance the FM engine by one internal FM sample using an explicit 6-bit `channel_mask`
+    /// (`0b00_0111` for 3-ch, `0b11_1111` for 6-ch, `0b11_0110` for YM2610 slots `[1, 2, 4, 5]`).
+    ///
+    /// Disabled slots are never stepped or mixed and always clear `last_output = 0`.
+    pub fn step_sample_masked(
+        &mut self,
+        channel_mask: u8,
+        stereo_pan: bool,
+        ym2612_dac: Option<(bool, i32, bool)>,
+    ) -> (i32, i32) {
         // 1. Advance global LFO (when enabled)
         if self.lfo_enable {
             self.lfo_sub_counter = self.lfo_sub_counter.wrapping_add(1);
@@ -695,8 +738,11 @@ impl FmEngine {
         let mut mix_l: i32 = 0;
         let mut mix_r: i32 = 0;
 
-        let count = active_channels.min(6);
-        for ch in 0..count {
+        for ch in 0..6 {
+            if (channel_mask & (1u8 << ch)) == 0 {
+                self.channels[ch].last_output = 0;
+                continue;
+            }
             let ams = self.channels[ch].ams;
             let pms = self.channels[ch].pms;
             let am_atten = if stereo_pan {
@@ -841,11 +887,6 @@ impl FmEngine {
                 mix_l += ch_out;
                 mix_r += ch_out;
             }
-        }
-
-        // Clear unused channels' last_output when fewer than 6 channels are active.
-        for ch in count..6 {
-            self.channels[ch].last_output = 0;
         }
 
         // 3. End transient CSM pulse after operators have had their key-on sample.

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! Tier 1 verification tests for `wasmulator-sound-opn` (`YM2203` / `YM2608` / `YM2612`).
+//! Tier 1 verification tests for `wasmulator-sound-opn` (`YM2203` / `YM2608` / `YM2610` / `YM2612`).
 
 use wasmulator_sound_opn::tables::{EXP_TABLE, LOGSIN_TABLE};
 use wasmulator_sound_opn::{
-    encode_sample, EgState, NoIoPorts, OpnChip, OpnSnapshot, OpnVariant, PsgIoPorts,
-    ADPCM_RAM_SIZE, STATUS_BRDY, STATUS_EOS, STATUS_PCM_BUSY, STATUS_TIMER_A, STATUS_TIMER_B,
-    STATUS_ZERO, YM2608_DEVICE_ID,
+    decode_adpcm_a_nibble, encode_adpcm_a_sample, encode_sample, AdpcmRomRead, EgState, NoAdpcmRom,
+    NoIoPorts, OpnChip, OpnSnapshot, OpnVariant, PsgIoPorts, ADPCM_A_ACC_MAX, ADPCM_A_ACC_MIN,
+    ADPCM_A_STEP_INC, ADPCM_A_STEP_TABLE, ADPCM_RAM_SIZE, STATUS_BRDY, STATUS_EOS, STATUS_PCM_BUSY,
+    STATUS_TIMER_A, STATUS_TIMER_B, STATUS_ZERO, YM2608_DEVICE_ID, YM2610_STATUS_ADPCM_A_MASK,
+    YM2610_STATUS_ADPCM_B_EOS, YM2610_STATUS_EOS_MASK,
 };
 
 const PC88_YM2203_CLOCK: u32 = 3_993_600;
 const PC88_YM2608_CLOCK: u32 = 7_987_200;
+const NEOGEO_YM2610_CLOCK: u32 = 8_000_000;
 const MD_YM2612_CLOCK: u32 = 7_670_454;
 
 /// Helper configuring a rich 4-operator patch on Port 0 channel `ch` (`0..3`).
@@ -824,16 +827,45 @@ fn ym2612_ch6_dac_panning_and_optional_ladder_effect() {
 fn savestate_roundtrip_is_bit_exact_across_all_variants() {
     let mut io = NoIoPorts;
 
+    // Build deterministic synthetic V-ROM data for YM2610 streaming round-trip
+    let mut vrom_a = vec![0u8; 1024];
+    let mut vrom_b = vec![0u8; 1024];
+    {
+        let mut acc_a = 0i32;
+        let mut step_a = 0u8;
+        let mut sig_b = 0i32;
+        let mut step_b = wasmulator_sound_opn::ADPCM_STEP_MIN;
+        for i in 0..1024 {
+            let s0_a = ((i as f64 * 2.0 * 0.22).sin() * 1400.0) as i16;
+            let s1_a = (((i as f64 * 2.0 + 1.0) * 0.22).sin() * 1400.0) as i16;
+            let hi_a = encode_adpcm_a_sample(s0_a, &mut acc_a, &mut step_a);
+            let lo_a = encode_adpcm_a_sample(s1_a, &mut acc_a, &mut step_a);
+            vrom_a[i] = (hi_a << 4) | (lo_a & 0x0F);
+
+            let s0_b = ((i as f64 * 2.0 * 0.17).sin() * 18_000.0) as i16;
+            let s1_b = (((i as f64 * 2.0 + 1.0) * 0.17).sin() * 18_000.0) as i16;
+            let hi_b = encode_sample(s0_b, &mut sig_b, &mut step_b);
+            let lo_b = encode_sample(s1_b, &mut sig_b, &mut step_b);
+            vrom_b[i] = (hi_b << 4) | (lo_b & 0x0F);
+        }
+    }
+
     for &(variant, clock) in &[
         (OpnVariant::Ym2203, PC88_YM2203_CLOCK),
         (OpnVariant::Ym2608, PC88_YM2608_CLOCK),
+        (OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK),
         (OpnVariant::Ym2612, MD_YM2612_CLOCK),
     ] {
         let mut chip = OpnChip::new(variant, clock);
 
         // Configure rich active state: FM + SSG-EG + Timers + variant extras
-        setup_rich_4op_patch(&mut chip, 0, 3, 6);
-        chip.write_reg_port0(0x9C, 0x0A, &mut io); // SSG-EG alternating on Ch0 S4
+        let fm_ch = if matches!(variant, OpnVariant::Ym2610) {
+            1
+        } else {
+            0
+        };
+        setup_rich_4op_patch(&mut chip, fm_ch, 3, 6);
+        chip.write_reg_port0(0x9C + fm_ch, 0x0A, &mut io); // SSG-EG alternating on S4
         chip.write_reg_port0(0x24, 0xF0, &mut io);
         chip.write_reg_port0(0x25, 0x02, &mut io);
         chip.write_reg_port0(0x26, 0xFA, &mut io);
@@ -869,6 +901,38 @@ fn savestate_roundtrip_is_bit_exact_across_all_variants() {
                 chip.write_reg_port1(0x0B, 0xE0, &mut io);
                 chip.write_reg_port1(0x00, 0xB0, &mut io); // Active repeating ADPCM
             }
+            OpnVariant::Ym2610 => {
+                // SSG tone + LFO + active ADPCM-A ch 0 & 2 + active repeating ADPCM-B
+                chip.write_reg_port0(0x00, 120, &mut io);
+                chip.write_reg_port0(0x07, 0x3E, &mut io);
+                chip.write_reg_port0(0x08, 0x0C, &mut io);
+                chip.write_reg_port0(0x22, 0x0D, &mut io);
+                chip.write_reg_port0(0x1C, 0xBF, &mut io);
+                chip.write_reg_port0(0x1C, 0x00, &mut io);
+                // ADPCM-A ch 0 (0x0000..0x0003) & ch 2 (0x0001..0x0002)
+                chip.write_reg_port1(0x01, 60, &mut io);
+                chip.write_reg_port1(0x08, 0xDF, &mut io);
+                chip.write_reg_port1(0x10, 0x00, &mut io);
+                chip.write_reg_port1(0x18, 0x00, &mut io);
+                chip.write_reg_port1(0x20, 0x03, &mut io);
+                chip.write_reg_port1(0x28, 0x00, &mut io);
+                chip.write_reg_port1(0x0A, 0x9C, &mut io);
+                chip.write_reg_port1(0x12, 0x01, &mut io);
+                chip.write_reg_port1(0x1A, 0x00, &mut io);
+                chip.write_reg_port1(0x22, 0x02, &mut io);
+                chip.write_reg_port1(0x2A, 0x00, &mut io);
+                chip.write_reg_port1(0x00, 0x05, &mut io);
+                // ADPCM-B repeating (0x0000..0x0002)
+                chip.write_reg_port0(0x11, 0xC0, &mut io);
+                chip.write_reg_port0(0x12, 0x00, &mut io);
+                chip.write_reg_port0(0x13, 0x00, &mut io);
+                chip.write_reg_port0(0x14, 0x02, &mut io);
+                chip.write_reg_port0(0x15, 0x00, &mut io);
+                chip.write_reg_port0(0x19, 0x00, &mut io);
+                chip.write_reg_port0(0x1A, 0x60, &mut io);
+                chip.write_reg_port0(0x1B, 0xD0, &mut io);
+                chip.write_reg_port0(0x10, 0x90, &mut io);
+            }
             OpnVariant::Ym2612 => {
                 chip.set_ladder_effect(true);
                 chip.write_reg_port0(0x22, 0x0E, &mut io);
@@ -878,23 +942,42 @@ fn savestate_roundtrip_is_bit_exact_across_all_variants() {
         }
 
         // Advance partway through playback before taking snapshot
+        let mut rom_a = vrom_a.as_slice();
+        let mut rom_b = vrom_b.as_slice();
         for _ in 0..333 {
-            chip.step_sample(&mut io);
+            chip.step_sample_with_rom(&mut io, &mut rom_a, &mut rom_b);
         }
 
         let snap = chip.save_snapshot();
         if matches!(variant, OpnVariant::Ym2608) {
             assert_eq!(snap.adpcm.as_ref().unwrap().ram.len(), ADPCM_RAM_SIZE);
             assert_eq!(snap.adpcm.as_ref().unwrap().ram[ADPCM_RAM_SIZE - 1], 0xEE);
+            assert!(snap.adpcm_a.is_none());
+            assert!(snap.adpcm_b_rom.is_none());
         } else {
             assert!(
                 snap.adpcm.is_none(),
-                "Non-YM2608 snapshots must not include ADPCM RAM"
+                "Non-YM2608 snapshots must not include 256 KiB ADPCM RAM"
             );
+            if matches!(variant, OpnVariant::Ym2610) {
+                assert!(snap.adpcm_a.is_some());
+                assert!(snap.adpcm_b_rom.is_some());
+                assert!(snap.rhythm.is_none());
+            } else {
+                assert!(snap.adpcm_a.is_none());
+                assert!(snap.adpcm_b_rom.is_none());
+            }
         }
 
         // Round-trip via postcard binary serialization
         let bytes = postcard::to_allocvec(&snap).expect("postcard serialize");
+        if matches!(variant, OpnVariant::Ym2610) {
+            assert!(
+                bytes.len() < 2048,
+                "YM2610 OpnSnapshot must remain compact without V-ROM bytes (got {} bytes)",
+                bytes.len()
+            );
+        }
         let decoded: OpnSnapshot = postcard::from_bytes(&bytes).expect("postcard deserialize");
         assert_eq!(snap, decoded);
 
@@ -904,21 +987,23 @@ fn savestate_roundtrip_is_bit_exact_across_all_variants() {
 
         // Run both original and restored chips for 2000 samples: must be BIT-EXACT!
         for sample_idx in 0..2000 {
-            let (l1, r1) = chip.step_sample(&mut io);
-            let (l2, r2) = restored.step_sample(&mut io);
+            let (l1, r1) = chip.step_sample_with_rom(&mut io, &mut rom_a, &mut rom_b);
+            let (l2, r2) = restored.step_sample_with_rom(&mut io, &mut rom_a, &mut rom_b);
             assert_eq!(
                 (l1.to_bits(), r1.to_bits()),
                 (l2.to_bits(), r2.to_bits()),
                 "Bit-exact divergence on {variant:?} at sample {sample_idx}"
             );
+            assert_eq!(chip.read_status(), restored.read_status());
             assert_eq!(chip.read_status_ext(), restored.read_status_ext());
             assert_eq!(chip.irq_pending(), restored.irq_pending());
         }
     }
 
-    // Also verify JSON serialization round-trip for YM2203 & YM2612 snapshots
+    // Also verify JSON serialization round-trip for YM2203, YM2610 & YM2612 snapshots
     for &(variant, clock) in &[
         (OpnVariant::Ym2203, PC88_YM2203_CLOCK),
+        (OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK),
         (OpnVariant::Ym2612, MD_YM2612_CLOCK),
     ] {
         let mut chip = OpnChip::new(variant, clock);
@@ -1075,4 +1160,715 @@ fn ym2608_rhythm_levels_and_adpcm_x1_dram_and_cpu_mode() {
         }
     }
     assert!(cpu_peak > 0.05, "CPU-driven ADPCM playback must emit audio");
+}
+
+/// Helper configuring a clean sine carrier on S4 of Port `port` (`0` or `1`) channel offset `ch_off` (`0..3`).
+fn setup_sine_on_port_ch(chip: &mut OpnChip, port: usize, ch_off: u8, pan_reg: u8, fnum_hi: u8) {
+    let mut io = NoIoPorts;
+    let mut write_port = |reg: u8, val: u8| {
+        if port == 0 {
+            chip.write_reg_port0(reg, val, &mut io);
+        } else {
+            chip.write_reg_port1(reg, val, &mut io);
+        }
+    };
+    write_port(0x3C + ch_off, 0x01); // S4 MUL=1
+    write_port(0x4C + ch_off, 0x00); // S4 TL=0
+    write_port(0x5C + ch_off, 0x1F); // S4 AR=31 (instant)
+    write_port(0x6C + ch_off, 0x00); // D1R=0
+    write_port(0x8C + ch_off, 0x0F); // SL=0, RR=15
+    write_port(0xB0 + ch_off, 0x07); // Alg 7
+    write_port(0xB4 + ch_off, pan_reg);
+    write_port(0xA4 + ch_off, fnum_hi);
+    write_port(0xA0 + ch_off, 0x3B);
+}
+
+#[test]
+fn ym2610_clocking_four_fm_channels_slot_mapping_and_zero_leakage() {
+    let mut io = NoIoPorts;
+    let mut chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+
+    assert_eq!(chip.variant(), OpnVariant::Ym2610);
+    assert_eq!(chip.clock_hz(), NEOGEO_YM2610_CLOCK);
+    assert_eq!(chip.clocks_per_sample(), 144);
+    assert!((chip.sample_rate_hz() - (8_000_000.0 / 144.0)).abs() < 1e-6);
+    assert!(chip.psg().is_some());
+    assert!(chip.adpcm_a().is_some());
+    assert!(chip.adpcm_b_ym2610().is_some());
+    assert!(chip.rhythm().is_none());
+    assert!(chip.adpcm().is_none());
+    assert!(chip.adpcm_ram().is_empty());
+    assert!(chip.adpcm_ram_mut().is_none());
+
+    // 1. Attempts to configure or key-on non-existent FM slots 0 (Port 0 ch 0) and 3 (Port 1 ch 0)
+    //    must be completely ignored and NEVER leak audio!
+    setup_sine_on_port_ch(&mut chip, 0, 0, 0xC0, (4 << 3) | 0x04);
+    setup_sine_on_port_ch(&mut chip, 1, 0, 0xC0, (4 << 3) | 0x04);
+    for &key_ch in &[0u8, 3, 4, 7] {
+        chip.write_reg_port0(0x28, 0xF0 | key_ch, &mut io);
+    }
+    assert_eq!(chip.fm().channels[0].fnum, 0);
+    assert_eq!(chip.fm().channels[3].fnum, 0);
+    assert!(!chip.fm().channels[0].ops[3].key_on);
+    assert!(!chip.fm().channels[3].ops[3].key_on);
+    for _ in 0..256 {
+        let (l, r) = chip.step_sample(&mut io);
+        assert_eq!(l, 0.0, "YM2610 slot 0/3 must never leak Left audio");
+        assert_eq!(r, 0.0, "YM2610 slot 0/3 must never leak Right audio");
+    }
+
+    // 2. All 4 hardware FM channels:
+    //    Port 0 ch 1 -> slot 1 ($28 bit 1), Port 0 ch 2 -> slot 2 ($28 bit 2),
+    //    Port 1 ch 1 -> slot 4 ($28 bit 5), Port 1 ch 2 -> slot 5 ($28 bit 6).
+    let cases: [(usize, u8, u8, usize, u8); 4] = [
+        (0, 1, 1, 1, 0x80), // Port 0 ch 1 -> slot 1, Left-only
+        (0, 2, 2, 2, 0x40), // Port 0 ch 2 -> slot 2, Right-only
+        (1, 1, 5, 4, 0x80), // Port 1 ch 1 -> slot 4, Left-only
+        (1, 2, 6, 5, 0x40), // Port 1 ch 2 -> slot 5, Right-only
+    ];
+    for &(port, ch_off, key_bits, expected_slot, pan) in &cases {
+        let mut c = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+        setup_sine_on_port_ch(&mut c, port, ch_off, pan, (4 << 3) | 0x04);
+        c.write_reg_port0(0x28, 0x80 | key_bits, &mut io); // Key-on S4
+        assert!(
+            c.fm().channels[expected_slot].ops[3].key_on,
+            "Key-on 0x{:02X} must activate internal FM slot {expected_slot}",
+            0x80 | key_bits
+        );
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        for _ in 0..256 {
+            let (l, r) = c.step_sample(&mut io);
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+        }
+        if pan == 0x80 {
+            assert!(peak_l > 0.08, "Slot {expected_slot} must sound on Left");
+            assert_eq!(peak_r, 0.0, "Slot {expected_slot} must be silent on Right");
+        } else {
+            assert_eq!(peak_l, 0.0, "Slot {expected_slot} must be silent on Left");
+            assert!(peak_r > 0.08, "Slot {expected_slot} must sound on Right");
+        }
+    }
+
+    // 3. Port 0 Channel 2 (internal slot 2) supports 4-op Extended Mode & CSM Mode via $27 bits 7..6
+    let mut ext = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    ext.write_reg_port0(0x27, 0x40, &mut io); // Extended 4-op mode
+    for &off in &[0x00u8, 0x04, 0x08, 0x0C] {
+        ext.write_reg_port0(0x30 + off + 2, 0x01, &mut io);
+        ext.write_reg_port0(0x40 + off + 2, 0x10, &mut io);
+        ext.write_reg_port0(0x50 + off + 2, 0x1F, &mut io);
+        ext.write_reg_port0(0x80 + off + 2, 0x0F, &mut io);
+    }
+    ext.write_reg_port0(0xB2, 0x07, &mut io);
+    ext.write_reg_port0(0xA6, (3 << 3) | 0x03, &mut io);
+    ext.write_reg_port0(0xA2, 0x17, &mut io);
+    ext.write_reg_port0(0xAD, (4 << 3) | 0x04, &mut io);
+    ext.write_reg_port0(0xA9, 0x2D, &mut io);
+    ext.write_reg_port0(0xAE, (5 << 3) | 0x05, &mut io);
+    ext.write_reg_port0(0xAA, 0x53, &mut io);
+    ext.write_reg_port0(0xAC, (6 << 3) | 0x06, &mut io);
+    ext.write_reg_port0(0xA8, 0x7B, &mut io);
+    ext.write_reg_port0(0x28, 0xF2, &mut io);
+    for _ in 0..128 {
+        ext.step_sample(&mut io);
+    }
+    let phases: [u32; 4] = core::array::from_fn(|i| ext.fm().channels[2].ops[i].phase);
+    assert_ne!(phases[0], phases[1]);
+    assert_ne!(phases[1], phases[2]);
+    assert_ne!(phases[2], phases[3]);
+
+    // CSM mode on YM2610 slot 2 ($27 = 0x81)
+    let mut csm = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    for &off in &[0x00u8, 0x04, 0x08, 0x0C] {
+        csm.write_reg_port0(0x30 + off + 2, 0x01, &mut io);
+        csm.write_reg_port0(0x40 + off + 2, 0x08, &mut io);
+        csm.write_reg_port0(0x50 + off + 2, 0x1F, &mut io);
+        csm.write_reg_port0(0x80 + off + 2, 0x08, &mut io);
+    }
+    csm.write_reg_port0(0xB2, 0x07, &mut io);
+    csm.write_reg_port0(0xA6, (4 << 3) | 0x04, &mut io);
+    csm.write_reg_port0(0xA2, 0x20, &mut io);
+    csm.write_reg_port0(0xAD, (4 << 3) | 0x05, &mut io);
+    csm.write_reg_port0(0xA9, 0x40, &mut io);
+    csm.write_reg_port0(0xAE, (5 << 3) | 0x03, &mut io);
+    csm.write_reg_port0(0xAA, 0x10, &mut io);
+    csm.write_reg_port0(0xAC, (5 << 3) | 0x06, &mut io);
+    csm.write_reg_port0(0xA8, 0x00, &mut io);
+    csm.write_reg_port0(0x24, (1016 >> 2) as u8, &mut io);
+    csm.write_reg_port0(0x25, (1016 & 3) as u8, &mut io);
+    csm.write_reg_port0(0x27, 0x81, &mut io); // CSM + Timer A load (period = 8 samples)
+    for _ in 0..7 {
+        assert_eq!(csm.step_sample(&mut io), (0.0, 0.0));
+    }
+    let mut csm_peak = 0.0f32;
+    for _ in 0..48 {
+        csm_peak = csm_peak.max(csm.step_sample(&mut io).0.abs());
+    }
+    assert!(
+        csm_peak > 0.1,
+        "YM2610 CSM must emit slot-2 pulses (peak={csm_peak})"
+    );
+
+    // 4. Global LFO ($22) modulates YM2610 FM channels
+    let mut lfo_off = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut lfo_on = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    for (c, en) in [(&mut lfo_off, false), (&mut lfo_on, true)] {
+        if en {
+            c.write_reg_port0(0x22, 0x0F, &mut io);
+        }
+        setup_sine_on_port_ch(c, 1, 1, 0xF7, (4 << 3) | 0x04); // Slot 4, AMS=3, PMS=7
+        c.write_reg_port1(0x6C + 1, 0x80, &mut io); // AM-ON = 1
+        c.write_reg_port0(0x28, 0x85, &mut io); // Key-on slot 4
+    }
+    let mut lfo_diff = 0.0f64;
+    for _ in 0..1024 {
+        let (a, _) = lfo_off.step_sample(&mut io);
+        let (b, _) = lfo_on.step_sample(&mut io);
+        lfo_diff += f64::from((a - b).abs());
+    }
+    assert!(lfo_diff > 5.0, "YM2610 LFO must modulate FM output");
+}
+
+#[test]
+fn ym2610_ssg_three_channels_and_io_ports_ignored() {
+    let mut io = MockJoypadIo {
+        port_a_in: 0xAA,
+        port_b_in: 0x55,
+        port_a_out: 0,
+        port_b_out: 0,
+    };
+    let mut chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+
+    // YM2610 has SSG $00..=$0D only; $0E/$0F external I/O ports do not exist on YM2610
+    chip.write_reg_port0(0x07, 0xC0 | 0x3E, &mut io);
+    chip.write_reg_port0(0x0E, 0x12, &mut io);
+    chip.write_reg_port0(0x0F, 0x34, &mut io);
+    assert_eq!(io.port_a_out, 0);
+    assert_eq!(io.port_b_out, 0);
+    chip.write_addr_port0(0x0E);
+    assert_eq!(chip.read_data(&mut io), 0x00);
+    chip.write_addr_port0(0x0F);
+    assert_eq!(chip.read_data(&mut io), 0x00);
+
+    // SSG register write + readback ($00..=$0D) and audible square-wave tone on Ch A
+    // Period = 284 -> f = 8_000_000 / (64 * 284) = 440.14 Hz
+    chip.write_reg_port0(0x00, (284 & 0xFF) as u8, &mut io);
+    chip.write_reg_port0(0x01, (284 >> 8) as u8, &mut io);
+    chip.write_reg_port0(0x08, 0x0F, &mut io);
+    chip.write_addr_port0(0x00);
+    assert_eq!(chip.read_data(&mut io), (284 & 0xFF) as u8);
+    chip.write_addr_port0(0x01);
+    assert_eq!(chip.read_data(&mut io), (284 >> 8) as u8);
+
+    let mut min_s = f32::MAX;
+    let mut max_s = f32::MIN;
+    let mut rising = 0u32;
+    let mut prev = 0.0f32;
+    for _ in 0..4096 {
+        let (l, r) = chip.step_sample(&mut io);
+        assert_eq!(l, r, "YM2610 SSG must be mono centered");
+        min_s = min_s.min(l);
+        max_s = max_s.max(l);
+        if prev <= 0.01 && l > 0.01 {
+            rising += 1;
+        }
+        prev = l;
+    }
+    assert!(max_s - min_s > 0.05, "YM2610 SSG tone must be audible");
+    // 4096 / 55555.56 s * 440.14 Hz ≈ 32.45 cycles
+    assert!(
+        (30..=35).contains(&rising),
+        "Expected ~32 SSG cycles at 440 Hz (got {rising})"
+    );
+}
+
+#[test]
+fn ym2610_adpcm_a_decoder_golden_step_table_and_clamping() {
+    // Verify 49-entry step table bounds and strict monotonicity
+    assert_eq!(ADPCM_A_STEP_TABLE.len(), 49);
+    assert_eq!(ADPCM_A_STEP_TABLE[0], 16);
+    assert_eq!(ADPCM_A_STEP_TABLE[48], 1552);
+    assert_eq!(ADPCM_A_STEP_INC, [-1, -1, -1, -1, 2, 5, 7, 9]);
+    for w in ADPCM_A_STEP_TABLE.windows(2) {
+        assert!(w[1] > w[0], "ADPCM-A step table must strictly increase");
+    }
+
+    // Golden nibble decode verification:
+    // Initial: acc=0, idx=0 (step=16)
+    // nib=0x07 (+, mag=7): delta=(15*16)>>3 = 30 -> acc=30, idx=0+9=9 (step=37)
+    // nib=0x0F (-, mag=7): delta=(15*37)>>3 = 69 -> acc=-39, idx=9+9=18 (step=88)
+    // nib=0x04 (+, mag=4): delta=(9*88)>>3 = 99 -> acc=60, idx=18+2=20 (step=107)
+    // nib=0x00 (+, mag=0): delta=(1*107)>>3 = 13 -> acc=73, idx=20-1=19
+    let mut acc = 0i32;
+    let mut idx = 0u8;
+    assert_eq!(decode_adpcm_a_nibble(0x07, &mut acc, &mut idx), 30);
+    assert_eq!(idx, 9);
+    assert_eq!(decode_adpcm_a_nibble(0x0F, &mut acc, &mut idx), -39);
+    assert_eq!(idx, 18);
+    assert_eq!(decode_adpcm_a_nibble(0x04, &mut acc, &mut idx), 60);
+    assert_eq!(idx, 20);
+    assert_eq!(decode_adpcm_a_nibble(0x00, &mut acc, &mut idx), 73);
+    assert_eq!(idx, 19);
+
+    // Positive saturation to 12-bit signed max (+2047) and step_index clamp to 48
+    for _ in 0..16 {
+        decode_adpcm_a_nibble(0x07, &mut acc, &mut idx);
+    }
+    assert_eq!(acc, ADPCM_A_ACC_MAX);
+    assert_eq!(idx, 48);
+
+    // Negative saturation to 12-bit signed min (-2048)
+    for _ in 0..16 {
+        decode_adpcm_a_nibble(0x0F, &mut acc, &mut idx);
+    }
+    assert_eq!(acc, ADPCM_A_ACC_MIN);
+
+    // Step index decays cleanly down to 0 and never underflows
+    for _ in 0..64 {
+        decode_adpcm_a_nibble(0x00, &mut acc, &mut idx);
+    }
+    assert_eq!(idx, 0);
+}
+
+struct SpyBankRom {
+    accessed_addrs: Vec<u32>,
+    pattern_byte: u8,
+}
+
+impl AdpcmRomRead for SpyBankRom {
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        self.accessed_addrs.push(addr);
+        self.pattern_byte
+    }
+}
+
+#[test]
+fn ym2610_adpcm_a_six_channels_clock_pan_level_keyoff_bank_wrap_and_eos() {
+    let mut io = NoIoPorts;
+    let mut no_b = NoAdpcmRom;
+
+    // Encode a clean 256-byte (512-nibble) ADPCM-A sine wave
+    let mut rom_a_buf = [0u8; 256];
+    {
+        let mut acc = 0i32;
+        let mut idx = 0u8;
+        for (i, slot) in rom_a_buf.iter_mut().enumerate() {
+            let s0 = ((i as f64 * 2.0 * 0.25).sin() * 1500.0) as i16;
+            let s1 = (((i as f64 * 2.0 + 1.0) * 0.25).sin() * 1500.0) as i16;
+            let hi = encode_adpcm_a_sample(s0, &mut acc, &mut idx);
+            let lo = encode_adpcm_a_sample(s1, &mut acc, &mut idx);
+            *slot = (hi << 4) | (lo & 0x0F);
+        }
+    }
+
+    // 1. Test all 6 ADPCM-A channels: alternating L/R pan, exact 18.5185 kHz (3 FM samples/nibble)
+    //    clocking, EOS bit (1 << ch) on Port 1 status, and zero leakage onto Port 0 status / IRQ.
+    for ch in 0..6u8 {
+        let mut chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+        let mut rom_a = rom_a_buf.as_slice();
+        let pan = if ch.is_multiple_of(2) { 0x80 } else { 0x40 };
+        chip.write_reg_port1(0x01, 63, &mut io); // Master ATL = max (0 dB)
+        chip.write_reg_port1(0x08 + ch, pan | 31, &mut io); // Channel IL = max (0 dB)
+        chip.write_reg_port1(0x10 + ch, 0x00, &mut io); // Start = 0x0000 -> 0x00_0000
+        chip.write_reg_port1(0x18 + ch, 0x00, &mut io);
+        chip.write_reg_port1(0x20 + ch, 0x00, &mut io); // End = 0x0000 -> 0x00_00FF (256 bytes = 512 nibbles)
+        chip.write_reg_port1(0x28 + ch, 0x00, &mut io);
+        chip.write_reg_port1(0x00, 1 << ch, &mut io); // Key-on channel `ch`
+
+        // Verify 3-sample zero-order hold (18.5185 kHz = 1/3 FM sample rate)
+        let s0 = chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+        let s1 = chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+        let s2 = chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+        assert_eq!(s0, s1, "ADPCM-A must hold sample across 3 FM clocks");
+        assert_eq!(s1, s2, "ADPCM-A must hold sample across 3 FM clocks");
+
+        let mut peak_active = if ch.is_multiple_of(2) {
+            s0.0.abs()
+        } else {
+            s0.1.abs()
+        };
+        let mut peak_silent = if ch.is_multiple_of(2) {
+            s0.1.abs()
+        } else {
+            s0.0.abs()
+        };
+        let mut eos_at = None;
+        for step in 3..1600 {
+            let (l, r) = chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+            let (a, s) = if ch.is_multiple_of(2) { (l, r) } else { (r, l) };
+            peak_active = peak_active.max(a.abs());
+            peak_silent = peak_silent.max(s.abs());
+            if chip.read_status_ext() != 0 && eos_at.is_none() {
+                eos_at = Some(step);
+            }
+        }
+        assert!(
+            peak_active > 0.05,
+            "ADPCM-A ch {ch} must be audible (peak={peak_active})"
+        );
+        assert_eq!(peak_silent, 0.0, "ADPCM-A ch {ch} unpanned side must be 0");
+        // 512 nibbles, nibble 0 at step 0, nibble 511 at step 511 * 3 = 1533
+        assert_eq!(
+            eos_at,
+            Some(511 * 3),
+            "ADPCM-A ch {ch} must raise EOS at exact 18.5185 kHz tick 511*3"
+        );
+        assert_eq!(chip.read_status_ext(), 1 << ch);
+        assert_eq!(
+            chip.read_status(),
+            0,
+            "ADPCM-A EOS must not appear on Port 0 timer status"
+        );
+        assert!(
+            !chip.irq_pending(),
+            "ADPCM-A EOS must not assert YM2610 IRQ"
+        );
+    }
+
+    // 2. Master attenuation ($01=0 mutes) & per-channel attenuation (31 > 15) & Key-Off dump ($00 bit 7)
+    let mut measure_adpcm_a_peak = |master: u8, ch_lvl: u8| -> f32 {
+        let mut c = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+        let mut rom_a = rom_a_buf.as_slice();
+        c.write_reg_port1(0x01, master, &mut io);
+        c.write_reg_port1(0x08, 0xC0 | ch_lvl, &mut io);
+        c.write_reg_port1(0x10, 0x00, &mut io);
+        c.write_reg_port1(0x18, 0x00, &mut io);
+        c.write_reg_port1(0x20, 0x00, &mut io);
+        c.write_reg_port1(0x28, 0x00, &mut io);
+        c.write_reg_port1(0x00, 0x01, &mut io);
+        let mut p = 0.0f32;
+        for _ in 0..300 {
+            p = p.max(
+                c.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b)
+                    .0
+                    .abs(),
+            );
+        }
+        p
+    };
+    assert_eq!(measure_adpcm_a_peak(0, 31), 0.0, "ATL=0 must mute ADPCM-A");
+    let peak_il31 = measure_adpcm_a_peak(63, 31);
+    let peak_il15 = measure_adpcm_a_peak(63, 15);
+    assert!(peak_il31 > peak_il15 * 2.0);
+
+    // Key-off dump silences immediately without raising EOS
+    let mut dump_chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut rom_a = rom_a_buf.as_slice();
+    dump_chip.write_reg_port1(0x01, 63, &mut io);
+    dump_chip.write_reg_port1(0x08, 0xDF, &mut io);
+    dump_chip.write_reg_port1(0x20, 0x00, &mut io);
+    dump_chip.write_reg_port1(0x00, 0x01, &mut io);
+    for _ in 0..30 {
+        dump_chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+    }
+    dump_chip.write_reg_port1(0x00, 0x81, &mut io); // Dump ch 0
+    assert_eq!(
+        dump_chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b),
+        (0.0, 0.0)
+    );
+    assert_eq!(dump_chip.read_status_ext(), 0);
+
+    // 3. Hardware 1 MiB bank-boundary wrap within 24-bit V-ROM space:
+    //    Start = 0x2FFF (0x2F_FF00 in bank 2), End = 0x2000 (0x20_00FF in bank 2).
+    //    Must read 0x2F_FF00..=0x2F_FFFF then wrap to 0x20_0000..=0x20_00FF (NEVER 0x30_0000!).
+    let mut wrap_chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut spy_rom = SpyBankRom {
+        accessed_addrs: Vec::new(),
+        pattern_byte: 0x3A,
+    };
+    wrap_chip.write_reg_port1(0x01, 63, &mut io);
+    wrap_chip.write_reg_port1(0x08, 0xDF, &mut io);
+    wrap_chip.write_reg_port1(0x10, 0xFF, &mut io); // Start lo = 0xFF
+    wrap_chip.write_reg_port1(0x18, 0x2F, &mut io); // Start hi = 0x2F -> 0x2F_FF00
+    wrap_chip.write_reg_port1(0x20, 0x00, &mut io); // End lo = 0x00
+    wrap_chip.write_reg_port1(0x28, 0x20, &mut io); // End hi = 0x20 -> 0x20_00FF
+    wrap_chip.write_reg_port1(0x00, 0x01, &mut io); // Key-on ch 0
+
+    for _ in 0..(1024 * 3) {
+        wrap_chip.step_sample_with_rom(&mut io, &mut spy_rom, &mut no_b);
+    }
+    assert_eq!(wrap_chip.read_status_ext(), 0x01);
+    assert_eq!(spy_rom.accessed_addrs.len(), 512);
+    assert_eq!(spy_rom.accessed_addrs[0], 0x2F_FF00);
+    assert_eq!(spy_rom.accessed_addrs[255], 0x2F_FFFF);
+    assert_eq!(
+        spy_rom.accessed_addrs[256], 0x20_0000,
+        "ADPCM-A must wrap 1 MiB boundary within bank 2 (0x2F_FFFF -> 0x20_0000)"
+    );
+    assert_eq!(spy_rom.accessed_addrs[511], 0x20_00FF);
+    assert!(
+        spy_rom
+            .accessed_addrs
+            .iter()
+            .all(|&a| (a & 0xF0_0000) == 0x20_0000),
+        "ADPCM-A must never cross out of bank 2"
+    );
+
+    // 4. Port 0 $1C Flag Control mask & reset for ADPCM-A channels
+    let mut fc_chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut rom_a = rom_a_buf.as_slice();
+    fc_chip.write_reg_port0(0x1C, 0x01, &mut io); // Mask ch 0, leave ch 1..5 unmasked
+    fc_chip.write_reg_port1(0x01, 63, &mut io);
+    fc_chip.write_reg_port1(0x08, 0xDF, &mut io);
+    fc_chip.write_reg_port1(0x09, 0xDF, &mut io);
+    fc_chip.write_reg_port1(0x00, 0x03, &mut io); // Key-on ch 0 and ch 1
+    for _ in 0..(512 * 3) {
+        fc_chip.step_sample_with_rom(&mut io, &mut rom_a, &mut no_b);
+    }
+    assert_eq!(
+        fc_chip.read_status_ext() & YM2610_STATUS_ADPCM_A_MASK,
+        0x02,
+        "Ch 0 must be masked while ch 1 EOS is visible"
+    );
+    // Unmasking ch 0 must NOT retroactively raise a stale flag from when it was masked
+    fc_chip.write_reg_port0(0x1C, 0x00, &mut io);
+    assert_eq!(fc_chip.read_status_ext(), 0x02);
+    // Writing 0xBF resets & masks all EOS flags; writing 0x00 unmasks cleanly
+    fc_chip.write_reg_port0(0x1C, YM2610_STATUS_EOS_MASK, &mut io);
+    assert_eq!(fc_chip.read_status_ext(), 0x00);
+    fc_chip.write_reg_port0(0x1C, 0x00, &mut io);
+    assert_eq!(fc_chip.read_status_ext(), 0x00);
+}
+
+struct OffsetVrom {
+    base: u32,
+    data: Vec<u8>,
+    reads: usize,
+}
+
+impl AdpcmRomRead for OffsetVrom {
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        self.reads += 1;
+        if addr >= self.base {
+            let off = (addr - self.base) as usize;
+            if off < self.data.len() {
+                return self.data[off];
+            }
+        }
+        0
+    }
+}
+
+#[test]
+fn ym2610_adpcm_b_delta_t_streaming_repeat_reset_pan_level_and_flag_mask() {
+    let mut io = NoIoPorts;
+    let mut unit_rom_a = ();
+
+    // Encode a clean 256-byte (512-nibble) Delta-T ADPCM-B sine wave placed at 24-bit V-ROM 0x02_0000
+    let mut encoded = vec![0u8; 256];
+    {
+        let mut sig = 0i32;
+        let mut step = wasmulator_sound_opn::ADPCM_STEP_MIN;
+        for (i, slot) in encoded.iter_mut().enumerate() {
+            let s0 = ((i as f64 * 2.0 * 0.2).sin() * 20_000.0) as i16;
+            let s1 = (((i as f64 * 2.0 + 1.0) * 0.2).sin() * 20_000.0) as i16;
+            let hi = encode_sample(s0, &mut sig, &mut step);
+            let lo = encode_sample(s1, &mut sig, &mut step);
+            *slot = (hi << 4) | (lo & 0x0F);
+        }
+    }
+
+    let mut rom_b = OffsetVrom {
+        base: 0x02_0000,
+        data: encoded.clone(),
+        reads: 0,
+    };
+
+    // 1. One-shot playback from Port 0 $10..=$1B, Right-only pan, Delta-N = 0x8000 (0.5 nibble/FM tick)
+    let mut chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    chip.write_reg_port0(0x1C, 0xBF, &mut io); // Reset flags
+    chip.write_reg_port0(0x1C, 0x00, &mut io); // Unmask all
+    chip.write_reg_port0(0x10, 0x01, &mut io); // RESET
+    chip.write_reg_port0(0x11, 0x40, &mut io); // Right-only pan
+    chip.write_reg_port0(0x12, 0x00, &mut io); // Start = 0x0200 -> 0x02_0000
+    chip.write_reg_port0(0x13, 0x02, &mut io);
+    chip.write_reg_port0(0x14, 0x00, &mut io); // End = 0x0200 -> 0x02_00FF (256 bytes)
+    chip.write_reg_port0(0x15, 0x02, &mut io);
+    chip.write_reg_port0(0x19, 0x00, &mut io); // Delta-N = 0x8000
+    chip.write_reg_port0(0x1A, 0x80, &mut io);
+    chip.write_reg_port0(0x1B, 0xFF, &mut io); // Max level
+    chip.write_reg_port0(0x10, 0x80, &mut io); // START one-shot
+
+    assert!(chip.adpcm_b_ym2610().unwrap().is_busy());
+    assert_eq!(chip.read_status_ext(), 0);
+
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    let mut eos_step = None;
+    for step in 0..1200 {
+        let (l, r) = chip.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rom_b);
+        peak_l = peak_l.max(l.abs());
+        peak_r = peak_r.max(r.abs());
+        if (chip.read_status_ext() & YM2610_STATUS_ADPCM_B_EOS) != 0 && eos_step.is_none() {
+            eos_step = Some(step);
+        }
+    }
+    assert_eq!(peak_l, 0.0, "Right-panned ADPCM-B must be silent on Left");
+    assert!(
+        peak_r > 0.15,
+        "ADPCM-B playback must produce clear audio on Right (peak_r={peak_r})"
+    );
+    assert_eq!(
+        eos_step,
+        Some(1023),
+        "512 nibbles at Delta-N=0x8000 must raise EOS on FM sample 1023"
+    );
+    assert!(!chip.adpcm_b_ym2610().unwrap().is_busy());
+    assert_eq!(
+        rom_b.reads, 256,
+        "Byte latch must read each V-ROM byte exactly once"
+    );
+    assert_eq!(chip.read_status(), 0);
+    assert!(!chip.irq_pending());
+
+    // 2. Volume level scaling ($1B = 0xFF > 0x40 > 0x00) & Left-only pan ($11 = 0x80)
+    let mut measure_b_peak = |level: u8, pan: u8| -> (f32, f32) {
+        let mut c = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+        let mut rb = encoded.as_slice();
+        c.write_reg_port0(0x11, pan, &mut io);
+        c.write_reg_port0(0x12, 0x00, &mut io);
+        c.write_reg_port0(0x13, 0x00, &mut io);
+        c.write_reg_port0(0x14, 0x00, &mut io);
+        c.write_reg_port0(0x15, 0x00, &mut io);
+        c.write_reg_port0(0x19, 0x00, &mut io);
+        c.write_reg_port0(0x1A, 0x80, &mut io);
+        c.write_reg_port0(0x1B, level, &mut io);
+        c.write_reg_port0(0x10, 0x80, &mut io);
+        let (mut pl, mut pr) = (0.0f32, 0.0f32);
+        for _ in 0..300 {
+            let (l, r) = c.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb);
+            pl = pl.max(l.abs());
+            pr = pr.max(r.abs());
+        }
+        (pl, pr)
+    };
+    let (l_hi, r_hi) = measure_b_peak(0xFF, 0x80);
+    let (l_lo, _) = measure_b_peak(0x40, 0x80);
+    let (l_zero, _) = measure_b_peak(0x00, 0x80);
+    assert_eq!(r_hi, 0.0);
+    assert!(l_hi > l_lo * 2.5);
+    assert_eq!(l_zero, 0.0);
+
+    // 3. Repeat mode ($10 = 0x90), Flag Control $1C bit 7 mask, and RESET ($10 = 0x01)
+    let mut rep = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut rb_slice = encoded.as_slice();
+    rep.write_reg_port0(0x1C, YM2610_STATUS_ADPCM_B_EOS, &mut io); // Mask ADPCM-B EOS
+    rep.write_reg_port0(0x11, 0xC0, &mut io);
+    rep.write_reg_port0(0x14, 0x00, &mut io);
+    rep.write_reg_port0(0x15, 0x00, &mut io);
+    rep.write_reg_port0(0x19, 0x00, &mut io);
+    rep.write_reg_port0(0x1A, 0x80, &mut io);
+    rep.write_reg_port0(0x1B, 0xFF, &mut io);
+    rep.write_reg_port0(0x10, 0x90, &mut io); // START | REPEAT
+
+    for _ in 0..1200 {
+        rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice);
+    }
+    assert!(
+        rep.adpcm_b_ym2610().unwrap().is_busy(),
+        "REPEAT mode must keep ADPCM-B busy across loop wrap"
+    );
+    assert_eq!(
+        rep.read_status_ext() & YM2610_STATUS_ADPCM_B_EOS,
+        0,
+        "Masked ADPCM-B EOS ($1C bit 7) must not assert"
+    );
+
+    // Unmask ADPCM-B EOS ($1C = 0x00) and run another loop -> EOS must now assert
+    rep.write_reg_port0(0x1C, 0x00, &mut io);
+    for _ in 0..1100 {
+        rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice);
+    }
+    assert_ne!(
+        rep.read_status_ext() & YM2610_STATUS_ADPCM_B_EOS,
+        0,
+        "Unmasked ADPCM-B EOS must assert upon loop end"
+    );
+
+    // RESET ($10 = 0x01) immediately halts playback and silences output
+    rep.write_reg_port0(0x10, 0x01, &mut io);
+    assert!(!rep.adpcm_b_ym2610().unwrap().is_busy());
+    assert_eq!(
+        rep.step_sample_with_rom(&mut io, &mut unit_rom_a, &mut rb_slice),
+        (0.0, 0.0)
+    );
+
+    // 4. step_cycles_with_rom matches step_sample_with_rom bit-for-bit across uneven chunks
+    let mut c1 = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    let mut c2 = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+    for c in [&mut c1, &mut c2] {
+        c.write_reg_port0(0x11, 0xC0, &mut io);
+        c.write_reg_port0(0x19, 0x00, &mut io);
+        c.write_reg_port0(0x1A, 0xA0, &mut io);
+        c.write_reg_port0(0x1B, 0xF0, &mut io);
+        c.write_reg_port0(0x10, 0x90, &mut io);
+    }
+    let mut out1 = Vec::new();
+    let mut out2 = Vec::new();
+    let mut ra1 = encoded.as_slice();
+    let mut rb1 = encoded.as_slice();
+    let mut ra2 = encoded.as_slice();
+    let mut rb2 = encoded.as_slice();
+    for _ in 0..15 {
+        out1.push(c1.step_sample_with_rom(&mut io, &mut ra1, &mut rb1));
+    }
+    // 15 * 144 = 2160 master cycles split unevenly (777 + 1383)
+    c2.step_cycles_with_rom(777, &mut io, &mut ra2, &mut rb2, |l, r| out2.push((l, r)));
+    c2.step_cycles_with_rom(1383, &mut io, &mut ra2, &mut rb2, |l, r| out2.push((l, r)));
+    assert_eq!(out1.len(), out2.len());
+    for (a, b) in out1.iter().zip(&out2) {
+        assert_eq!(
+            (a.0.to_bits(), a.1.to_bits()),
+            (b.0.to_bits(), b.1.to_bits())
+        );
+    }
+}
+
+#[test]
+fn ym2610_timers_a_and_b_irq_and_status_isolation() {
+    let mut io = NoIoPorts;
+    let mut chip = OpnChip::new(OpnVariant::Ym2610, NEOGEO_YM2610_CLOCK);
+
+    // Timer A = 1004 -> period = 20 FM samples (360 us @ 8 MHz)
+    chip.write_reg_port0(0x24, (1004 >> 2) as u8, &mut io);
+    chip.write_reg_port0(0x25, (1004 & 3) as u8, &mut io);
+    // Timer B = 252 -> period = 16 * 4 = 64 FM samples (1152 us @ 8 MHz)
+    chip.write_reg_port0(0x26, 252, &mut io);
+    chip.write_reg_port0(0x27, 0x0F, &mut io); // Enable & load both
+
+    for _ in 0..19 {
+        chip.step_sample(&mut io);
+        assert_eq!(chip.read_status(), 0);
+        assert!(!chip.irq_pending());
+    }
+    chip.step_sample(&mut io); // Sample 20 -> Timer A overflow
+    assert_eq!(chip.read_status(), STATUS_TIMER_A);
+    assert_eq!(
+        chip.read_status_ext(),
+        0,
+        "Timer flags must not leak onto YM2610 Port 1 EOS status"
+    );
+    assert!(chip.irq_pending());
+
+    // Reset Timer A flag via $27 bit 4
+    chip.write_reg_port0(0x27, 0x1F, &mut io);
+    assert_eq!(chip.read_status(), 0);
+    assert!(!chip.irq_pending());
+
+    // Advance 43 more samples (total 63; Timer A also overflows at 40 & 60) -> clear TA along the way
+    for step in 21..=63 {
+        chip.step_sample(&mut io);
+        if step == 40 || step == 60 {
+            assert_eq!(chip.read_status(), STATUS_TIMER_A);
+            chip.write_reg_port0(0x27, 0x1F, &mut io);
+        }
+        assert_eq!(chip.read_status() & STATUS_TIMER_B, 0);
+    }
+    chip.step_sample(&mut io); // Sample 64 -> Timer B overflow!
+    assert_eq!(chip.read_status(), STATUS_TIMER_B);
+    assert!(chip.irq_pending());
+    chip.write_reg_port0(0x27, 0x2F, &mut io); // Reset Timer B flag
+    assert_eq!(chip.read_status(), 0);
+    assert!(!chip.irq_pending());
 }

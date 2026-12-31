@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Clean-room Yamaha OPN (YM2203 / YM2608 / YM2612) 4-operator FM, SSG, Rhythm, ADPCM-B, and DAC audio core for wasmulator"
+description = "Clean-room Yamaha OPN (YM2203 / YM2608 / YM2610 / YM2612) 4-operator FM, SSG, Rhythm, ADPCM-A, ADPCM-B, and DAC audio core for wasmulator"
 
 [features]
 default = ["serde"]

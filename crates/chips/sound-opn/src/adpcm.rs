@@ -1,21 +1,56 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room Yamaha YM2608 (OPNA) 4-bit Delta-T ADPCM-B engine with 256 KiB DRAM.
-//!
-//! Implements Port 1 registers `$00..=$0F` (status mask `$10` is coordinated by `OpnChip`):
-//! - `$00` Control 1: `START`, `REC`, `MEM_DATA`, `REPEAT`, `SP_OFF`, `RESET`
-//! - `$01` Control 2: `L` pan, `R` pan, `SAMPLE`, `DA/AD`, `ROM`, `RAM_TYPE` (×1-bit vs ×8-bit)
-//! - `$02/$03` Start Address, `$04/$05` Stop Address, `$0C/$0D` Limit Address
-//! - `$06/$07` Recording Prescale
-//! - `$08` External DRAM / CPU Data Read & Write (with 2-byte hardware read prefetch)
-//! - `$09/$0A` 16-bit Delta-N pitch increment (with integer linear interpolation)
-//! - `$0B` 8-bit linear Level control
-//! - `$0E/$0F` DAC/PCM diagnostic readback
+//! Clean-room Yamaha OPN Delta-T ADPCM-B engines:
+//! - [`AdpcmB`]: YM2608 (OPNA) 4-bit Delta-T ADPCM-B with 256 KiB external DRAM (Port 1 `$00..=$0F`)
+//! - [`Ym2610AdpcmB`]: YM2610 (OPNB) 4-bit Delta-T ADPCM-B streaming zero-copy from external
+//!   24-bit V-ROM via [`AdpcmRomRead`] (Port 0 `$10..=$1B`, 256-byte address units)
 //!
 //! Pure `#![no_std]` (`alloc` for 256 KiB RAM only on YM2608), `#![forbid(unsafe_code)]`,
-//! deterministic integer arithmetic, and zero heap allocations during sample generation.
+//! zero `dyn`, deterministic integer arithmetic, and zero heap allocations during sample generation.
 
 use alloc::vec;
 use alloc::vec::Vec;
+
+/// Zero-copy external V-ROM byte reader for YM2610 ADPCM-A and ADPCM-B streaming.
+///
+/// Uses monomorphized static dispatch (zero `dyn`, zero heap allocation) so systems such as
+/// Neo Geo (`sys-neogeo`) can stream `>64 MiB` V-ROMs directly through a 64 KiB `BlockStorage`
+/// LRU cache without copying sample ROMs into the sound chip or SaveStates.
+pub trait AdpcmRomRead {
+    /// Read one byte from 24-bit V-ROM byte address `addr`.
+    fn read_byte(&mut self, addr: u32) -> u8;
+}
+
+/// Null V-ROM reader returning `0x00` for every address (used by [`crate::OpnChip::step_sample`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoAdpcmRom;
+
+impl AdpcmRomRead for NoAdpcmRom {
+    #[inline]
+    fn read_byte(&mut self, _addr: u32) -> u8 {
+        0
+    }
+}
+
+impl AdpcmRomRead for () {
+    #[inline]
+    fn read_byte(&mut self, _addr: u32) -> u8 {
+        0
+    }
+}
+
+impl AdpcmRomRead for &[u8] {
+    #[inline]
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        self.get(addr as usize).copied().unwrap_or(0)
+    }
+}
+
+impl<T: AdpcmRomRead> AdpcmRomRead for &mut T {
+    #[inline]
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        (**self).read_byte(addr)
+    }
+}
 
 /// Full YM2608 external ADPCM-B DRAM capacity: 256 KiB (`262,144` bytes).
 pub const ADPCM_RAM_SIZE: usize = 256 * 1024;
@@ -554,5 +589,222 @@ impl AdpcmB {
         let right = if (self.ctrl2 & 0x40) != 0 { scaled } else { 0 };
         self.last_output = (left, right);
         ((left, right), flags)
+    }
+}
+
+/// Compact zero-allocation YM2610 (OPNB) 1-channel Delta-T ADPCM-B streaming engine.
+///
+/// Implements YM2610 Port 0 registers `$10..=$1B` reading directly from an external 24-bit
+/// V-ROM via [`AdpcmRomRead`] (never embeds V-ROM bytes in snapshots):
+/// - `$10`: Control (`bit 7 = START`, `bit 4 = REPEAT`, `bit 0 = RESET`)
+/// - `$11`: Stereo Pan (`bit 7 = Left`, `bit 6 = Right`)
+/// - `$12/$13`: 16-bit Start Address (`start_addr << 8`, 256-byte units)
+/// - `$14/$15`: 16-bit End Address (`(end_addr << 8) | 0xFF`, 256-byte units)
+/// - `$19/$1A`: 16-bit Delta-N pitch increment (`freq = delta_n / 65536 * 55,555.56 Hz`)
+/// - `$1B`: 8-bit linear volume level (`0` = silent, `255` = max)
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Ym2610AdpcmB {
+    /// Port 0 `$10`: Control (`bit 7 = START`, `bit 4 = REPEAT`, `bit 0 = RESET`).
+    pub ctrl: u8,
+    /// Port 0 `$11` bit 7: Left stereo output enable.
+    pub pan_left: bool,
+    /// Port 0 `$11` bit 6: Right stereo output enable.
+    pub pan_right: bool,
+    /// Port 0 `$12/$13`: 16-bit Start Address in 256-byte units.
+    pub start_addr: u16,
+    /// Port 0 `$14/$15`: 16-bit End Address in 256-byte units.
+    pub end_addr: u16,
+    /// Port 0 `$19/$1A`: 16-bit Delta-N pitch increment.
+    pub delta_n: u16,
+    /// Port 0 `$1B`: 8-bit linear volume level (`0` = silent, `255` = max).
+    pub level: u8,
+
+    /// Current 24-bit byte cursor in external V-ROM (`0..=0xFF_FFFF`).
+    pub current_addr: u32,
+    /// Latched V-ROM byte holding high (`7..4`) and low (`3..0`) nibbles.
+    pub byte_latch: u8,
+    /// Next nibble selector (`false` = high nibble `7..4`, `true` = low nibble `3..0`).
+    pub nibble_low: bool,
+    /// 16-bit fractional Delta-N phase accumulator (`0..65536`).
+    pub phase_accum: u32,
+    /// Current decoded 16-bit signed Delta-T sample (`-32768..=32767`).
+    pub signal: i32,
+    /// Previous decoded 16-bit signed sample for exact integer linear interpolation.
+    pub prev_signal: i32,
+    /// Current Delta-T quantizer step size (`127..=24576`).
+    pub step: i32,
+    /// True while playback is active.
+    pub busy: bool,
+    /// Most recent volume-scaled stereo output `(left, right)`.
+    pub last_output: (i16, i16),
+}
+
+impl Default for Ym2610AdpcmB {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ym2610AdpcmB {
+    /// Construct a fresh YM2610 ADPCM-B streaming engine in power-on reset state.
+    pub const fn new() -> Self {
+        Self {
+            ctrl: 0,
+            pan_left: true,
+            pan_right: true,
+            start_addr: 0,
+            end_addr: 0,
+            delta_n: 0,
+            level: 0,
+            current_addr: 0,
+            byte_latch: 0,
+            nibble_low: false,
+            phase_accum: 0,
+            signal: 0,
+            prev_signal: 0,
+            step: ADPCM_STEP_MIN,
+            busy: false,
+            last_output: (0, 0),
+        }
+    }
+
+    /// Reset all control registers and decoder state to power-on defaults.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Effective 24-bit byte start address in V-ROM (`start_addr << 8`).
+    #[inline]
+    pub const fn start_byte_addr(&self) -> u32 {
+        (self.start_addr as u32) << 8
+    }
+
+    /// Effective inclusive 24-bit byte end address in V-ROM (`(end_addr << 8) | 0xFF`).
+    #[inline]
+    pub const fn end_byte_addr(&self) -> u32 {
+        ((self.end_addr as u32) << 8) | 0xFF
+    }
+
+    /// Return `true` while ADPCM-B playback is actively running.
+    #[inline]
+    pub const fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Write a YM2610 Port 0 ADPCM-B register (`$10..=$1B`).
+    pub fn write_reg(&mut self, reg: u8, val: u8) {
+        match reg {
+            0x10 => {
+                if (val & 0x01) != 0 {
+                    // Bit 0: RESET — halt playback and reset codec state cleanly.
+                    self.ctrl = 0;
+                    self.busy = false;
+                    self.signal = 0;
+                    self.prev_signal = 0;
+                    self.step = ADPCM_STEP_MIN;
+                    self.phase_accum = 0;
+                    self.byte_latch = 0;
+                    self.nibble_low = false;
+                    self.last_output = (0, 0);
+                } else {
+                    self.ctrl = val & 0x90;
+                    if (val & 0x80) != 0 {
+                        // Bit 7: START — begin playback from configured 24-bit start address.
+                        self.current_addr = self.start_byte_addr();
+                        self.byte_latch = 0;
+                        self.nibble_low = false;
+                        self.phase_accum = 0;
+                        self.signal = 0;
+                        self.prev_signal = 0;
+                        self.step = ADPCM_STEP_MIN;
+                        self.busy = true;
+                    }
+                }
+            }
+            0x11 => {
+                self.pan_left = (val & 0x80) != 0;
+                self.pan_right = (val & 0x40) != 0;
+            }
+            0x12 => {
+                self.start_addr = (self.start_addr & 0xFF00) | u16::from(val);
+            }
+            0x13 => {
+                self.start_addr = (self.start_addr & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x14 => {
+                self.end_addr = (self.end_addr & 0xFF00) | u16::from(val);
+            }
+            0x15 => {
+                self.end_addr = (self.end_addr & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x19 => {
+                self.delta_n = (self.delta_n & 0xFF00) | u16::from(val);
+            }
+            0x1A => {
+                self.delta_n = (self.delta_n & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x1B => {
+                self.level = val;
+            }
+            _ => {}
+        }
+    }
+
+    /// Advance YM2610 ADPCM-B by one FM sample clock (`55,555.56 Hz` @ `8 MHz`).
+    ///
+    /// Returns `((left_i16, right_i16), hit_eos)`.
+    pub fn clock_sample(&mut self, rom: &mut impl AdpcmRomRead) -> ((i16, i16), bool) {
+        if !self.busy {
+            self.last_output = (0, 0);
+            return ((0, 0), false);
+        }
+
+        let repeat = (self.ctrl & 0x10) != 0;
+        let mut hit_eos = false;
+        self.phase_accum = self.phase_accum.wrapping_add(u32::from(self.delta_n));
+
+        while self.phase_accum >= 0x1_0000 {
+            self.phase_accum -= 0x1_0000;
+            self.prev_signal = self.signal;
+
+            if !self.nibble_low {
+                self.byte_latch = rom.read_byte(self.current_addr);
+                self.nibble_low = true;
+                let nibble = (self.byte_latch >> 4) & 0x0F;
+                let _ = decode_nibble(nibble, &mut self.signal, &mut self.step);
+            } else {
+                self.nibble_low = false;
+                let nibble = self.byte_latch & 0x0F;
+                let _ = decode_nibble(nibble, &mut self.signal, &mut self.step);
+                if self.current_addr == self.end_byte_addr() {
+                    hit_eos = true;
+                    if repeat {
+                        self.current_addr = self.start_byte_addr();
+                        self.signal = 0;
+                        self.prev_signal = 0;
+                        self.step = ADPCM_STEP_MIN;
+                    } else {
+                        self.busy = false;
+                        self.ctrl &= !0x80;
+                        break;
+                    }
+                } else {
+                    self.current_addr = self.current_addr.wrapping_add(1) & 0x00FF_FFFF;
+                }
+            }
+        }
+
+        // Exact 16-bit integer linear interpolation between `prev_signal` and `signal`.
+        let frac = i64::from(self.phase_accum & 0xFFFF);
+        let prev = i64::from(self.prev_signal);
+        let curr = i64::from(self.signal);
+        let interp = prev + (((curr - prev) * frac) >> 16);
+        let scaled = ((interp * i64::from(self.level)) >> 8).clamp(-32_768, 32_767) as i16;
+
+        let left = if self.pan_left { scaled } else { 0 };
+        let right = if self.pan_right { scaled } else { 0 };
+        self.last_output = (left, right);
+        ((left, right), hit_eos)
     }
 }
