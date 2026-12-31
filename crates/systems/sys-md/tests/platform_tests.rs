@@ -16,8 +16,10 @@ use wasmulator_core_api::{
     MemoryBlockStorage, NullAudioSink, OwnedFramebuffer, SystemId, VecAudioSink,
 };
 use wasmulator_cpu_m68k::BusM68k;
+#[cfg(feature = "wasm")]
+use wasmulator_md::WasmulatorMd;
 use wasmulator_md::{
-    build_synthetic_smoke_rom, media_slots, MdAudio, MdEffectiveRegion, MdMachine, WasmulatorMd,
+    build_synthetic_smoke_rom, media_slots, MdAudio, MdEffectiveRegion, MdMachine,
     MD_SCHEMA_VERSION,
 };
 use wasmulator_runtime::{
@@ -284,6 +286,7 @@ fn wmlt_savestate_split_run_determinism_and_rewind_roundtrip() {
     let _ = hash_at_5;
 }
 
+#[cfg(feature = "wasm")]
 #[test]
 fn wasmulator_md_locked_abi_contract() {
     let mut wasm = WasmulatorMd::new();

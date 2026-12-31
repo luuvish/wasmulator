@@ -604,6 +604,63 @@ impl MdCartridge {
         }
     }
 
+    /// Length of normalized cartridge ROM in bytes.
+    #[inline]
+    pub fn rom_len(&self) -> usize {
+        self.rom.len()
+    }
+
+    /// Returns `true` if battery SRAM is currently mapped and covers 68000 bus address `addr`.
+    #[inline]
+    pub fn sram_active_at(&self, addr: u32) -> bool {
+        self.sram_enabled
+            && !self.sram.is_empty()
+            && addr >= self.sram_start
+            && addr <= self.sram_end
+    }
+
+    /// Reads 1 byte directly from linear cartridge ROM at `offset` (wrapping cleanly over
+    /// `self.rom.len()` and applying any active CoW ROM cheat overlay), bypassing SRAM/EEPROM/SVP.
+    ///
+    /// Designed for Sega 32X SH-2 ROM space (`0x02000000..=0x023FFFFF`) and 68000 1 MiB bank
+    /// window (`0x880000..=0x9FFFFF`).
+    #[inline]
+    pub fn read_rom8(&self, offset: u32) -> u8 {
+        if self.rom.is_empty() {
+            return 0xFF;
+        }
+        let off = (offset as usize) % self.rom.len();
+        let orig = self.rom[off];
+        self.apply_rom_cheat_byte(offset & 0x00FF_FFFF, orig)
+    }
+
+    /// Reads a big-endian 16-bit word directly from linear cartridge ROM at `offset` with CoW
+    /// ROM cheat overlay applied.
+    #[inline]
+    pub fn read_rom16(&self, offset: u32) -> u16 {
+        if self.rom.is_empty() {
+            return 0xFFFF;
+        }
+        let a = offset & !1;
+        if self.rom_cheats.is_empty() {
+            let off = (a as usize) % self.rom.len();
+            if off + 1 < self.rom.len() {
+                return u16::from_be_bytes([self.rom[off], self.rom[off + 1]]);
+            }
+        }
+        u16::from_be_bytes([self.read_rom8(a), self.read_rom8(a.wrapping_add(1))])
+    }
+
+    /// Reads a big-endian 32-bit longword directly from linear cartridge ROM at `offset` with CoW
+    /// ROM cheat overlay applied (for 32-bit SH-2 fetches/reads).
+    #[inline]
+    pub fn read_rom32(&self, offset: u32) -> u32 {
+        let a = offset & !3;
+        let hi = u32::from(self.read_rom16(a));
+        let lo = u32::from(self.read_rom16(a.wrapping_add(2)));
+        (hi << 16) | lo
+    }
+
     /// Translates a 24-bit 68000 cartridge address (`0x000000..=0x3FFFFF`) into a ROM byte offset.
     #[inline]
     fn resolve_rom_offset(&self, addr: u32) -> usize {

@@ -11,10 +11,14 @@ description = "Clean-room Sega Mega Drive / Genesis system engine for wasmulator
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+
 [dependencies]
 wasmulator-core-api = { workspace = true }
 wasmulator-runtime = { workspace = true }
-wasmulator-wasm-abi = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, optional = true }
 wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
 wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
 wasmulator-sound-opn = { workspace = true, features = ["serde"] }
@@ -22,4 +26,4 @@ wasmulator-sound-sn76489 = { workspace = true, features = ["serde"] }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }

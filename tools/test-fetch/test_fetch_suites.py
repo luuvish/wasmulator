@@ -919,6 +919,203 @@ class FetchSuitesTests(unittest.TestCase):
                 f"DC smoke movie must exercise analog LT/RT triggers on port {port_idx}",
             )
 
+        # Ensure no suite anywhere in tests/fetch-suites.toml pins mutable rolling release tags.
+        for suite in manifest["suites"]:
+            for asset in suite["assets"]:
+                self.assertNotIn("/releases/download/continuous/", asset["url"])
+                self.assertNotIn("/releases/download/latest/", asset["url"])
+
+        # Verify Phase 16 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 sentinels.
+        fetch_manifest_text = manifest_path.read_text(encoding="utf-8")
+        self.assertIn("Phase 16", fetch_manifest_text)
+        self.assertIn("ijacquez/libyaul", fetch_manifest_text)
+        self.assertIn("johannes-fetz/joengine", fetch_manifest_text)
+        self.assertIn("andwn/marsdev", fetch_manifest_text)
+
+        # Cross-validate Phase 16 tests/suites/saturn.toml and WMOV v2 3D Control Pad smoke movie.
+        saturn_suite_path = repo_root / "tests" / "suites" / "saturn.toml"
+        self.assertTrue(saturn_suite_path.is_file())
+        saturn_suite_text = saturn_suite_path.read_text(encoding="utf-8")
+        saturn_suite = fetch_suites.loads_toml(saturn_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(saturn_suite_text), saturn_suite)
+        self.assertEqual(saturn_suite["schema_version"], 1)
+        self.assertEqual(saturn_suite["system"], "saturn")
+        self.assertEqual(saturn_suite["asset_root"], "local/test-suites")
+        self.assertEqual(saturn_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        saturn_det = saturn_suite["determinism"]
+        self.assertEqual(saturn_det["total_frames"], 120)
+        self.assertEqual(saturn_det["save_state_split_frame"], 60)
+        self.assertEqual(saturn_det["rewind_frames"], 30)
+        self.assertEqual(saturn_det["smoke_movie"], "tests/movies/saturn-smoke.wmov.jsonl")
+
+        seen_saturn_cases: set[str] = set()
+        required_saturn_cases = 0
+        required_saturn_regions: set[str] = set()
+        optional_saturn_suites: set[str] = set()
+        for case in saturn_suite["cases"]:
+            self.assertNotIn(case["name"], seen_saturn_cases)
+            seen_saturn_cases.add(case["name"])
+            if case.get("required", True):
+                required_saturn_cases += 1
+                required_saturn_regions.add(case.get("region", ""))
+            else:
+                optional_saturn_suites.add(case["suite"])
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("saturn/"),
+                    f"Optional Saturn case {case['name']} must target saturn/ subpath, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_saturn_cases, 4)
+        self.assertTrue({"ntsc", "pal"}.issubset(required_saturn_regions))
+        self.assertTrue({"saturn-libyaul", "saturn-joengine"}.issubset(optional_saturn_suites))
+
+        saturn_movie_path = repo_root / saturn_det["smoke_movie"]
+        self.assertTrue(saturn_movie_path.is_file())
+        saturn_movie_lines = [
+            json.loads(line)
+            for line in saturn_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        saturn_hdr = saturn_movie_lines[0]
+        self.assertEqual(saturn_hdr["type"], "header")
+        self.assertEqual(saturn_hdr["version"], 2)
+        self.assertEqual(saturn_hdr["system"], "saturn")
+        self.assertEqual(saturn_hdr["total_frames"], saturn_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(saturn_hdr[fp_key]))
+
+        saturn_cursor = 0
+        saturn_pad_unions = [0, 0]
+        saturn_lx: list[list[int]] = [[], []]
+        saturn_ly: list[list[int]] = [[], []]
+        saturn_lt: list[list[int]] = [[], []]
+        saturn_rt: list[list[int]] = [[], []]
+        for entry in saturn_movie_lines[1:]:
+            self.assertEqual(entry["frame"], saturn_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            saturn_cursor += rep
+            for port_idx in range(2):
+                saturn_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes:
+                        self.assertIsInstance(val, int)
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    saturn_lx[port_idx].append(axes[0])
+                    saturn_ly[port_idx].append(axes[1])
+                    saturn_lt[port_idx].append(axes[4])
+                    saturn_rt[port_idx].append(axes[5])
+        self.assertEqual(saturn_cursor, saturn_hdr["total_frames"])
+        # All 13 distinct Saturn 6-button Control Pad bits:
+        # UP..RIGHT (0..3), A/B/X/Y (4..7), L (8), R (9), START (11), C -> C_RIGHT (22), Z (23)
+        expected_saturn_buttons = 0x00C0_0BFF
+        for port_idx in range(2):
+            self.assertEqual(
+                saturn_pad_unions[port_idx] & expected_saturn_buttons,
+                expected_saturn_buttons,
+                f"Saturn smoke movie port {port_idx} must exercise all 13 buttons "
+                f"(0x{expected_saturn_buttons:08X}), got 0x{saturn_pad_unions[port_idx]:08X}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in saturn_lx[port_idx])
+                and any(v < 0 for v in saturn_lx[port_idx]),
+                f"Saturn smoke movie must exercise +/- LX analog stick on port {port_idx}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in saturn_ly[port_idx])
+                and any(v < 0 for v in saturn_ly[port_idx]),
+                f"Saturn smoke movie must exercise +/- LY analog stick on port {port_idx}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in saturn_lt[port_idx])
+                and any(v > 0 for v in saturn_rt[port_idx]),
+                f"Saturn smoke movie must exercise analog LT/RT triggers on port {port_idx}",
+            )
+
+        # Cross-validate Phase 16 tests/suites/32x.toml and WMOV v2 6-button smoke movie.
+        s32x_suite_path = repo_root / "tests" / "suites" / "32x.toml"
+        self.assertTrue(s32x_suite_path.is_file())
+        s32x_suite_text = s32x_suite_path.read_text(encoding="utf-8")
+        s32x_suite = fetch_suites.loads_toml(s32x_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(s32x_suite_text), s32x_suite)
+        self.assertEqual(s32x_suite["schema_version"], 1)
+        self.assertEqual(s32x_suite["system"], "32x")
+        self.assertEqual(s32x_suite["asset_root"], "local/test-suites")
+        self.assertEqual(s32x_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        s32x_det = s32x_suite["determinism"]
+        self.assertEqual(s32x_det["total_frames"], 120)
+        self.assertEqual(s32x_det["save_state_split_frame"], 60)
+        self.assertEqual(s32x_det["rewind_frames"], 30)
+        self.assertEqual(s32x_det["smoke_movie"], "tests/movies/32x-smoke.wmov.jsonl")
+
+        seen_32x_cases: set[str] = set()
+        required_32x_cases = 0
+        required_32x_regions: set[str] = set()
+        optional_32x_cases = 0
+        for case in s32x_suite["cases"]:
+            self.assertNotIn(case["name"], seen_32x_cases)
+            seen_32x_cases.add(case["name"])
+            if case.get("required", True):
+                required_32x_cases += 1
+                required_32x_regions.add(case.get("region", ""))
+            else:
+                optional_32x_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("32x/"),
+                    f"Optional 32X case {case['name']} must target 32x/ subpath, got {rom_rel!r}",
+                )
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_32x_cases, 4)
+        self.assertTrue({"ntsc-u", "ntsc-j", "pal"}.issubset(required_32x_regions))
+        self.assertGreaterEqual(optional_32x_cases, 6)
+
+        s32x_movie_path = repo_root / s32x_det["smoke_movie"]
+        self.assertTrue(s32x_movie_path.is_file())
+        s32x_movie_lines = [
+            json.loads(line)
+            for line in s32x_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        s32x_hdr = s32x_movie_lines[0]
+        self.assertEqual(s32x_hdr["type"], "header")
+        self.assertEqual(s32x_hdr["version"], 2)
+        self.assertEqual(s32x_hdr["system"], "32x")
+        self.assertEqual(s32x_hdr["total_frames"], s32x_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(s32x_hdr[fp_key]))
+
+        s32x_cursor = 0
+        s32x_pad_unions = [0, 0]
+        for entry in s32x_movie_lines[1:]:
+            self.assertEqual(entry["frame"], s32x_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            s32x_cursor += rep
+            for port_idx in range(2):
+                s32x_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+        self.assertEqual(s32x_cursor, s32x_hdr["total_frames"])
+        # All 12 Mega Drive / 32X 6-button pad bits:
+        # UP..RIGHT (0..3), A/B/X/Y (4..7), C -> R (9), START (11), Z (23), MODE (24)
+        expected_32x_buttons = 0x0180_0AFF
+        for port_idx in range(2):
+            self.assertEqual(
+                s32x_pad_unions[port_idx] & expected_32x_buttons,
+                expected_32x_buttons,
+                f"32X smoke movie port {port_idx} must exercise all 12 buttons "
+                f"(0x{expected_32x_buttons:08X}), got 0x{s32x_pad_unions[port_idx]:08X}",
+            )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

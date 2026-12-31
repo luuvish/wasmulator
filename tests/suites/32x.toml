@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Sega 32X (`SystemId = 30`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/32x.toml [--filter <name>]
+#
+# Policy (docs/systems/32x.md, docs/architecture/04-verification-and-oracle.md):
+# - Zero proprietary Sega 32X Boot ROMs (`32x-g`, `32x-m`, `32x-s`), commercial
+#   game titles, or commercial ROM hashes are committed to Git.
+# - Section 1 (`32x-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-32x's built-in clean-room HLE MARS bootstrap + synthetic
+#   68k / Z80 / Dual SH-2 / 32X SuperVDP + MD VDP / PWM + YM2612 + PSG smoke
+#   workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT / BSD /
+#   Public-Domain) open-source 32X homebrew hardware test ROMs targeting
+#   git-ignored `local/test-suites/32x/` (documented in `tests/fetch-suites.toml`
+#   for local/CI permissive upstream source builds).
+#
+# Full Tier 1 hardware & subsystem suites (reused `wasmulator-md` core library:
+# `cpu-m68k` + `cpu-z80` + YM7101 VDP + `sound-opn` YM2612 + `sound-sn76489` PSG,
+# shared Phase 16 Dual `cpu-sh2` @ 23.01 MHz NTSC / 22.80 MHz PAL + 256 KiB SDRAM,
+# MARS COMM0-7 lockstep regs, 68k->SH-2 DREQ FIFO DMA, RV ROM remap & 1 MiB bank
+# window, 32X SuperVDP Blank/Packed/Direct/RLE + Line Table + Auto-Fill + PRI/
+# Through-bit MD VDP mixing, Dual-Channel 12-bit PWM FIFO audio, SRAM/EEPROM,
+# 2P/4P 3/6-button pads, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-sh2 --release
+#   cargo test -p wasmulator-md --no-default-features --release
+#   cargo test -p wasmulator-32x --release
+
+schema_version = 1
+system = "32x"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying composited MD VDP + 32X VDP RGBA8888 framebuffer, mixed 48 kHz
+#   PWM+YM2612+PSG DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 1-4 Dirty-Page XOR+LZ4 over
+#   64 KiB 68k WRAM + 256 KiB SDRAM + dual 128 KiB framebuffers + MD VRAM/Z80 RAM):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/32x-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 12 Mega Drive / 32X 6-button inputs (D-Pad, A/B/C/X/Y/Z, Start,
+#   Mode; mask `0x0180_0AFF` with `C -> R`) across both Player 1 & Player 2 ports
+#   plus 4P multitap ports (`pad2`/`pad3`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/32x-smoke.wmov.jsonl"
+region = "ntsc-u"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE MARS Boot & Synthetic Quad-CPU / SuperVDP / PWM Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "32x-boot-hle-ntsc-u-6button-120f"
+suite = "32x-clean-room"
+category = "boot"
+region = "ntsc-u"
+frames = 120
+required = true
+description = "Clean-room HLE MARS boot + 68k/Z80 + Dual SH-2 23.01 MHz + 32X VDP/MD VDP overlay + PWM/YM2612/PSG 6-button 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-region-ntsc-j-3button-120f"
+suite = "32x-clean-room"
+category = "region"
+region = "ntsc-j"
+frames = 120
+required = true
+description = "Clean-room Sega 32X Japan NTSC-J ($A10001 overseas=0) HLE boot & 3-button pad compatibility smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-timing-pal-50hz-120f"
+suite = "32x-clean-room"
+category = "timing"
+region = "pal"
+frames = 120
+required = true
+description = "Clean-room Sega 32X PAL 49.70 Hz (313 lines, 22.80 MHz Dual SH-2) timing, PWM+YM2612+PSG 48 kHz DRC audio & 2D determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-vdp-rle-pri-through-dreq-180f"
+suite = "32x-clean-room"
+category = "vdp-mixing"
+region = "ntsc-u"
+frames = 180
+required = true
+description = "Sustained 180-frame Master+Slave SH-2 COMM0-7 sync, DREQ FIFO DMA, Packed/Direct/RLE + Line Table + Auto-Fill + PRI/Through-bit MD VDP mixing smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Sega 32X Homebrew & Hardware Test ROMs (MIT / BSD)
+# Populated on demand in git-ignored `local/test-suites/32x/` via local/CI
+# permissive upstream source builds (`marsdev` / clean-room 32X test suites;
+# see `tests/fetch-suites.toml`).
+# =============================================================================
+
+# --- Dual SH-2 Sync, COMM0-7 & 68k->SH-2 DREQ FIFO DMA ---
+
+[[cases]]
+name = "32x-open-comm-sync"
+suite = "32x-open-tests"
+category = "cpu-comm"
+rom = "32x/open-tests/comm_sync.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Master/Slave SH-2 cache-through SDRAM coherency & COMM0-COMM7 lockstep handshake"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-open-dreq-fifo-dma"
+suite = "32x-open-tests"
+category = "dma-fifo"
+rom = "32x/open-tests/dreq_fifo_dma.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: 68k->SH-2 dual-bank 4x16-bit DREQ FIFO DMA, RV remap & 1 MiB ROM bank switching"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- 32X SuperVDP Modes (Packed, Direct, RLE, Line Table, Auto-Fill, PRI/Through) ---
+
+[[cases]]
+name = "32x-open-vdp-packed-linetable"
+suite = "32x-open-tests"
+category = "vdp-packed"
+rom = "32x/open-tests/vdp_packed_linetable.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Packed Pixel 8bpp CRAM mode, 256-entry Line Table, SFT 1px shift, FS swap & Auto-Fill"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-open-vdp-direct-color"
+suite = "32x-open-tests"
+category = "vdp-direct"
+rom = "32x/open-tests/vdp_direct_color.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Direct Color 15-bit RGB555 framebuffer rendering & per-pixel Through-bit overlay"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-open-vdp-rle-pri-mix"
+suite = "32x-open-tests"
+category = "vdp-rle"
+rom = "32x/open-tests/vdp_rle_pri_mix.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Hardware scanline RLE decoder + global PRI & Through-bit per-pixel mixing with MD VDP"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- Dual-Channel PWM + YM2612 + PSG Audio, Input & Battery Persistence ---
+
+[[cases]]
+name = "32x-open-pwm-ym2612-mix"
+suite = "32x-open-tests"
+category = "audio-pwm"
+rom = "32x/open-tests/pwm_ym2612_mix.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Dual-channel 12-bit PWM FIFO + timer IRQ mixed with YM2612 FM & SN76489 PSG"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-open-input-6button-pal"
+suite = "32x-open-tests"
+category = "input"
+rom = "32x/open-tests/input_6button.32x"
+region = "pal"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: 2P/4P 6-button pad polling & PAL 50 Hz VBlank/HEN H-Interrupt pacing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "32x-open-sram-eeprom"
+suite = "32x-open-tests"
+category = "save"
+rom = "32x/open-tests/sram_eeprom.32x"
+region = "ntsc-u"
+frames = 180
+required = false
+description = "Open MIT/BSD 32X hardware test: Battery SRAM & serial I2C EEPROM (24Cxx) persistence round-trip"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

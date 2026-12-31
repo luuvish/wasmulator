@@ -77,6 +77,8 @@ pub struct MdAudio {
     hp_prev_in_r: f32,
     hp_prev_out_l: f32,
     hp_prev_out_r: f32,
+    ext_l: f32,
+    ext_r: f32,
     resampler: DrcResampler,
     sample_buf: Vec<f32>,
 }
@@ -96,6 +98,8 @@ impl MdAudio {
             hp_prev_in_r: 0.0,
             hp_prev_out_l: 0.0,
             hp_prev_out_r: 0.0,
+            ext_l: 0.0,
+            ext_r: 0.0,
             resampler: DrcResampler::new(DrcConfig::new(
                 native_rate,
                 f64::from(CANONICAL_SAMPLE_RATE_HZ),
@@ -116,6 +120,8 @@ impl MdAudio {
         self.hp_prev_in_r = 0.0;
         self.hp_prev_out_l = 0.0;
         self.hp_prev_out_r = 0.0;
+        self.ext_l = 0.0;
+        self.ext_r = 0.0;
         self.resampler.reset();
         self.resampler.set_rates(
             self.ym2612.sample_rate_hz(),
@@ -134,6 +140,8 @@ impl MdAudio {
         self.hp_prev_in_r = 0.0;
         self.hp_prev_out_l = 0.0;
         self.hp_prev_out_r = 0.0;
+        self.ext_l = 0.0;
+        self.ext_r = 0.0;
         self.resampler.reset();
         self.sample_buf.clear();
     }
@@ -179,11 +187,147 @@ impl MdAudio {
         self.psg.write(val);
     }
 
-    /// Advances YM2612 and SN76489 together by `master_cycles` (`53.69 MHz` NTSC / `53.20 MHz` PAL).
+    /// Native internal YM2612+PSG sample rate in Hz (`~53,267 Hz` NTSC / `~52,781 Hz` PAL).
+    #[inline]
+    pub fn native_sample_rate_hz(&self) -> f64 {
+        self.ym2612.sample_rate_hz()
+    }
+
+    /// Latches an external stereo `f32` audio input (such as Sega 32X dual-channel PWM DAC output)
+    /// to be summed alongside YM2612 + SN76489 during subsequent [`Self::advance_master_cycles`]
+    /// calls. Callers persisting external audio state should re-apply the latched level after
+    /// [`Self::load_state`].
+    #[inline]
+    pub fn set_external_stereo_f32(&mut self, left: f32, right: f32) {
+        self.ext_l = left;
+        self.ext_r = right;
+    }
+
+    /// Latches an external signed 16-bit stereo PCM input (`i16` normalized by `1 / 32768.0`)
+    /// alongside YM2612 + SN76489.
+    #[inline]
+    pub fn set_external_stereo_i16(&mut self, left: i16, right: i16) {
+        self.ext_l = f32::from(left) / 32768.0;
+        self.ext_r = f32::from(right) / 32768.0;
+    }
+
+    /// Returns the currently latched external stereo `f32` input `(left, right)`.
+    #[inline]
+    pub const fn external_stereo_f32(&self) -> (f32, f32) {
+        (self.ext_l, self.ext_r)
+    }
+
+    /// Steps YM2612 + SN76489 by exactly one native FM sample (`MD_MASTER_CYCLES_PER_FM_SAMPLE`)
+    /// and returns the pre-DC-block stereo `(left, right)` `f32` sample without enqueueing it.
+    #[inline]
+    pub fn step_native_sample_raw(&mut self) -> (f32, f32) {
+        let mut io = NoIoPorts;
+        let (fm_l, fm_r) = self.ym2612.step_sample(&mut io);
+
+        // Advance SN76489 by exact `1008 / 15 = 67.2` PSG input clocks per YM2612 sample.
+        self.psg_master_accum += MD_MASTER_CYCLES_PER_FM_SAMPLE;
+        let psg_cyc = self.psg_master_accum / MD_Z80_CLOCK_DIV;
+        self.psg_master_accum %= MD_Z80_CLOCK_DIV;
+        let (psg_l, psg_r) = self.psg.tick_stereo_f32(psg_cyc);
+
+        (fm_l + psg_l * PSG_MIX_GAIN, fm_r + psg_r * PSG_MIX_GAIN)
+    }
+
+    /// Steps YM2612 + SN76489 by exactly one native FM sample (`MD_MASTER_CYCLES_PER_FM_SAMPLE`),
+    /// applies the DC-blocking filter, and returns the clamped stereo `(left, right)` `f32` sample
+    /// so composite engines (e.g. `sys-32x`) can mix MD + external audio into one resampler.
+    #[inline]
+    pub fn step_native_sample(&mut self) -> (f32, f32) {
+        let (raw_l, raw_r) = self.step_native_sample_raw();
+        let out_l = raw_l - self.hp_prev_in_l + DC_BLOCK_ALPHA * self.hp_prev_out_l;
+        self.hp_prev_in_l = raw_l;
+        self.hp_prev_out_l = out_l;
+
+        let out_r = raw_r - self.hp_prev_in_r + DC_BLOCK_ALPHA * self.hp_prev_out_r;
+        self.hp_prev_in_r = raw_r;
+        self.hp_prev_out_r = out_r;
+
+        (out_l.clamp(-1.0, 1.0), out_r.clamp(-1.0, 1.0))
+    }
+
+    /// Applies the DC-blocking high-pass filter to a pre-mixed native stereo sample (e.g.
+    /// YM2612 + PSG + 32X PWM) and enqueues it for [`Self::flush_audio`]'s `DrcResampler`.
+    #[inline]
+    pub fn push_dc_blocked_native_sample(&mut self, raw_l: f32, raw_r: f32) {
+        let out_l = raw_l - self.hp_prev_in_l + DC_BLOCK_ALPHA * self.hp_prev_out_l;
+        self.hp_prev_in_l = raw_l;
+        self.hp_prev_out_l = out_l;
+
+        let out_r = raw_r - self.hp_prev_in_r + DC_BLOCK_ALPHA * self.hp_prev_out_r;
+        self.hp_prev_in_r = raw_r;
+        self.hp_prev_out_r = out_r;
+
+        if self.sample_buf.len() + 2 <= self.sample_buf.capacity() {
+            self.sample_buf.push(out_l.clamp(-1.0, 1.0));
+            self.sample_buf.push(out_r.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Enqueues an already-mixed, DC-blocked native-rate stereo `f32` sample into the
+    /// [`DrcResampler`] input buffer for [`Self::flush_audio`].
+    #[inline]
+    pub fn push_mixed_native_sample(&mut self, left: f32, right: f32) {
+        if self.sample_buf.len() + 2 <= self.sample_buf.capacity() {
+            self.sample_buf.push(left.clamp(-1.0, 1.0));
+            self.sample_buf.push(right.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Advances YM2612 and SN76489 together by `master_cycles` (`53.69 MHz` NTSC / `53.20 MHz` PAL),
+    /// summing the currently latched external stereo input (zero on base Mega Drive).
     ///
     /// Zero heap allocations and zero dynamic dispatch in the hot loop.
     #[inline]
     pub fn advance_master_cycles(&mut self, master_cycles: u32) {
+        let (ext_l, ext_r) = (self.ext_l, self.ext_r);
+        self.advance_master_cycles_with_mixer(master_cycles, || (ext_l, ext_r));
+    }
+
+    /// Advances YM2612 and SN76489 by `master_cycles`, summing a constant external stereo `f32`
+    /// sample `(ext_l, ext_r)` into every native FM tick before the DC-blocker & `DrcResampler`.
+    #[inline]
+    pub fn advance_master_cycles_with_external(
+        &mut self,
+        master_cycles: u32,
+        ext_l: f32,
+        ext_r: f32,
+    ) {
+        self.advance_master_cycles_with_mixer(master_cycles, || (ext_l, ext_r));
+    }
+
+    /// Advances YM2612 and SN76489 by `master_cycles`, summing a constant external stereo `i16`
+    /// sample `(ext_l, ext_r)` (normalized by `1 / 32768.0`) before the DC-blocker & `DrcResampler`.
+    #[inline]
+    pub fn advance_master_cycles_with_external_i16(
+        &mut self,
+        master_cycles: u32,
+        ext_l: i16,
+        ext_r: i16,
+    ) {
+        self.advance_master_cycles_with_external(
+            master_cycles,
+            f32::from(ext_l) / 32768.0,
+            f32::from(ext_r) / 32768.0,
+        );
+    }
+
+    /// Advances YM2612 and SN76489 by `master_cycles`, invoking `external_sample` once per native
+    /// FM sample (`MD_MASTER_CYCLES_PER_FM_SAMPLE` master cycles) to obtain an external stereo
+    /// `f32` sample (such as Sega 32X dual-channel PWM) mixed directly into the DC-blocker and
+    /// 48 kHz [`DrcResampler`]. Zero heap allocations and zero dynamic dispatch.
+    #[inline]
+    pub fn advance_master_cycles_with_mixer<F>(
+        &mut self,
+        master_cycles: u32,
+        mut external_sample: F,
+    ) where
+        F: FnMut() -> (f32, f32),
+    {
         if master_cycles == 0 {
             return;
         }
@@ -211,8 +355,15 @@ impl MdAudio {
             psg_accum %= MD_Z80_CLOCK_DIV;
             let (psg_l, psg_r) = self.psg.tick_stereo_f32(psg_cyc);
 
-            let raw_l = fm_l + psg_l * PSG_MIX_GAIN;
-            let raw_r = fm_r + psg_r * PSG_MIX_GAIN;
+            let (ext_l, ext_r) = external_sample();
+            let mut raw_l = fm_l + psg_l * PSG_MIX_GAIN;
+            let mut raw_r = fm_r + psg_r * PSG_MIX_GAIN;
+            if ext_l != 0.0 {
+                raw_l += ext_l;
+            }
+            if ext_r != 0.0 {
+                raw_r += ext_r;
+            }
 
             let out_l = raw_l - hp_in_l + DC_BLOCK_ALPHA * hp_out_l;
             hp_in_l = raw_l;

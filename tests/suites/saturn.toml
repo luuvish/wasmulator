@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Sega Saturn (`SystemId = 17`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/saturn.toml [--filter <name>]
+#
+# Policy (docs/systems/saturn.md, docs/architecture/04-verification-and-oracle.md):
+# - Zero proprietary Saturn BIOS (`saturn-bios`), commercial game titles, or
+#   commercial disc hashes are committed to Git.
+# - Section 1 (`saturn-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-saturn's built-in clean-room HLE BIOS + synthetic Dual SH-2 /
+#   SCU DSP / VDP1 (`SHADER_SATURN_VDP1` Virtual RTT) / VDP2 (`NBG0`-`3`, `RBG0`/`RBG1`) /
+#   SCSP 32-ch M68k / SMPC 3D Control Pad / CD Block smoke workload with ZERO external
+#   assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT / BSD)
+#   open-source `libyaul` & Jo Engine Saturn hardware test suites targeting
+#   git-ignored `local/test-suites/saturn/` (documented in `tests/fetch-suites.toml`
+#   for local/CI permissive upstream source builds).
+#
+# Full Tier 1 hardware & subsystem suites (Dual Hitachi SH-2 `cpu-sh2` @ 28.63 MHz
+# + DIVU + 4 KiB cache/2 KiB scratchpad + 2-ch DMAC + FRT + Stage 2 `jit-wasm` &
+# Cranelift parity, SCU DSP & 3-level DMA, SMPC, VDP1 distorted/Gouraud/mesh quads
+# + `SHADER_SATURN_VDP1` Virtual RTT, VDP2 NBG0-3/RBG0-1/line scroll/windows/color
+# calc, SCSP 32-ch FM/PCM/DSP + reused `cpu-m68k`, `cdrom-drive` `.cue`/`.bin`/`.chd`
+# + CD-DA, 32 KiB Internal + Cart Backup RAM & 1/4 MiB RAM Carts, Dirty-Page XOR+LZ4
+# Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-sh2 --release
+#   cargo test -p wasmulator-saturn-vdp --release
+#   cargo test -p wasmulator-sound-scsp --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-saturn --release
+
+schema_version = 1
+system = "saturn"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 3D Dual Determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying Dual SH-2 / 2 MiB Work RAM / Extended RAM / VDP1+VDP2 VRAM / 512 KiB
+#   SCSP RAM, WGP1 SHADER_SATURN_VDP1 GpuCommandBuffer, 48 kHz SCSP DRC audio, and
+#   guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 6-10 Dirty-Page XOR+LZ4 over
+#   Work RAM + Extended RAM + VDP1/VDP2/SCSP RAM, 64 MiB cap): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/gpu/audio.
+# - Smoke movie (`tests/movies/saturn-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 13 Saturn digital buttons (D-Pad, A/B/C/X/Y/Z, L/R, Start; mask
+#   `0x00C0_0BFF` with `C -> C_RIGHT`) plus 3D Control Pad analog thumbstick (`LX/LY`)
+#   and analog `L`/`R` triggers (`LT/RT`) across both Player 1 & Player 2 ports.
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/saturn-smoke.wmov.jsonl"
+region = "ntsc"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS & Synthetic Dual SH-2 / VDP1 / VDP2 / SCSP Smoke Suite
+# =============================================================================
+
+[[cases]]
+name = "saturn-boot-hle-ntsc-60hz-120f"
+suite = "saturn-clean-room"
+category = "boot"
+region = "ntsc"
+frames = 120
+required = true
+description = "Clean-room HLE BIOS boot + Dual SH-2 28.63 MHz + VDP1/VDP2 320x224 NTSC 59.94 Hz + SCSP 32-ch M68k 48 kHz DRC + 3D Control Pad 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-timing-pal-50hz-120f"
+suite = "saturn-clean-room"
+category = "timing"
+region = "pal"
+frames = 120
+required = true
+description = "Clean-room Saturn PAL 50.00 Hz VDP2/SMPC timing, SCSP 48 kHz DRC audio & WGP1 SHADER_SATURN_VDP1 determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-vdp1-vdp2-quads-rbg0-180f"
+suite = "saturn-clean-room"
+category = "vdp1-vdp2"
+region = "ntsc"
+frames = 180
+required = true
+description = "Sustained 180-frame Dual SH-2 + SCU DSP + VDP1 distorted/Gouraud/mesh quads Virtual RTT (SHADER_SATURN_VDP1) + VDP2 NBG0-3/RBG0 rotation & priority compositing smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-scsp-cdblock-bup-ramcart-120f"
+suite = "saturn-clean-room"
+category = "scsp-cdrom"
+region = "ntsc"
+frames = 120
+required = true
+description = "Clean-room 68EC000 + SCSP 32-ch FM/PCM/DSP + CD-ROM Block + 32 KiB Internal Backup RAM & Extended RAM Cart + 3D Control Pad 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Saturn Homebrew & Hardware Test Suites (MIT / BSD)
+# Populated on demand in git-ignored `local/test-suites/saturn/` via local/CI
+# permissive upstream source builds (`libyaul` / Jo Engine; see `tests/fetch-suites.toml`).
+# =============================================================================
+
+# --- Dual SH-2, DIVU, DMAC & SCU DSP (`ijacquez/libyaul`, MIT) ---
+
+[[cases]]
+name = "saturn-libyaul-cpu-dual-sh2"
+suite = "saturn-libyaul"
+category = "cpu-sh2"
+rom = "saturn/libyaul/cpu_dual_sh2.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): Master & Slave SH-2 FTI sync, cache-through coherency & scratchpad RAM verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-cpu-divu-dmac"
+suite = "saturn-libyaul"
+category = "cpu-dma"
+rom = "saturn/libyaul/cpu_divu_dmac.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): SH7604 hardware 32/64-bit DIVU divider & 2-channel DMAC transfer verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-scu-dsp"
+suite = "saturn-libyaul"
+category = "scu-dsp"
+rom = "saturn/libyaul/scu_dsp.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): SCU 14.3 MHz Harvard VLIW DSP matrix math & 3-level indirect/direct SCU DMA test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- VDP1 Quads, Gouraud Shading, Mesh Transparency & Clipping ---
+
+[[cases]]
+name = "saturn-libyaul-vdp1-sprites"
+suite = "saturn-libyaul"
+category = "vdp1"
+rom = "saturn/libyaul/vdp1_sprites.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP1 normal, scaled & distorted quad sprites with Virtual RTT framebuffer swap"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-vdp1-gouraud"
+suite = "saturn-libyaul"
+category = "vdp1-gouraud"
+rom = "saturn/libyaul/vdp1_gouraud.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP1 per-vertex Gouraud shading tables & half-luminance/half-transparent modes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-vdp1-mesh-clip"
+suite = "saturn-libyaul"
+category = "vdp1-mesh"
+rom = "saturn/libyaul/vdp1_mesh_clip.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP1 checkerboard/smooth mesh transparency and system/user clipping windows"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- VDP2 NBG0-3, Line Scroll, RBG0 Rotation, Windows & Color Calculation ---
+
+[[cases]]
+name = "saturn-libyaul-vdp2-nbg-scroll"
+suite = "saturn-libyaul"
+category = "vdp2-nbg"
+rom = "saturn/libyaul/vdp2_nbg_scroll.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP2 NBG0-NBG3 cell/bitmap scroll, reduction/zoom & 8-level priority mixing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-vdp2-line-scroll-cc"
+suite = "saturn-libyaul"
+category = "vdp2-cc"
+rom = "saturn/libyaul/vdp2_line_scroll.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP2 line scroll, vertical cell scroll, color calculation ratio/additive blend & color offset"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-vdp2-rbg0"
+suite = "saturn-libyaul"
+category = "vdp2-rbg"
+rom = "saturn/libyaul/vdp2_rbg0.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP2 RBG0 rotation parameter table (RA/RB) & coefficient table 3D horizon plane"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-vdp2-windows"
+suite = "saturn-libyaul"
+category = "vdp2-window"
+rom = "saturn/libyaul/vdp2_windows.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): VDP2 rectangular & line Window W0/W1 + Sprite Window clipping test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- SMPC Input, CD-ROM Block, Backup RAM & Extended RAM Cart ---
+
+[[cases]]
+name = "saturn-libyaul-smpc-input"
+suite = "saturn-libyaul"
+category = "input"
+rom = "saturn/libyaul/smpc_input.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): SMPC INTBACK 2P 6-button Control Pad & 3D Control Pad analog stick/trigger polling"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-cd-bup"
+suite = "saturn-libyaul"
+category = "cdrom-bup"
+rom = "saturn/libyaul/cd_bup.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): CD-ROM Block sector filter/partition read & 32 KiB Internal Backup RAM persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-libyaul-dram-cart"
+suite = "saturn-libyaul"
+category = "ram-cart"
+rom = "saturn/libyaul/dram_cart.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "ijacquez/libyaul (MIT): 1 MiB / 4 MiB Extended RAM Cartridge identification & read/write test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# --- Jo Engine Open Saturn Samples (`johannes-fetz/joengine`, MIT) ---
+
+[[cases]]
+name = "saturn-joengine-demo-3d-ntsc"
+suite = "saturn-joengine"
+category = "vdp1-3d"
+rom = "saturn/joengine/demo_3d.iso"
+region = "ntsc"
+frames = 240
+required = false
+description = "johannes-fetz/joengine (MIT): VDP1 3D textured/Gouraud quad pipeline & SCSP audio demo (NTSC 59.94 Hz)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-3d-pal"
+suite = "saturn-joengine"
+category = "timing"
+rom = "saturn/joengine/demo_3d.iso"
+region = "pal"
+frames = 240
+required = false
+description = "johannes-fetz/joengine (MIT): VDP1/VDP2/SCSP PAL 50.00 Hz timing & determinism check"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-mode7-rbg0"
+suite = "saturn-joengine"
+category = "vdp2-rbg"
+rom = "saturn/joengine/demo_mode7.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): VDP2 RBG0 rotated floor plane combined with NBG HUD & VDP1 sprites"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-audio-pcm"
+suite = "saturn-joengine"
+category = "scsp"
+rom = "saturn/joengine/demo_audio_pcm.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): SCSP 68EC000 PCM/FM playback & Red Book CD-DA mixer verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "saturn-joengine-demo-backup"
+suite = "saturn-joengine"
+category = "backup-ram"
+rom = "saturn/joengine/demo_backup.iso"
+region = "ntsc"
+frames = 180
+required = false
+description = "johannes-fetz/joengine (MIT): Internal 32 KiB & Cartridge Backup Memory read/write/format test"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

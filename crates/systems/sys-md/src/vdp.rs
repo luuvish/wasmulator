@@ -26,6 +26,10 @@ pub const VDP_CRAM_ENTRIES: usize = 64;
 /// VDP Vertical Scroll RAM entry count (`40` × 10-bit words = 80 bytes).
 pub const VDP_VSRAM_ENTRIES: usize = 40;
 
+/// Bit 4 of `MdVdp::line_meta`: set when an opaque Plane B, Plane A, Window, or Sprite pixel
+/// covers the pixel; clear (`0`) when pure backdrop (`/YS` transparent for Sega 32X mixing).
+const LINE_META_OPAQUE: u8 = 0x10;
+
 /// Hardware nonlinear 3-bit YM7101 DAC curve matching `apps/web/src/renderer/calibration.ts`.
 pub const VDP_DAC_NORMAL_LUT: [u8; 8] = [0, 52, 87, 116, 144, 172, 206, 255];
 /// Hardware Shadow intensity 3-bit DAC curve (half-range).
@@ -153,10 +157,11 @@ pub struct MdVdp {
 
     // Pre-allocated scanline scratch buffers (zero heap allocation in hot paths).
     line_color: [u8; 320],
-    /// Priority & Shadow/Highlight state per pixel:
+    /// Priority, backdrop & Shadow/Highlight state per pixel:
     /// - bit 0: BG high priority
     /// - bit 1: sprite pixel already drawn (collision / priority guard)
-    /// - bit 2: pixel intensity bits `3..2` (`0` = shadow, `1` = normal, `2` = highlight)
+    /// - bits 3..2: pixel intensity (`0` = shadow, `1` = normal, `2` = highlight)
+    /// - bit 4 (`LINE_META_OPAQUE`): `1` = opaque BG/Window/Sprite pixel, `0` = backdrop (`/YS`)
     line_meta: [u8; 320],
     line_sprites: [ActiveSprite; 80],
 }
@@ -314,6 +319,100 @@ impl MdVdp {
     #[inline]
     pub const fn ext_irq_enabled(&self) -> bool {
         (self.regs[11] & 0x08) != 0
+    }
+
+    /// Current scanline index (`0..262` NTSC / `0..313` PAL).
+    #[inline]
+    pub const fn current_scanline(&self) -> u16 {
+        self.current_line
+    }
+
+    /// True while the VDP is inside the vertical blanking interval.
+    #[inline]
+    pub const fn in_vblank(&self) -> bool {
+        self.in_vblank
+    }
+
+    /// True while the VDP is inside the horizontal blanking interval.
+    #[inline]
+    pub const fn in_hblank(&self) -> bool {
+        self.in_hblank
+    }
+
+    /// True when the VDP VINT status flag (status bit 7) is set.
+    #[inline]
+    pub const fn vint_flag(&self) -> bool {
+        self.vint_flag
+    }
+
+    /// True when the VDP VINT interrupt latch (68k Level 6) is pending.
+    #[inline]
+    pub const fn vint_pending(&self) -> bool {
+        self.vint_pending
+    }
+
+    /// True when the VDP HINT interrupt latch (68k Level 4) is pending.
+    #[inline]
+    pub const fn hint_pending(&self) -> bool {
+        self.hint_pending
+    }
+
+    /// Clears the VDP VINT latch and status bit (called on 68k Level 6 IRQ acknowledge).
+    #[inline]
+    pub fn clear_vint_latch(&mut self) {
+        self.vint_pending = false;
+        self.vint_flag = false;
+    }
+
+    /// Clears the VDP HINT latch (called on 68k Level 4 IRQ acknowledge).
+    #[inline]
+    pub fn clear_hint_latch(&mut self) {
+        self.hint_pending = false;
+    }
+
+    /// Active backdrop CRAM palette index (`R7 & 0x3F`).
+    #[inline]
+    pub const fn backdrop_color_index(&self) -> u8 {
+        self.regs[7] & 0x3F
+    }
+
+    /// Normal-intensity RGBA8888 color of the current backdrop CRAM entry (`R7 & 0x3F`).
+    #[inline]
+    pub const fn backdrop_rgba(&self) -> [u8; 4] {
+        self.cram_rgba[1][(self.regs[7] & 0x3F) as usize]
+    }
+
+    /// Returns `true` when pixel `x` of the most recently evaluated scanline is pure Mega Drive
+    /// backdrop (`/YS` transparent — no opaque Plane A, Plane B, Window, or Sprite pixel).
+    #[inline]
+    pub fn last_scanline_is_backdrop(&self, x: usize) -> bool {
+        x >= usize::from(self.active_width()) || (self.line_meta[x] & LINE_META_OPAQUE) == 0
+    }
+
+    /// Copies the backdrop (`/YS`) mask from the most recently evaluated scanline into
+    /// `out_is_backdrop`, returning the number of pixels written (`<= active_width()`).
+    pub fn last_scanline_backdrop_flags(&self, out_is_backdrop: &mut [bool]) -> usize {
+        let width = usize::from(self.active_width()).min(out_is_backdrop.len());
+        for (x, slot) in out_is_backdrop[..width].iter_mut().enumerate() {
+            *slot = (self.line_meta[x] & LINE_META_OPAQUE) == 0;
+        }
+        width
+    }
+
+    /// Returns the committed RGBA8888 slice for scanline `line` in `self.framebuffer`
+    /// (`active_width() * 4` bytes), or an empty slice if `line` is out of bounds.
+    pub fn last_scanline_rgba(&self, line: u16) -> &[u8] {
+        let target_row = if self.is_interlace_mode2() {
+            usize::from(line) * 2 + usize::from(self.odd_frame)
+        } else {
+            usize::from(line)
+        };
+        if target_row >= usize::from(MD_DISPLAY_MAX_HEIGHT) {
+            return &[];
+        }
+        let width = usize::from(self.active_width());
+        let row_start = target_row * usize::from(MD_DISPLAY_MAX_WIDTH) * 4;
+        &self.framebuffer[row_start..row_start + width * 4]
     }
 
     /// Output [`InterlaceField`] reported to [`wasmulator_core_api::VideoSink::present`].
@@ -809,17 +908,80 @@ impl MdVdp {
     /// Even when `write_pixels == false`, sprite overflow and collision flags are still evaluated
     /// so guest hardware status remains 100% deterministic during frameskip/rewind micro-replay.
     pub fn render_scanline(&mut self, y: u16, write_pixels: bool) {
+        let (width, interlace2, display_on) = self.evaluate_scanline(y);
+        if !write_pixels {
+            return;
+        }
+        if !display_on {
+            let bg = self.cram_rgba[1][usize::from(self.regs[7] & 0x3F)];
+            self.write_solid_scanline(y, width, interlace2, bg);
+            return;
+        }
+        // Color lookup into RGBA8888 output row(s) + optional composite/dither blend.
+        self.commit_scanline_rgba(y, width, interlace2);
+    }
+
+    /// Evaluates sprites and renders active scanline `line` (`0..active_height`) into caller-owned
+    /// `out_rgba` (`>= active_width() * 4` bytes) and `out_is_backdrop` (`>= active_width()`),
+    /// returning the active display width in pixels (`256` H32 / `320` H40).
+    ///
+    /// Each `out_is_backdrop[x]` entry is `true` when Mega Drive pixel `x` is pure backdrop
+    /// (`/YS` transparent — display blanked or no opaque Plane A, Plane B, Window, or Sprite
+    /// pixel drawn) and `false` when covered by an opaque Mega Drive layer, enabling exact
+    /// Sega 32X `PRI` + Through-bit per-pixel compositing.
+    ///
+    /// When `out_rgba` is non-empty, `self.framebuffer` is also updated for debug inspection.
+    /// Passing an empty `out_rgba` skips RGBA conversion while still updating sprite overflow,
+    /// sprite collision, and `out_is_backdrop`.
+    pub fn render_scanline_with_backdrop(
+        &mut self,
+        line: u16,
+        out_rgba: &mut [u8],
+        out_is_backdrop: &mut [bool],
+    ) -> usize {
+        let (width, interlace2, display_on) = self.evaluate_scanline(line);
+
+        let mask_len = out_is_backdrop.len().min(width);
+        if !display_on {
+            out_is_backdrop[..mask_len].fill(true);
+        } else {
+            for (x, slot) in out_is_backdrop[..mask_len].iter_mut().enumerate() {
+                *slot = (self.line_meta[x] & LINE_META_OPAQUE) == 0;
+            }
+        }
+
+        if !out_rgba.is_empty() {
+            let rgba_pixels = (out_rgba.len() / 4).min(width);
+            if !display_on {
+                let bg = self.cram_rgba[1][usize::from(self.regs[7] & 0x3F)];
+                for px in out_rgba[..rgba_pixels * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&bg);
+                }
+                self.write_solid_scanline(line, width, interlace2, bg);
+            } else {
+                self.commit_scanline_rgba(line, width, interlace2);
+                let src = self.last_scanline_rgba(line);
+                let copy_bytes = src.len().min(rgba_pixels * 4);
+                out_rgba[..copy_bytes].copy_from_slice(&src[..copy_bytes]);
+            }
+        }
+
+        width
+    }
+
+    /// Evaluates Planes A/B, Window, and Sprites for scanline `y` into `line_color`/`line_meta`.
+    /// Returns `(active_width, interlace_mode2, display_enabled)`.
+    fn evaluate_scanline(&mut self, y: u16) -> (usize, bool, bool) {
         let width = usize::from(self.active_width());
         let interlace2 = self.is_interlace_mode2();
         let sh_mode = self.is_shadow_highlight();
 
-        // When display is blanked (`R1` bit 6 == 0), output solid backdrop color.
+        // When display is blanked (`R1` bit 6 == 0), every pixel is solid backdrop (`/YS = 1`).
         if !self.display_enabled() {
-            if write_pixels {
-                let bg = self.cram_rgba[1][usize::from(self.regs[7] & 0x3F)];
-                self.write_solid_scanline(y, width, interlace2, bg);
-            }
-            return;
+            let backdrop_idx = self.regs[7] & 0x3F;
+            self.line_color[..width].fill(backdrop_idx);
+            self.line_meta[..width].fill(1 << 2);
+            return (width, interlace2, false);
         }
 
         // 1. Initialize backdrop color (`R7 & 0x3F`), low priority; Shadow intensity if S/H enabled.
@@ -855,12 +1017,7 @@ impl MdVdp {
         // 4. Sprites (always evaluated for overflow & collision determinism!)
         self.render_sprites(y, width, interlace2, sh_mode);
 
-        if !write_pixels {
-            return;
-        }
-
-        // 5. Color lookup into RGBA8888 output row(s) + optional composite/dither blend.
-        self.commit_scanline_rgba(y, width, interlace2);
+        (width, interlace2, true)
     }
 
     #[inline]
@@ -1002,10 +1159,12 @@ impl MdVdp {
                 if color_nibble != 0 && (high_prio || !old_high) {
                     self.line_color[px_x] = pal_base | color_nibble;
                     let new_high = u8::from(high_prio || old_high);
-                    self.line_meta[px_x] = (old_meta & 0x02) | new_high | (intensity << 2);
+                    self.line_meta[px_x] =
+                        (old_meta & 0x02) | LINE_META_OPAQUE | new_high | (intensity << 2);
                 } else if sh_mode && high_prio {
                     let new_high = u8::from(old_high);
-                    self.line_meta[px_x] = (old_meta & 0x02) | new_high | (intensity << 2);
+                    self.line_meta[px_x] =
+                        (old_meta & (LINE_META_OPAQUE | 0x02)) | new_high | (intensity << 2);
                 }
             }
             x += span;
@@ -1103,9 +1262,11 @@ impl MdVdp {
                 if color_nibble != 0 && (high_prio || !old_high) {
                     self.line_color[px_x] = pal_base | color_nibble;
                     let new_high = u8::from(high_prio || old_high);
-                    self.line_meta[px_x] = (old_meta & 0x02) | new_high | (intensity << 2);
+                    self.line_meta[px_x] =
+                        (old_meta & 0x02) | LINE_META_OPAQUE | new_high | (intensity << 2);
                 } else if sh_mode && high_prio {
-                    self.line_meta[px_x] = (old_meta & 0x02) | (old_meta & 1) | (intensity << 2);
+                    self.line_meta[px_x] =
+                        (old_meta & (LINE_META_OPAQUE | 0x02)) | (old_meta & 1) | (intensity << 2);
                 }
             }
             x += span;
@@ -1289,18 +1450,26 @@ impl MdVdp {
                                 intensity = intensity.saturating_sub(1);
                             }
                         }
-                        self.line_meta[sx_u] = (meta & 0x01) | 0x02 | (intensity << 2);
-                    } else {
-                        self.line_meta[sx_u] = (meta & 0x01) | 0x02 | (intensity << 2);
-                        if spr.high_prio || !bg_high {
-                            self.line_color[sx_u] = color_idx;
-                            if sh_mode {
-                                // High-priority sprite or palette index 0x0E/0x1E/0x2E forces Normal intensity.
-                                let force_normal = spr.high_prio || color_nibble == 0x0E;
-                                let spr_intensity = if force_normal { 1u8 } else { intensity };
-                                self.line_meta[sx_u] = (meta & 0x01) | 0x02 | (spr_intensity << 2);
+                        self.line_meta[sx_u] =
+                            (meta & (LINE_META_OPAQUE | 0x01)) | 0x02 | (intensity << 2);
+                    } else if spr.high_prio || !bg_high {
+                        self.line_color[sx_u] = color_idx;
+                        let spr_intensity = if sh_mode {
+                            // High-priority sprite or palette index 0x0E/0x1E/0x2E forces Normal intensity.
+                            let force_normal = spr.high_prio || color_nibble == 0x0E;
+                            if force_normal {
+                                1u8
+                            } else {
+                                intensity
                             }
-                        }
+                        } else {
+                            intensity
+                        };
+                        self.line_meta[sx_u] =
+                            (meta & 0x01) | LINE_META_OPAQUE | 0x02 | (spr_intensity << 2);
+                    } else {
+                        self.line_meta[sx_u] =
+                            (meta & (LINE_META_OPAQUE | 0x01)) | 0x02 | (intensity << 2);
                     }
                 }
             }

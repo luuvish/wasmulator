@@ -5532,3 +5532,74 @@ expected_files = [
   "EMPTY.PVR",
 ]
 sha256 = "1a606c2118a1a76dbf86de849e210ee8d3fe54d7dc0fbf242c0cdaae9c5ecac8"
+
+# =============================================================================
+# Phase 16 — Sega Saturn (`saturn`, SystemId = 17) & Sega 32X (`32x`, SystemId = 30)
+# Open-Source Hardware Test & Homebrew Suite Metadata (Source-Built Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/saturn.md, docs/systems/32x.md,
+# docs/compliance/trademark-and-assets.md):
+# - ZERO proprietary Sega Saturn BIOS (`saturn-bios`), Sega 32X Boot ROMs
+#   (`32x-g`, `32x-m`, `32x-s`), commercial game titles, or commercial disc/ROM
+#   hashes are committed to Git or fetched by this manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL-2.0 / GPL-3.0 / LGPL): Mednafen, Yabause / Kronos / Ymir,
+#     PicoDrive, BlastEm, Genesis Plus GX, ArtemioUrbina/240pTestSuite (GPL-2.0),
+#     and GPL-licensed Sega Saturn / 32X homebrew or test suites.
+#   - Unlicensed (no explicit permissive LICENSE file) or commercial-IP fan ports.
+#
+# Verified permissive upstream source-built Sega Saturn suites (build locally/in CI
+# with SH-2 `sh2eb-elf-gcc` into git-ignored `local/test-suites/saturn/` for optional
+# Tier 2 cases declared in `tests/suites/saturn.toml`):
+# - ijacquez/libyaul (MIT, Israel Jacquez & libyaul contributors):
+#   https://github.com/ijacquez/libyaul
+#   Open Sega Saturn SDK & hardware verification examples covering:
+#   * Dual SH-2 FTI sync, cache/scratchpad, DIVU & 2-ch DMAC:
+#     - `local/test-suites/saturn/libyaul/cpu_dual_sh2.iso`
+#     - `local/test-suites/saturn/libyaul/cpu_divu_dmac.iso`
+#   * SCU DSP VLIW coprocessor & 3-level SCU DMA:
+#     - `local/test-suites/saturn/libyaul/scu_dsp.iso`
+#   * VDP1 normal/scaled/distorted quads, Gouraud shading, mesh & clipping:
+#     - `local/test-suites/saturn/libyaul/vdp1_sprites.iso`
+#     - `local/test-suites/saturn/libyaul/vdp1_gouraud.iso`
+#     - `local/test-suites/saturn/libyaul/vdp1_mesh_clip.iso`
+#   * VDP2 NBG0-3, line scroll, color calculation, RBG0 rotation & W0/W1 windows:
+#     - `local/test-suites/saturn/libyaul/vdp2_nbg_scroll.iso`
+#     - `local/test-suites/saturn/libyaul/vdp2_line_scroll.iso`
+#     - `local/test-suites/saturn/libyaul/vdp2_rbg0.iso`
+#     - `local/test-suites/saturn/libyaul/vdp2_windows.iso`
+#   * SMPC 6-button & 3D Control Pad, CD-ROM Block, Backup RAM & 1/4 MiB RAM Carts:
+#     - `local/test-suites/saturn/libyaul/smpc_input.iso`
+#     - `local/test-suites/saturn/libyaul/cd_bup.iso`
+#     - `local/test-suites/saturn/libyaul/dram_cart.iso`
+# - johannes-fetz/joengine (MIT, Johannes Fetz & Jo Engine contributors):
+#   https://github.com/johannes-fetz/joengine
+#   Open Sega Saturn 2D/3D engine samples covering VDP1 3D quads, VDP2 RBG0 Mode7,
+#   SCSP PCM/CD-DA audio, and Internal/Cartridge Backup Memory:
+#   - `local/test-suites/saturn/joengine/demo_3d.iso`
+#   - `local/test-suites/saturn/joengine/demo_mode7.iso`
+#   - `local/test-suites/saturn/joengine/demo_audio_pcm.iso`
+#   - `local/test-suites/saturn/joengine/demo_backup.iso`
+#
+# Verified permissive upstream source-built Sega 32X suites (build locally/in CI
+# with `m68k-elf-gcc` + `sh-elf-gcc` into git-ignored `local/test-suites/32x/` for
+# optional Tier 2 cases declared in `tests/suites/32x.toml`):
+# - andwn/marsdev (MIT, Andrew DeRosier & MarsDev contributors):
+#   https://github.com/andwn/marsdev
+#   Open-source Mega Drive & Sega 32X cross-toolchain and clean-room 32X samples
+#   targeting Dual SH-2 COMM0-7 sync, DREQ FIFO DMA, Packed/Direct/RLE VDP modes,
+#   MD+32X PRI/Through-bit compositing, dual-channel PWM + YM2612/PSG mixing,
+#   2P/4P 6-button controls, and SRAM/EEPROM persistence:
+#   - `local/test-suites/32x/open-tests/comm_sync.32x`
+#   - `local/test-suites/32x/open-tests/dreq_fifo_dma.32x`
+#   - `local/test-suites/32x/open-tests/vdp_packed_linetable.32x`
+#   - `local/test-suites/32x/open-tests/vdp_direct_color.32x`
+#   - `local/test-suites/32x/open-tests/vdp_rle_pri_mix.32x`
+#   - `local/test-suites/32x/open-tests/pwm_ym2612_mix.32x`
+#   - `local/test-suites/32x/open-tests/input_6button.32x`
+#   - `local/test-suites/32x/open-tests/sram_eeprom.32x`

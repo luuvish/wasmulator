@@ -143,9 +143,216 @@ impl MdBus {
         self.z80_bank = (self.z80_bank >> 1) | (u16::from(val & 1) << 8);
     }
 
+    // ---- Clean Subsystem Accessors & Bus Composition Helpers (for `sys-32x` reuse) ----
+
+    /// Immutable reference to 64 KiB 68000 Work RAM (`$E00000..=$FFFFFF`).
+    #[inline]
+    pub fn m68k_ram(&self) -> &[u8; MD_WRAM_BYTES] {
+        &self.wram
+    }
+
+    /// Mutable reference to 64 KiB 68000 Work RAM (`$E00000..=$FFFFFF`).
+    #[inline]
+    pub fn m68k_ram_mut(&mut self) -> &mut [u8; MD_WRAM_BYTES] {
+        &mut self.wram
+    }
+
+    /// Immutable reference to 8 KiB Z80 Sound RAM (`$A00000..=$A03FFF`).
+    #[inline]
+    pub fn z80_ram(&self) -> &[u8; MD_Z80_RAM_BYTES] {
+        &self.z80_ram
+    }
+
+    /// Mutable reference to 8 KiB Z80 Sound RAM (`$A00000..=$A03FFF`).
+    #[inline]
+    pub fn z80_ram_mut(&mut self) -> &mut [u8; MD_Z80_RAM_BYTES] {
+        &mut self.z80_ram
+    }
+
+    /// Immutable reference to the Yamaha YM7101 Mega Drive VDP.
+    #[inline]
+    pub const fn vdp(&self) -> &MdVdp {
+        &self.vdp
+    }
+
+    /// Mutable reference to the Yamaha YM7101 Mega Drive VDP.
+    #[inline]
+    pub fn vdp_mut(&mut self) -> &mut MdVdp {
+        &mut self.vdp
+    }
+
+    /// Immutable reference to the `$A10000..=$A1001F` I/O & 3/6-button/4P controller block.
+    #[inline]
+    pub const fn io(&self) -> &MdIoController {
+        &self.input
+    }
+
+    /// Mutable reference to the `$A10000..=$A1001F` I/O & 3/6-button/4P controller block.
+    #[inline]
+    pub fn io_mut(&mut self) -> &mut MdIoController {
+        &mut self.input
+    }
+
+    /// Immutable reference to the mounted cartridge (if any).
+    #[inline]
+    pub const fn cartridge(&self) -> Option<&MdCartridge> {
+        self.cart.as_ref()
+    }
+
+    /// Mutable reference to the mounted cartridge (if any).
+    #[inline]
+    pub fn cartridge_mut(&mut self) -> Option<&mut MdCartridge> {
+        self.cart.as_mut()
+    }
+
+    /// Immutable reference to the YM2612 + SN76489 + DRC audio subsystem.
+    #[inline]
+    pub const fn audio(&self) -> &MdAudio {
+        &self.audio
+    }
+
+    /// Mutable reference to the YM2612 + SN76489 + DRC audio subsystem.
+    #[inline]
+    pub fn audio_mut(&mut self) -> &mut MdAudio {
+        &mut self.audio
+    }
+
+    /// Inherent forwarding helper for 8-bit 68000 bus reads (ergonomic for wrapper buses).
+    #[inline]
+    pub fn read_m68k_8(&mut self, addr: u32) -> u8 {
+        <Self as BusM68k>::read8(self, addr)
+    }
+
+    /// Inherent forwarding helper for 16-bit big-endian 68000 bus reads.
+    #[inline]
+    pub fn read_m68k_16(&mut self, addr: u32) -> u16 {
+        <Self as BusM68k>::read16(self, addr)
+    }
+
+    /// Inherent forwarding helper for 8-bit 68000 bus writes.
+    #[inline]
+    pub fn write_m68k_8(&mut self, addr: u32, val: u8) {
+        <Self as BusM68k>::write8(self, addr, val);
+    }
+
+    /// Inherent forwarding helper for 16-bit big-endian 68000 bus writes.
+    #[inline]
+    pub fn write_m68k_16(&mut self, addr: u32, val: u16) {
+        <Self as BusM68k>::write16(self, addr, val);
+    }
+
+    /// Inherent forwarding helper for side-effect-free 8-bit 68000 bus peeks.
+    #[inline]
+    pub fn peek_m68k_8(&self, addr: u32) -> u8 {
+        <Self as BusM68k>::peek8(self, addr)
+    }
+
+    /// Translates a Z80 banked address (`0x8000..=0xFFFF`) into its 24-bit 68000 bus address.
+    #[inline]
+    pub const fn z80_banked_68k_addr(&self, zaddr: u16) -> u32 {
+        (((self.z80_bank & 0x01FF) as u32) << 15) | ((zaddr & 0x7FFF) as u32)
+    }
+
+    /// Services Z80-local memory reads (`0x0000..=0x7FFF`: Z80 RAM & YM2612 status).
+    /// Returns `None` for `0x8000..=0xFFFF` so wrapper buses (e.g. `sys-32x`) can route
+    /// banked 68000 window reads through their own address decoder.
+    #[inline]
+    pub fn read_z80_local(&mut self, addr: u16) -> Option<u8> {
+        match addr {
+            0x0000..=0x3FFF => Some(self.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)]),
+            0x4000..=0x5FFF => {
+                self.catch_up_audio();
+                Some(self.audio.read_ym2612_status())
+            }
+            0x6000..=0x7FFF => Some(0xFF),
+            0x8000..=0xFFFF => None,
+        }
+    }
+
+    /// Services Z80-local memory writes (`0x0000..=0x7FFF`: Z80 RAM, YM2612, 9-bit bank, PSG).
+    /// Returns `false` for `0x8000..=0xFFFF` so wrapper buses can route banked 68k writes.
+    #[inline]
+    pub fn write_z80_local(&mut self, addr: u16, val: u8) -> bool {
+        match addr {
+            0x0000..=0x3FFF => {
+                self.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)] = val;
+                true
+            }
+            0x4000..=0x5FFF => {
+                self.catch_up_audio();
+                self.audio.write_ym2612((addr & 3) as u8, val);
+                true
+            }
+            0x6000..=0x60FF => {
+                self.write_z80_bank(val);
+                true
+            }
+            0x7F11 | 0x7F13 | 0x7F15 | 0x7F17 => {
+                self.catch_up_audio();
+                self.audio.write_psg(val);
+                true
+            }
+            0x6100..=0x7FFF => true,
+            0x8000..=0xFFFF => false,
+        }
+    }
+
+    /// Side-effect-free peek for Z80-local addresses (`0x0000..=0x7FFF`), returning `None`
+    /// for the banked 68k window (`0x8000..=0xFFFF`).
+    #[inline]
+    pub fn peek_z80_local(&self, addr: u16) -> Option<u8> {
+        match addr {
+            0x0000..=0x3FFF => Some(self.z80_ram[usize::from(addr) & (MD_Z80_RAM_BYTES - 1)]),
+            0x4000..=0x5FFF => Some(self.audio.read_ym2612_status()),
+            0x6000..=0x7FFF => Some(0xFF),
+            0x8000..=0xFFFF => None,
+        }
+    }
+
+    /// Pumps any queued 68k → VDP DMA transfer using a caller-provided 16-bit source reader
+    /// (allowing wrapper buses such as `sys-32x` to supply words from `0x840000..=0x9FFFFF`
+    /// or `RV`-remapped `0x000000..=0x3FFFFF` with authentic 128 KiB wrap and stall timing).
+    pub fn execute_pending_vdp_dma_with<F>(&mut self, mut read_src16: F)
+    where
+        F: FnMut(u32) -> u16,
+    {
+        let Some(dma) = self.vdp.pending_68k_dma.take() else {
+            return;
+        };
+        let src_hi = dma.src_addr & 0x00FE_0000;
+        let mut src_lo = dma.src_addr & 0x0001_FFFE;
+        // Authentic Sega SVP hardware quirk: VDP 68k->VRAM DMA bursts reading from SVP DRAM /
+        // cell windows (`0x300000..=0x3BFFFF`) lag by 1 word due to the SVP cartridge bus latch.
+        let svp_dma_delay = self.cart.as_ref().is_some_and(|c| c.svp.is_some())
+            && (0x30_0000..=0x3B_FFFF).contains(&dma.src_addr);
+
+        for _ in 0..dma.length_words {
+            let read_addr = if svp_dma_delay {
+                src_hi | (src_lo.wrapping_sub(2) & 0x0001_FFFE)
+            } else {
+                src_hi | src_lo
+            };
+            let word = read_src16(read_addr);
+            self.vdp.commit_data_word(word);
+            src_lo = src_lo.wrapping_add(2) & 0x0001_FFFE;
+        }
+
+        self.vdp.finish_68k_dma(src_hi | src_lo);
+
+        // Accurate slot bandwidth stall: ~18 master cycles/word in VBlank/display-off,
+        // ~180 master cycles/word during active display.
+        let per_word = if self.vdp.in_vblank || !self.vdp.display_enabled() {
+            18u32
+        } else {
+            180u32
+        };
+        let stall = dma.length_words.saturating_mul(per_word).min(450_000);
+        self.dma_stall_master_cycles = self.dma_stall_master_cycles.saturating_add(stall);
+    }
+
     /// Pumps any queued 68k → VDP DMA transfer with authentic 128 KiB source wrap and
     /// accumulates accurate 68k bus-freeze master cycles.
-    fn execute_pending_vdp_dma(&mut self) {
+    pub fn execute_pending_vdp_dma(&mut self) {
         let Some(dma) = self.vdp.pending_68k_dma.take() else {
             return;
         };
@@ -182,7 +389,7 @@ impl MdBus {
 
     /// Side-effect-safe 16-bit read used as source for 68k→VDP DMA (cartridge ROM/RAM or 68k WRAM).
     #[inline]
-    fn read_dma_source16(&self, addr: u32) -> u16 {
+    pub fn read_dma_source16(&self, addr: u32) -> u16 {
         let a = addr & 0x00FF_FFFE;
         match a {
             0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFFFF, |c| c.read16(a)),
@@ -262,12 +469,13 @@ impl MdBus {
         }
     }
 
+    /// Returns `true` when 24-bit 68000 address `addr` decodes to the Mega Drive VDP / PSG range.
     #[inline]
-    fn is_vdp_addr(addr: u32) -> bool {
+    pub const fn is_vdp_addr(addr: u32) -> bool {
         (addr & 0x00E7_00E0) == 0x00C0_0000
     }
 
-    fn read_z80_space_from_68k(&mut self, addr: u32) -> u8 {
+    pub fn read_z80_space_from_68k(&mut self, addr: u32) -> u8 {
         if !self.m68k_owns_z80_bus() {
             return 0xFF;
         }
@@ -282,7 +490,7 @@ impl MdBus {
         }
     }
 
-    fn write_z80_space_from_68k(&mut self, addr: u32, val: u8) {
+    pub fn write_z80_space_from_68k(&mut self, addr: u32, val: u8) {
         if !self.m68k_owns_z80_bus() {
             return;
         }
@@ -306,7 +514,7 @@ impl MdBus {
         }
     }
 
-    fn read_io_ctrl16(&mut self, addr: u32) -> u16 {
+    pub fn read_io_ctrl16(&mut self, addr: u32) -> u16 {
         match addr {
             0xA1_0000..=0xA1_001F => {
                 let reg_idx = ((addr >> 1) & 0x0F) as u8;
@@ -341,7 +549,7 @@ impl MdBus {
         }
     }
 
-    fn write_io_ctrl8(&mut self, addr: u32, val: u8) {
+    pub fn write_io_ctrl8(&mut self, addr: u32, val: u8) {
         match addr {
             0xA1_0000..=0xA1_001F => {
                 let reg_idx = ((addr >> 1) & 0x0F) as u8;
@@ -386,7 +594,7 @@ impl MdBus {
         }
     }
 
-    fn write_io_ctrl16(&mut self, addr: u32, val: u16) {
+    pub fn write_io_ctrl16(&mut self, addr: u32, val: u16) {
         match addr {
             0xA1_0000..=0xA1_001F => {
                 let reg_idx = ((addr >> 1) & 0x0F) as u8;
@@ -425,7 +633,7 @@ impl MdBus {
         }
     }
 
-    fn read_vdp16(&mut self, addr: u32) -> u16 {
+    pub fn read_vdp16(&mut self, addr: u32) -> u16 {
         match addr & 0x1E {
             0x00 | 0x02 => self.vdp.read_data(),
             0x04 | 0x06 => self.vdp.read_control(),
@@ -434,22 +642,42 @@ impl MdBus {
         }
     }
 
-    fn write_vdp16(&mut self, addr: u32, val: u16) {
+    pub fn write_vdp16(&mut self, addr: u32, val: u16) {
+        self.write_vdp16_deferred_dma(addr, val);
+        if self.vdp.pending_68k_dma.is_some() {
+            self.execute_pending_vdp_dma();
+        }
+    }
+
+    /// Writes a 16-bit word to the VDP / PSG range without immediately executing any triggered
+    /// 68k → VDP DMA, leaving `self.vdp.pending_68k_dma` for wrapper buses (e.g. `sys-32x`) to
+    /// pump via [`Self::execute_pending_vdp_dma_with`].
+    pub fn write_vdp16_deferred_dma(&mut self, addr: u32, val: u16) {
         match addr & 0x1E {
             0x00 | 0x02 => {
                 self.vdp.write_data(val);
             }
             0x04 | 0x06 => {
                 self.vdp.write_control(val);
-                if self.vdp.pending_68k_dma.is_some() {
-                    self.execute_pending_vdp_dma();
-                }
             }
             0x10 | 0x12 | 0x14 | 0x16 => {
                 self.catch_up_audio();
                 self.audio.write_psg(val as u8);
             }
             _ => {}
+        }
+    }
+
+    /// Writes an 8-bit value to the VDP / PSG range (honoring MD odd-byte PSG strobing and VDP
+    /// byte duplication) without immediately pumping any triggered 68k → VDP DMA.
+    pub fn write_vdp8_deferred_dma(&mut self, addr: u32, val: u8) {
+        let sub = addr & 0x1F;
+        if matches!(sub, 0x11 | 0x13 | 0x15 | 0x17) {
+            self.catch_up_audio();
+            self.audio.write_psg(val);
+        } else if !matches!(sub, 0x10 | 0x12 | 0x14 | 0x16) {
+            let w = u16::from_be_bytes([val, val]);
+            self.write_vdp16_deferred_dma(addr & !1, w);
         }
     }
 }

@@ -449,6 +449,24 @@ impl MdIoController {
         }
     }
 
+    /// Returns the latched 4-player Mega Drive button states.
+    #[inline]
+    pub const fn players(&self) -> &[MdPadButtons; 4] {
+        &self.players
+    }
+
+    /// Returns the Port 1, Port 2, and EXT output data latches (`$A10003/$A10005/$A10007`).
+    #[inline]
+    pub const fn data_regs(&self) -> &[u8; 3] {
+        &self.data
+    }
+
+    /// Returns the Port 1, Port 2, and EXT direction/IRQ control registers (`$A10009/$A1000B/$A1000D`).
+    #[inline]
+    pub const fn ctrl_regs(&self) -> &[u8; 3] {
+        &self.ctrl
+    }
+
     /// Advances 6-button timeout counters by 1 scanline.
     #[inline]
     pub fn tick_scanline(&mut self) {

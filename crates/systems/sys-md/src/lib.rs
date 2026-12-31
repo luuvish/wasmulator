@@ -32,7 +32,7 @@ pub mod svp;
 pub mod vdp;
 
 pub use audio::{MdAudio, MdAudioSaveState, MD_MASTER_CYCLES_PER_FM_SAMPLE};
-pub use bus::{MdBus, Z80BusView, MD_WRAM_BYTES, MD_Z80_RAM_BYTES};
+pub use bus::{MdBus, Z80BusView, Z80PeekBus, MD_WRAM_BYTES, MD_Z80_RAM_BYTES};
 pub use cartridge::{
     deinterleave_smd_if_needed, detect_region_from_header, is_smd_format, CartridgeSaveState,
     EepromConfig, EepromKind, EepromWiring, MdCartHeader, MdCartridge, SerialEeprom,
@@ -56,14 +56,17 @@ pub use vdp::{
     VDP_DAC_NORMAL_LUT, VDP_DAC_SHADOW_LUT, VDP_VRAM_BYTES, VDP_VSRAM_ENTRIES,
 };
 
+#[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
+#[cfg(feature = "wasm")]
 wasmulator_wasm_abi::export_wasm_machine!(
     pub struct WasmulatorMd => MdMachine,
     new: MdMachine::new,
     schema_version: MD_SCHEMA_VERSION
 );
 
+#[cfg(feature = "wasm")]
 #[wasm_bindgen]
 impl WasmulatorMd {
     /// Configures Mega Drive video & YM2612 DAC options aligned 1:1 with `apps/web` (#105).
