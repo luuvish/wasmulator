@@ -32,10 +32,53 @@ impl CpuTlcs900h {
         clocks
     }
 
+    /// Fast-forward halted master clocks in exact multiples of `4 * clock_gear.divider()` up to
+    /// `target_clocks` (rounded up to the next HALT step) or the earliest enabled timer / watchdog
+    /// event, whichever comes first.
+    ///
+    /// Returns `(clocks_executed, halt_steps_executed)`, or `(0, 0)` when the CPU is not halted,
+    /// `target_clocks == 0`, or an actionable interrupt is already pending.
+    #[inline]
+    pub fn fast_forward_halted<B: Tlcs900hBus>(
+        &mut self,
+        bus: &mut B,
+        target_clocks: u32,
+    ) -> (u32, u32) {
+        if target_clocks == 0 || !self.halted || self.periph.intc.has_actionable_pending(self.iff())
+        {
+            return (0, 0);
+        }
+        let step_clocks = 4 * self.periph.clock_gear.divider();
+        // Keep a single fast-forward chunk below the 28-bit prescaler wrap modulus so one
+        // `periph.tick()` call is always bit-exact with stepping `step_clocks` at a time.
+        const MAX_CHUNK_CLOCKS: u32 = 0x0800_0000;
+        let max_clocks = target_clocks.min(MAX_CHUNK_CLOCKS);
+        let mut steps = max_clocks.div_ceil(step_clocks);
+        if let Some(next_ev) = self.periph.clocks_until_next_event() {
+            let ev_steps = next_ev.div_ceil(step_clocks);
+            if ev_steps < steps {
+                steps = ev_steps;
+            }
+        }
+        let fast_clocks = steps * step_clocks;
+        self.total_cycles = self.total_cycles.wrapping_add(u64::from(fast_clocks));
+        if self.periph.tick(fast_clocks) {
+            bus.on_watchdog_reset();
+        }
+        (fast_clocks, steps)
+    }
+
     /// Execute at least `target_clocks` master clock cycles and return the actual clocks run.
     pub fn run_cycles<B: Tlcs900hBus>(&mut self, bus: &mut B, target_clocks: u32) -> u32 {
         let mut elapsed = 0u32;
         while elapsed < target_clocks {
+            if self.halted {
+                let (fast, _) = self.fast_forward_halted(bus, target_clocks - elapsed);
+                if fast > 0 {
+                    elapsed = elapsed.saturating_add(fast);
+                    continue;
+                }
+            }
             elapsed = elapsed.saturating_add(self.step(bus));
         }
         elapsed

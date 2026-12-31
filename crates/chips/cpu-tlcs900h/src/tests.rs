@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::disasm::{disassemble_at, disassemble_bytes};
-use crate::periph::{sfr, ClockGear, IrqSource};
+use crate::periph::{sfr, ClockGear, InterruptController, IrqSource, MASKABLE_IRQ_SOURCES};
 use crate::regs::{cr, reg_code, Width};
 use crate::{flags, sr, Condition, CpuTlcs900h, Tlcs900hBus, ADDR_MASK};
 
@@ -1267,4 +1267,169 @@ fn timer_16bit_cascade_mode_and_sfr_via_cpu_bus() {
     bus.load(0x100F, &[0x00, 0x00, 0x00, 0x00]); // 4 NOPs * 2 base * 4 gear = 32 clocks
     let elapsed = cpu.run_cycles(&mut bus, 25);
     assert_eq!(elapsed, 32);
+}
+
+#[test]
+fn intc_swar_actionable_check_matches_exhaustive_scan() {
+    let mut intc = InterruptController::default();
+    assert!(!intc.has_any_pending());
+    for iff in 0..=7 {
+        assert!(!intc.has_actionable_maskable(iff));
+        assert!(!intc.has_actionable_pending(iff));
+        assert_eq!(intc.highest_pending(iff), None);
+    }
+
+    // Exhaustively test every single one of the 22 maskable sources across all priorities & IFFs.
+    for src in MASKABLE_IRQ_SOURCES {
+        for prio in 0..=7u8 {
+            intc.reset();
+            intc.set_priority(src, prio);
+            // Not pending yet -> never actionable
+            assert!(!intc.has_any_pending());
+            for iff in 0..=7u8 {
+                assert!(!intc.has_actionable_maskable(iff));
+                assert_eq!(intc.highest_pending(iff), None);
+            }
+            // Now latch pending -> actionable iff prio >= max(iff, 1)
+            intc.set_pending(src);
+            assert!(intc.has_any_pending());
+            for iff in 0..=7u8 {
+                let min_lvl = if iff == 0 { 1 } else { iff };
+                let expected = prio >= min_lvl;
+                assert_eq!(
+                    intc.has_actionable_maskable(iff),
+                    expected,
+                    "mismatch for {src:?} prio={prio} iff={iff}"
+                );
+                assert_eq!(intc.highest_pending(iff).is_some(), expected);
+            }
+        }
+    }
+
+    // Disabled pending latch (e.g. Dma0End prio=0) + masked latch (Int4 prio=2) under IFF=3
+    intc.reset();
+    intc.set_pending(IrqSource::Dma0End);
+    intc.set_priority(IrqSource::Int4, 2);
+    intc.set_pending(IrqSource::Int4);
+    assert!(intc.has_any_pending());
+    assert!(!intc.has_actionable_maskable(3));
+    assert!(!intc.has_actionable_pending(3));
+    assert_eq!(intc.highest_pending(3), None);
+    assert!(intc.has_actionable_maskable(2));
+    assert_eq!(intc.highest_pending(2), Some((IrqSource::Int4, 2)));
+
+    // NMI / Watchdog always actionable even under IFF=7
+    intc.set_pending(IrqSource::Watchdog);
+    assert!(intc.has_actionable_pending(7));
+    assert_eq!(intc.highest_pending(7), Some((IrqSource::Watchdog, 7)));
+}
+
+#[test]
+fn halt_fast_forward_is_bit_exact_with_single_stepping_across_timers_wdt_and_gears() {
+    fn assert_run_cycles_matches_single_step(
+        setup: impl Fn(&mut CpuTlcs900h, &mut TestBus),
+        budgets: &[u32],
+    ) {
+        let mut bus_ref = TestBus::new();
+        let mut bus_ff = TestBus::new();
+        let mut cpu_ref = new_cpu_at(0x1000);
+        let mut cpu_ff = new_cpu_at(0x1000);
+
+        setup(&mut cpu_ref, &mut bus_ref);
+        setup(&mut cpu_ff, &mut bus_ff);
+
+        for &budget in budgets {
+            let mut ref_elapsed = 0u32;
+            while ref_elapsed < budget {
+                ref_elapsed = ref_elapsed.saturating_add(cpu_ref.step(&mut bus_ref));
+            }
+            let ff_elapsed = cpu_ff.run_cycles(&mut bus_ff, budget);
+            assert_eq!(
+                ff_elapsed, ref_elapsed,
+                "elapsed mismatch on budget={budget}"
+            );
+            assert_eq!(cpu_ff.snapshot(), cpu_ref.snapshot());
+            assert_eq!(bus_ff.watchdog_resets, bus_ref.watchdog_resets);
+            assert_eq!(bus_ff.irq_acks, bus_ref.irq_acks);
+        }
+    }
+
+    // 1. Idle HALT with disabled Dma0End latch across clock gears /1, /2, /4, /8, /16
+    for gear in [
+        ClockGear::Div1,
+        ClockGear::Div2,
+        ClockGear::Div4,
+        ClockGear::Div8,
+        ClockGear::Div16,
+    ] {
+        assert_run_cycles_matches_single_step(
+            |cpu, bus| {
+                bus.load(0x1000, &[0x05, 0x68, 0xFD]); // HALT; JR T, -3
+                cpu.set_iff(0);
+                cpu.set_clock_gear(gear);
+                cpu.request_irq(IrqSource::Dma0End); // prio 0 disabled latch
+            },
+            &[1, 5, 13, 356, 159, 515, 4096],
+        );
+    }
+
+    // 2. 8-bit cascade T0->T1 waking HALTed CPU via Timer1 ISR (with unaligned prescaler offset)
+    assert_run_cycles_matches_single_step(
+        |cpu, bus| {
+            bus.set_vector(IrqSource::Timer1.vector_code(), 0x2000);
+            bus.load(0x1000, &[0x05, 0x68, 0xFD]); // HALT; JR T, -3
+            bus.load(0x2000, &[0xC9, 0x61, 0x07]); // INC #1, A; RETI
+            cpu.set_iff(0);
+            cpu.periph.intc.set_priority(IrqSource::Timer1, 4);
+            cpu.periph.write_sfr(sfr::TREG0, 3);
+            cpu.periph.write_sfr(sfr::TREG1, 2);
+            cpu.periph.write_sfr(sfr::T01MOD, 0x01); // T0=ΦT1, T1=cascade
+            cpu.periph.write_sfr(sfr::TRUN, 0x83); // PRRUN | T0 | T1
+            cpu.periph.timers8.prescaler_clocks = 11;
+        },
+        &[17, 50, 200, 515, 1000],
+    );
+
+    // 3. 16-bit T0+T1 and 16-bit Timer 4 Compare A / B (with clear-on-B) waking HALTed CPU
+    assert_run_cycles_matches_single_step(
+        |cpu, bus| {
+            bus.set_vector(IrqSource::Timer4A.vector_code(), 0x2100);
+            bus.set_vector(IrqSource::Timer4B.vector_code(), 0x2200);
+            bus.load(0x1000, &[0x05, 0x68, 0xFD]);
+            bus.load(0x2100, &[0xC9, 0x61, 0x07]); // INC #1, A; RETI
+            bus.load(0x2200, &[0xCA, 0x61, 0x07]); // INC #1, B; RETI
+            cpu.set_iff(0);
+            cpu.periph.intc.set_priority(IrqSource::Timer4A, 3);
+            cpu.periph.intc.set_priority(IrqSource::Timer4B, 5);
+            cpu.periph.write_sfr(sfr::TREG4L, 5);
+            cpu.periph.write_sfr(sfr::TREG4H, 0);
+            cpu.periph.write_sfr(sfr::TREG5L, 8);
+            cpu.periph.write_sfr(sfr::TREG5H, 0);
+            cpu.periph.write_sfr(sfr::T4MOD, 0x05); // ΦT1 + clear on TREG5
+            cpu.periph.write_sfr(sfr::TRUN, 0x90); // PRRUN | T4RUN
+            cpu.periph.timers8.prescaler_clocks = 7;
+        },
+        &[31, 100, 150, 500],
+    );
+
+    // 4. Watchdog timer overflow (both INTWD and RESCR=1 reset) while halted
+    assert_run_cycles_matches_single_step(
+        |cpu, bus| {
+            bus.set_vector(IrqSource::Watchdog.vector_code(), 0x2300);
+            bus.load(0x1000, &[0x05, 0x68, 0xFD]);
+            bus.load(0x2300, &[0xC9, 0x61, 0x07]);
+            cpu.set_iff(7); // Even under DI, INTWD wakes HALT!
+            cpu.periph.write_sfr(sfr::WDMOD, 0x80); // WDTE=1, 2^15, INTWD
+            cpu.periph.wdt.counter = 32_700;
+        },
+        &[50, 100, 500],
+    );
+    assert_run_cycles_matches_single_step(
+        |cpu, bus| {
+            bus.load(0x1000, &[0x05, 0x68, 0xFD]);
+            cpu.periph.write_sfr(sfr::WDMOD, 0x84); // WDTE=1, 2^15, RESCR=1
+            cpu.periph.wdt.counter = 32_700;
+        },
+        &[50, 100, 500],
+    );
 }

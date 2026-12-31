@@ -907,3 +907,79 @@ fn ppu_window_oow_border_neg_invert_global_sprite_offset_and_gemodeset() {
         &[0x00, 0x00, 0xFF, 0xFF]
     );
 }
+
+#[test]
+fn halted_z80_and_muted_audio_fast_paths_are_bit_exact() {
+    use crate::audio::NgpAudio;
+    use crate::bus::Z80BusView;
+
+    // 1. Halted Z80A state after running frames matches stepping CpuZ80 directly (including R & cycles).
+    let mut m = NgpMachine::new();
+    let neutral = InputFrame::neutral();
+    let _ = run_frames(&mut m, 2, &neutral);
+    assert!(m.bus().z80_enabled);
+    assert!(m.z80().is_halted());
+
+    // Snapshot halted Z80 before 1 frame, then compare fast-forwarded frame vs direct Z80 run_cycles
+    // over the exact same scanline slices (152 * (356 + 159) + 47 * 515).
+    let mut z80_ref = wasmulator_cpu_z80::CpuZ80::from_bytes(&m.z80().to_bytes());
+    let mut z80_accum = m.z80_clock_accum;
+    let mut scratch_bus = crate::bus::NgpBus::new(m.config());
+    scratch_bus.z80_ram = m.bus().z80_ram;
+    for line in 0..crate::profile::NGP_LINES_PER_FRAME {
+        if line < crate::profile::NGP_ACTIVE_LINES {
+            for slice in [
+                crate::profile::NGP_ACTIVE_CLOCKS_PER_LINE,
+                crate::profile::NGP_HBLANK_CLOCKS_PER_LINE,
+            ] {
+                let total = z80_accum + slice;
+                let zc = total >> 1;
+                z80_accum = total & 1;
+                if zc > 0 {
+                    let mut zbus = Z80BusView {
+                        bus: &mut scratch_bus,
+                    };
+                    let _ = z80_ref.run_cycles(&mut zbus, zc);
+                }
+            }
+        } else {
+            let total = z80_accum + crate::profile::NGP_CLOCKS_PER_LINE;
+            let zc = total >> 1;
+            z80_accum = total & 1;
+            if zc > 0 {
+                let mut zbus = Z80BusView {
+                    bus: &mut scratch_bus,
+                };
+                let _ = z80_ref.run_cycles(&mut zbus, zc);
+            }
+        }
+    }
+
+    let _ = run_frames(&mut m, 1, &neutral);
+    assert_eq!(
+        m.z80().to_bytes(),
+        z80_ref.to_bytes(),
+        "Halted Z80A fast-forward must be 44/44 bytes bit-exact with CpuZ80::run_cycles"
+    );
+
+    // 2. Muted NgpAudio::tick batch T6w28::step_cycles produces bit-exact T6w28Snapshot vs unmuted ticks.
+    let mut a_muted = NgpAudio::new();
+    let mut a_unmuted = NgpAudio::new();
+    for a in [&mut a_muted, &mut a_unmuted] {
+        a.write_t6w28_left(0x8A);
+        a.write_t6w28_left(0x1B);
+        a.write_t6w28_left(0x92);
+        a.write_t6w28_right(0x94);
+        a.write_t6w28_right(0xE5);
+    }
+    a_muted.sound_chip_enabled = false;
+    a_unmuted.sound_chip_enabled = true;
+    for slice in [356u32, 159, 515, 64, 128, 33, 97] {
+        a_muted.tick(slice);
+        a_unmuted.tick(slice);
+    }
+    assert_eq!(
+        a_muted.t6w28.save_snapshot(),
+        a_unmuted.t6w28.save_snapshot()
+    );
+}

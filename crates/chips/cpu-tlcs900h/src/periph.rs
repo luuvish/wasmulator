@@ -524,10 +524,16 @@ impl Timers8Bit {
         let next = prev.wrapping_add(clocks);
         // Prescaler divisors on TMP95C061 (6.144 MHz): ΦT1 = /16, ΦT4 = /64, ΦT16 = /256, ΦT256 = /4096.
         let t1_ticks = (next >> 4).wrapping_sub(prev >> 4);
+        self.prescaler_clocks = next & 0x0FFF_FFFF;
+        if t1_ticks == 0 {
+            return ((0, 0, 0), fired);
+        }
         let t4_ticks = (next >> 6).wrapping_sub(prev >> 6);
         let t16_ticks = (next >> 8).wrapping_sub(prev >> 8);
+        if (self.trun & 0x0F) == 0 {
+            return ((t1_ticks, t4_ticks, t16_ticks), fired);
+        }
         let t256_ticks = (next >> 12).wrapping_sub(prev >> 12);
-        self.prescaler_clocks = next & 0x0FFF_FFFF;
 
         // Timer 0 & Timer 1
         let t01_16bit = (self.t01mod >> 6) == 1;
@@ -613,6 +619,130 @@ impl Timers8Bit {
 
         ((t1_ticks, t4_ticks, t16_ticks), fired)
     }
+
+    /// Return master clock cycles until the next internally-clocked 8-bit timer (`T0..T3`)
+    /// match event, or `None` if `PRRUN == 0` or no internally-clocked 8-bit timer is running.
+    pub fn clocks_until_next_event(&self) -> Option<u32> {
+        if (self.trun & 0x80) == 0 || (self.trun & 0x0F) == 0 {
+            return None;
+        }
+        let prev = self.prescaler_clocks;
+        let mut best: Option<u32> = None;
+
+        // Timer 0 & Timer 1
+        let t01_16bit = (self.t01mod >> 6) == 1;
+        let t0_div = prescaler_div_t02(self.t01mod & 0x03);
+        if t01_16bit {
+            if (self.trun & 0x03) == 0x03 && t0_div != 0 {
+                let cur = (u16::from(self.counter[1]) << 8) | u16::from(self.counter[0]);
+                let target = (u16::from(self.treg[1]) << 8) | u16::from(self.treg[0]);
+                let k = ticks_to_match_16(cur, target);
+                best = min_opt(best, clocks_for_k_ticks(prev, t0_div, k));
+            }
+        } else {
+            if (self.trun & 0x01) != 0 && t0_div != 0 {
+                let k = ticks_to_match_8(self.counter[0], self.treg[0]);
+                best = min_opt(best, clocks_for_k_ticks(prev, t0_div, k));
+            }
+            if (self.trun & 0x02) != 0 {
+                let t1_div = prescaler_div_t13((self.t01mod >> 2) & 0x03);
+                if t1_div != 0 {
+                    let k = ticks_to_match_8(self.counter[1], self.treg[1]);
+                    best = min_opt(best, clocks_for_k_ticks(prev, t1_div, k));
+                }
+            }
+        }
+
+        // Timer 2 & Timer 3
+        let t23_16bit = (self.t23mod >> 6) == 1;
+        let t2_div = prescaler_div_t02(self.t23mod & 0x03);
+        if t23_16bit {
+            if (self.trun & 0x0C) == 0x0C && t2_div != 0 {
+                let cur = (u16::from(self.counter[3]) << 8) | u16::from(self.counter[2]);
+                let target = (u16::from(self.treg[3]) << 8) | u16::from(self.treg[2]);
+                let k = ticks_to_match_16(cur, target);
+                best = min_opt(best, clocks_for_k_ticks(prev, t2_div, k));
+            }
+        } else {
+            if (self.trun & 0x04) != 0 && t2_div != 0 {
+                let k = ticks_to_match_8(self.counter[2], self.treg[2]);
+                best = min_opt(best, clocks_for_k_ticks(prev, t2_div, k));
+            }
+            if (self.trun & 0x08) != 0 {
+                let t3_div = prescaler_div_t13((self.t23mod >> 2) & 0x03);
+                if t3_div != 0 {
+                    let k = ticks_to_match_8(self.counter[3], self.treg[3]);
+                    best = min_opt(best, clocks_for_k_ticks(prev, t3_div, k));
+                }
+            }
+        }
+
+        best
+    }
+}
+
+#[inline]
+const fn prescaler_div_t02(sel: u8) -> u32 {
+    match sel & 0x03 {
+        0 => 0,
+        1 => 16,
+        2 => 64,
+        _ => 256,
+    }
+}
+
+#[inline]
+const fn prescaler_div_t13(sel: u8) -> u32 {
+    match sel & 0x03 {
+        0 => 0,
+        1 => 16,
+        2 => 256,
+        _ => 4096,
+    }
+}
+
+#[inline]
+const fn ticks_to_match_8(counter: u8, target: u8) -> u32 {
+    let diff = target.wrapping_sub(counter);
+    if diff == 0 {
+        256
+    } else {
+        diff as u32
+    }
+}
+
+#[inline]
+const fn ticks_to_match_16(counter: u16, target: u16) -> u32 {
+    let diff = target.wrapping_sub(counter);
+    if diff == 0 {
+        65_536
+    } else {
+        diff as u32
+    }
+}
+
+#[inline]
+const fn clocks_for_k_ticks(prev: u32, div: u32, k: u32) -> u32 {
+    let first = div - (prev & (div - 1));
+    first + (k - 1) * div
+}
+
+#[inline]
+const fn min_opt(cur: Option<u32>, val: u32) -> Option<u32> {
+    match cur {
+        Some(c) if c <= val => Some(c),
+        _ => Some(val),
+    }
+}
+
+#[inline]
+const fn min_opt_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 /// 2 × 16-Bit Timers (`T4` & `T5`) with dual compare registers (`TREG4/5`, `TREG6/7`)
@@ -658,6 +788,9 @@ impl Timers16Bit {
     pub fn tick(&mut self, trun: u8, prescaler_ticks: (u32, u32, u32)) -> [bool; 4] {
         let mut fired = [false; 4];
         let (t1, t4, t16) = prescaler_ticks;
+        if (trun & 0x30) == 0 || t1 == 0 {
+            return fired;
+        }
         for ch in 0..2 {
             if (trun & (0x10 << ch)) == 0 {
                 continue;
@@ -683,6 +816,29 @@ impl Timers16Bit {
             }
         }
         fired
+    }
+
+    /// Return master clock cycles until the next internally-clocked 16-bit timer (`T4`/`T5`)
+    /// compare A or B match event, or `None` if disabled.
+    pub fn clocks_until_next_event(&self, trun: u8, prescaler_clocks: u32) -> Option<u32> {
+        if (trun & 0x80) == 0 || (trun & 0x30) == 0 {
+            return None;
+        }
+        let mut best: Option<u32> = None;
+        for ch in 0..2 {
+            if (trun & (0x10 << ch)) == 0 {
+                continue;
+            }
+            let div = prescaler_div_t02(self.mode[ch] & 0x03);
+            if div == 0 {
+                continue;
+            }
+            let ka = ticks_to_match_16(self.counter[ch], self.treg_a[ch]);
+            let kb = ticks_to_match_16(self.counter[ch], self.treg_b[ch]);
+            let k = if ka < kb { ka } else { kb };
+            best = min_opt(best, clocks_for_k_ticks(prescaler_clocks, div, k));
+        }
+        best
     }
 }
 
@@ -777,6 +933,20 @@ impl WatchdogTimer {
             }
         } else {
             WatchdogEvent::None
+        }
+    }
+
+    /// Return master clock cycles until the next watchdog overflow event, or `None` if disabled.
+    #[inline]
+    pub const fn clocks_until_next_event(&self) -> Option<u32> {
+        if (self.wdmod & 0x80) == 0 {
+            return None;
+        }
+        let limit = self.threshold();
+        if self.counter >= limit {
+            Some(1)
+        } else {
+            Some(limit - self.counter)
         }
     }
 }
@@ -884,6 +1054,65 @@ impl InterruptController {
         }
     }
 
+    /// Check in O(1) whether ANY interrupt source (NMI, Watchdog, or any maskable pending latch)
+    /// currently has its pending latch set.
+    #[inline]
+    pub const fn has_any_pending(&self) -> bool {
+        if self.nmi_pending || self.watchdog_pending {
+            return true;
+        }
+        let lo = u64::from_ne_bytes([
+            self.inte[0],
+            self.inte[1],
+            self.inte[2],
+            self.inte[3],
+            self.inte[4],
+            self.inte[5],
+            self.inte[6],
+            self.inte[7],
+        ]);
+        let hi = u32::from_ne_bytes([self.inte[8], self.inte[9], self.inte[10], 0]);
+        ((lo & 0x8888_8888_8888_8888) | ((hi as u64) & 0x0088_8888)) != 0
+    }
+
+    /// Check in O(1) whether at least one maskable source is BOTH pending (`bit 3`/`bit 7` = 1)
+    /// AND enabled with priority `>= max(iff & 7, 1)` (SWAR exact check across all 22 nibbles).
+    ///
+    /// This immediately ignores disabled (`priority == 0`) or `IFF`-masked pending latches
+    /// (such as an unmasked-disabled `INTTC0` terminal-count flag) without scanning 22 sources.
+    #[inline]
+    pub const fn has_actionable_maskable(&self, iff: u8) -> bool {
+        let min_level = if iff == 0 { 1 } else { iff & 0x07 };
+        // A 4-bit nibble `n = (pending << 3) | prio` (0..=15) is actionable iff `n >= 8 + min_level`,
+        // i.e. `n + (8 - min_level) >= 16` (sets bit 4 = `0x10`, with max sum 15 + 7 = 22 < 32).
+        let k = (8 - min_level) as u32;
+        let k_u32 = k * 0x0101_0101;
+        let k_u64 = (k as u64) * 0x0101_0101_0101_0101;
+        let lo = u64::from_ne_bytes([
+            self.inte[0],
+            self.inte[1],
+            self.inte[2],
+            self.inte[3],
+            self.inte[4],
+            self.inte[5],
+            self.inte[6],
+            self.inte[7],
+        ]);
+        let hi = u32::from_ne_bytes([self.inte[8], self.inte[9], self.inte[10], 0]);
+        let lo_n0 = (lo & 0x0F0F_0F0F_0F0F_0F0F) + k_u64;
+        let lo_n1 = ((lo >> 4) & 0x0F0F_0F0F_0F0F_0F0F) + k_u64;
+        let hi_n0 = (hi & 0x0F0F_0F0F) + k_u32;
+        let hi_n1 = ((hi >> 4) & 0x0F0F_0F0F) + k_u32;
+        (((lo_n0 | lo_n1) & 0x1010_1010_1010_1010) | (((hi_n0 | hi_n1) & 0x1010_1010) as u64)) != 0
+    }
+
+    /// Check in O(1) whether ANY interrupt (NMI, Watchdog, or enabled unmasked maskable IRQ)
+    /// can currently be accepted under `iff`.
+    #[inline]
+    pub const fn has_actionable_pending(&self, iff: u8) -> bool {
+        self.nmi_pending || self.watchdog_pending || self.has_actionable_maskable(iff)
+    }
+
     /// Select the highest-priority pending interrupt acceptable under `iff` (`0..=7`).
     ///
     /// Rules on Toshiba TLCS-900/H:
@@ -893,6 +1122,7 @@ impl InterruptController {
     ///   where `eff_iff = iff.max(1)` (so `IFF = 0` or `1` accepts `1..=6`, `IFF = 6` accepts `6`,
     ///   and `IFF = 7` masks all `1..=6`).
     /// - Ties among equal priorities break in favor of the earlier source in [`MASKABLE_IRQ_SOURCES`].
+    #[inline]
     pub fn highest_pending(&self, iff: u8) -> Option<(IrqSource, u8)> {
         if self.nmi_pending {
             return Some((IrqSource::Nmi, 7));
@@ -900,6 +1130,14 @@ impl InterruptController {
         if self.watchdog_pending {
             return Some((IrqSource::Watchdog, 7));
         }
+        if !self.has_actionable_maskable(iff) {
+            return None;
+        }
+        self.highest_maskable_pending_slow(iff)
+    }
+
+    #[cold]
+    fn highest_maskable_pending_slow(&self, iff: u8) -> Option<(IrqSource, u8)> {
         let min_level = if iff == 0 { 1 } else { iff & 0x07 };
         let mut best: Option<(IrqSource, u8)> = None;
         for src in MASKABLE_IRQ_SOURCES {
@@ -1008,7 +1246,15 @@ impl Tmp95c061Peripherals {
 
     /// Advance timers and watchdog by `clocks` master cycles and latch resulting IRQs.
     /// Returns `true` if the watchdog timer triggered a hardware reset (`RESCR = 1`).
+    #[inline]
     pub fn tick(&mut self, clocks: u32) -> bool {
+        if clocks == 0 || ((self.timers8.trun & 0x80) == 0 && (self.wdt.wdmod & 0x80) == 0) {
+            return false;
+        }
+        self.tick_active(clocks)
+    }
+
+    fn tick_active(&mut self, clocks: u32) -> bool {
         let (prescaler_ticks, t8_fired) = self.timers8.tick(clocks);
         if t8_fired[0] {
             self.intc.set_pending(IrqSource::Timer0);
@@ -1047,6 +1293,35 @@ impl Tmp95c061Peripherals {
         }
     }
 
+    /// Return the exact master clock cycles until the earliest enabled timer (`T0..T5`) or
+    /// watchdog event, or `None` if all internal timers and the watchdog are idle.
+    #[inline]
+    pub fn clocks_until_next_event(&self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        if (self.timers8.trun & 0x80) != 0 {
+            best = min_opt_opt(best, self.timers8.clocks_until_next_event());
+            best = min_opt_opt(
+                best,
+                self.timers16
+                    .clocks_until_next_event(self.timers8.trun, self.timers8.prescaler_clocks),
+            );
+        }
+        if (self.wdt.wdmod & 0x80) != 0 {
+            best = min_opt_opt(best, self.wdt.clocks_until_next_event());
+        }
+        best
+    }
+
+    /// Check in O(1) whether at least one MicroDMA channel is armed (`start_vector != 0`).
+    #[inline]
+    pub const fn has_active_micro_dma(&self) -> bool {
+        (self.micro_dma[0].start_vector
+            | self.micro_dma[1].start_vector
+            | self.micro_dma[2].start_vector
+            | self.micro_dma[3].start_vector)
+            != 0
+    }
+
     /// Pulse the external `TI0` timer input (HBlank on Neo Geo Pocket) and latch `INTT0`/`INTT1`.
     pub fn clock_ti0(&mut self) {
         let (t0, t1) = self.timers8.clock_ti0();
@@ -1068,7 +1343,15 @@ impl Tmp95c061Peripherals {
     /// its `INTTCn` terminal-count interrupt is latched.
     ///
     /// Returns the total MicroDMA base cycles consumed (`8` per executed channel transfer).
+    #[inline]
     pub fn service_micro_dma<B: Tlcs900hBus>(&mut self, iff: u8, bus: &mut B) -> u32 {
+        if !self.has_active_micro_dma() || !self.intc.has_actionable_maskable(iff) {
+            return 0;
+        }
+        self.service_micro_dma_slow(iff, bus)
+    }
+
+    fn service_micro_dma_slow<B: Tlcs900hBus>(&mut self, iff: u8, bus: &mut B) -> u32 {
         let min_level = if iff == 0 { 1 } else { iff & 0x07 };
         let mut cycles = 0u32;
 

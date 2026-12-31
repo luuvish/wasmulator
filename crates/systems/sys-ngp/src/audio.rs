@@ -112,21 +112,28 @@ impl NgpAudio {
     #[inline]
     pub fn tick(&mut self, master_clocks: u32) {
         self.clock_accum = self.clock_accum.saturating_add(master_clocks);
-        while self.clock_accum >= NGP_AUDIO_MASTER_CLOCKS_PER_SAMPLE {
-            self.clock_accum -= NGP_AUDIO_MASTER_CLOCKS_PER_SAMPLE;
-            // 64 master clocks = 32 Z80 clocks = 2 internal /16 T6W28 PSG ticks.
-            let (psg_l, psg_r) = self.t6w28.tick_stereo_f32(32);
-            let (out_l, out_r) = if self.sound_chip_enabled {
-                let dac_l = (f32::from(self.dac_left) - 128.0) * (1.0 / 128.0);
-                let dac_r = (f32::from(self.dac_right) - 128.0) * (1.0 / 128.0);
-                (
-                    (psg_l * 0.65 + dac_l * 0.35).clamp(-1.0, 1.0),
-                    (psg_r * 0.65 + dac_r * 0.35).clamp(-1.0, 1.0),
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            self.raw_samples.push((out_l, out_r));
+        let samples = self.clock_accum / NGP_AUDIO_MASTER_CLOCKS_PER_SAMPLE;
+        if samples == 0 {
+            return;
+        }
+        self.clock_accum -= samples * NGP_AUDIO_MASTER_CLOCKS_PER_SAMPLE;
+        if self.sound_chip_enabled {
+            let dac_l_mix = ((f32::from(self.dac_left) - 128.0) * (1.0 / 128.0)) * 0.35;
+            let dac_r_mix = ((f32::from(self.dac_right) - 128.0) * (1.0 / 128.0)) * 0.35;
+            self.raw_samples.reserve(samples as usize);
+            for _ in 0..samples {
+                // 64 master clocks = 32 Z80 clocks = 2 internal /16 T6W28 PSG ticks.
+                let (psg_l, psg_r) = self.t6w28.tick_stereo_f32(32);
+                self.raw_samples.push((
+                    (psg_l * 0.65 + dac_l_mix).clamp(-1.0, 1.0),
+                    (psg_r * 0.65 + dac_r_mix).clamp(-1.0, 1.0),
+                ));
+            }
+        } else {
+            // Sound chip muted via `$B8 = 0xAA`: advance T6W28 state in a single batch call.
+            self.t6w28.step_cycles(samples * 32);
+            self.raw_samples
+                .resize(self.raw_samples.len() + (samples as usize), (0.0, 0.0));
         }
     }
 

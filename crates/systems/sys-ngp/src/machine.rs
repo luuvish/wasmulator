@@ -79,7 +79,7 @@ pub struct NgpMachine {
     /// Signed TLCS-900/H master-clock overshoot carry across scanline/HBlank slices.
     tlcs_cycle_debt: i32,
     /// Sub-cycle accumulator for Z80A (`1` Z80 clock per `2` master clocks).
-    z80_clock_accum: u32,
+    pub(crate) z80_clock_accum: u32,
     active_cheats: CheatTable,
     pub(crate) breakpoints: Vec<Breakpoint>,
     pub(crate) next_bp_id: u32,
@@ -291,6 +291,15 @@ impl NgpMachine {
         }
     }
 
+    #[inline]
+    const fn has_pending_bus_signals(&self) -> bool {
+        self.bus.hle_trap_pending != 0
+            || self.bus.z80_reset_pending
+            || self.bus.z80_nmi_pending
+            || self.bus.z80_irq_to_tlcs
+            || self.bus.watchdog_reset_pending
+    }
+
     /// Advances Z80A (`3.072 MHz`), T6W28 + Dual PCM DACs (`96 kHz`), and RTC for `master_clocks`.
     #[inline]
     fn advance_peripherals(&mut self, master_clocks: u32) {
@@ -308,11 +317,28 @@ impl NgpMachine {
             let z_clocks = total >> 1;
             self.z80_clock_accum = total & 1;
             if z_clocks > 0 {
-                let mut zbus = Z80BusView { bus: &mut self.bus };
-                let _ = self.z80.run_cycles(&mut zbus, z_clocks);
-                if self.bus.z80_irq_to_tlcs {
-                    self.bus.z80_irq_to_tlcs = false;
-                    self.cpu.request_irq(IrqSource::Int5);
+                if self.z80.is_halted()
+                    && !self.z80.nmi_pending()
+                    && !self.z80.int_line()
+                    && !self.bus.track_mem_access
+                {
+                    // Bit-exact O(1) fast-forward of halted Z80A NOP refresh cycles (`4` T-states each):
+                    // `Z80BusView` has 0 M1 wait states and side-effect-free memory reads.
+                    let steps = z_clocks.div_ceil(4);
+                    self.z80.ei_delay = false;
+                    self.z80.q = 0;
+                    self.z80.q_modified = false;
+                    self.z80.p_flag = false;
+                    self.z80.r = (self.z80.r & 0x80)
+                        | (self.z80.r.wrapping_add((steps & 0x7F) as u8) & 0x7F);
+                    self.z80.cycles = self.z80.cycles.wrapping_add(u64::from(steps) * 4);
+                } else {
+                    let mut zbus = Z80BusView { bus: &mut self.bus };
+                    let _ = self.z80.run_cycles(&mut zbus, z_clocks);
+                    if self.bus.z80_irq_to_tlcs {
+                        self.bus.z80_irq_to_tlcs = false;
+                        self.cpu.request_irq(IrqSource::Int5);
+                    }
                 }
             }
         } else {
@@ -327,16 +353,28 @@ impl NgpMachine {
     #[inline]
     fn run_master_slice(&mut self, budget: u32, instructions: &mut u64) {
         let mut remaining = (budget as i32) - self.tlcs_cycle_debt;
-        let mut ran = 0u32;
         while remaining > 0 {
+            if self.cpu.halted && !self.has_pending_bus_signals() {
+                let (fast_clocks, fast_steps) = self
+                    .cpu
+                    .fast_forward_halted(&mut self.bus, remaining as u32);
+                if fast_clocks > 0 {
+                    *instructions = instructions.saturating_add(u64::from(fast_steps));
+                    if self.bus.watchdog_reset_pending {
+                        self.service_pending_bus_signals();
+                    }
+                    remaining -= fast_clocks as i32;
+                    continue;
+                }
+            }
             let c = self.cpu.step(&mut self.bus);
             *instructions = instructions.saturating_add(1);
-            self.service_pending_bus_signals();
-            ran = ran.saturating_add(c);
+            if self.has_pending_bus_signals() {
+                self.service_pending_bus_signals();
+            }
             remaining -= c as i32;
         }
         self.tlcs_cycle_debt = -remaining;
-        let _ = ran;
         self.advance_peripherals(budget);
     }
 
