@@ -38,8 +38,8 @@ use wasmulator_cli::compare::{
     AudioCompareConfig, FrameCompareConfig, TraceCompareConfig,
 };
 use wasmulator_cli::factory::{
-    mount_launch_assets, parse_cheat_specs, DefaultMachineFactory, MachineFactory,
-    MachineLaunchConfig,
+    mount_launch_assets, open_sized_save_storage, parse_cheat_specs, DefaultMachineFactory,
+    MachineFactory, MachineLaunchConfig,
 };
 use wasmulator_cli::gdb::{frame_rsp_packet, parse_rsp_packet, run_interactive_repl, serve_gdb_io};
 use wasmulator_cli::media_io::{read_rgba_png, read_wav};
@@ -52,8 +52,8 @@ use wasmulator_cli::tui::ui::draw_tui;
 use wasmulator_core_api::{InputFrame, SystemId, INPUT_FRAME_V1_BYTES};
 use wasmulator_cps::{
     build_synthetic_smoke_rom, build_synthetic_smoke_rom_for_board, cps_button_bits, smoke_addrs,
-    CpsEffectiveBoard, CpsMachine, CpsRotation, CPS_DISPLAY_HEIGHT, CPS_DISPLAY_WIDTH,
-    CPS_EEPROM_BYTES, CPS_TATE_DISPLAY_HEIGHT, CPS_TATE_DISPLAY_WIDTH,
+    CpsEffectiveBoard, CpsMachine, CpsRotation, CPS_BOARD_NVRAM_BYTES, CPS_DISPLAY_HEIGHT,
+    CPS_DISPLAY_WIDTH, CPS_EEPROM_BYTES, CPS_TATE_DISPLAY_HEIGHT, CPS_TATE_DISPLAY_WIDTH,
 };
 use wasmulator_runtime::{
     CheatEngine, WmovMovie, WMOV_FORMAT_VERSION_V1, WMOV_HEADER_LEN, WMOV_MAGIC,
@@ -502,6 +502,16 @@ fn cps_dual_cpu_gdb_rsp_wire_session_and_repl() {
     let mut machine = factory.create(&cfg).unwrap();
     mount_launch_assets(&mut *machine, &cfg).unwrap();
 
+    let z80_ram_base = machine
+        .inspector()
+        .expect("CPS DebugInspector")
+        .memory_regions()
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("z80_ram"))
+        .map_or(0x0000, |r| r.base_addr);
+    let z80_write_cmd = format!("M{:04x},2:abcd", z80_ram_base + 0x10);
+    let z80_read_cmd = format!("m{:04x},2", z80_ram_base + 0x10);
+
     let mut client_wire = Vec::new();
     for cmd in [
         "?",
@@ -519,8 +529,8 @@ fn cps_dual_cpu_gdb_rsp_wire_session_and_repl() {
         "Hg2",
         "qC",
         "qXfer:features:read:target.xml:0,4000",
-        "M0010,2:abcd",
-        "m0010,2",
+        z80_write_cmd.as_str(),
+        z80_read_cmd.as_str(),
         // Switch back to M68000, set BP, step, clear BP, detach
         "Hg1",
         "Z0,000400,2",
@@ -690,4 +700,97 @@ fn cps_tui_4_panel_dual_cpu_tate_224x384_hotkeys_and_savestate_rewind() {
     assert_eq!(app.total_frames, f_saved + 1);
     app.handle_key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE))
         .unwrap();
+}
+
+#[test]
+fn cps_eeprom_128b_and_board_nvram_8320b_save_reload_persistence() {
+    const CPS_FULL_SAVE_BYTES: usize = CPS_EEPROM_BYTES + CPS_BOARD_NVRAM_BYTES;
+    let dir = temp_test_dir("eeprom-nvram-8320");
+    let factory = DefaultMachineFactory;
+    let rom_path = dir.join("smoke.cps2");
+    fs::write(
+        &rom_path,
+        build_synthetic_smoke_rom_for_board(CpsEffectiveBoard::Cps2),
+    )
+    .unwrap();
+
+    // 1. Verify CLI `open_sized_save_storage` (backed by `GrowableHostSaveStorage`, default_len=128)
+    //    auto-grows cleanly from deferred 128 B to full 8320 B (128 B EEPROM + 8 KiB Board NVRAM).
+    let save_path = dir.join("board_full.eep");
+    let mut initial_payload = vec![0xFFu8; CPS_FULL_SAVE_BYTES];
+    // Custom 93C46 EEPROM sentinel at word 10 (bytes 20..22).
+    initial_payload[20..22].copy_from_slice(&[0xBA, 0xBE]);
+    // Distinct 8 KiB Board NVRAM sentinels across start, mid, and tail of NVRAM.
+    initial_payload[CPS_EEPROM_BYTES..CPS_EEPROM_BYTES + 8].copy_from_slice(b"CPSNV_00");
+    initial_payload[CPS_EEPROM_BYTES + 4096..CPS_EEPROM_BYTES + 4104].copy_from_slice(b"CPSNV_4K");
+    initial_payload[CPS_FULL_SAVE_BYTES - 8..CPS_FULL_SAVE_BYTES].copy_from_slice(b"CPSNV_8K");
+
+    {
+        let mut storage =
+            open_sized_save_storage(&save_path, true, CPS_EEPROM_BYTES as u64, 0xFF).unwrap();
+        assert_eq!(storage.len(), CPS_EEPROM_BYTES as u64);
+        assert!(!save_path.exists());
+        assert_eq!(
+            storage.write_at(0, &initial_payload).unwrap(),
+            CPS_FULL_SAVE_BYTES
+        );
+        assert_eq!(storage.len(), CPS_FULL_SAVE_BYTES as u64);
+        storage.flush().unwrap();
+    }
+    assert_eq!(fs::read(&save_path).unwrap().len(), CPS_FULL_SAVE_BYTES);
+
+    // 2. Run live CPS-2 smoke ROM with `--save board_full.eep`: loads 8320 B, writes 0xC0DE to
+    //    93C46 EEPROM word 0, flushes back to disk without truncating the 8 KiB Board NVRAM!
+    execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![rom_path.to_string_lossy().into_owned()],
+            save: Some(save_path.clone()),
+            cps_board: Some(String::from("cps2")),
+            frames: Some(10),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+
+    let persisted = fs::read(&save_path).unwrap();
+    assert_eq!(
+        persisted.len(),
+        CPS_FULL_SAVE_BYTES,
+        "CPS save flush must preserve full 8320 B (128 B EEPROM + 8 KiB Board NVRAM)"
+    );
+    assert_eq!(&persisted[0..2], &[0xC0, 0xDE]);
+    assert_eq!(&persisted[20..22], &[0xBA, 0xBE]);
+    assert_eq!(
+        &persisted[CPS_EEPROM_BYTES..CPS_EEPROM_BYTES + 8],
+        b"CPSNV_00"
+    );
+    assert_eq!(
+        &persisted[CPS_EEPROM_BYTES + 4096..CPS_EEPROM_BYTES + 4104],
+        b"CPSNV_4K"
+    );
+    assert_eq!(
+        &persisted[CPS_FULL_SAVE_BYTES - 8..CPS_FULL_SAVE_BYTES],
+        b"CPSNV_8K"
+    );
+
+    // 3. Reload into a fresh CpsMachine via `mount_launch_assets` and verify in-memory EEPROM + Board NVRAM.
+    let mut cfg = MachineLaunchConfig::new(SystemId::Cps, Some(rom_path));
+    cfg.cps_board = Some(String::from("cps2"));
+    cfg.extra_media_slots = vec![(1, save_path)];
+    let mut reloaded = factory.create(&cfg).unwrap();
+    mount_launch_assets(&mut *reloaded, &cfg).unwrap();
+    let cps = reloaded.as_any().downcast_ref::<CpsMachine>().unwrap();
+    assert_eq!(cps.bus().eeprom.read_word(0), 0xC0DE);
+    assert_eq!(cps.bus().eeprom.read_word(10), 0xBABE);
+    assert!(cps.bus().eeprom.nvram_used);
+    assert_eq!(&cps.bus().eeprom.nvram[0..8], b"CPSNV_00");
+    assert_eq!(&cps.bus().eeprom.nvram[4096..4104], b"CPSNV_4K");
+    assert_eq!(
+        &cps.bus().eeprom.nvram[CPS_BOARD_NVRAM_BYTES - 8..CPS_BOARD_NVRAM_BYTES],
+        b"CPSNV_8K"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

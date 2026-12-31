@@ -1872,14 +1872,11 @@ fn resolve_extra_media_map(
         let resolved = resolve_asset_entry(asset_root, rel);
         let save_slot = if system == SystemId::Pce
             || (system == SystemId::NeoGeo
-                && resolved
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| {
-                        e.eq_ignore_ascii_case("nv")
-                            || e.eq_ignore_ascii_case("nvram")
-                            || e.eq_ignore_ascii_case("srm")
-                    })) {
+                && wasmulator_native_engine::resolve_media_slot_for_path(
+                    SystemId::NeoGeo,
+                    &resolved,
+                ) == 2)
+        {
             2
         } else {
             1

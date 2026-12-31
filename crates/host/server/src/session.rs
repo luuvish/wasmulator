@@ -2117,6 +2117,7 @@ impl ServerSession {
                 clear_neogeo_firmware(machine.as_mut(), slot_id)?;
                 self.rewind.clear();
                 self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
                 return Ok(serde_json::json!({
                     "mounted": false,
                     "cleared": true,
@@ -2146,6 +2147,9 @@ impl ServerSession {
 
         let len = bytes.len();
         machine.mount_firmware(slot_id, bytes)?;
+        self.rewind.clear();
+        self.encoder.reset_all_displays();
+        self.cached_3d_frame = None;
         Ok(serde_json::json!({
             "mounted": true,
             "slotId": slot_id,
@@ -4023,8 +4027,27 @@ mod tests {
         ));
         assert!(!bad_resp.ok);
 
-        // 4. Mount optional BYO neogeo-bios (128 KiB) via MountFirmware, then clear back to HLE.
-        let dummy_bios = vec![0u8; 128 * 1024];
+        // 4. Mount optional BYO neogeo-bios (128 KiB) via MountFirmware, verifying rewind & encoder reset,
+        //    then clear back to HLE and verify rewind & encoder reset again.
+        let (rw_before_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            40,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(rw_before_mount.ok);
+        assert!(
+            rw_before_mount.result.unwrap()["framesRewindable"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "expected rewind history populated before mount_firmware"
+        );
+
+        let mut dummy_bios = vec![0x4Eu8; 128 * 1024];
+        dummy_bios[0..4].copy_from_slice(&0x0010_F300u32.to_be_bytes());
+        dummy_bios[4..8].copy_from_slice(&0x00C0_0400u32.to_be_bytes());
+        dummy_bios[0x0400..0x0408]
+            .copy_from_slice(&[0x46, 0xFC, 0x27, 0x00, 0x4E, 0x71, 0x60, 0xFC]);
         let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             4,
             ControlOp::MountFirmware,
@@ -4038,6 +4061,48 @@ mod tests {
             "Neo Geo mount_firmware failed: {:?}",
             fw_resp.error
         );
+        let (rw_after_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            41,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(rw_after_mount.ok);
+        assert_eq!(
+            rw_after_mount.result.unwrap()["framesRewindable"],
+            0,
+            "normal mount_firmware must clear rewind buffer after hard-reset"
+        );
+        let post_mount_msgs = session
+            .step_input_packet(InputPacket {
+                input_seq: 42,
+                client_ts_us: 42 * 16_896,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let post_mount_vp = post_mount_msgs
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                _ => None,
+            })
+            .expect("expected VideoPacket after mount_firmware");
+        assert!(
+            post_mount_vp.is_keyframe,
+            "normal mount_firmware must reset video encoder so next frame is a keyframe"
+        );
+        assert_eq!(
+            (post_mount_vp.header.width, post_mount_vp.header.height),
+            (304, 224)
+        );
+        let post_mount_fm = post_mount_msgs
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::FrameMeta(fm) => Some(fm),
+                _ => None,
+            })
+            .expect("expected FrameMeta after mount_firmware");
+        assert!(post_mount_fm.cycles_executed > 0);
+
         let (fw_clear, _) = session.handle_control_req(&ControlReqPayload::new(
             5,
             ControlOp::MountFirmware,
@@ -4050,6 +4115,17 @@ mod tests {
             fw_clear.ok,
             "Neo Geo clear_firmware failed: {:?}",
             fw_clear.error
+        );
+        let (rw_after_clear, _) = session.handle_control_req(&ControlReqPayload::new(
+            51,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(rw_after_clear.ok);
+        assert_eq!(
+            rw_after_clear.result.unwrap()["framesRewindable"],
+            0,
+            "clear mount_firmware must clear rewind buffer"
         );
 
         // 5. Dual-CPU DebugRPC (68000 + Z80), SaveState, LoadState, and Rewind round-trip.

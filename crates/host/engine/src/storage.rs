@@ -208,10 +208,11 @@ impl GrowableHostSaveStorage {
                 .truncate(false)
                 .open(&self.path)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
-            self.len = file
-                .metadata()
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .len();
+            self.len = self.len.max(
+                file.metadata()
+                    .map_err(|e| StorageError::Io(e.to_string()))?
+                    .len(),
+            );
             self.file = Some(file);
         }
         Ok(self.file.as_mut().expect("file opened"))
@@ -346,6 +347,18 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if system == SystemId::NeoGeo {
+        let stem_has_nvram = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("nvram"));
+        return match ext.as_str() {
+            "nv" | "nvram" | "srm" => 2,
+            "sav" | "mem" | "mcr" | "" if stem_has_nvram => 2,
+            "mem" | "mcr" | "sav" => 1,
+            _ => 0,
+        };
+    }
     match (system, ext.as_str()) {
         (SystemId::Msx, "dsk") => 2,
         (SystemId::Msx, "cas") => 4,
@@ -376,8 +389,6 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::Saturn, "bup" | "sav" | "bup1" | "int") => 1,
         (SystemId::Saturn, "bup2" | "cart" | "bupcart") => 2,
         (SystemId::Sega32x, "srm" | "sav" | "eep" | "ram") => 1,
-        (SystemId::NeoGeo, "mem" | "mcr" | "sav") => 1,
-        (SystemId::NeoGeo, "nv" | "nvram" | "srm") => 2,
         (SystemId::Cps, "eep" | "nv" | "nvram" | "sav" | "srm") => 1,
         _ => 0,
     }
@@ -446,6 +457,87 @@ mod tests {
 
         let mut reopened = GrowableHostSaveStorage::open_or_defer(save_path).unwrap();
         assert_eq!(reopened.read_all().unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growable_host_save_storage_preserves_default_len_and_autogrows_to_cps_8320_bytes() {
+        const CPS_EEPROM_BYTES: usize = 128;
+        const CPS_BOARD_NVRAM_BYTES: usize = 8192;
+        const CPS_FULL_SAVE_BYTES: usize = CPS_EEPROM_BYTES + CPS_BOARD_NVRAM_BYTES;
+
+        let dir = temp_dir("cps_autogrow");
+
+        // 1. Direct deferred auto-grow from default_len = 128 to full 8320 B (128 B EEPROM + 8 KiB Board NVRAM).
+        let direct_path = dir.join("board_direct.eep");
+        let mut store = GrowableHostSaveStorage::open_or_defer_with_capacity(
+            direct_path.clone(),
+            CPS_EEPROM_BYTES as u64,
+            0xFF,
+        )
+        .unwrap();
+        assert_eq!(store.len(), CPS_EEPROM_BYTES as u64);
+        assert!(!direct_path.exists());
+
+        let mut buf_8320 = vec![0u8; CPS_FULL_SAVE_BYTES];
+        buf_8320[0] = 0xC0;
+        buf_8320[1] = 0xDE;
+        for (i, b) in buf_8320[2..].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ (i >> 5) ^ 0xA5) as u8;
+        }
+
+        let written = store.write_at(0, &buf_8320).unwrap();
+        assert_eq!(written, CPS_FULL_SAVE_BYTES);
+        assert_eq!(store.len(), CPS_FULL_SAVE_BYTES as u64);
+        assert!(store.is_dirty());
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+        assert_eq!(fs::read(&direct_path).unwrap(), buf_8320);
+
+        // Reopen with default_len = 128 and verify all 8320 bytes persist intact.
+        let mut reopened = GrowableHostSaveStorage::open_or_defer_with_capacity(
+            direct_path,
+            CPS_EEPROM_BYTES as u64,
+            0xFF,
+        )
+        .unwrap();
+        assert_eq!(reopened.len(), CPS_FULL_SAVE_BYTES as u64);
+        assert_eq!(reopened.read_all().unwrap(), buf_8320);
+
+        // 2. Short initial write on a deferred file must NOT collapse self.len below default_len.
+        let short_path = dir.join("board_short_then_grow.eep");
+        let mut store2 = GrowableHostSaveStorage::open_or_defer_with_capacity(
+            short_path.clone(),
+            CPS_EEPROM_BYTES as u64,
+            0xFF,
+        )
+        .unwrap();
+        assert_eq!(store2.len(), CPS_EEPROM_BYTES as u64);
+        assert_eq!(store2.write_at(0, &[0xC0, 0xDE]).unwrap(), 2);
+        assert_eq!(
+            store2.len(),
+            CPS_EEPROM_BYTES as u64,
+            "ensure_open() must never shrink self.len below default_len on deferred create"
+        );
+        let snap_128 = store2.read_all().unwrap();
+        assert_eq!(snap_128.len(), CPS_EEPROM_BYTES);
+        assert_eq!(&snap_128[0..2], &[0xC0, 0xDE]);
+        assert!(snap_128[2..].iter().all(|&b| b == 0xFF));
+
+        // Subsequent 8320 B write auto-grows cleanly and survives reopen.
+        assert_eq!(store2.write_at(0, &buf_8320).unwrap(), CPS_FULL_SAVE_BYTES);
+        assert_eq!(store2.len(), CPS_FULL_SAVE_BYTES as u64);
+        store2.flush().unwrap();
+
+        let mut reopened2 = GrowableHostSaveStorage::open_or_defer_with_capacity(
+            short_path,
+            CPS_EEPROM_BYTES as u64,
+            0xFF,
+        )
+        .unwrap();
+        assert_eq!(reopened2.len(), CPS_FULL_SAVE_BYTES as u64);
+        assert_eq!(reopened2.read_all().unwrap(), buf_8320);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -582,19 +674,39 @@ mod tests {
             assert_eq!(infer_system_from_extension(ext), Some(SystemId::Cps));
         }
 
-        for cart in ["game.neo", "game.zip", "game.bin", "game.rom"] {
+        for cart in [
+            "game.neo",
+            "game.zip",
+            "game.bin",
+            "game.rom",
+            "nvram_test.neo",
+        ] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(cart)),
                 0
             );
         }
-        for memcard in ["card.mem", "card.mcr", "card.sav"] {
+        for memcard in [
+            "neogeo-memcard.mem",
+            "card.mem",
+            "card.mcr",
+            "game.sav",
+            "saves/nvram/game.sav",
+        ] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(memcard)),
                 1
             );
         }
-        for nvram in ["mvs.nv", "mvs.nvram", "mvs.srm"] {
+        for nvram in [
+            "neogeo-mvs-nvram.sav",
+            "NEOGEO-MVS-NVRAM.SAV",
+            "neogeo-mvs-nvram.nv",
+            "game.srm",
+            "mvs.nv",
+            "mvs.nvram",
+            "mvs.srm",
+        ] {
             assert_eq!(
                 resolve_media_slot_for_path(SystemId::NeoGeo, Path::new(nvram)),
                 2

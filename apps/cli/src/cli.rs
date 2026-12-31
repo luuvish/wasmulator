@@ -3600,21 +3600,10 @@ pub fn collect_all_media_slots(
             }
             extra.push((slot_id, path));
         } else if system == SystemId::NeoGeo
-            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("mem")
-                    || e.eq_ignore_ascii_case("mcr")
-                    || e.eq_ignore_ascii_case("sav")
-                    || e.eq_ignore_ascii_case("nv")
-                    || e.eq_ignore_ascii_case("nvram")
-                    || e.eq_ignore_ascii_case("srm")
-            })
+            && wasmulator_native_engine::resolve_media_slot_for_path(SystemId::NeoGeo, &path) != 0
         {
-            let is_nvram = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("nv")
-                    || e.eq_ignore_ascii_case("nvram")
-                    || e.eq_ignore_ascii_case("srm")
-            });
-            let slot_id = if is_nvram { 2 } else { 1 };
+            let slot_id =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::NeoGeo, &path);
             if extra.iter().any(|&(s, _)| s == slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
@@ -3652,14 +3641,11 @@ pub fn collect_all_media_slots(
         if system != SystemId::X68k {
             let save_slot = if system == SystemId::Pce
                 || (system == SystemId::NeoGeo
-                    && save_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| {
-                            e.eq_ignore_ascii_case("nv")
-                                || e.eq_ignore_ascii_case("nvram")
-                                || e.eq_ignore_ascii_case("srm")
-                        })) {
+                    && wasmulator_native_engine::resolve_media_slot_for_path(
+                        SystemId::NeoGeo,
+                        save_path,
+                    ) == 2)
+            {
                 2
             } else {
                 1

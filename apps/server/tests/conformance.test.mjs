@@ -769,6 +769,24 @@ function buildSyntheticNesRom() {
 }
 
 // ---------------------------------------------------------------------------
+// Clean-Room 128 KiB Synthetic Neo Geo BYO BIOS (Valid M68000 Vectors + Idle Loop)
+// ---------------------------------------------------------------------------
+
+function buildSyntheticNeoGeoByoBios() {
+  const bios = Buffer.alloc(128 * 1024, 0x4e);
+  // Vector 0: Initial SSP in 68k WRAM ($0010_F300)
+  bios.writeUInt32BE(0x0010f300, 0x0000);
+  // Vector 1: Reset PC in BIOS ROM ($00C0_0400)
+  bios.writeUInt32BE(0x00c00400, 0x0004);
+  // Minimal deterministic 68k program at $0400: MOVE.W #$2700, SR; NOP; BRA.S -4
+  bios.writeUInt16BE(0x46fc, 0x0400);
+  bios.writeUInt16BE(0x2700, 0x0402);
+  bios.writeUInt16BE(0x4e71, 0x0404);
+  bios.writeUInt16BE(0x60fc, 0x0406);
+  return bios;
+}
+
+// ---------------------------------------------------------------------------
 // Fixture & Subprocess Harness
 // ---------------------------------------------------------------------------
 
@@ -937,6 +955,15 @@ async function runFullServerConformance({
     nesFrame1RgbaSha256: "",
     nesFrame4RgbaSha256: "",
     pspDimensions: null,
+    neogeo320Dimensions: null,
+    neogeo320RgbaSha256: "",
+    neogeo304Dimensions: null,
+    neogeo304RgbaSha256: "",
+    neogeoBiosClearedRgbaSha256: "",
+    cpsLandscapeDimensions: null,
+    cpsLandscapeRgbaSha256: "",
+    cpsTateCwDimensions: null,
+    cpsTateCwRgbaSha256: "",
   };
 
   // =========================================================================
@@ -1394,6 +1421,237 @@ async function runFullServerConformance({
     assert.ok(seenDisplays.has(0) && seenDisplays.has(1), "NDS must emit displays 0 and 1");
     assert.equal(sawNdsAudio, true);
 
+    // =======================================================================
+    // 8. SNK Neo Geo Live Emulation (320x224 -> 304x224 Crop + BYO BIOS Mount/Clear)
+    // =======================================================================
+    const loadNeogeo = await callControl("load_system", {
+      system: "neogeo",
+      syntheticSmoke: true,
+      neogeoMachineMode: "aes",
+      neogeoRegion: "us",
+      neogeoCropOverscan: false,
+    });
+    assert.equal(loadNeogeo.ok, true, `Neo Geo load_system failed: ${loadNeogeo.error}`);
+    assert.equal(loadNeogeo.result.system, "neogeo");
+
+    // Step 2 frames in default AES 320x224 mode.
+    let ng320Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(9 + i, (9 + i) * 16778));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 320);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Neo Geo initial frame must be keyframe");
+      }
+      ng320Fb = tierA.apply(vMsg.payload);
+      assert.equal(ng320Fb.rgba.length, 320 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.neogeo320Dimensions = `${ng320Fb.width}x${ng320Fb.height}`;
+    summary.neogeo320RgbaSha256 = crypto.createHash("sha256").update(ng320Fb.rgba).digest("hex");
+
+    // Dynamic horizontal overscan crop: 320x224 -> 304x224.
+    const ngCropResp = await callControl("set_config", {
+      neogeoCropOverscan: true,
+      rewindStride: 1,
+    });
+    assert.equal(ngCropResp.ok, true, `Neo Geo set_config failed: ${ngCropResp.error}`);
+    assert.equal(ngCropResp.result.neogeoConfig.cropOverscan, true);
+    assert.equal(ngCropResp.result.neogeoConfig.outputWidth, 304);
+    assert.equal(ngCropResp.result.neogeoConfig.outputHeight, 224);
+
+    let ng304Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(11 + i, (11 + i) * 16778));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 304);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Neo Geo 304x224 resize must emit keyframe");
+      }
+      ng304Fb = tierA.apply(vMsg.payload);
+      assert.equal(ng304Fb.rgba.length, 304 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.neogeo304Dimensions = `${ng304Fb.width}x${ng304Fb.height}`;
+    summary.neogeo304RgbaSha256 = crypto.createHash("sha256").update(ng304Fb.rgba).digest("hex");
+
+    // Verify rewind populated before BYO neogeo-bios mount.
+    const ngRwPre = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngRwPre.ok, true);
+    assert.ok(ngRwPre.result.framesRewindable >= 1, "Neo Geo rewind should have frames before BIOS mount");
+
+    // Invalid BIOS size must be rejected cleanly.
+    const ngBadBios = await callControl("mount_firmware", {
+      slotKey: "neogeo-bios",
+      dataBase64: Buffer.alloc(1024).toString("base64"),
+    });
+    assert.equal(ngBadBios.ok, false, "invalid 1 KiB neogeo-bios must be rejected");
+
+    // Mount valid 128 KiB synthetic BYO neogeo-bios -> clears rewind & resets video encoder.
+    const byoBios = buildSyntheticNeoGeoByoBios();
+    const ngMountBios = await callControl("mount_firmware", {
+      slotKey: "neogeo-bios",
+      dataBase64: byoBios.toString("base64"),
+    });
+    assert.equal(ngMountBios.ok, true, `Neo Geo mount_firmware failed: ${ngMountBios.error}`);
+    assert.equal(ngMountBios.result.mounted, true);
+    assert.equal(ngMountBios.result.byteLength, 128 * 1024);
+
+    const ngRwPostMount = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngRwPostMount.ok, true);
+    assert.equal(
+      ngRwPostMount.result.framesRewindable,
+      0,
+      "mount_firmware must clear rewind buffer after hard-reset",
+    );
+
+    ws.sendBinary(encodeInputPacket(13, 13 * 16778));
+    const ngBiosV = await ws.nextServerMsg();
+    const ngBiosA = await ws.nextServerMsg();
+    const ngBiosM = await ws.nextServerMsg();
+    assert.equal(ngBiosV.msgType, MsgType.VideoPacket);
+    assert.equal(ngBiosV.payload.displayId, 0);
+    assert.equal(ngBiosV.payload.width, 304);
+    assert.equal(ngBiosV.payload.height, 224);
+    assert.equal(ngBiosV.payload.isKeyframe, true, "mount_firmware must reset video encoder to keyframe");
+    tierA.apply(ngBiosV.payload);
+    assert.equal(ngBiosA.msgType, MsgType.AudioPacket);
+    assert.equal(ngBiosM.msgType, MsgType.FrameMeta);
+    assert.ok(ngBiosM.payload.cyclesExecuted > 0n);
+
+    // Clear BYO neogeo-bios -> reverts to clean-room HLE BIOS, clears rewind & resets encoder.
+    const ngClearBios = await callControl("mount_firmware", {
+      slotKey: "neogeo-bios",
+      clear: true,
+    });
+    assert.equal(ngClearBios.ok, true, `Neo Geo clear_firmware failed: ${ngClearBios.error}`);
+    assert.equal(ngClearBios.result.mounted, false);
+    assert.equal(ngClearBios.result.cleared, true);
+
+    const ngRwPostClear = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngRwPostClear.ok, true);
+    assert.equal(ngRwPostClear.result.framesRewindable, 0);
+
+    let ngPostClearFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(14 + i, (14 + i) * 16778));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 304);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "clear_firmware must reset encoder to keyframe");
+      }
+      ngPostClearFb = tierA.apply(vMsg.payload);
+      assert.equal(ngPostClearFb.rgba.length, 304 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.neogeoBiosClearedRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(ngPostClearFb.rgba)
+      .digest("hex");
+
+    // =======================================================================
+    // 9. Capcom CPS-1/CPS-2 Live Emulation (384x224 -> Dynamic TATE CW 224x384)
+    // =======================================================================
+    const loadCps = await callControl("load_system", {
+      system: "cps",
+      syntheticSmoke: true,
+      cpsBoard: "cps1",
+      cpsRotation: "normal",
+      cpsRegion: "us",
+    });
+    assert.equal(loadCps.ok, true, `CPS load_system failed: ${loadCps.error}`);
+    assert.equal(loadCps.result.system, "cps");
+
+    let cpsLandFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(16 + i, (16 + i) * 16768));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 384);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "CPS initial frame must be keyframe");
+      }
+      cpsLandFb = tierA.apply(vMsg.payload);
+      assert.equal(cpsLandFb.rgba.length, 384 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.cpsLandscapeDimensions = `${cpsLandFb.width}x${cpsLandFb.height}`;
+    summary.cpsLandscapeRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(cpsLandFb.rgba)
+      .digest("hex");
+
+    // Dynamic TATE CW rotation: 384x224 -> 224x384.
+    const cpsTateResp = await callControl("set_config", {
+      cpsRotation: "tate-cw",
+    });
+    assert.equal(cpsTateResp.ok, true, `CPS set_config failed: ${cpsTateResp.error}`);
+    assert.equal(cpsTateResp.result.cpsConfig.rotation, "tate-cw");
+    assert.equal(cpsTateResp.result.cpsConfig.outputWidth, 224);
+    assert.equal(cpsTateResp.result.cpsConfig.outputHeight, 384);
+
+    let cpsTateFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(18 + i, (18 + i) * 16768));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 224);
+      assert.equal(vMsg.payload.height, 384);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "CPS TATE CW resize must emit keyframe");
+      }
+      cpsTateFb = tierA.apply(vMsg.payload);
+      assert.equal(cpsTateFb.rgba.length, 224 * 384 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.cpsTateCwDimensions = `${cpsTateFb.width}x${cpsTateFb.height}`;
+    summary.cpsTateCwRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(cpsTateFb.rgba)
+      .digest("hex");
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -1692,6 +1950,39 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.nesFrame4RgbaSha256,
           napiSummary.nesFrame4RgbaSha256,
           "NES frame 4 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.neogeo320Dimensions, "320x224");
+        assert.equal(rustSummary.neogeo320Dimensions, napiSummary.neogeo320Dimensions);
+        assert.equal(
+          rustSummary.neogeo320RgbaSha256,
+          napiSummary.neogeo320RgbaSha256,
+          "Neo Geo 320x224 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.neogeo304Dimensions, "304x224");
+        assert.equal(rustSummary.neogeo304Dimensions, napiSummary.neogeo304Dimensions);
+        assert.equal(
+          rustSummary.neogeo304RgbaSha256,
+          napiSummary.neogeo304RgbaSha256,
+          "Neo Geo 304x224 overscan-cropped RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(
+          rustSummary.neogeoBiosClearedRgbaSha256,
+          napiSummary.neogeoBiosClearedRgbaSha256,
+          "Neo Geo post-BIOS-clear 304x224 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.cpsLandscapeDimensions, "384x224");
+        assert.equal(rustSummary.cpsLandscapeDimensions, napiSummary.cpsLandscapeDimensions);
+        assert.equal(
+          rustSummary.cpsLandscapeRgbaSha256,
+          napiSummary.cpsLandscapeRgbaSha256,
+          "CPS 384x224 landscape RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.cpsTateCwDimensions, "224x384");
+        assert.equal(rustSummary.cpsTateCwDimensions, napiSummary.cpsTateCwDimensions);
+        assert.equal(
+          rustSummary.cpsTateCwRgbaSha256,
+          napiSummary.cpsTateCwRgbaSha256,
+          "CPS 224x384 TATE CW RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

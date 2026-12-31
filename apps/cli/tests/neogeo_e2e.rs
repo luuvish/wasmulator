@@ -31,7 +31,8 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use wasmulator_cli::bench::execute_bench;
 use wasmulator_cli::cli::{
-    BenchArgs, CompareArgs, CompareMode, MovieAction, RunArgs, TestSuiteArgs,
+    collect_all_media_slots, BenchArgs, CompareArgs, CompareMode, MovieAction, RunArgs,
+    TestSuiteArgs,
 };
 use wasmulator_cli::compare::{
     compare_audio, compare_frames, compare_traces, execute_compare, parse_trace_text,
@@ -685,4 +686,124 @@ fn neogeo_tui_4_panel_dual_cpu_lspc2_crop_304_hotkeys_and_savestate_rewind() {
     assert_eq!(app.total_frames, f_saved + 1);
     app.handle_key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE))
         .unwrap();
+}
+
+#[test]
+fn neogeo_mvs_nvram_sav_routing_and_reload_persistence() {
+    let dir = temp_test_dir("nvram-sav-persist");
+    let factory = DefaultMachineFactory;
+    let rom_path = dir.join("smoke.neo");
+    fs::write(&rom_path, build_synthetic_smoke_rom()).unwrap();
+
+    let memcard_path = dir.join("neogeo-memcard.mem");
+    let web_nvram_path = dir.join("neogeo-mvs-nvram.sav");
+
+    // 1. Verify CLI media & --save slot routing matches Web OPFS (`neogeo-mvs-nvram.sav` -> Slot 2 NVRAM).
+    let (_, extra_media) = collect_all_media_slots(
+        SystemId::NeoGeo,
+        &[
+            rom_path.to_string_lossy().into_owned(),
+            memcard_path.to_string_lossy().into_owned(),
+            web_nvram_path.to_string_lossy().into_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(extra_media.len(), 2);
+    assert_eq!(extra_media[0], (1, memcard_path.clone()));
+    assert_eq!(extra_media[1], (2, web_nvram_path.clone()));
+
+    let (_, extra_save_nvram) = collect_all_media_slots(
+        SystemId::NeoGeo,
+        &[rom_path.to_string_lossy().into_owned()],
+        Some(&web_nvram_path),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(extra_save_nvram, vec![(2, web_nvram_path.clone())]);
+
+    let generic_sav = dir.join("game.sav");
+    let (_, extra_save_memcard) = collect_all_media_slots(
+        SystemId::NeoGeo,
+        &[rom_path.to_string_lossy().into_owned()],
+        Some(&generic_sav),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(extra_save_memcard, vec![(1, generic_sav)]);
+
+    // 2. Run MVS smoke with Web-exported `neogeo-mvs-nvram.sav` and `neogeo-memcard.mem` (deferred creation).
+    execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![
+                rom_path.to_string_lossy().into_owned(),
+                memcard_path.to_string_lossy().into_owned(),
+                web_nvram_path.to_string_lossy().into_owned(),
+            ],
+            neogeo_mode: Some(String::from("mvs")),
+            frames: Some(10),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+
+    let mut nvram_bytes = fs::read(&web_nvram_path).unwrap();
+    assert_eq!(
+        nvram_bytes.len(),
+        NEOGEO_NVRAM_BYTES,
+        "neogeo-mvs-nvram.sav must route to Slot 2 and flush full 64 KiB MVS NVRAM"
+    );
+    assert_eq!(&nvram_bytes[0..2], &[0x5A, 0xA5]);
+
+    let mut memcard_bytes = fs::read(&memcard_path).unwrap();
+    assert_eq!(memcard_bytes.len(), NEOGEO_MEMCARD_BYTES);
+    assert_eq!(memcard_bytes[0], 0xA5);
+
+    // 3. Seed custom sentinel data in high NVRAM & Memory Card offsets, re-run, and verify survival across save/reload.
+    let nvram_sentinel = *b"MVS64K!!";
+    let memcard_sentinel = *b"AES2K!!";
+    nvram_bytes[0xFF00..0xFF08].copy_from_slice(&nvram_sentinel);
+    fs::write(&web_nvram_path, &nvram_bytes).unwrap();
+    memcard_bytes[0x0700..0x0707].copy_from_slice(&memcard_sentinel);
+    fs::write(&memcard_path, &memcard_bytes).unwrap();
+
+    execute_run(
+        &RunArgs {
+            system: None,
+            media: vec![
+                rom_path.to_string_lossy().into_owned(),
+                memcard_path.to_string_lossy().into_owned(),
+                web_nvram_path.to_string_lossy().into_owned(),
+            ],
+            neogeo_mode: Some(String::from("mvs")),
+            frames: Some(6),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+
+    let reloaded_nvram = fs::read(&web_nvram_path).unwrap();
+    assert_eq!(reloaded_nvram.len(), NEOGEO_NVRAM_BYTES);
+    assert_eq!(&reloaded_nvram[0..2], &[0x5A, 0xA5]);
+    assert_eq!(&reloaded_nvram[0xFF00..0xFF08], &nvram_sentinel);
+
+    let reloaded_memcard = fs::read(&memcard_path).unwrap();
+    assert_eq!(reloaded_memcard.len(), NEOGEO_MEMCARD_BYTES);
+    assert_eq!(reloaded_memcard[0], 0xA5);
+    assert_eq!(&reloaded_memcard[0x0700..0x0707], &memcard_sentinel);
+
+    let _ = fs::remove_dir_all(&dir);
 }
