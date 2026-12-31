@@ -19,10 +19,16 @@ pub use cheat::{
     GbGameGenieDecoder, GbGameSharkDecoder, GbaCheatDecoder, MdGameGenieDecoder, MdParDecoder,
     N64GameSharkCondOp, N64GameSharkDecoder, N64GameSharkOp, N64GameSharkProgram,
     NesGameGenieDecoder, ProActionReplayDecoder, PsxGameSharkCmp, PsxGameSharkDecoder,
-    PsxGameSharkOp, PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder, SearchFilter,
-    SearchWidth, SmsGameGenieDecoder, SmsParDecoder, SnesGameGenieDecoder, DC_MAIN_RAM_MASK,
+    PsxGameSharkOp, PsxGameSharkProgram, RamCandidate, RamSearcher, RawCheatDecoder,
+    SaturnActionReplayCondOp, SaturnActionReplayDecoder, SaturnActionReplayOp,
+    SaturnActionReplayProgram, SearchFilter, SearchWidth, Sega32xActionReplayCondOp,
+    Sega32xActionReplayDecoder, Sega32xActionReplayOp, Sega32xActionReplayProgram,
+    SmsGameGenieDecoder, SmsParDecoder, SnesGameGenieDecoder, DC_MAIN_RAM_MASK,
     GB_CHEAT_REGION_RAM, GB_CHEAT_REGION_SRAM, MD_GAME_GENIE_ALPHABET, MD_ROM_MAX_ADDR,
     MD_WORK_RAM_BASE, MD_WORK_RAM_MASK, N64_RDRAM_MASK, PSP_USER_RAM_BASE, PSX_MAIN_RAM_MASK,
+    SATURN_CHEAT_REGION_WRAM_H, SATURN_CHEAT_REGION_WRAM_L, SATURN_WORK_RAM_H_BASE,
+    SATURN_WORK_RAM_L_BASE, SATURN_WORK_RAM_MASK, SEGA32X_CHEAT_REGION_M68K_WRAM,
+    SEGA32X_CHEAT_REGION_SDRAM, SEGA32X_SDRAM_BASE, SEGA32X_SDRAM_END, SEGA32X_SDRAM_MASK,
     SMS_ROM_MAX_ADDR, SMS_WORK_RAM_END, SMS_WORK_RAM_MASK, SMS_WORK_RAM_START,
 };
 pub use cow_storage::{

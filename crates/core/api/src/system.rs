@@ -15,9 +15,10 @@ use crate::storage::StorageError;
 /// (`sys-psx`), `9 = Pce` activates Phase 9 (`sys-pce`), `10 = Pc88` activates Phase 10
 /// (`sys-pc88`), `11 = Md` & `12 = Sms` activate Phase 11 (`sys-md` and independent `sys-sms`),
 /// `13 = X68k` activates Phase 12 (`sys-x68k`), `14 = Pc98` activates Phase 13 (`sys-pc98`),
-/// `15 = N64` activates Phase 14 (`sys-n64`), and `16 = Dc` activates Phase 15 (`sys-dc`).
-/// Discriminants `17..=35` remain permanently reserved in `docs/PLAN.md` to preserve
-/// `.wstate` / `.wmov` wire compatibility and are activated as future phases open.
+/// `15 = N64` activates Phase 14 (`sys-n64`), `16 = Dc` activates Phase 15 (`sys-dc`), and
+/// `17 = Saturn` & `30 = Sega32x` activate Phase 16 (`sys-saturn` and independent `sys-32x`).
+/// Discriminants `18..=29` and `31..=35` remain permanently reserved in `docs/PLAN.md` to
+/// preserve `.wstate` / `.wmov` wire compatibility and are activated as future phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -37,6 +38,8 @@ pub enum SystemId {
     Pc98 = 14,
     N64 = 15,
     Dc = 16,
+    Saturn = 17,
+    Sega32x = 30,
 }
 
 impl SystemId {
@@ -60,6 +63,8 @@ impl SystemId {
             14 => Some(Self::Pc98),
             15 => Some(Self::N64),
             16 => Some(Self::Dc),
+            17 => Some(Self::Saturn),
+            30 => Some(Self::Sega32x),
             _ => None,
         }
     }
@@ -84,10 +89,12 @@ impl SystemId {
             Self::Pc98 => "pc98",
             Self::N64 => "n64",
             Self::Dc => "dc",
+            Self::Saturn => "saturn",
+            Self::Sega32x => "32x",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"32x"` / `"sega32x"` / `"sega-32x"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -121,6 +128,13 @@ impl SystemId {
             Some(Self::N64)
         } else if slug.eq_ignore_ascii_case("dc") {
             Some(Self::Dc)
+        } else if slug.eq_ignore_ascii_case("saturn") {
+            Some(Self::Saturn)
+        } else if slug.eq_ignore_ascii_case("32x")
+            || slug.eq_ignore_ascii_case("sega32x")
+            || slug.eq_ignore_ascii_case("sega-32x")
+        {
+            Some(Self::Sega32x)
         } else {
             None
         }
@@ -433,6 +447,11 @@ mod tests {
             (16, "dc", SystemId::Dc),
             (16, "DC", SystemId::Dc),
             (16, "Dc", SystemId::Dc),
+            (17, "saturn", SystemId::Saturn),
+            (17, "SATURN", SystemId::Saturn),
+            (17, "Saturn", SystemId::Saturn),
+            (30, "32x", SystemId::Sega32x),
+            (30, "32X", SystemId::Sega32x),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
             assert_eq!(expected as u16, raw);
@@ -440,9 +459,14 @@ mod tests {
             assert_eq!(expected.as_str(), slug.to_ascii_lowercase());
             assert_eq!(expected.to_string(), expected.as_str());
         }
-        // Reserved wire discriminants (`0`, `17..=35`) stay inactive until future phases open.
+        // Sega 32X slug aliases resolve cleanly to canonical `"32x"`.
+        for alias in ["sega32x", "SEGA32X", "Sega32x", "sega-32x", "SEGA-32X"] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Sega32x));
+        }
+        assert_eq!(SystemId::Sega32x.as_str(), "32x");
+        // Reserved wire discriminants (`0`, `18..=29`, `31..=35`) stay inactive until future phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in 17..=35 {
+        for reserved in (18..=29).chain(31..=35) {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);

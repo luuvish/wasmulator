@@ -286,8 +286,9 @@ pub const GPU_COMMAND_STREAM_VERSION: u16 = 1;
 /// Per-system 3D shader pipeline identifier bound inside a [`GpuCommandBuffer`].
 ///
 /// Discriminant `3 = Psx3d` activates Phase 8 (`SHADER_PSX_3D`), `4 = N64Rdp` activates
-/// Phase 14 (`SHADER_N64_RDP`), and `5 = DcPvr2` activates Phase 15 (`SHADER_DC_PVR2`).
-/// Discriminants `6..=10` remain permanently reserved in `docs/PLAN.md` for future 3D
+/// Phase 14 (`SHADER_N64_RDP`), `5 = DcPvr2` activates Phase 15 (`SHADER_DC_PVR2`), and
+/// `6 = SaturnVdp1` activates Phase 16 (`SHADER_SATURN_VDP1`).
+/// Discriminants `7..=10` remain permanently reserved in `docs/PLAN.md` for future 3D
 /// systems and are activated as their respective phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -303,6 +304,8 @@ pub enum ShaderPipelineId {
     N64Rdp = 4,
     /// Dedicated Sega Dreamcast PowerVR2 CLX2 WebGPU OIT / Modifier Volume pipeline (`SHADER_DC_PVR2`).
     DcPvr2 = 5,
+    /// Dedicated Sega Saturn VDP1 Quad/Sprite & VDP2 Composite shader pipeline (`SHADER_SATURN_VDP1`).
+    SaturnVdp1 = 6,
 }
 
 impl ShaderPipelineId {
@@ -315,6 +318,7 @@ impl ShaderPipelineId {
             3 => Some(Self::Psx3d),
             4 => Some(Self::N64Rdp),
             5 => Some(Self::DcPvr2),
+            6 => Some(Self::SaturnVdp1),
             _ => None,
         }
     }
@@ -948,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn shader_pipeline_id_round_trip_and_psx3d_n64rdp_dcpvr2_bind() {
+    fn shader_pipeline_id_round_trip_and_psx3d_n64rdp_dcpvr2_saturnvdp1_bind() {
         for (raw, expected) in [
             (0, ShaderPipelineId::Present2D),
             (1, ShaderPipelineId::Nds3d),
@@ -956,21 +960,23 @@ mod tests {
             (3, ShaderPipelineId::Psx3d),
             (4, ShaderPipelineId::N64Rdp),
             (5, ShaderPipelineId::DcPvr2),
+            (6, ShaderPipelineId::SaturnVdp1),
         ] {
             assert_eq!(ShaderPipelineId::from_u16(raw), Some(expected));
             assert_eq!(expected as u16, raw);
         }
-        for reserved in 6..=10 {
+        for reserved in 7..=10 {
             assert_eq!(ShaderPipelineId::from_u16(reserved), None);
         }
         assert_eq!(ShaderPipelineId::from_u16(99), None);
 
-        let mut cmd = GpuCommandBuffer::with_capacity(96);
+        let mut cmd = GpuCommandBuffer::with_capacity(128);
         cmd.push_bind_pipeline(ShaderPipelineId::Psx3d, 0x0003);
         cmd.push_bind_pipeline(ShaderPipelineId::N64Rdp, 0x0007);
         cmd.push_bind_pipeline(ShaderPipelineId::DcPvr2, 0x1048);
+        cmd.push_bind_pipeline(ShaderPipelineId::SaturnVdp1, 0x0015);
         let decoded: Vec<GpuCommand<'_>> = cmd.iter().collect();
-        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded.len(), 4);
         assert_eq!(decoded[0].opcode, GpuCommandOpcode::BindPipeline);
         assert_eq!(decoded[0].flags, 0x0003);
         let pid0 = u16::from_le_bytes([decoded[0].payload[0], decoded[0].payload[1]]);
@@ -993,6 +999,14 @@ mod tests {
         assert_eq!(
             ShaderPipelineId::from_u16(pid2),
             Some(ShaderPipelineId::DcPvr2)
+        );
+
+        assert_eq!(decoded[3].opcode, GpuCommandOpcode::BindPipeline);
+        assert_eq!(decoded[3].flags, 0x0015);
+        let pid3 = u16::from_le_bytes([decoded[3].payload[0], decoded[3].payload[1]]);
+        assert_eq!(
+            ShaderPipelineId::from_u16(pid3),
+            Some(ShaderPipelineId::SaturnVdp1)
         );
     }
 }

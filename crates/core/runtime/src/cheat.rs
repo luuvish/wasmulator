@@ -3,7 +3,9 @@
 //! Pro Action Replay (Generic, Mega Drive `MdParDecoder`, SMS/GG `SmsParDecoder`),
 //! Action Replay DS (`ArdsCheatDecoder`), GBA GameShark / Action Replay v1/v3 (`GbaCheatDecoder`),
 //! PS1 GameShark / Action Replay (`PsxGameSharkDecoder`), N64 GameShark / Pro Action Replay
-//! (`N64GameSharkDecoder`), PSP CWCheat (`CwCheatDecoder`),
+//! (`N64GameSharkDecoder`), Dreamcast CodeBreaker / Action Replay (`DcCodeBreakerDecoder`),
+//! Sega Saturn Action Replay (`SaturnActionReplayDecoder`), Sega 32X Action Replay
+//! (`Sega32xActionReplayDecoder`), PSP CWCheat (`CwCheatDecoder`),
 //! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
 //! interactive RAM Searcher.
 
@@ -1169,6 +1171,44 @@ const DC_MAX_SLIDE_COUNT: u32 = 256;
 /// [`DcCodeBreakerProgram`] (`03` inc/dec, `04` slide, `05`/`06`/`0C`/`0D`/`0E` conditionals).
 const DYNAMIC_DC_CB_REGION_ID: u8 = u8::MAX - 3;
 
+/// Sega Saturn 1 MiB Work RAM High (`0x0600_0000..=0x060F_FFFF`) cheat region (`region_id = 0`).
+pub const SATURN_CHEAT_REGION_WRAM_H: u8 = 0;
+
+/// Sega Saturn 1 MiB Work RAM Low (`0x0020_0000..=0x002F_FFFF`) cheat region (`region_id = 1`).
+pub const SATURN_CHEAT_REGION_WRAM_L: u8 = 1;
+
+/// Base SH-2 bus address of Sega Saturn 1 MiB Work RAM High (`0x0600_0000..=0x060F_FFFF`).
+pub const SATURN_WORK_RAM_H_BASE: u32 = 0x0600_0000;
+
+/// Base SH-2 bus address of Sega Saturn 1 MiB Work RAM Low (`0x0020_0000..=0x002F_FFFF`).
+pub const SATURN_WORK_RAM_L_BASE: u32 = 0x0020_0000;
+
+/// Mask converting Sega Saturn Work RAM High / Low addresses into 1 MiB offsets (`0x000F_FFFF`).
+pub const SATURN_WORK_RAM_MASK: u32 = 0x000F_FFFF;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`SaturnActionReplayProgram`] (big-endian 16/32-bit WRAM-H/WRAM-L writes & conditionals).
+const DYNAMIC_SATURN_AR_REGION_ID: u8 = u8::MAX - 4;
+
+/// Sega 32X 64 KiB 68000 Work RAM (`0xFF0000..=0xFFFFFF`) cheat region (`region_id = 0`).
+pub const SEGA32X_CHEAT_REGION_M68K_WRAM: u8 = 0;
+
+/// Sega 32X 256 KiB SH-2 SDRAM (`0x0600_0000..=0x0603_FFFF`) cheat region (`region_id = 1`).
+pub const SEGA32X_CHEAT_REGION_SDRAM: u8 = 1;
+
+/// Base SH-2 bus address of Sega 32X 256 KiB SDRAM (`0x0600_0000..=0x0603_FFFF`).
+pub const SEGA32X_SDRAM_BASE: u32 = 0x0600_0000;
+
+/// Upper inclusive SH-2 bus address of Sega 32X 256 KiB SDRAM (`0x0603_FFFF`).
+pub const SEGA32X_SDRAM_END: u32 = 0x0603_FFFF;
+
+/// Mask converting Sega 32X SH-2 SDRAM addresses into 256 KiB offsets (`0x0003_FFFF`).
+pub const SEGA32X_SDRAM_MASK: u32 = 0x0003_FFFF;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`Sega32xActionReplayProgram`] (big-endian 16/32-bit 68k WRAM / SH-2 SDRAM writes & conditionals).
+const DYNAMIC_SEGA32X_AR_REGION_ID: u8 = u8::MAX - 5;
+
 /// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CwCheatCmp {
@@ -2326,6 +2366,8 @@ pub struct PsxGameSharkDecoder;
 enum GameShark12HexSystem {
     Ps1,
     N64,
+    Saturn,
+    Sega32x,
 }
 
 impl GameShark12HexSystem {
@@ -2333,6 +2375,8 @@ impl GameShark12HexSystem {
         match self {
             Self::Ps1 => "PS1 GameShark",
             Self::N64 => "N64 GameShark",
+            Self::Saturn => "Saturn Action Replay",
+            Self::Sega32x => "Sega 32X Action Replay",
         }
     }
 
@@ -2340,6 +2384,8 @@ impl GameShark12HexSystem {
         match self {
             Self::Ps1 => "8 hex digits for PS1 GameShark command+address word",
             Self::N64 => "8 hex digits for N64 GameShark command+address word",
+            Self::Saturn => "8 hex digits for Saturn Action Replay command+address word",
+            Self::Sega32x => "8 hex digits for Sega 32X Action Replay command+address word",
         }
     }
 
@@ -2347,6 +2393,8 @@ impl GameShark12HexSystem {
         match self {
             Self::Ps1 => "4 hex digits for PS1 GameShark value word",
             Self::N64 => "4 hex digits for N64 GameShark value word",
+            Self::Saturn => "4 hex digits for Saturn Action Replay value word",
+            Self::Sega32x => "4 hex digits for Sega 32X Action Replay value word",
         }
     }
 
@@ -2354,6 +2402,8 @@ impl GameShark12HexSystem {
         match self {
             Self::Ps1 => "8-hex + 4-hex or 12-hex PS1 GameShark code",
             Self::N64 => "8-hex + 4-hex or 12-hex N64 GameShark code",
+            Self::Saturn => "8-hex + 4-hex or 12-hex Saturn Action Replay code",
+            Self::Sega32x => "8-hex + 4-hex or 12-hex Sega 32X Action Replay code",
         }
     }
 }
@@ -3796,6 +3846,1347 @@ impl CheatCodeDecoder for DcCodeBreakerDecoder {
     }
 }
 
+/// Comparison predicate used by Sega Saturn Action Replay conditionals (`D0`..`D3`, `D6`, `E0`/`E1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SaturnActionReplayCondOp {
+    Equal,
+    NotEqual,
+    LessThan,
+    GreaterThan,
+}
+
+impl SaturnActionReplayCondOp {
+    #[inline]
+    fn eval(self, actual: u32, expected: u32) -> bool {
+        match self {
+            Self::Equal => actual == expected,
+            Self::NotEqual => actual != expected,
+            Self::LessThan => actual < expected,
+            Self::GreaterThan => actual > expected,
+        }
+    }
+}
+
+/// One compiled Sega Saturn Action Replay operation targeting Big-Endian SH-2 Work RAM High
+/// (`region_id = 0`, `0x0600_0000..=0x060F_FFFF`) or Work RAM Low
+/// (`region_id = 1`, `0x0020_0000..=0x002F_FFFF`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SaturnActionReplayOp {
+    /// Constant 8-bit (`36`/`30`), 16-bit BE (`16`/`06`/`10`/`00`), or raw 32-bit BE RAM write.
+    Write {
+        region_id: u8,
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+    },
+    /// Conditional guard (`D0`/`D6` ==, `D1` !=, `D2` <, `D3` > 16-bit BE; `E0` ==, `E1` != 8-bit)
+    /// skipping to `skip_to_op` if false.
+    Conditional {
+        region_id: u8,
+        addr: u32,
+        width: CheatWidth,
+        op: SaturnActionReplayCondOp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+}
+
+/// Compiled Sega Saturn Action Replay script evaluated once per frame with zero heap allocations
+/// in Big-Endian SH-2 byte order, aligned with `apps/web/src/abi/cheats.ts::SaturnActionReplayDecoder`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaturnActionReplayProgram {
+    ops: Vec<SaturnActionReplayOp>,
+}
+
+impl SaturnActionReplayProgram {
+    /// Inspect compiled Saturn Action Replay operations.
+    #[inline]
+    pub fn ops(&self) -> &[SaturnActionReplayOp] {
+        &self.ops
+    }
+
+    /// Builds a single-entry Big-Endian Saturn program from a raw RAM cheat so
+    /// `CheatEngine::apply_frame_to_inspector` evaluates and writes strictly in Big-Endian order.
+    pub fn from_raw_ram_write(
+        region_id: u8,
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+        compare: Option<u32>,
+    ) -> Self {
+        let mut ops = Vec::with_capacity(if compare.is_some() { 2 } else { 1 });
+        if let Some(expected) = compare {
+            ops.push(SaturnActionReplayOp::Conditional {
+                region_id,
+                addr,
+                width,
+                op: SaturnActionReplayCondOp::Equal,
+                expected,
+                skip_to_op: 2,
+            });
+        }
+        ops.push(SaturnActionReplayOp::Write {
+            region_id,
+            addr,
+            value,
+            width,
+        });
+        Self { ops }
+    }
+
+    /// Lowers this program into static [`CheatKind::RamWrite`] entries when lossless:
+    /// constant writes and single same-region, same-address, same-width equality conditionals.
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                SaturnActionReplayOp::Write {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: *region_id,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                SaturnActionReplayOp::Conditional {
+                    region_id,
+                    addr,
+                    width,
+                    op: SaturnActionReplayCondOp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(SaturnActionReplayOp::Write {
+                        region_id: w_reg,
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_reg == region_id && w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: *w_reg,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns `true` when every operation is an unconditional 8-bit write (endian-neutral).
+    fn is_pure_unconditional_u8(&self) -> bool {
+        !self.ops.is_empty()
+            && self.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    SaturnActionReplayOp::Write {
+                        width: CheatWidth::U8,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Executes this compiled Saturn Action Replay program once per frame via Big-Endian
+    /// `(read, write)` callbacks (`region_id = 0` for WRAM-H, `1` for WRAM-L).
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, mut read: R, mut write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                SaturnActionReplayOp::Write {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                } => {
+                    write(target, *region_id, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                SaturnActionReplayOp::Conditional {
+                    region_id,
+                    addr,
+                    width,
+                    op,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    let passed = read(target, *region_id, *addr, *width)
+                        .is_some_and(|actual| op.eval(actual & mask, *expected));
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    /// Executes this compiled Saturn Action Replay program directly against Big-Endian SH-2
+    /// Work RAM High bytes, matching `apps/web/src/abi/cheats.ts::SaturnActionReplayDecoder.applyToRam`.
+    pub fn apply_to_ram(&self, wram_h: &mut [u8]) -> usize {
+        self.apply_to_wram(wram_h, &mut [])
+    }
+
+    /// Executes this compiled Saturn Action Replay program directly against Big-Endian SH-2
+    /// Work RAM High (`region_id = 0`) and Work RAM Low (`region_id = 1`) byte buffers.
+    pub fn apply_to_wram(&self, wram_h: &mut [u8], wram_l: &mut [u8]) -> usize {
+        if wram_h.is_empty() && wram_l.is_empty() {
+            return 0;
+        }
+        let mut banks = (wram_h, wram_l);
+        let mut written = 0usize;
+        let _ = self.apply(
+            &mut banks,
+            |(hi, lo), region_id, addr, width| {
+                let buf: &[u8] = match region_id {
+                    SATURN_CHEAT_REGION_WRAM_H => hi,
+                    SATURN_CHEAT_REGION_WRAM_L => lo,
+                    _ => return None,
+                };
+                read_slice_be(buf, addr, width)
+            },
+            |(hi, lo), region_id, addr, val, width| {
+                let buf: &mut [u8] = match region_id {
+                    SATURN_CHEAT_REGION_WRAM_H => hi,
+                    SATURN_CHEAT_REGION_WRAM_L => lo,
+                    _ => return,
+                };
+                if write_slice_be(buf, addr, val, width) {
+                    written += 1;
+                }
+            },
+        );
+        written
+    }
+
+    fn primary_addr(&self) -> u32 {
+        match self.ops.first() {
+            Some(
+                SaturnActionReplayOp::Write { addr, .. }
+                | SaturnActionReplayOp::Conditional { addr, .. },
+            ) => *addr,
+            None => 0,
+        }
+    }
+}
+
+/// Clean-room Sega Saturn Action Replay / Pro Action Replay decoder targeting Big-Endian SH-2
+/// Work RAM High (`0x0600_0000..=0x060F_FFFF`, `region_id = 0`) and Work RAM Low
+/// (`0x0020_0000..=0x002F_FFFF`, `region_id = 1`):
+/// - `16XXXXXX YYYY` / `06XXXXXX YYYY`: 16-bit big-endian constant WRAM-H write (`addr & !1`)
+/// - `36XXXXXX 00YY`: 8-bit constant WRAM-H write
+/// - `102XXXXX YYYY` / `002XXXXX YYYY`: 16-bit big-endian constant WRAM-L write (`addr & !1`)
+/// - `302XXXXX 00YY`: 8-bit constant WRAM-L write (`100XXXXX` / `300XXXXX` alias WRAM-H offsets)
+/// - `D0XXXXXX YYYY` / `D6XXXXXX YYYY`: 16-bit BE equal conditional (`==`, `0xxxxx` WRAM-H / `2xxxxx` WRAM-L)
+/// - `D1XXXXXX YYYY`: 16-bit BE not-equal conditional (`!=`)
+/// - `D2XXXXXX YYYY` / `D3XXXXXX YYYY`: 16-bit BE `<` / `>` conditionals
+/// - `E0XXXXXX 00YY` / `E1XXXXXX 00YY`: 8-bit `==` / `!=` conditionals
+/// - Raw Saturn RAM writes (`06012340:2:03E7`, `00201234:8:FF`, `001000:FF`, optional `=CMP`)
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SaturnActionReplayDecoder;
+
+impl SaturnActionReplayDecoder {
+    /// Resolves a raw Saturn SH-2 bus address (or 0-based WRAM-H offset) into
+    /// `(region_id, offset_within_1mib_bank)`.
+    #[inline]
+    pub const fn resolve_ram_address(raw_addr: u32) -> Option<(u8, u32)> {
+        if (raw_addr >= 0x0600_0000 && raw_addr <= 0x060F_FFFF)
+            || (raw_addr >= 0x2600_0000 && raw_addr <= 0x260F_FFFF)
+        {
+            Some((SATURN_CHEAT_REGION_WRAM_H, raw_addr & SATURN_WORK_RAM_MASK))
+        } else if (raw_addr >= 0x0020_0000 && raw_addr <= 0x002F_FFFF)
+            || (raw_addr >= 0x2020_0000 && raw_addr <= 0x202F_FFFF)
+        {
+            Some((SATURN_CHEAT_REGION_WRAM_L, raw_addr & SATURN_WORK_RAM_MASK))
+        } else if raw_addr <= SATURN_WORK_RAM_MASK {
+            Some((SATURN_CHEAT_REGION_WRAM_H, raw_addr))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_cond_addr24(
+        addr24: u32,
+        w0: u32,
+        w1: u16,
+    ) -> Result<(u8, u32), CheatDecodeError> {
+        if (0x0020_0000..=0x002F_FFFF).contains(&addr24) {
+            Ok((SATURN_CHEAT_REGION_WRAM_L, addr24 & SATURN_WORK_RAM_MASK))
+        } else if addr24 <= SATURN_WORK_RAM_MASK
+            || (0x0060_0000..=0x006F_FFFF).contains(&addr24)
+        {
+            Ok((SATURN_CHEAT_REGION_WRAM_H, addr24 & SATURN_WORK_RAM_MASK))
+        } else {
+            Err(CheatDecodeError::InvalidSyntax(format!(
+                "Saturn Action Replay conditional address '{w0:08X} {w1:04X}' out of Work RAM High / Low range"
+            )))
+        }
+    }
+
+    fn decode_raw_colon(code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let trimmed = code.trim();
+        let main_part = trimmed.split_once('=').map_or(trimmed, |(lhs, _)| lhs);
+        let explicit_region = main_part.split(':').count() == 4;
+        let kind = RawCheatDecoder.decode(trimmed)?;
+        match kind {
+            CheatKind::RamWrite {
+                region_id: _,
+                addr,
+                value,
+                width,
+                compare,
+            } if !explicit_region => {
+                let Some((resolved_region, resolved_addr)) = Self::resolve_ram_address(addr) else {
+                    return Err(CheatDecodeError::InvalidSyntax(format!(
+                        "Saturn RAM cheat address 0x{addr:08X} out of Work RAM High (0x06000000..=0x060FFFFF) and Work RAM Low (0x00200000..=0x002FFFFF) ranges"
+                    )));
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id: resolved_region,
+                    addr: resolved_addr,
+                    value,
+                    width,
+                    compare,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Parses a single-line or multi-line Sega Saturn Action Replay script (or colon-delimited
+    /// Saturn raw RAM cheat) into an executable [`SaturnActionReplayProgram`].
+    pub fn parse_program(code: &str) -> Result<SaturnActionReplayProgram, CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if trimmed.contains(':') {
+            return match Self::decode_raw_colon(trimmed)? {
+                CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare,
+                } => Ok(SaturnActionReplayProgram::from_raw_ram_write(
+                    region_id, addr, value, width, compare,
+                )),
+                CheatKind::RomCompareReplace { .. } => Err(CheatDecodeError::UnsupportedFormat(
+                    String::from("Saturn Action Replay program only executes RAM writes"),
+                )),
+            };
+        }
+
+        let lines = PsxGameSharkDecoder::parse_lines(trimmed, GameShark12HexSystem::Saturn)?;
+        let mut ops: Vec<SaturnActionReplayOp> = Vec::with_capacity(lines.len());
+        let mut pending_conds: Vec<usize> = Vec::new();
+
+        for &(w0, w1) in &lines {
+            let tt = (w0 >> 24) & 0xFF;
+            let addr24 = w0 & 0x00FF_FFFF;
+
+            match tt {
+                0x16 | 0x06 => {
+                    let action_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Write {
+                        region_id: SATURN_CHEAT_REGION_WRAM_H,
+                        addr: (addr24 & SATURN_WORK_RAM_MASK) & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let SaturnActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x36 => {
+                    let action_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Write {
+                        region_id: SATURN_CHEAT_REGION_WRAM_H,
+                        addr: addr24 & SATURN_WORK_RAM_MASK,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let SaturnActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x10 => {
+                    let (region_id, off) = if (0x0020_0000..=0x002F_FFFF).contains(&addr24) {
+                        (SATURN_CHEAT_REGION_WRAM_L, addr24 & SATURN_WORK_RAM_MASK)
+                    } else if addr24 <= SATURN_WORK_RAM_MASK {
+                        (SATURN_CHEAT_REGION_WRAM_H, addr24)
+                    } else {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Saturn Action Replay 10-opcode address '{w0:08X} {w1:04X}' out of Work RAM High / Low range"
+                        )));
+                    };
+                    let action_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Write {
+                        region_id,
+                        addr: off & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let SaturnActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x30 => {
+                    let (region_id, off) = if (0x0020_0000..=0x002F_FFFF).contains(&addr24) {
+                        (SATURN_CHEAT_REGION_WRAM_L, addr24 & SATURN_WORK_RAM_MASK)
+                    } else if addr24 <= SATURN_WORK_RAM_MASK {
+                        (SATURN_CHEAT_REGION_WRAM_H, addr24)
+                    } else {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Saturn Action Replay 30-opcode address '{w0:08X} {w1:04X}' out of Work RAM High / Low range"
+                        )));
+                    };
+                    let action_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Write {
+                        region_id,
+                        addr: off,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let SaturnActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x00 if (0x0020_0000..=0x002F_FFFF).contains(&addr24) => {
+                    let action_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Write {
+                        region_id: SATURN_CHEAT_REGION_WRAM_L,
+                        addr: (addr24 & SATURN_WORK_RAM_MASK) & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let SaturnActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0xD0..=0xD3 => {
+                    let (region_id, off) = Self::resolve_cond_addr24(addr24, w0, w1)?;
+                    let op = match tt {
+                        0xD0 => SaturnActionReplayCondOp::Equal,
+                        0xD1 => SaturnActionReplayCondOp::NotEqual,
+                        0xD2 => SaturnActionReplayCondOp::LessThan,
+                        _ => SaturnActionReplayCondOp::GreaterThan,
+                    };
+                    let cond_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Conditional {
+                        region_id,
+                        addr: off & !1,
+                        width: CheatWidth::U16,
+                        op,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xD6 => {
+                    let cond_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Conditional {
+                        region_id: SATURN_CHEAT_REGION_WRAM_H,
+                        addr: (addr24 & SATURN_WORK_RAM_MASK) & !1,
+                        width: CheatWidth::U16,
+                        op: SaturnActionReplayCondOp::Equal,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xE0 | 0xE1 => {
+                    let (region_id, off) = Self::resolve_cond_addr24(addr24, w0, w1)?;
+                    let op = if tt == 0xE0 {
+                        SaturnActionReplayCondOp::Equal
+                    } else {
+                        SaturnActionReplayCondOp::NotEqual
+                    };
+                    let cond_idx = ops.len();
+                    ops.push(SaturnActionReplayOp::Conditional {
+                        region_id,
+                        addr: off,
+                        width: CheatWidth::U8,
+                        op,
+                        expected: u32::from(w1 & 0xFF),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                other => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported Saturn Action Replay opcode 0x{other:02X} in '{w0:08X} {w1:04X}'"
+                    )));
+                }
+            }
+        }
+
+        if !pending_conds.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Saturn Action Replay conditional code has no following write operation",
+            )));
+        }
+        if ops.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Saturn Action Replay script produced no write operations",
+            )));
+        }
+
+        Ok(SaturnActionReplayProgram { ops })
+    }
+
+    /// Parses a Saturn Action Replay script into static [`CheatKind::RamWrite`] entries when
+    /// lossless.
+    pub fn decode_script(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let program = Self::parse_program(code)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "Saturn Action Replay script requires dynamic evaluation; use SaturnActionReplayDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for SaturnActionReplayDecoder {
+    fn format_name(&self) -> &'static str {
+        "Saturn Action Replay"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if trimmed.contains(':') {
+            return Self::decode_raw_colon(trimmed);
+        }
+        let writes = Self::decode_script(trimmed)?;
+        match writes.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Saturn Action Replay script produced no RAM write operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "Saturn Action Replay script produced {} writes; use SaturnActionReplayDecoder::decode_script",
+                many.len()
+            ))),
+        }
+    }
+}
+
+/// Comparison predicate used by Sega 32X Action Replay conditionals (`D0`..`D3`, `D6`, `E0`/`E1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Sega32xActionReplayCondOp {
+    Equal,
+    NotEqual,
+    LessThan,
+    GreaterThan,
+}
+
+impl Sega32xActionReplayCondOp {
+    #[inline]
+    fn eval(self, actual: u32, expected: u32) -> bool {
+        match self {
+            Self::Equal => actual == expected,
+            Self::NotEqual => actual != expected,
+            Self::LessThan => actual < expected,
+            Self::GreaterThan => actual > expected,
+        }
+    }
+}
+
+/// One compiled Sega 32X Action Replay operation targeting Big-Endian 68000 Work RAM
+/// (`region_id = 0`, `0xFF0000..=0xFFFFFF`) or 256 KiB SH-2 SDRAM
+/// (`region_id = 1`, `0x0600_0000..=0x0603_FFFF`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Sega32xActionReplayOp {
+    /// Constant 8-bit, 16-bit BE, or 32-bit BE RAM write targeting 68k WRAM or 32X SDRAM.
+    Write {
+        region_id: u8,
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+    },
+    /// Conditional guard skipping to `skip_to_op` if false.
+    Conditional {
+        region_id: u8,
+        addr: u32,
+        width: CheatWidth,
+        op: Sega32xActionReplayCondOp,
+        expected: u32,
+        skip_to_op: usize,
+    },
+}
+
+/// Compiled Sega 32X Action Replay program evaluated once per frame with zero heap allocations
+/// in Big-Endian 68k / SH-2 byte order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sega32xActionReplayProgram {
+    ops: Vec<Sega32xActionReplayOp>,
+}
+
+impl Sega32xActionReplayProgram {
+    /// Inspect compiled Sega 32X Action Replay operations.
+    #[inline]
+    pub fn ops(&self) -> &[Sega32xActionReplayOp] {
+        &self.ops
+    }
+
+    /// Builds a single-entry Big-Endian Sega 32X program from a decoded RAM write.
+    pub fn from_ram_write(
+        region_id: u8,
+        addr: u32,
+        value: u32,
+        width: CheatWidth,
+        compare: Option<u32>,
+    ) -> Self {
+        let mut ops = Vec::with_capacity(if compare.is_some() { 2 } else { 1 });
+        if let Some(expected) = compare {
+            ops.push(Sega32xActionReplayOp::Conditional {
+                region_id,
+                addr,
+                width,
+                op: Sega32xActionReplayCondOp::Equal,
+                expected,
+                skip_to_op: 2,
+            });
+        }
+        ops.push(Sega32xActionReplayOp::Write {
+            region_id,
+            addr,
+            value,
+            width,
+        });
+        Self { ops }
+    }
+
+    /// Lowers this program into static [`CheatKind::RamWrite`] entries when lossless.
+    pub fn to_static_ram_writes(&self) -> Option<Vec<CheatKind>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.ops.len() {
+            match &self.ops[i] {
+                Sega32xActionReplayOp::Write {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                } => {
+                    out.push(CheatKind::RamWrite {
+                        region_id: *region_id,
+                        addr: *addr,
+                        value: *value,
+                        width: *width,
+                        compare: None,
+                    });
+                    i += 1;
+                }
+                Sega32xActionReplayOp::Conditional {
+                    region_id,
+                    addr,
+                    width,
+                    op: Sega32xActionReplayCondOp::Equal,
+                    expected,
+                    skip_to_op,
+                } if *skip_to_op == i + 2 => {
+                    if let Some(Sega32xActionReplayOp::Write {
+                        region_id: w_reg,
+                        addr: w_addr,
+                        value: w_val,
+                        width: w_width,
+                    }) = self.ops.get(i + 1)
+                    {
+                        if w_reg == region_id && w_addr == addr && w_width == width {
+                            out.push(CheatKind::RamWrite {
+                                region_id: *w_reg,
+                                addr: *w_addr,
+                                value: *w_val,
+                                width: *w_width,
+                                compare: Some(*expected),
+                            });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns `true` when every operation is an unconditional 8-bit write (endian-neutral).
+    fn is_pure_unconditional_u8(&self) -> bool {
+        !self.ops.is_empty()
+            && self.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    Sega32xActionReplayOp::Write {
+                        width: CheatWidth::U8,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Executes this compiled Sega 32X Action Replay program once per frame via Big-Endian
+    /// `(read, write)` callbacks (`region_id = 0` for 68k WRAM, `1` for 32X SDRAM).
+    pub fn apply<T: ?Sized, R, W>(&self, target: &mut T, mut read: R, mut write: W) -> usize
+    where
+        R: FnMut(&T, u8, u32, CheatWidth) -> Option<u32>,
+        W: FnMut(&mut T, u8, u32, u32, CheatWidth),
+    {
+        let mut applied = 0usize;
+        let mut idx = 0usize;
+        while idx < self.ops.len() {
+            match &self.ops[idx] {
+                Sega32xActionReplayOp::Write {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                } => {
+                    write(target, *region_id, *addr, *value, *width);
+                    applied += 1;
+                    idx += 1;
+                }
+                Sega32xActionReplayOp::Conditional {
+                    region_id,
+                    addr,
+                    width,
+                    op,
+                    expected,
+                    skip_to_op,
+                } => {
+                    let mask = match width {
+                        CheatWidth::U8 => 0xFF,
+                        CheatWidth::U16 => 0xFFFF,
+                        CheatWidth::U32 => u32::MAX,
+                    };
+                    let passed = read(target, *region_id, *addr, *width)
+                        .is_some_and(|actual| op.eval(actual & mask, *expected));
+                    if passed {
+                        idx += 1;
+                    } else {
+                        idx = (*skip_to_op).max(idx + 1);
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    /// Executes this compiled Sega 32X Action Replay program directly against Big-Endian 68k WRAM
+    /// (`region_id = 0`) and 32X SH-2 SDRAM (`region_id = 1`) byte buffers.
+    pub fn apply_to_ram(&self, m68k_wram: &mut [u8], sdram: &mut [u8]) -> usize {
+        if m68k_wram.is_empty() && sdram.is_empty() {
+            return 0;
+        }
+        let mut banks = (m68k_wram, sdram);
+        let mut written = 0usize;
+        let _ = self.apply(
+            &mut banks,
+            |(wram, sd), region_id, addr, width| {
+                let buf: &[u8] = match region_id {
+                    SEGA32X_CHEAT_REGION_M68K_WRAM => wram,
+                    SEGA32X_CHEAT_REGION_SDRAM => sd,
+                    _ => return None,
+                };
+                read_slice_be(buf, addr, width)
+            },
+            |(wram, sd), region_id, addr, val, width| {
+                let buf: &mut [u8] = match region_id {
+                    SEGA32X_CHEAT_REGION_M68K_WRAM => wram,
+                    SEGA32X_CHEAT_REGION_SDRAM => sd,
+                    _ => return,
+                };
+                if write_slice_be(buf, addr, val, width) {
+                    written += 1;
+                }
+            },
+        );
+        written
+    }
+
+    fn primary_addr(&self) -> u32 {
+        match self.ops.first() {
+            Some(
+                Sega32xActionReplayOp::Write { addr, .. }
+                | Sega32xActionReplayOp::Conditional { addr, .. },
+            ) => *addr,
+            None => 0,
+        }
+    }
+}
+
+/// Clean-room Sega 32X Action Replay & Raw RAM decoder targeting:
+/// - **68000 Work RAM** (`0xFF0000..=0xFFFFFF`, `region_id = 0`, 64 KiB):
+///   - Mega Drive / 32X PAR `FFXXXX:VVVV` / `FFXXXX:VV` (or `-` separator)
+///   - 12-hex SH-2/68k AR `10FFXXXX YYYY` / `00FFXXXX YYYY` (16-bit BE), `30FFXXXX 00YY` (8-bit)
+///   - Raw `FFXXXX:SIZE:VAL[=CMP]` or 0-based `XXXX:VAL` (`0x0000..=0xFFFF`)
+/// - **32X SH-2 SDRAM** (`0x0600_0000..=0x0603_FFFF`, cache-through `0x2600_0000..=0x2603_FFFF`,
+///   `region_id = 1`, 256 KiB):
+///   - 8-hex PAR `060XXXXX:VV` / `060XXXXX:VVVV` / `060XXXXX:VVVVVVVV` (or `-` separator)
+///   - 12-hex SH-2 AR `160XXXXX YYYY` / `060XXXXX YYYY` (16-bit BE), `360XXXXX 00YY` (8-bit),
+///     and `D0`..`D3`/`D6`/`E0`/`E1` conditionals
+///   - Raw `060XXXXX:SIZE:VAL[=CMP]`
+/// - **Cartridge ROM** (`0x000000..=0x3FFFFF`): 6-hex PAR (`000368:4E71`) or `ROM:ADDR:VAL`
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Sega32xActionReplayDecoder;
+
+impl Sega32xActionReplayDecoder {
+    /// Resolves a raw Sega 32X 68k WRAM (`0xFF0000..=0xFFFFFF` or `0x0000..=0xFFFF`) or 32X
+    /// SH-2 SDRAM (`0x0600_0000..=0x0603_FFFF` / `0x2600_0000..=0x2603_FFFF`) address into
+    /// `(region_id, bank_offset)`.
+    #[inline]
+    pub const fn resolve_ram_address(raw_addr: u32) -> Option<(u8, u32)> {
+        if raw_addr >= MD_WORK_RAM_BASE && raw_addr <= 0x00FF_FFFF {
+            Some((SEGA32X_CHEAT_REGION_M68K_WRAM, raw_addr & MD_WORK_RAM_MASK))
+        } else if (raw_addr >= SEGA32X_SDRAM_BASE && raw_addr <= SEGA32X_SDRAM_END)
+            || (raw_addr >= 0x2600_0000 && raw_addr <= 0x2603_FFFF)
+        {
+            Some((SEGA32X_CHEAT_REGION_SDRAM, raw_addr & SEGA32X_SDRAM_MASK))
+        } else if raw_addr <= MD_WORK_RAM_MASK {
+            Some((SEGA32X_CHEAT_REGION_M68K_WRAM, raw_addr))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `code` matches 8-hex SDRAM / 32X PAR syntax (`AAAAAAAA:VV[VV[VVVV]]`
+    /// or `AAAAAAAA-VV` / `AAAAAAAA-VVVVVVVV`, no `=`).
+    pub(crate) fn looks_like_sdram_par(code: &str) -> bool {
+        let trimmed = code.trim();
+        if trimmed.contains('=') || trimmed.contains('\n') || trimmed.contains(';') {
+            return false;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            return lhs.len() == 8
+                && matches!(rhs.len(), 2 | 4 | 8)
+                && lhs.chars().all(|c| c.is_ascii_hexdigit())
+                && rhs.chars().all(|c| c.is_ascii_hexdigit());
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('-') {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim();
+            return lhs.len() == 8
+                && matches!(rhs.len(), 2 | 8)
+                && lhs.chars().all(|c| c.is_ascii_hexdigit())
+                && rhs.chars().all(|c| c.is_ascii_hexdigit());
+        }
+        false
+    }
+
+    fn decode_sdram_par(code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let trimmed = code.trim();
+        let (lhs, rhs) = trimmed
+            .split_once(':')
+            .or_else(|| trimmed.split_once('-'))
+            .ok_or_else(|| {
+                CheatDecodeError::InvalidSyntax(format!(
+                    "invalid Sega 32X PAR code '{code}' (expected AAAAAAAA:VV / AAAAAAAA:VVVV / AAAAAAAA:VVVVVVVV)"
+                ))
+            })?;
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        let raw_addr = u32::from_str_radix(lhs, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid Sega 32X PAR address '{lhs}'"))
+        })?;
+        let value = u32::from_str_radix(rhs, 16).map_err(|_| {
+            CheatDecodeError::InvalidSyntax(format!("invalid Sega 32X PAR value '{rhs}'"))
+        })?;
+        let width = match rhs.len() {
+            2 => CheatWidth::U8,
+            4 => CheatWidth::U16,
+            8 => CheatWidth::U32,
+            other => {
+                return Err(CheatDecodeError::InvalidLength {
+                    expected: "2, 4, or 8 hex value digits",
+                    actual: other,
+                });
+            }
+        };
+        let (region_id, offset) = if (MD_WORK_RAM_BASE..=0x00FF_FFFF).contains(&raw_addr) {
+            (SEGA32X_CHEAT_REGION_M68K_WRAM, raw_addr & MD_WORK_RAM_MASK)
+        } else if (SEGA32X_SDRAM_BASE..=SEGA32X_SDRAM_END).contains(&raw_addr)
+            || (0x2600_0000..=0x2603_FFFF).contains(&raw_addr)
+        {
+            (SEGA32X_CHEAT_REGION_SDRAM, raw_addr & SEGA32X_SDRAM_MASK)
+        } else {
+            return Err(CheatDecodeError::InvalidSyntax(format!(
+                "Sega 32X PAR address 0x{raw_addr:08X} out of 68k WRAM (0x00FF0000..=0x00FFFFFF) and 32X SDRAM (0x06000000..=0x0603FFFF) ranges"
+            )));
+        };
+        Ok(CheatKind::RamWrite {
+            region_id,
+            addr: offset,
+            value,
+            width,
+            compare: None,
+        })
+    }
+
+    fn decode_raw_colon(code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let trimmed = code.trim();
+        let main_part = trimmed.split_once('=').map_or(trimmed, |(lhs, _)| lhs);
+        let explicit_region = main_part.split(':').count() == 4;
+        let kind = RawCheatDecoder.decode(trimmed)?;
+        match kind {
+            CheatKind::RamWrite {
+                region_id: _,
+                addr,
+                value,
+                width,
+                compare,
+            } if !explicit_region => {
+                let Some((resolved_region, resolved_addr)) = Self::resolve_ram_address(addr) else {
+                    return Err(CheatDecodeError::InvalidSyntax(format!(
+                        "Sega 32X RAM cheat address 0x{addr:08X} out of 68k WRAM (0xFF0000..=0xFFFFFF) and 32X SDRAM (0x06000000..=0x0603FFFF) ranges"
+                    )));
+                };
+                Ok(CheatKind::RamWrite {
+                    region_id: resolved_region,
+                    addr: resolved_addr,
+                    value,
+                    width,
+                    compare,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn resolve_ar_cond_addr24(
+        addr24: u32,
+        w0: u32,
+        w1: u16,
+    ) -> Result<(u8, u32), CheatDecodeError> {
+        if (MD_WORK_RAM_BASE..=0x00FF_FFFF).contains(&addr24) {
+            Ok((SEGA32X_CHEAT_REGION_M68K_WRAM, addr24 & MD_WORK_RAM_MASK))
+        } else if addr24 <= SEGA32X_SDRAM_MASK {
+            Ok((SEGA32X_CHEAT_REGION_SDRAM, addr24))
+        } else {
+            Err(CheatDecodeError::InvalidSyntax(format!(
+                "Sega 32X Action Replay conditional address '{w0:08X} {w1:04X}' out of 68k WRAM / 32X SDRAM range"
+            )))
+        }
+    }
+
+    /// Parses a Sega 32X Action Replay script or RAM PAR / Raw RAM cheat into an executable
+    /// Big-Endian [`Sega32xActionReplayProgram`].
+    pub fn parse_program(code: &str) -> Result<Sega32xActionReplayProgram, CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if MdParDecoder::looks_like_md_par(trimmed) {
+            let entries = MdParDecoder::decode_entries(trimmed)?;
+            if let [CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width,
+                compare,
+            }] = entries.as_slice()
+            {
+                return Ok(Sega32xActionReplayProgram::from_ram_write(
+                    *region_id, *addr, *value, *width, *compare,
+                ));
+            }
+            return Err(CheatDecodeError::UnsupportedFormat(String::from(
+                "Sega 32X ROM patch requires Sega32xActionReplayDecoder::decode_entries",
+            )));
+        }
+        if Self::looks_like_sdram_par(trimmed) {
+            if let CheatKind::RamWrite {
+                region_id,
+                addr,
+                value,
+                width,
+                compare,
+            } = Self::decode_sdram_par(trimmed)?
+            {
+                return Ok(Sega32xActionReplayProgram::from_ram_write(
+                    region_id, addr, value, width, compare,
+                ));
+            }
+        }
+        if trimmed.contains(':') {
+            return match Self::decode_raw_colon(trimmed)? {
+                CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width,
+                    compare,
+                } => Ok(Sega32xActionReplayProgram::from_ram_write(
+                    region_id, addr, value, width, compare,
+                )),
+                CheatKind::RomCompareReplace { .. } => Err(CheatDecodeError::UnsupportedFormat(
+                    String::from(
+                        "Sega 32X ROM patch requires Sega32xActionReplayDecoder::decode_entries",
+                    ),
+                )),
+            };
+        }
+
+        let lines = PsxGameSharkDecoder::parse_lines(trimmed, GameShark12HexSystem::Sega32x)?;
+        let mut ops: Vec<Sega32xActionReplayOp> = Vec::with_capacity(lines.len());
+        let mut pending_conds: Vec<usize> = Vec::new();
+
+        for &(w0, w1) in &lines {
+            let tt = (w0 >> 24) & 0xFF;
+            let addr24 = w0 & 0x00FF_FFFF;
+
+            match tt {
+                0x16 | 0x06 => {
+                    if addr24 > SEGA32X_SDRAM_MASK {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Sega 32X Action Replay SDRAM address '{w0:08X} {w1:04X}' out of 256 KiB range (0x06000000..=0x0603FFFF)"
+                        )));
+                    }
+                    let action_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Write {
+                        region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                        addr: addr24 & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let Sega32xActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x36 => {
+                    if addr24 > SEGA32X_SDRAM_MASK {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Sega 32X Action Replay SDRAM address '{w0:08X} {w1:04X}' out of 256 KiB range (0x06000000..=0x0603FFFF)"
+                        )));
+                    }
+                    let action_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Write {
+                        region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                        addr: addr24,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let Sega32xActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x10 | 0x00 => {
+                    if !(MD_WORK_RAM_BASE..=0x00FF_FFFF).contains(&addr24) {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Sega 32X Action Replay 68k WRAM address '{w0:08X} {w1:04X}' out of range (0xFF0000..=0xFFFFFF)"
+                        )));
+                    }
+                    let action_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Write {
+                        region_id: SEGA32X_CHEAT_REGION_M68K_WRAM,
+                        addr: (addr24 & MD_WORK_RAM_MASK) & !1,
+                        value: u32::from(w1),
+                        width: CheatWidth::U16,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let Sega32xActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0x30 => {
+                    if !(MD_WORK_RAM_BASE..=0x00FF_FFFF).contains(&addr24) {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Sega 32X Action Replay 68k WRAM address '{w0:08X} {w1:04X}' out of range (0xFF0000..=0xFFFFFF)"
+                        )));
+                    }
+                    let action_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Write {
+                        region_id: SEGA32X_CHEAT_REGION_M68K_WRAM,
+                        addr: addr24 & MD_WORK_RAM_MASK,
+                        value: u32::from(w1 & 0xFF),
+                        width: CheatWidth::U8,
+                    });
+                    for c_idx in pending_conds.drain(..) {
+                        if let Sega32xActionReplayOp::Conditional { skip_to_op, .. } =
+                            &mut ops[c_idx]
+                        {
+                            *skip_to_op = action_idx + 1;
+                        }
+                    }
+                }
+                0xD0..=0xD3 => {
+                    let (region_id, off) = Self::resolve_ar_cond_addr24(addr24, w0, w1)?;
+                    let op = match tt {
+                        0xD0 => Sega32xActionReplayCondOp::Equal,
+                        0xD1 => Sega32xActionReplayCondOp::NotEqual,
+                        0xD2 => Sega32xActionReplayCondOp::LessThan,
+                        _ => Sega32xActionReplayCondOp::GreaterThan,
+                    };
+                    let cond_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Conditional {
+                        region_id,
+                        addr: off & !1,
+                        width: CheatWidth::U16,
+                        op,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xD6 => {
+                    if addr24 > SEGA32X_SDRAM_MASK {
+                        return Err(CheatDecodeError::InvalidSyntax(format!(
+                            "Sega 32X Action Replay SDRAM conditional address '{w0:08X} {w1:04X}' out of 256 KiB range"
+                        )));
+                    }
+                    let cond_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Conditional {
+                        region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                        addr: addr24 & !1,
+                        width: CheatWidth::U16,
+                        op: Sega32xActionReplayCondOp::Equal,
+                        expected: u32::from(w1),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                0xE0 | 0xE1 => {
+                    let (region_id, off) = Self::resolve_ar_cond_addr24(addr24, w0, w1)?;
+                    let op = if tt == 0xE0 {
+                        Sega32xActionReplayCondOp::Equal
+                    } else {
+                        Sega32xActionReplayCondOp::NotEqual
+                    };
+                    let cond_idx = ops.len();
+                    ops.push(Sega32xActionReplayOp::Conditional {
+                        region_id,
+                        addr: off,
+                        width: CheatWidth::U8,
+                        op,
+                        expected: u32::from(w1 & 0xFF),
+                        skip_to_op: 0,
+                    });
+                    pending_conds.push(cond_idx);
+                }
+                other => {
+                    return Err(CheatDecodeError::UnsupportedFormat(format!(
+                        "unsupported Sega 32X Action Replay opcode 0x{other:02X} in '{w0:08X} {w1:04X}'"
+                    )));
+                }
+            }
+        }
+
+        if !pending_conds.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Sega 32X Action Replay conditional code has no following write operation",
+            )));
+        }
+        if ops.is_empty() {
+            return Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Sega 32X Action Replay script produced no write operations",
+            )));
+        }
+
+        Ok(Sega32xActionReplayProgram { ops })
+    }
+
+    /// Decodes a Sega 32X Action Replay, Pro Action Replay, or Raw RAM/ROM cheat into static
+    /// [`CheatKind`] entries when lossless (including 2-byte big-endian ROM PAR patches).
+    pub fn decode_entries(code: &str) -> Result<Vec<CheatKind>, CheatDecodeError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(CheatDecodeError::EmptyCode);
+        }
+        if MdParDecoder::looks_like_md_par(trimmed) {
+            return MdParDecoder::decode_entries(trimmed);
+        }
+        if Self::looks_like_sdram_par(trimmed) {
+            return Ok(vec![Self::decode_sdram_par(trimmed)?]);
+        }
+        if trimmed.contains(':') {
+            return Ok(vec![Self::decode_raw_colon(trimmed)?]);
+        }
+        let program = Self::parse_program(trimmed)?;
+        program.to_static_ram_writes().ok_or_else(|| {
+            CheatDecodeError::UnsupportedFormat(String::from(
+                "Sega 32X Action Replay script requires dynamic evaluation; use Sega32xActionReplayDecoder::parse_program or CheatEngine::parse_and_add",
+            ))
+        })
+    }
+}
+
+impl CheatCodeDecoder for Sega32xActionReplayDecoder {
+    fn format_name(&self) -> &'static str {
+        "Sega 32X Action Replay"
+    }
+
+    fn decode(&self, code: &str) -> Result<CheatKind, CheatDecodeError> {
+        let entries = Self::decode_entries(code)?;
+        match entries.as_slice() {
+            [single] => Ok(*single),
+            [] => Err(CheatDecodeError::InvalidSyntax(String::from(
+                "Sega 32X Action Replay code produced no operations",
+            ))),
+            many => Err(CheatDecodeError::InvalidSyntax(format!(
+                "Sega 32X Action Replay code produced {} entries; use Sega32xActionReplayDecoder::decode_entries or CheatEngine::parse_and_add",
+                many.len()
+            ))),
+        }
+    }
+}
+
+fn read_slice_be(buf: &[u8], addr: u32, width: CheatWidth) -> Option<u32> {
+    let len = buf.len();
+    if len == 0 {
+        return None;
+    }
+    match width {
+        CheatWidth::U8 => Some(u32::from(buf[(addr as usize) % len])),
+        CheatWidth::U16 => {
+            let hi = buf[(addr as usize) % len];
+            let lo = buf[(addr.wrapping_add(1) as usize) % len];
+            Some(u32::from(u16::from_be_bytes([hi, lo])))
+        }
+        CheatWidth::U32 => {
+            let b0 = buf[(addr as usize) % len];
+            let b1 = buf[(addr.wrapping_add(1) as usize) % len];
+            let b2 = buf[(addr.wrapping_add(2) as usize) % len];
+            let b3 = buf[(addr.wrapping_add(3) as usize) % len];
+            Some(u32::from_be_bytes([b0, b1, b2, b3]))
+        }
+    }
+}
+
+fn write_slice_be(buf: &mut [u8], addr: u32, val: u32, width: CheatWidth) -> bool {
+    let len = buf.len();
+    if len == 0 {
+        return false;
+    }
+    match width {
+        CheatWidth::U8 => {
+            buf[(addr as usize) % len] = val as u8;
+        }
+        CheatWidth::U16 => {
+            let b = (val as u16).to_be_bytes();
+            buf[(addr as usize) % len] = b[0];
+            buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+        }
+        CheatWidth::U32 => {
+            let b = val.to_be_bytes();
+            buf[(addr as usize) % len] = b[0];
+            buf[(addr.wrapping_add(1) as usize) % len] = b[1];
+            buf[(addr.wrapping_add(2) as usize) % len] = b[2];
+            buf[(addr.wrapping_add(3) as usize) % len] = b[3];
+        }
+    }
+    true
+}
+
+fn read_inspector_be<'a>(
+    insp: &(dyn DebugInspector + 'a),
+    reg: u8,
+    addr: u32,
+    width: CheatWidth,
+) -> Option<u32> {
+    match width {
+        CheatWidth::U8 => {
+            let mut b = [0u8; 1];
+            (insp.read_memory(reg, addr, &mut b) == 1).then_some(u32::from(b[0]))
+        }
+        CheatWidth::U16 => {
+            let mut b = [0u8; 2];
+            (insp.read_memory(reg, addr, &mut b) == 2).then_some(u32::from(u16::from_be_bytes(b)))
+        }
+        CheatWidth::U32 => {
+            let mut b = [0u8; 4];
+            (insp.read_memory(reg, addr, &mut b) == 4).then_some(u32::from_be_bytes(b))
+        }
+    }
+}
+
+fn write_inspector_be<'a>(
+    insp: &mut (dyn DebugInspector + 'a),
+    reg: u8,
+    addr: u32,
+    val: u32,
+    width: CheatWidth,
+) {
+    match width {
+        CheatWidth::U8 => {
+            let _ = insp.write_memory(reg, addr, &[val as u8]);
+        }
+        CheatWidth::U16 => {
+            let _ = insp.write_memory(reg, addr, &(val as u16).to_be_bytes());
+        }
+        CheatWidth::U32 => {
+            let _ = insp.write_memory(reg, addr, &val.to_be_bytes());
+        }
+    }
+}
+
 /// Canonical 32-character Sega Mega Drive / Genesis Game Genie alphabet (`0..=31`, 5 bits/char).
 ///
 /// Omits `I`, `O`, `Q`, and `U` to prevent visual ambiguity.
@@ -4243,6 +5634,12 @@ pub struct CheatEngine {
     /// Compiled dynamic Dreamcast CodeBreaker programs (`03` inc/dec, `04` slide, `05`/`06`/`0C`/
     /// `0D`/`0E` conditionals) keyed by [`CheatEntry::id`], evaluated once per frame in Little-Endian.
     dc_programs: Vec<(u32, DcCodeBreakerProgram)>,
+    /// Compiled dynamic Sega Saturn Action Replay programs (big-endian 16/32-bit WRAM-H/WRAM-L
+    /// writes & `D0`..`D3`/`D6`/`E0`/`E1` conditionals) keyed by [`CheatEntry::id`].
+    saturn_programs: Vec<(u32, SaturnActionReplayProgram)>,
+    /// Compiled dynamic Sega 32X Action Replay programs (big-endian 16/32-bit 68k WRAM / SH-2
+    /// SDRAM writes & conditionals) keyed by [`CheatEntry::id`].
+    sega32x_programs: Vec<(u32, Sega32xActionReplayProgram)>,
 }
 
 impl CheatEngine {
@@ -4254,6 +5651,8 @@ impl CheatEngine {
             psx_programs: Vec::new(),
             n64_programs: Vec::new(),
             dc_programs: Vec::new(),
+            saturn_programs: Vec::new(),
+            sega32x_programs: Vec::new(),
         }
     }
 
@@ -4268,12 +5667,15 @@ impl CheatEngine {
     }
 
     /// Replaces the entire cheat table (e.g. from Web UI or CLI config), re-compiling any
-    /// dynamic CWCheat, PS1 GameShark, N64 GameShark, or Dreamcast CodeBreaker entries.
+    /// dynamic CWCheat, PS1 GameShark, N64 GameShark, Dreamcast CodeBreaker, Saturn Action
+    /// Replay, or Sega 32X Action Replay entries.
     pub fn replace_table(&mut self, table: CheatTable) {
         self.cwcheat_programs.clear();
         self.psx_programs.clear();
         self.n64_programs.clear();
         self.dc_programs.clear();
+        self.saturn_programs.clear();
+        self.sega32x_programs.clear();
         for entry in table.entries() {
             match entry.kind {
                 CheatKind::RamWrite {
@@ -4323,6 +5725,23 @@ impl CheatEngine {
                 } => {
                     if let Ok(program) = DcCodeBreakerDecoder::parse_program(&entry.raw_code) {
                         self.dc_programs.push((entry.id, program));
+                    }
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_SATURN_AR_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = SaturnActionReplayDecoder::parse_program(&entry.raw_code) {
+                        self.saturn_programs.push((entry.id, program));
+                    }
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_SEGA32X_AR_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = Sega32xActionReplayDecoder::parse_program(&entry.raw_code)
+                    {
+                        self.sega32x_programs.push((entry.id, program));
                     }
                 }
                 _ => {}
@@ -4605,6 +6024,236 @@ impl CheatEngine {
             self.dc_programs.push((id, program));
             return Ok(id);
         }
+        if system == SystemId::Saturn {
+            if trimmed.contains(':') {
+                let kind = SaturnActionReplayDecoder::decode_raw_colon(trimmed)?;
+                if let CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width: width @ (CheatWidth::U16 | CheatWidth::U32),
+                    compare,
+                } = kind
+                {
+                    let program = SaturnActionReplayProgram::from_raw_ram_write(
+                        region_id, addr, value, width, compare,
+                    );
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: name.into(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind: CheatKind::RamWrite {
+                            region_id: DYNAMIC_SATURN_AR_REGION_ID,
+                            addr,
+                            value,
+                            width,
+                            compare,
+                        },
+                    });
+                    self.saturn_programs.push((id, program));
+                    return Ok(id);
+                }
+                let id = self.table.add(CheatEntry {
+                    id: 0,
+                    name: name.into(),
+                    raw_code: trimmed.to_string(),
+                    enabled: true,
+                    kind,
+                });
+                return Ok(id);
+            }
+
+            let program = SaturnActionReplayDecoder::parse_program(trimmed)?;
+            let label = name.into();
+            if program.is_pure_unconditional_u8() {
+                if let Some(kinds) = program.to_static_ram_writes() {
+                    let mut first_id = 0u32;
+                    for (i, kind) in kinds.into_iter().enumerate() {
+                        let id = self.table.add(CheatEntry {
+                            id: 0,
+                            name: label.clone(),
+                            raw_code: trimmed.to_string(),
+                            enabled: true,
+                            kind,
+                        });
+                        if i == 0 {
+                            first_id = id;
+                        }
+                    }
+                    return Ok(first_id);
+                }
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_SATURN_AR_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            });
+            self.saturn_programs.push((id, program));
+            return Ok(id);
+        }
+        if system == SystemId::Sega32x {
+            let label = name.into();
+            // 1. 6-hex Mega Drive / 32X PAR (covers both 68k WRAM and Cartridge ROM patches).
+            if MdParDecoder::looks_like_md_par(trimmed) {
+                let entries = MdParDecoder::decode_entries(trimmed)?;
+                if let [CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width: CheatWidth::U16,
+                    compare,
+                }] = entries.as_slice()
+                {
+                    let program = Sega32xActionReplayProgram::from_ram_write(
+                        *region_id,
+                        *addr,
+                        *value,
+                        CheatWidth::U16,
+                        *compare,
+                    );
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label,
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind: CheatKind::RamWrite {
+                            region_id: DYNAMIC_SEGA32X_AR_REGION_ID,
+                            addr: *addr,
+                            value: *value,
+                            width: CheatWidth::U16,
+                            compare: *compare,
+                        },
+                    });
+                    self.sega32x_programs.push((id, program));
+                    return Ok(id);
+                }
+                let mut first_id = 0u32;
+                for (i, kind) in entries.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            // 2. 8-hex SDRAM PAR or colon-delimited Raw RAM/ROM cheat.
+            if Sega32xActionReplayDecoder::looks_like_sdram_par(trimmed) || trimmed.contains(':') {
+                let kind = if Sega32xActionReplayDecoder::looks_like_sdram_par(trimmed) {
+                    Sega32xActionReplayDecoder::decode_sdram_par(trimmed)?
+                } else {
+                    Sega32xActionReplayDecoder::decode_raw_colon(trimmed)?
+                };
+                if let CheatKind::RamWrite {
+                    region_id,
+                    addr,
+                    value,
+                    width: width @ (CheatWidth::U16 | CheatWidth::U32),
+                    compare,
+                } = kind
+                {
+                    let program = Sega32xActionReplayProgram::from_ram_write(
+                        region_id, addr, value, width, compare,
+                    );
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label,
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind: CheatKind::RamWrite {
+                            region_id: DYNAMIC_SEGA32X_AR_REGION_ID,
+                            addr,
+                            value,
+                            width,
+                            compare,
+                        },
+                    });
+                    self.sega32x_programs.push((id, program));
+                    return Ok(id);
+                }
+                let id = self.table.add(CheatEntry {
+                    id: 0,
+                    name: label,
+                    raw_code: trimmed.to_string(),
+                    enabled: true,
+                    kind,
+                });
+                return Ok(id);
+            }
+            // 3. 8-character Mega Drive / 32X Game Genie (`XXXX-XXXX`).
+            let stripped: String = trimmed
+                .chars()
+                .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+                .collect();
+            if stripped.len() == 8 {
+                let patches = MdGameGenieDecoder::decode_patches(trimmed)?;
+                let mut first_id = 0u32;
+                for (i, kind) in patches.into_iter().enumerate() {
+                    let id = self.table.add(CheatEntry {
+                        id: 0,
+                        name: label.clone(),
+                        raw_code: trimmed.to_string(),
+                        enabled: true,
+                        kind,
+                    });
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                return Ok(first_id);
+            }
+            // 4. 12-hex Sega 32X SH-2 / 68k Action Replay script (`16`/`36`/`10`/`30`/`D0`..).
+            let program = Sega32xActionReplayDecoder::parse_program(trimmed)?;
+            if program.is_pure_unconditional_u8() {
+                if let Some(kinds) = program.to_static_ram_writes() {
+                    let mut first_id = 0u32;
+                    for (i, kind) in kinds.into_iter().enumerate() {
+                        let id = self.table.add(CheatEntry {
+                            id: 0,
+                            name: label.clone(),
+                            raw_code: trimmed.to_string(),
+                            enabled: true,
+                            kind,
+                        });
+                        if i == 0 {
+                            first_id = id;
+                        }
+                    }
+                    return Ok(first_id);
+                }
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_SEGA32X_AR_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            });
+            self.sega32x_programs.push((id, program));
+            return Ok(id);
+        }
         if system == SystemId::Md {
             if MdParDecoder::looks_like_md_par(trimmed) {
                 let kinds = MdParDecoder::decode_entries(trimmed)?;
@@ -4675,6 +6324,27 @@ impl CheatEngine {
             return MdParDecoder.decode(trimmed);
         }
 
+        if system == SystemId::Saturn {
+            return SaturnActionReplayDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Sega32x {
+            if trimmed.contains(':')
+                || MdParDecoder::looks_like_md_par(trimmed)
+                || Sega32xActionReplayDecoder::looks_like_sdram_par(trimmed)
+            {
+                return Sega32xActionReplayDecoder.decode(trimmed);
+            }
+            let stripped: String = trimmed
+                .chars()
+                .filter(|&c| c != '-' && !c.is_ascii_whitespace())
+                .collect();
+            if stripped.len() == 8 {
+                return MdGameGenieDecoder.decode(trimmed);
+            }
+            return Sega32xActionReplayDecoder.decode(trimmed);
+        }
+
         // Raw syntax always contains ':' (with 2..4 segments or '=' compare).
         if trimmed.contains(':') {
             // Distinguish `AAAAAA:VV` (6-hex + 2-hex PAR) from Raw `ADDR:VAL`? Both map cleanly to
@@ -4741,6 +6411,8 @@ impl CheatEngine {
             SystemId::Psx => PsxGameSharkDecoder.decode(trimmed),
             SystemId::N64 => N64GameSharkDecoder.decode(trimmed),
             SystemId::Dc => DcCodeBreakerDecoder.decode(trimmed),
+            SystemId::Saturn => SaturnActionReplayDecoder.decode(trimmed),
+            SystemId::Sega32x => Sega32xActionReplayDecoder.decode(trimmed),
             SystemId::Pce => {
                 if !trimmed.contains('-')
                     && stripped.len() == 8
@@ -4837,6 +6509,26 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_SATURN_AR_REGION_ID {
+                    if let Some((_, prog)) = self
+                        .saturn_programs
+                        .iter()
+                        .find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_SEGA32X_AR_REGION_ID {
+                    if let Some((_, prog)) = self
+                        .sega32x_programs
+                        .iter()
+                        .find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
                 if let Some(expected) = compare {
                     if read(target, region_id, addr, width) != Some(expected) {
                         continue;
@@ -4914,38 +6606,7 @@ impl CheatEngine {
                     if let Some((_, prog)) =
                         self.n64_programs.iter().find(|(id, _)| *id == entry.id)
                     {
-                        applied += prog.apply(
-                            inspector,
-                            |insp, reg, a, w| match w {
-                                CheatWidth::U8 => {
-                                    let mut b = [0u8; 1];
-                                    (insp.read_memory(reg, a, &mut b) == 1)
-                                        .then_some(u32::from(b[0]))
-                                }
-                                CheatWidth::U16 => {
-                                    let mut b = [0u8; 2];
-                                    (insp.read_memory(reg, a, &mut b) == 2)
-                                        .then_some(u32::from(u16::from_be_bytes(b)))
-                                }
-                                CheatWidth::U32 => {
-                                    let mut b = [0u8; 4];
-                                    (insp.read_memory(reg, a, &mut b) == 4)
-                                        .then_some(u32::from_be_bytes(b))
-                                }
-                            },
-                            |insp, reg, a, val, w| match w {
-                                CheatWidth::U8 => {
-                                    let _ = insp.write_memory(reg, a, &[val as u8]);
-                                }
-                                CheatWidth::U16 => {
-                                    let _ =
-                                        insp.write_memory(reg, a, &(val as u16).to_be_bytes());
-                                }
-                                CheatWidth::U32 => {
-                                    let _ = insp.write_memory(reg, a, &val.to_be_bytes());
-                                }
-                            },
-                        );
+                        applied += prog.apply(inspector, read_inspector_be, write_inspector_be);
                     }
                     continue;
                 }
@@ -4970,6 +6631,26 @@ impl CheatEngine {
                                 let _ = insp.write_memory(reg, a, &bytes[..n]);
                             },
                         );
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_SATURN_AR_REGION_ID {
+                    if let Some((_, prog)) = self
+                        .saturn_programs
+                        .iter()
+                        .find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(inspector, read_inspector_be, write_inspector_be);
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_SEGA32X_AR_REGION_ID {
+                    if let Some((_, prog)) = self
+                        .sega32x_programs
+                        .iter()
+                        .find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(inspector, read_inspector_be, write_inspector_be);
                     }
                     continue;
                 }
@@ -5045,6 +6726,24 @@ impl CheatEngine {
                     ..
                 } => {
                     hasher.update(&[6]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_SATURN_AR_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[7]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_SEGA32X_AR_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[8]);
                     let raw = entry.raw_code.as_bytes();
                     hasher.update(&(raw.len() as u32).to_le_bytes());
                     hasher.update(raw);
@@ -8102,5 +9801,427 @@ mod tests {
         assert!(DcCodeBreakerDecoder::parse_program("FF000010 00000001").is_err());
         assert!(DcCodeBreakerDecoder::parse_program("04000010 00000001").is_err());
         assert!(DcCodeBreakerDecoder::parse_program("05000010 00000001").is_err());
+    }
+
+    #[test]
+    fn saturn_action_replay_decoder_and_engine_big_endian_round_trip() {
+        assert_eq!(SaturnActionReplayDecoder.format_name(), "Saturn Action Replay");
+
+        // 16XXXXXX YYYY (16-bit WRAM-H), 36XXXXXX 00YY (8-bit WRAM-H),
+        // 102XXXXX YYYY (16-bit WRAM-L), 302XXXXX 00YY (8-bit WRAM-L),
+        // and same-address D0 conditional.
+        assert_eq!(
+            SaturnActionReplayDecoder.decode("16012341 03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0001_2340,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            SaturnActionReplayDecoder.decode("36012345 0063").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0001_2345,
+                value: 0x63,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            SaturnActionReplayDecoder.decode("10200040 CAFE").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_L,
+                addr: 0x0000_0040,
+                value: 0xCAFE,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            SaturnActionReplayDecoder.decode("30200045 00AB").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_L,
+                addr: 0x0000_0045,
+                value: 0xAB,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            SaturnActionReplayDecoder
+                .decode("D0000010 1234\n16000010 5678")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0000_0010,
+                value: 0x5678,
+                width: CheatWidth::U16,
+                compare: Some(0x1234),
+            }
+        );
+
+        // Raw Saturn RAM writes resolve WRAM-H (0x0600_0000 / 0x2600_0000) and WRAM-L
+        // (0x0020_0000 / 0x2020_0000) automatically via decode_for_system.
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Saturn, "06012340:2:03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0001_2340,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Saturn, "00200020:8:5A=01").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_L,
+                addr: 0x0000_0020,
+                value: 0x5A,
+                width: CheatWidth::U8,
+                compare: Some(0x01),
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Saturn, "26000080:4:DEADBEEF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0000_0080,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Saturn, "001000:FF").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SATURN_CHEAT_REGION_WRAM_H,
+                addr: 0x0000_1000,
+                value: 0xFF,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // Execute multi-line WRAM-H + WRAM-L conditional program in Big-Endian.
+        let prog = SaturnActionReplayDecoder::parse_program(
+            "16000010 1234\n\
+             36000012 00AB\n\
+             D0000010 1234\n\
+             36000013 00CD\n\
+             D1000010 1234\n\
+             36000014 00EE\n\
+             10200020 BEEF\n\
+             D0200020 BEEF\n\
+             30200022 0077",
+        )
+        .unwrap();
+        let mut wram_h = vec![0u8; 0x100];
+        let mut wram_l = vec![0u8; 0x100];
+        assert_eq!(prog.apply_to_wram(&mut wram_h, &mut wram_l), 5);
+        assert_eq!(&wram_h[0x10..0x15], &[0x12, 0x34, 0xAB, 0xCD, 0x00]);
+        assert_eq!(&wram_l[0x20..0x23], &[0xBE, 0xEF, 0x77]);
+
+        // Single-buffer apply_to_ram parity with apps/web/src/abi/cheats.ts.
+        let mut web_ram = vec![0u8; 0x200];
+        let web_prog = SaturnActionReplayDecoder::parse_program(
+            "16000010 1234\n36000012 00AB\nD0000010 1234\n36000013 00CD",
+        )
+        .unwrap();
+        assert_eq!(web_prog.apply_to_ram(&mut web_ram), 3);
+        assert_eq!(&web_ram[0x10..0x14], &[0x12, 0x34, 0xAB, 0xCD]);
+
+        // CheatEngine::parse_and_add + replace_table + Big-Endian apply_frame_to_inspector.
+        struct MockSaturnInspector {
+            wram_h: Vec<u8>,
+            wram_l: Vec<u8>,
+        }
+        impl DebugInspector for MockSaturnInspector {
+            fn cpu_count(&self) -> u8 { 2 }
+            fn read_registers(&self, _: u8) -> Vec<wasmulator_core_api::RegisterEntry> { Vec::new() }
+            fn disassemble(&self, _: u8, _: u32, _: usize) -> Vec<wasmulator_core_api::DisasmLine> { Vec::new() }
+            fn memory_regions(&self) -> &'static [wasmulator_core_api::MemoryRegionDesc] { &[] }
+            fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+                let bank = match region_id {
+                    SATURN_CHEAT_REGION_WRAM_H => &self.wram_h,
+                    SATURN_CHEAT_REGION_WRAM_L => &self.wram_l,
+                    _ => return 0,
+                };
+                let s = offset as usize;
+                let n = out.len().min(bank.len().saturating_sub(s));
+                out[..n].copy_from_slice(&bank[s..s + n]);
+                n
+            }
+            fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+                let bank = match region_id {
+                    SATURN_CHEAT_REGION_WRAM_H => &mut self.wram_h,
+                    SATURN_CHEAT_REGION_WRAM_L => &mut self.wram_l,
+                    _ => return 0,
+                };
+                let s = offset as usize;
+                let n = data.len().min(bank.len().saturating_sub(s));
+                bank[s..s + n].copy_from_slice(&data[..n]);
+                n
+            }
+            fn inspect_video_state(&self) -> wasmulator_core_api::VideoDebugSnapshot {
+                wasmulator_core_api::VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: wasmulator_core_api::BreakpointKind) -> u32 { 0 }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Saturn, "HpHigh", "16000010 03E7")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Saturn, "LivesHigh", "36000012 0009")
+            .unwrap();
+        engine
+            .parse_and_add(
+                SystemId::Saturn,
+                "CondToLow",
+                "D0000010 03E7\n10200020 1234",
+            )
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Saturn, "RawLow32", "00200030:4:CAFEBABE")
+            .unwrap();
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+
+        let mut insp = MockSaturnInspector {
+            wram_h: vec![0u8; 0x100],
+            wram_l: vec![0u8; 0x100],
+        };
+        assert_eq!(engine2.apply_frame_to_inspector(&mut insp), 4);
+        assert_eq!(&insp.wram_h[0x10..0x13], &[0x03, 0xE7, 0x09]);
+        assert_eq!(&insp.wram_l[0x20..0x22], &[0x12, 0x34]);
+        assert_eq!(&insp.wram_l[0x30..0x34], &[0xCA, 0xFE, 0xBA, 0xBE]);
+
+        // Reject malformed / unsupported Saturn AR opcodes & out-of-range raw addresses.
+        assert!(SaturnActionReplayDecoder::parse_program("D0000010 1234").is_err());
+        assert!(SaturnActionReplayDecoder::parse_program("FF000010 1234").is_err());
+        assert!(SaturnActionReplayDecoder::parse_program("10500010 1234").is_err());
+        assert!(SaturnActionReplayDecoder::decode_raw_colon("08000000:FF").is_err());
+        let err_msg = SaturnActionReplayDecoder::parse_program("160001")
+            .unwrap_err()
+            .to_string();
+        assert!(err_msg.contains("Saturn Action Replay"));
+    }
+
+    #[test]
+    fn sega32x_action_replay_decoder_and_engine_big_endian_round_trip() {
+        assert_eq!(
+            Sega32xActionReplayDecoder.format_name(),
+            "Sega 32X Action Replay"
+        );
+
+        // 68k WRAM (0xFF0000..=0xFFFFFF) PAR & Raw writes -> region 0
+        assert_eq!(
+            Sega32xActionReplayDecoder.decode("FF0010:0063").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0010,
+                value: 0x0063,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            Sega32xActionReplayDecoder.decode("FF0014-5A").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0014,
+                value: 0x5A,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Sega32x, "0010:99").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_M68K_WRAM,
+                addr: 0x0010,
+                value: 0x99,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // 32X SH-2 SDRAM (0x0600_0000..=0x0603_FFFF) PAR, Raw, and 12-hex AR -> region 1
+        assert_eq!(
+            Sega32xActionReplayDecoder.decode("06001234:03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0000_1234,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            Sega32xActionReplayDecoder.decode("0603FFFF:7F").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0003_FFFF,
+                value: 0x7F,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            Sega32xActionReplayDecoder
+                .decode("26000100:DEADBEEF")
+                .unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0000_0100,
+                value: 0xDEAD_BEEF,
+                width: CheatWidth::U32,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Sega32x, "06001234:16:03E7=0001").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0000_1234,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: Some(0x0001),
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Sega32x, "16001235 03E7").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0000_1234,
+                value: 0x03E7,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            CheatEngine::decode_for_system(SystemId::Sega32x, "36001236 00AB").unwrap(),
+            CheatKind::RamWrite {
+                region_id: SEGA32X_CHEAT_REGION_SDRAM,
+                addr: 0x0000_1236,
+                value: 0xAB,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+
+        // Multi-line 32X AR program spanning both 68k WRAM and 32X SDRAM in Big-Endian.
+        let prog = Sega32xActionReplayDecoder::parse_program(
+            "10FF0010 1234\n\
+             D0FF0010 1234\n\
+             16000020 CAFE\n\
+             D0000020 CAFE\n\
+             36000022 0099\n\
+             D1000020 CAFE\n\
+             36000023 00EE",
+        )
+        .unwrap();
+        let mut m68k = vec![0u8; 0x100];
+        let mut sdram = vec![0u8; 0x100];
+        assert_eq!(prog.apply_to_ram(&mut m68k, &mut sdram), 3);
+        assert_eq!(&m68k[0x10..0x12], &[0x12, 0x34]);
+        assert_eq!(&sdram[0x20..0x24], &[0xCA, 0xFE, 0x99, 0x00]);
+
+        // CheatEngine wiring on SystemId::Sega32x: 68k PAR + SDRAM PAR + SDRAM AR + Raw + MD GG.
+        struct Mock32xInspector {
+            m68k_wram: Vec<u8>,
+            sdram: Vec<u8>,
+        }
+        impl DebugInspector for Mock32xInspector {
+            fn cpu_count(&self) -> u8 { 3 }
+            fn read_registers(&self, _: u8) -> Vec<wasmulator_core_api::RegisterEntry> { Vec::new() }
+            fn disassemble(&self, _: u8, _: u32, _: usize) -> Vec<wasmulator_core_api::DisasmLine> { Vec::new() }
+            fn memory_regions(&self) -> &'static [wasmulator_core_api::MemoryRegionDesc] { &[] }
+            fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
+                let bank = match region_id {
+                    SEGA32X_CHEAT_REGION_M68K_WRAM => &self.m68k_wram,
+                    SEGA32X_CHEAT_REGION_SDRAM => &self.sdram,
+                    _ => return 0,
+                };
+                let s = offset as usize;
+                let n = out.len().min(bank.len().saturating_sub(s));
+                out[..n].copy_from_slice(&bank[s..s + n]);
+                n
+            }
+            fn write_memory(&mut self, region_id: u8, offset: u32, data: &[u8]) -> usize {
+                let bank = match region_id {
+                    SEGA32X_CHEAT_REGION_M68K_WRAM => &mut self.m68k_wram,
+                    SEGA32X_CHEAT_REGION_SDRAM => &mut self.sdram,
+                    _ => return 0,
+                };
+                let s = offset as usize;
+                let n = data.len().min(bank.len().saturating_sub(s));
+                bank[s..s + n].copy_from_slice(&data[..n]);
+                n
+            }
+            fn inspect_video_state(&self) -> wasmulator_core_api::VideoDebugSnapshot {
+                wasmulator_core_api::VideoDebugSnapshot::default()
+            }
+            fn set_breakpoint(&mut self, _: u8, _: u32, _: wasmulator_core_api::BreakpointKind) -> u32 { 0 }
+            fn clear_breakpoint(&mut self, _: u32) {}
+        }
+
+        let mut engine = CheatEngine::new();
+        engine
+            .parse_and_add(SystemId::Sega32x, "M68kHp", "FF0010:03E7")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sega32x, "SdramScore", "06000020:12345678")
+            .unwrap();
+        engine
+            .parse_and_add(
+                SystemId::Sega32x,
+                "SdramCond",
+                "D0000020 1234\n36000024 0077",
+            )
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sega32x, "MdGgRom", "REBT-A6XJ")
+            .unwrap();
+        engine
+            .parse_and_add(SystemId::Sega32x, "MdParRom", "000400:6006")
+            .unwrap();
+
+        // 2 GG ROM bytes + 2 PAR ROM bytes = 4 active ROM patches; 3 RAM cheats.
+        assert_eq!(engine.table().active_rom_cheats().count(), 4);
+        assert_eq!(engine.table().active_ram_cheats().count(), 3);
+        let hash1 = engine.active_table_hash();
+        assert_ne!(hash1, [0u8; 32]);
+
+        let mut engine2 = CheatEngine::new();
+        engine2.replace_table(engine.table().clone());
+        assert_eq!(engine2.active_table_hash(), hash1);
+
+        let mut insp = Mock32xInspector {
+            m68k_wram: vec![0u8; 0x100],
+            sdram: vec![0u8; 0x100],
+        };
+        assert_eq!(engine2.apply_frame_to_inspector(&mut insp), 3);
+        assert_eq!(&insp.m68k_wram[0x10..0x12], &[0x03, 0xE7]);
+        assert_eq!(&insp.sdram[0x20..0x24], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(insp.sdram[0x24], 0x77);
+
+        // Reject out-of-range 32X SDRAM (> 0x0603_FFFF) and invalid opcodes cleanly.
+        assert!(Sega32xActionReplayDecoder.decode("06040000:FF").is_err());
+        assert!(Sega32xActionReplayDecoder.decode("16040000 1234").is_err());
+        assert!(Sega32xActionReplayDecoder.decode("36040000 00FF").is_err());
+        assert!(Sega32xActionReplayDecoder.decode("400000:00").is_err());
+        assert!(Sega32xActionReplayDecoder::parse_program("D0000010 1234").is_err());
+        assert!(Sega32xActionReplayDecoder::parse_program("FF000010 1234").is_err());
     }
 }
