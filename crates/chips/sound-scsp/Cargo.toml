@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-sound-scsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Saturn Yamaha YMF292-F SCSP sound chip (512 KiB Sound RAM, 32-slot FM/PCM synthesizer with inter-slot phase modulation, ADSR EG, LFO, 128-step DSP, 3 timers, dual M68k/SH-2 interrupts, MIDI FIFO, and internal DMA) for wasmulator"
+
+[features]
+default = ["alloc"]
+alloc = ["serde?/alloc"]
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
