@@ -51,6 +51,7 @@ members = [
     "crates/systems/sys-psp",
     "crates/systems/sys-gba",
     "crates/systems/sys-gb",
+    "crates/systems/sys-ws",
     "crates/systems/sys-psx",
     "crates/systems/sys-pce",
     "crates/systems/sys-pc88",
@@ -137,6 +138,7 @@ wasmulator-nds = { path = "crates/systems/sys-nds" }
 wasmulator-psp = { path = "crates/systems/sys-psp" }
 wasmulator-gba = { path = "crates/systems/sys-gba" }
 wasmulator-gb = { path = "crates/systems/sys-gb" }
+wasmulator-ws = { path = "crates/systems/sys-ws" }
 wasmulator-psx = { path = "crates/systems/sys-psx" }
 wasmulator-pce = { path = "crates/systems/sys-pce" }
 wasmulator-pc88 = { path = "crates/systems/sys-pc88" }
