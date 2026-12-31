@@ -841,6 +841,19 @@ impl BlockStorage for GrowableMemoryBlockStorage {
         Ok(data.len())
     }
 
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        let target = usize::try_from(new_len).map_err(|_| StorageError::OutOfBounds {
+            offset: new_len,
+            len: 0,
+            capacity: self.data.len() as u64,
+        })?;
+        if target != self.data.len() {
+            self.data.resize(target, 0);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<(), StorageError> {
         self.dirty = false;
         Ok(())
@@ -6848,5 +6861,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[test]
+    fn growable_memory_block_storage_truncate_shrinks_and_clears_buffer() {
+        let mut store = GrowableMemoryBlockStorage::new(Vec::new());
+        assert_eq!(store.len(), 0);
+        assert!(store.is_empty());
+
+        let initial: Vec<u8> = (0u8..48).collect();
+        assert_eq!(store.write_at(0, &initial).unwrap(), 48);
+        assert_eq!(store.len(), 48);
+        assert!(store.is_dirty());
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+
+        // Shrink buffer after shorter rewrite and verify stale trailing bytes are removed.
+        let shorter = b"NGF1-SHORT";
+        assert_eq!(store.write_at(0, shorter).unwrap(), shorter.len());
+        store.truncate(shorter.len() as u64).unwrap();
+        assert_eq!(store.len(), shorter.len() as u64);
+        assert!(store.is_dirty());
+        assert_eq!(store.read_all().unwrap(), shorter);
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+
+        // Truncate to 0 clears the backing Vec and updates len().
+        store.truncate(0).unwrap();
+        assert_eq!(store.len(), 0);
+        assert!(store.is_empty());
+        assert!(store.is_dirty());
+        assert!(store.read_all().unwrap().is_empty());
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+
+        // Subsequent writes grow back cleanly from 0.
+        assert_eq!(store.write_at(0, b"OK").unwrap(), 2);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.read_all().unwrap(), b"OK");
     }
 }

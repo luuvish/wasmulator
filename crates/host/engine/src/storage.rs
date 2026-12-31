@@ -285,6 +285,16 @@ impl BlockStorage for GrowableHostSaveStorage {
         Ok(n)
     }
 
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        if let Some(file) = self.file.as_mut() {
+            file.set_len(new_len)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            self.dirty = true;
+        }
+        self.len = new_len;
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<(), StorageError> {
         if let Some(file) = self.file.as_mut() {
             file.flush().map_err(|e| StorageError::Io(e.to_string()))?;
@@ -463,6 +473,66 @@ mod tests {
 
         let mut reopened = GrowableHostSaveStorage::open_or_defer(save_path).unwrap();
         assert_eq!(reopened.read_all().unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growable_host_save_storage_truncate_shrinks_and_clears_backing_file() {
+        let dir = temp_dir("truncate");
+        let save_path = dir.join("sparse_flash.ngf");
+
+        // 1. Truncating a deferred (not-yet-created) file to 0 must NOT create a 0-byte stub.
+        let mut store = GrowableHostSaveStorage::open_or_create(&save_path).unwrap();
+        store.truncate(0).unwrap();
+        assert_eq!(store.len(), 0);
+        assert!(store.is_empty());
+        assert!(!save_path.exists());
+
+        // 2. Write a 64-byte payload, flush, then overwrite with a shorter 16-byte payload + truncate(16).
+        let large_payload: Vec<u8> = (0u8..64).collect();
+        assert_eq!(store.write_at(0, &large_payload).unwrap(), 64);
+        assert_eq!(store.len(), 64);
+        store.flush().unwrap();
+        assert_eq!(fs::metadata(&save_path).unwrap().len(), 64);
+
+        let short_payload = b"NGF1\x01\x00\x00\x00\x00\x00\x00\x00\xDE\xAD\xBE\xEF";
+        assert_eq!(store.write_at(0, short_payload).unwrap(), 16);
+        store.truncate(16).unwrap();
+        assert_eq!(store.len(), 16);
+        assert!(store.is_dirty());
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+
+        // Backing OS file must be physically truncated to 16 bytes with zero stale trailing bytes.
+        assert_eq!(fs::metadata(&save_path).unwrap().len(), 16);
+        assert_eq!(fs::read(&save_path).unwrap(), short_payload);
+        assert_eq!(store.read_all().unwrap(), short_payload);
+
+        // Reopen from disk and confirm length and bytes match exact truncated payload.
+        let mut reopened = GrowableHostSaveStorage::open_or_defer(save_path.clone()).unwrap();
+        assert_eq!(reopened.len(), 16);
+        assert_eq!(reopened.read_all().unwrap(), short_payload);
+
+        // 3. Truncate to 0 and flush -> backing OS file physically shrinks to 0 bytes.
+        reopened.truncate(0).unwrap();
+        assert_eq!(reopened.len(), 0);
+        assert!(reopened.is_empty());
+        assert!(reopened.is_dirty());
+        reopened.flush().unwrap();
+        assert!(!reopened.is_dirty());
+        assert_eq!(fs::metadata(&save_path).unwrap().len(), 0);
+        assert!(fs::read(&save_path).unwrap().is_empty());
+        assert!(reopened.read_all().unwrap().is_empty());
+
+        // Reopening a 0-byte truncated save reports len == 0 and can grow cleanly on subsequent writes.
+        let mut reopened_empty = GrowableHostSaveStorage::open_or_defer(save_path.clone()).unwrap();
+        assert_eq!(reopened_empty.len(), 0);
+        assert!(reopened_empty.read_all().unwrap().is_empty());
+        assert_eq!(reopened_empty.write_at(0, b"NGF1").unwrap(), 4);
+        assert_eq!(reopened_empty.len(), 4);
+        reopened_empty.flush().unwrap();
+        assert_eq!(fs::read(&save_path).unwrap(), b"NGF1");
 
         let _ = fs::remove_dir_all(&dir);
     }

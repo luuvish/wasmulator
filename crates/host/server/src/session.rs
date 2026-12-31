@@ -2565,10 +2565,12 @@ impl ServerSession {
         };
 
         // Optional auto-create system if `system` is passed and no machine is active yet.
+        let mut switched_system = false;
         if let Some(sys_slug) = params.get("system").and_then(|v| v.as_str()) {
             let sys = SystemId::from_slug(sys_slug)
                 .ok_or_else(|| ServerError::Session(format!("unknown system '{sys_slug}'")))?;
             if self.active_system != Some(sys) || self.machine.is_none() {
+                self.flush_persistent();
                 let load = LoadSystemParams {
                     system: sys.as_str().to_string(),
                     ..Default::default()
@@ -2588,13 +2590,13 @@ impl ServerSession {
                 self.cached_3d_frame = None;
                 self.machine = Some(machine);
                 self.active_system = Some(sys);
+                switched_system = true;
             }
         }
 
-        let machine = self
-            .machine
-            .as_mut()
-            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
+        if self.machine.is_none() {
+            return Err(ServerError::Session(String::from("no system loaded")));
+        }
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
@@ -2605,7 +2607,16 @@ impl ServerSession {
             "inline" => {
                 let bytes = decoded_inline_bytes.expect("inline bytes already decoded");
                 let size_bytes = bytes.len() as u64;
-                machine.mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+                if !switched_system && slot_id == 0 {
+                    self.flush_persistent();
+                }
+                self.machine
+                    .as_mut()
+                    .expect("machine verified loaded")
+                    .mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+                if !switched_system && slot_id == 0 {
+                    self.rewind.clear();
+                }
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
                 Ok(serde_json::json!({
@@ -2636,7 +2647,16 @@ impl ServerSession {
                     transport,
                     DEFAULT_SERVER_LRU_BLOCKS,
                 );
-                machine.mount_media(slot_id, Box::new(lru))?;
+                if !switched_system && slot_id == 0 {
+                    self.flush_persistent();
+                }
+                self.machine
+                    .as_mut()
+                    .expect("machine verified loaded")
+                    .mount_media(slot_id, Box::new(lru))?;
+                if !switched_system && slot_id == 0 {
+                    self.rewind.clear();
+                }
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
                 Ok(serde_json::json!({
@@ -5164,5 +5184,212 @@ mod tests {
         ));
         assert!(rw_resp.ok, "VB rewind failed: {:?}", rw_resp.error);
         assert!(!extra.is_empty());
+    }
+
+    #[cfg(all(feature = "sys-ws", feature = "sys-nes"))]
+    #[test]
+    fn mount_drag_media_flushes_persistent_saves_and_clears_rewind_on_slot0_and_system_switch() {
+        let saves_dir = std::env::temp_dir().join(format!(
+            "wasmulator_session_drag_flush_rewind_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&saves_dir);
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let media_manager = ServerMediaManager::from_paths(None, Some(&saves_dir), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        // Build a minimal valid 64 KiB WonderSwan ROM (infinite jump at reset vector + 10-byte footer).
+        let mut minimal_ws_rom = vec![0x90u8; 64 * 1024];
+        let len = minimal_ws_rom.len();
+        minimal_ws_rom[len - 16..len - 14].copy_from_slice(&[0xEB, 0xFE]);
+        minimal_ws_rom[len - 10..len]
+            .copy_from_slice(&[0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00]);
+        let minimal_ws_b64 = BASE64_STD.encode(&minimal_ws_rom);
+
+        // 1. Load WS synthetic smoke ROM (writes 0x5753 to Cart SRAM on boot) with jailed savePath.
+        let same_sys_save = saves_dir.join("ws_same_sys.sav");
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "ws",
+                "syntheticSmoke": true,
+                "savePath": "ws_same_sys.sav",
+            }),
+        ));
+        assert!(load_resp.ok, "WS load failed: {:?}", load_resp.error);
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({ "rewindStride": 1 }),
+        ));
+        assert!(cfg_resp.ok);
+
+        for seq in 1..=3u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        assert!(
+            !same_sys_save.exists(),
+            "deferred save file should remain unflushed until flush_persistent()"
+        );
+        let (rw_pre, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(
+            rw_pre.result.unwrap()["framesRewindable"].as_u64().unwrap() >= 2,
+            "rewind ring must have recorded frames prior to drag mount"
+        );
+
+        // Same-system Slot 0 drag mount MUST flush old cartridge SRAM and clear stale rewind keyframes.
+        let (drag_same, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "ws",
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "replacement.wsc",
+                "dataBase64": minimal_ws_b64,
+            }),
+        ));
+        assert!(
+            drag_same.ok,
+            "same-system Slot 0 drag mount failed: {:?}",
+            drag_same.error
+        );
+        assert!(
+            same_sys_save.is_file(),
+            "same-system Slot 0 drag mount must flush previous cartridge persistent save"
+        );
+        let flushed_same = std::fs::read(&same_sys_save).unwrap();
+        assert!(flushed_same.len() >= 2);
+        assert_eq!(&flushed_same[0..2], &0x5753u16.to_le_bytes());
+        let (rw_after_slot0, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(
+            rw_after_slot0.result.unwrap()["framesRewindable"],
+            0,
+            "same-system Slot 0 drag mount must clear rewind buffer"
+        );
+
+        // Non-slot-0 drag mount (Slot 1 SRAM) on same system must NOT wipe rewind history.
+        for seq in 4..=6u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let (drag_slot1, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "ws",
+                "mode": "inline",
+                "slotId": 1,
+                "fileName": "save_import.sav",
+                "dataBase64": BASE64_STD.encode(vec![0u8; 8192]),
+            }),
+        ));
+        assert!(
+            drag_slot1.ok,
+            "Slot 1 drag mount failed: {:?}",
+            drag_slot1.error
+        );
+        let (rw_after_slot1, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(
+            rw_after_slot1.result.unwrap()["framesRewindable"]
+                .as_u64()
+                .unwrap()
+                >= 2,
+            "non-slot-0 drag mount should preserve rewind history"
+        );
+
+        // 2. Reload WS with a fresh save file, dirty SRAM, then switch system via MountDragMedia (WS -> NES).
+        let switch_sys_save = saves_dir.join("ws_switch_sys.sav");
+        let (load_resp2, _) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "ws",
+                "syntheticSmoke": true,
+                "savePath": "ws_switch_sys.sav",
+            }),
+        ));
+        assert!(load_resp2.ok, "WS reload failed: {:?}", load_resp2.error);
+        let (cfg_resp2, _) = session.handle_control_req(&ControlReqPayload::new(
+            9,
+            ControlOp::SetConfig,
+            serde_json::json!({ "rewindStride": 1 }),
+        ));
+        assert!(cfg_resp2.ok);
+
+        for seq in 7..=9u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        assert!(!switch_sys_save.exists());
+
+        let nes_rom = build_synthetic_nes_rom();
+        let (drag_switch, _) = session.handle_control_req(&ControlReqPayload::new(
+            10,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "system": "nes",
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "smoke.nes",
+                "dataBase64": BASE64_STD.encode(&nes_rom),
+            }),
+        ));
+        assert!(
+            drag_switch.ok,
+            "system-switch drag mount failed: {:?}",
+            drag_switch.error
+        );
+        assert_eq!(session.active_system(), Some(SystemId::Nes));
+        assert!(
+            switch_sys_save.is_file(),
+            "system-switch drag mount must flush old machine persistent save before dropping it"
+        );
+        let flushed_switch = std::fs::read(&switch_sys_save).unwrap();
+        assert!(flushed_switch.len() >= 2);
+        assert_eq!(&flushed_switch[0..2], &0x5753u16.to_le_bytes());
+
+        let (rw_after_switch, _) = session.handle_control_req(&ControlReqPayload::new(
+            11,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(rw_after_switch.result.unwrap()["framesRewindable"], 0);
+
+        let _ = std::fs::remove_dir_all(&saves_dir);
     }
 }

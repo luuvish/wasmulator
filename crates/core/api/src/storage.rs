@@ -101,6 +101,13 @@ pub trait BlockStorage: Send {
         Err(StorageError::ReadOnly)
     }
 
+    /// Resizes/truncates the storage medium to `new_len` bytes when backed by a growable
+    /// medium (such as variable-length sparse Flash saves). Fixed-size and read-only storage
+    /// implementations default to a no-op.
+    fn truncate(&mut self, _new_len: u64) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Flushes dirty buffered writes to underlying persistent host storage.
     fn flush(&mut self) -> Result<(), StorageError> {
         Ok(())
@@ -313,5 +320,10 @@ mod tests {
             rw.read_exact_at(7, &mut out),
             Err(StorageError::OutOfBounds { .. })
         ));
+        // Fixed-size MemoryBlockStorage inherits the default no-op truncate().
+        rw.truncate(2).unwrap();
+        assert_eq!(rw.len(), 8);
+        ro.truncate(0).unwrap();
+        assert_eq!(ro.len(), 4);
     }
 }
