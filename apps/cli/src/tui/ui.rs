@@ -418,6 +418,52 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Saturn {
+        let mesh = if app.saturn_mesh_smooth {
+            "Smooth"
+        } else {
+            "Dith"
+        };
+        let deint = if app.saturn_deinterlace_bob {
+            "Bob"
+        } else {
+            "Weave"
+        };
+        let pad = if app.saturn_3d_pad { "3D" } else { "6B" };
+        let (ax, ay) = app.saturn_analog_xy();
+        let stick_tag = if ax != 0 || ay != 0 {
+            format!(" STICK({ax},{ay})")
+        } else {
+            String::new()
+        };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}x|{}|{}|{}|{}{stick_tag}] ",
+                app.inspector_cache.cpu_label,
+                app.saturn_region_label,
+                app.saturn_scale.clamp(1, 4),
+                app.saturn_cart_label,
+                pad,
+                mesh,
+                deint
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Sega32x {
+        let pad = if app.sega32x_six_button { "6B" } else { "3B" };
+        let comp = if app.sega32x_composite_blend {
+            "|Comp"
+        } else {
+            ""
+        };
+        let aden = if app.sega32x_aden { "ADEN" } else { "MD" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{pad}|{aden}{comp}] ",
+                app.inspector_cache.cpu_label, app.sega32x_region_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -493,6 +539,26 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .unwrap_or((640, 480));
         let aspect = if app.dc_widescreen { "16:9" } else { "4:3" };
         format!(" {w}x{h} {aspect} {} {}", app.dc_cable_label, app.dc_region_label)
+    } else if sys == SystemId::Saturn {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((320, 224));
+        format!(
+            " {w}x{h} 4:3 {} {}x",
+            app.saturn_region_label,
+            app.saturn_scale.clamp(1, 4)
+        )
+    } else if sys == SystemId::Sega32x {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((320, 224));
+        format!(" {w}x{h} 4:3 {}", app.sega32x_region_label)
     } else {
         app.framebuffer
             .meta(0)
@@ -552,6 +618,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pc98 = sys == SystemId::Pc98;
     let is_n64 = sys == SystemId::N64;
     let is_dc = sys == SystemId::Dc;
+    let is_saturn = sys == SystemId::Saturn;
+    let is_sega32x = sys == SystemId::Sega32x;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -575,6 +643,20 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             " [2] CPU: {} [{}] [F3=SH4/FPU/TLB/ARM7] & Breakpoints ",
             cache.cpu_label,
             app.dc_reg_bank_label()
+        )
+    } else if is_saturn {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=MSH2/SSH2/DSP/68k] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
+        )
+    } else if is_sega32x {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=68k/Z80/MSH2/SSH2] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
         )
     } else if is_x68k {
         if app.x68k_is_030 {
@@ -1289,17 +1371,75 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_saturn {
+        if let Some(cpu_sum) = &cache.saturn_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Quad-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.saturn_slave_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "SSH2:PC:{:08X} SR:{:04X} | DSP:PC:{:02X} | 68k:PC:{:06X} SLOTS:{}",
+                    find_r(&cache.saturn_slave_registers, "PC"),
+                    find_r(&cache.saturn_slave_registers, "SR") & 0xFFFF,
+                    find_r(&cache.saturn_dsp_registers, "PC") & 0xFF,
+                    find_r(&cache.saturn_m68k_registers, "PC") & 0x000F_FFFF,
+                    find_r(&cache.saturn_m68k_registers, "ACTIVE_SLOTS"),
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    if is_sega32x {
+        if let Some(cpu_sum) = &cache.sega32x_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Quad-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.sega32x_msh2_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Z80:PC:{:04X} | MSH2:PC:{:08X} SR:{:04X} | SSH2:PC:{:08X} SR:{:04X}",
+                    find_r(&cache.sega32x_z80_registers, "PC") & 0xFFFF,
+                    find_r(&cache.sega32x_msh2_registers, "PC"),
+                    find_r(&cache.sega32x_msh2_registers, "SR") & 0xFFFF,
+                    find_r(&cache.sega32x_ssh2_registers, "PC"),
+                    find_r(&cache.sega32x_ssh2_registers, "SR") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
         || is_psx
         || is_pc98
         || is_dc
+        || is_saturn
+        || (is_sega32x && matches!(cache.selected_cpu_id, 2 | 3))
         || (is_n64 && cache.selected_cpu_id == 0)
         || (is_x68k && app.x68k_is_030)
     {
         8
-    } else if ((is_snes || is_md) && cache.selected_cpu_id != 1) || is_x68k {
+    } else if ((is_snes || is_md || is_sega32x) && cache.selected_cpu_id != 1) || is_x68k {
         6
     } else {
         4
@@ -1481,6 +1621,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pc98 = sys == SystemId::Pc98;
     let is_n64 = sys == SystemId::N64;
     let is_dc = sys == SystemId::Dc;
+    let is_saturn = sys == SystemId::Saturn;
+    let is_sega32x = sys == SystemId::Sega32x;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1516,6 +1658,16 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_dc {
         format!(
             " [4] DC PVR2 TA / OIT / AICA / GD-ROM / VMU LCD 48x32 (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_saturn {
+        format!(
+            " [4] Saturn VDP1 / VDP2 / SCSP / CD-Block / SCU (SL:{:03} DOT:{:03}) ",
+            v.scanline, v.dot
+        )
+    } else if is_sega32x {
+        format!(
+            " [4] 32X MARS COMM / SuperVDP / MD VDP / PWM+YM2612 (SL:{:03}) ",
             v.scanline
         )
     } else if is_snes {
@@ -1816,6 +1968,58 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // Sega Saturn VDP1 Virtual RTT, VDP2 NBG0-3/RBG0-1, SCSP 32-ch, CD-Block & SCU telemetry
+    if is_saturn {
+        if let Some(vdp1) = &app.inspector_cache.saturn_vdp1_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VDP1: {vdp1}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(vdp2) = &app.inspector_cache.saturn_vdp2_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VDP2: {vdp2}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(scsp_cd) = &app.inspector_cache.saturn_scsp_cd_summary {
+            lines.push(Line::from(Span::styled(
+                format!("IO  : {scsp_cd}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // Sega 32X MARS COMM0-7/DREQ FIFO, SuperVDP/MD VDP compositor, and PWM+YM2612+PSG telemetry
+    if is_sega32x {
+        if let Some(mars) = &app.inspector_cache.sega32x_mars_comm_summary {
+            lines.push(Line::from(Span::styled(
+                format!("MARS: {mars}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(vdp) = &app.inspector_cache.sega32x_vdp_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VDP : {vdp}"),
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.sega32x_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -2092,7 +2296,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!("CGRAM ({} colors):", v.palettes_rgba.len())
         } else if is_pce {
             format!("VCE CRAM ({} colors):", v.palettes_rgba.len())
-        } else if is_md || is_sms {
+        } else if is_md || is_sms || is_sega32x {
             format!("CRAM ({} colors):", v.palettes_rgba.len())
         } else if is_x68k {
             format!("Vicon GRB555I ({} colors):", v.palettes_rgba.len())
@@ -2103,11 +2307,12 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             pal_label,
             Style::default().fg(Color::Cyan),
         )));
-        let max_rows = if is_snes || is_nds || is_gba || is_gb || is_pce || is_md || is_pc98 {
-            4
-        } else {
-            2
-        };
+        let max_rows =
+            if is_snes || is_nds || is_gba || is_gb || is_pce || is_md || is_pc98 || is_sega32x {
+                4
+            } else {
+                2
+            };
         for chunk in v.palettes_rgba.chunks(16).take(max_rows) {
             let mut spans = Vec::with_capacity(chunk.len() + 1);
             spans.push(Span::raw("  "));
@@ -2229,6 +2434,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_pc98 = app.machine.descriptor().id == SystemId::Pc98;
     let is_n64 = app.machine.descriptor().id == SystemId::N64;
     let is_dc = app.machine.descriptor().id == SystemId::Dc;
+    let is_saturn = app.machine.descriptor().id == SystemId::Saturn;
+    let is_sega32x = app.machine.descriptor().id == SystemId::Sega32x;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -2269,6 +2476,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z=A x=B a=Z w/e=L/R 5-8=C-Btns i/j/k/l=Stick o=Ctr] [F3]CPU/TLB/RSP [F6]RSP [F11]RDP [F12]Scale [M]Pak [?]Help"
     } else if is_dc {
         " [z=A x=B d=X a=Y w/e=LT/RT i/j/k/l=Stick o=Ctr] [F3]SH4/FPU/TLB/ARM7 [F6]OIT [F11]MV [F12]Scale [V]VMU [M]Maple [?]Help"
+    } else if is_saturn {
+        " [z=A x=B 5=C d=X a=Y 6=Z w/e=L/R i/j/k/l=3DStick] [F3]Quad-CPU [F6]Mesh [F11]Deint [F12]Scale [M]3D/6B [?]Help"
+    } else if is_sega32x {
+        " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]Quad-CPU [F6]3B/6B [F12]Comp [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2336,6 +2547,11 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
   DC Pad/IO : Z=A  X=B  D=X  A=Y  W=LT  E=RT  Enter=Start  V=VMU LCD  M=Maple\n\
               i/j/k/l=Stick Pulse  Shift+Arrows=Stick Nudge  o=Center Stick\n\
   DC Debug  : F3/C=SH4/FPU/TLB/ARM7DI  F6=OIT  F11=ModVol  F12=Scale(1x-4x)\n\
+  Saturn Pad: Z=A  X=B  5=C  D=X  A=Y  6=Z  W=L  E=R  Enter=Start  M=3D/6B\n\
+              i/j/k/l=3D Stick Pulse  Shift+Arrows=Nudge  o=Center Stick\n\
+  Saturn Dbg: F3/C=MSH2/SSH2/DSP/68k  F6=Mesh  F11=Bob/Weave  F12=Scale(1x-4x)\n\
+  32X Pad   : Z=A  X=B  E=C  D=X  A=Y  W=Z  S=Mode  Enter=Start\n\
+  32X Debug : F3/C=68k/Z80/MSH2/SSH2  F6=3B/6B Pad  F12=Composite Blend\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\

@@ -19,7 +19,8 @@ use wasmulator_core_api::{FrameContext, InputFrame, Machine, NullAudioSink, Syst
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
-    resolve_gb_color_correction, resolve_system_id, BenchArgs,
+    resolve_gb_color_correction, resolve_saturn_pad_mode, resolve_sega32x_pad_mode,
+    resolve_system_id, BenchArgs,
 };
 use crate::error::CliError;
 #[cfg(any(
@@ -54,8 +55,8 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
     dc_media_slots, flush_x68k_persistent_save, md_media_slots, mount_launch_assets,
-    n64_media_slots, psp_media_slots, psx_media_slots, sms_media_slots, MachineFactory,
-    MachineLaunchConfig,
+    n64_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
+    sms_media_slots, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -178,6 +179,14 @@ pub fn execute_bench(
             || (system == SystemId::Dc
                 && !args.dc_wasm_jit
                 && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == SystemId::Saturn
+                && !args.saturn_wasm_jit
+                && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == SystemId::Sega32x
+                && !args.sega32x_wasm_jit
+                && cfg!(feature = "native-jit")
                 && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
@@ -245,6 +254,27 @@ pub fn execute_bench(
         dc_show_vmu_lcd: resolve_bool_override(args.dc_vmu_lcd, args.no_dc_vmu_lcd),
         dc_maple: args.dc_maple.clone(),
         dc_wasm_jit: args.dc_wasm_jit,
+        saturn_scale: args.saturn_scale,
+        saturn_mesh_smooth: resolve_bool_override(
+            args.saturn_mesh_smooth,
+            args.no_saturn_mesh_smooth,
+        ),
+        saturn_deinterlace_bob: resolve_bool_override(
+            args.saturn_deinterlace_bob,
+            args.no_saturn_deinterlace_bob,
+        ),
+        saturn_cart_slot: args.saturn_cart.clone(),
+        saturn_pad_mode: resolve_saturn_pad_mode(args.saturn_3d_pad, args.no_saturn_3d_pad),
+        saturn_wasm_jit: args.saturn_wasm_jit,
+        sega32x_pad_mode: resolve_sega32x_pad_mode(
+            args.sega32x_six_button,
+            args.no_sega32x_six_button,
+        ),
+        sega32x_composite_blend: resolve_bool_override(
+            args.sega32x_composite,
+            args.no_sega32x_composite,
+        ),
+        sega32x_wasm_jit: args.sega32x_wasm_jit,
         writable_file_backing: system != SystemId::Pc98,
     };
     let mut machine = factory.create(&config)?;
@@ -552,6 +582,22 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == dc_media_slots::DISC)
         {
             String::from("dc-synthetic-smoke.bin")
+        } else if system == SystemId::Saturn
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == saturn_media_slots::DISC)
+        {
+            String::from("saturn-synthetic-smoke.bin")
+        } else if system == SystemId::Sega32x
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == sega32x_media_slots::CARTRIDGE)
+        {
+            String::from("32x-synthetic-smoke.32x")
         } else {
             config.media_display_label()
         }
@@ -666,7 +712,9 @@ mod tests {
         feature = "sys-x68k",
         feature = "sys-pc98",
         feature = "sys-n64",
-        feature = "sys-dc"
+        feature = "sys-dc",
+        feature = "sys-saturn",
+        feature = "sys-32x"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1000,6 +1048,50 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "dc");
         assert_eq!(report.media, "dc-synthetic-smoke.bin");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn execute_bench_saturn_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("saturn")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "saturn");
+        assert_eq!(report.media, "saturn-synthetic-smoke.bin");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-32x")]
+    #[test]
+    fn execute_bench_sega32x_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("32x")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "32x");
+        assert_eq!(report.media, "32x-synthetic-smoke.32x");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

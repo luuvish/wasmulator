@@ -21,6 +21,8 @@ use wasmulator_core_api::{
 use wasmulator_gb::GbMachine;
 #[cfg(feature = "sys-pce")]
 use wasmulator_pce::PceMachine;
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::SaturnMachine;
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, xxhash64, RewindBuffer, RewindConfig, SchemaPolicy,
 };
@@ -179,6 +181,24 @@ pub struct DeterminismSpec {
     pub dc_maple: Option<String>,
     #[serde(default)]
     pub dc_wasm_jit: bool,
+    #[serde(default)]
+    pub saturn_scale: Option<u8>,
+    #[serde(default)]
+    pub saturn_mesh_smooth: Option<bool>,
+    #[serde(default)]
+    pub saturn_deinterlace_bob: Option<bool>,
+    #[serde(default)]
+    pub saturn_cart_slot: Option<String>,
+    #[serde(default)]
+    pub saturn_pad_mode: Option<String>,
+    #[serde(default)]
+    pub saturn_wasm_jit: bool,
+    #[serde(default)]
+    pub sega32x_pad_mode: Option<String>,
+    #[serde(default)]
+    pub sega32x_composite_blend: Option<bool>,
+    #[serde(default)]
+    pub sega32x_wasm_jit: bool,
     #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
@@ -346,6 +366,24 @@ pub struct TestCaseSpec {
     pub dc_maple: Option<String>,
     #[serde(default)]
     pub dc_wasm_jit: bool,
+    #[serde(default)]
+    pub saturn_scale: Option<u8>,
+    #[serde(default)]
+    pub saturn_mesh_smooth: Option<bool>,
+    #[serde(default)]
+    pub saturn_deinterlace_bob: Option<bool>,
+    #[serde(default)]
+    pub saturn_cart_slot: Option<String>,
+    #[serde(default)]
+    pub saturn_pad_mode: Option<String>,
+    #[serde(default)]
+    pub saturn_wasm_jit: bool,
+    #[serde(default)]
+    pub sega32x_pad_mode: Option<String>,
+    #[serde(default)]
+    pub sega32x_composite_blend: Option<bool>,
+    #[serde(default)]
+    pub sega32x_wasm_jit: bool,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -602,6 +640,82 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
                 .find(|r| r.name.eq_ignore_ascii_case("bios_rom"))
             {
                 return inspector.read_memory(r.id, phys, out);
+            }
+        }
+    }
+
+    // 0d. Sega Saturn SH-2 cached/cache-through (`0x00/0x20`) 29-bit physical address routing
+    //     (`WRAM_H`, `WRAM_L`, `VDP1_VRAM`, `VDP2_VRAM`, `VDP2_CRAM`, `SCSP_RAM`, `BIOS_ROM`, `BUP_INT`, `CART_RAM`).
+    if let Some(wram_h) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("wram_h") && r.base_addr == 0x0600_0000)
+    {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0600_0000..0x0610_0000).contains(&phys) {
+            return inspector.read_memory(wram_h.id, phys - 0x0600_0000, out);
+        }
+        if (0x0020_0000..0x0030_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("wram_l"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0020_0000, out);
+            }
+        }
+        if (0x05C0_0000..0x05C8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp1_vram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05C0_0000, out);
+            }
+        }
+        if (0x05E0_0000..0x05E8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_vram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05E0_0000, out);
+            }
+        }
+        if (0x05F0_0000..0x05F0_1000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_cram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05F0_0000, out);
+            }
+        }
+        if (0x05A0_0000..0x05A8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("scsp_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05A0_0000, out);
+            }
+        }
+        if phys < 0x0008_0000 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bios_rom"))
+            {
+                return inspector.read_memory(r.id, phys, out);
+            }
+        }
+        if (0x0018_0000..0x0018_8000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bup_int"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0018_0000, out);
+            }
+        }
+        if (0x0240_0000..0x0280_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("cart_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0240_0000, out);
             }
         }
     }
@@ -1437,8 +1551,16 @@ pub fn run_determinism_checks(
         .map(|x| x.profile().recommended_rewind_stride(x.ram_mb()));
     #[cfg(not(feature = "sys-x68k"))]
     let x68k_stride: Option<u8> = None;
+    #[cfg(feature = "sys-saturn")]
+    let saturn_stride = m_rw
+        .as_any()
+        .downcast_ref::<SaturnMachine>()
+        .map(|s| s.bus().backup_cart.active_cart.recommended_rewind_stride());
+    #[cfg(not(feature = "sys-saturn"))]
+    let saturn_stride: Option<u8> = None;
     let stride = pce_stride
         .or(x68k_stride)
+        .or(saturn_stride)
         .unwrap_or_else(|| m_rw.descriptor().default_rewind_stride)
         .max(1);
     let mut fb_rw = allocate_framebuffer(m_rw.descriptor());
@@ -1556,11 +1678,12 @@ fn hash_gpu_frame_for_determinism(
     if !is_first_post_load_frame || bytes.is_empty() {
         return xxhash64(bytes, 0);
     }
-    if system == SystemId::Dc {
-        // Guest-only Dreamcast SaveStates clear host `DcTextureCache` in `Pvr2::post_load_restore`,
-        // causing one-time `UploadTexture` re-uploads on the first post-load frame. Strip only
-        // `UploadTexture` on that frame while hashing every pass, vertex/index buffer, pipeline,
-        // scissor, uniform, and `BindTexture` (including its content hash) byte-for-byte.
+    if matches!(system, SystemId::Dc | SystemId::Saturn) {
+        // Guest-only Dreamcast & Sega Saturn SaveStates clear host texture upload caches
+        // (`Pvr2::post_load_restore` / `SaturnVdp::post_load_restore`), causing one-time
+        // `UploadTexture` re-uploads on the first post-load frame. Strip only `UploadTexture`
+        // on that frame while hashing every pass, vertex/index buffer, pipeline, scissor,
+        // uniform, and `BindTexture` (including its content hash) byte-for-byte.
         let mut canonical = Vec::with_capacity(bytes.len());
         for cmd in GpuCommandIter::new(bytes) {
             if cmd.opcode == GpuCommandOpcode::UploadTexture {
@@ -1870,6 +1993,15 @@ pub fn execute_test_suite(
                     dc_show_vmu_lcd: det.dc_show_vmu_lcd,
                     dc_maple: det.dc_maple.iter().cloned().collect(),
                     dc_wasm_jit: det.dc_wasm_jit,
+                    saturn_scale: det.saturn_scale,
+                    saturn_mesh_smooth: det.saturn_mesh_smooth,
+                    saturn_deinterlace_bob: det.saturn_deinterlace_bob,
+                    saturn_cart_slot: det.saturn_cart_slot.clone(),
+                    saturn_pad_mode: det.saturn_pad_mode.clone(),
+                    saturn_wasm_jit: det.saturn_wasm_jit,
+                    sega32x_pad_mode: det.sega32x_pad_mode.clone(),
+                    sega32x_composite_blend: det.sega32x_composite_blend,
+                    sega32x_wasm_jit: det.sega32x_wasm_jit,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -2044,6 +2176,15 @@ pub fn execute_test_suite(
             dc_show_vmu_lcd: case.dc_show_vmu_lcd,
             dc_maple: case.dc_maple.iter().cloned().collect(),
             dc_wasm_jit: case.dc_wasm_jit,
+            saturn_scale: case.saturn_scale,
+            saturn_mesh_smooth: case.saturn_mesh_smooth,
+            saturn_deinterlace_bob: case.saturn_deinterlace_bob,
+            saturn_cart_slot: case.saturn_cart_slot.clone(),
+            saturn_pad_mode: case.saturn_pad_mode.clone(),
+            saturn_wasm_jit: case.saturn_wasm_jit,
+            sega32x_pad_mode: case.sega32x_pad_mode.clone(),
+            sega32x_composite_blend: case.sega32x_composite_blend,
+            sega32x_wasm_jit: case.sega32x_wasm_jit,
             writable_file_backing: false,
         };
 
@@ -2826,6 +2967,52 @@ mod tests {
         assert_eq!(det.smoke_rom, "");
         assert_eq!(det.smoke_movie, "tests/movies/dc-smoke.wmov.jsonl");
         assert_eq!(det.region.as_deref(), Some("ntsc"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_saturn_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/saturn.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "saturn");
+        assert!(manifest.cases.len() >= 18);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            4,
+            "expected 4 required clean-room Saturn cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/saturn-smoke.wmov.jsonl");
+        assert_eq!(det.region.as_deref(), Some("ntsc"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_sega32x_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/32x.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "32x");
+        assert!(manifest.cases.len() >= 10);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            4,
+            "expected 4 required clean-room 32X cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/32x-smoke.wmov.jsonl");
+        assert_eq!(det.region.as_deref(), Some("ntsc-u"));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
         assert_eq!(det.rewind_frames, 30);

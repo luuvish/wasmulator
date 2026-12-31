@@ -20,7 +20,8 @@ use ratatui::Terminal;
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
-    resolve_gb_color_correction, resolve_system_id, TuiArgs,
+    resolve_gb_color_correction, resolve_saturn_pad_mode, resolve_sega32x_pad_mode,
+    resolve_system_id, TuiArgs,
 };
 use crate::error::CliError;
 use crate::factory::{
@@ -147,6 +148,14 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             || (system == wasmulator_core_api::SystemId::Dc
                 && !args.dc_wasm_jit
                 && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == wasmulator_core_api::SystemId::Saturn
+                && !args.saturn_wasm_jit
+                && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == wasmulator_core_api::SystemId::Sega32x
+                && !args.sega32x_wasm_jit
+                && cfg!(feature = "native-jit")
                 && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
         gba_lcd_color_correction: args.gba_lcd_color_correction,
@@ -214,6 +223,27 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         dc_show_vmu_lcd: resolve_bool_override(args.dc_vmu_lcd, args.no_dc_vmu_lcd),
         dc_maple: args.dc_maple.clone(),
         dc_wasm_jit: args.dc_wasm_jit,
+        saturn_scale: args.saturn_scale,
+        saturn_mesh_smooth: resolve_bool_override(
+            args.saturn_mesh_smooth,
+            args.no_saturn_mesh_smooth,
+        ),
+        saturn_deinterlace_bob: resolve_bool_override(
+            args.saturn_deinterlace_bob,
+            args.no_saturn_deinterlace_bob,
+        ),
+        saturn_cart_slot: args.saturn_cart.clone(),
+        saturn_pad_mode: resolve_saturn_pad_mode(args.saturn_3d_pad, args.no_saturn_3d_pad),
+        saturn_wasm_jit: args.saturn_wasm_jit,
+        sega32x_pad_mode: resolve_sega32x_pad_mode(
+            args.sega32x_six_button,
+            args.no_sega32x_six_button,
+        ),
+        sega32x_composite_blend: resolve_bool_override(
+            args.sega32x_composite,
+            args.no_sega32x_composite,
+        ),
+        sega32x_wasm_jit: args.sega32x_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -248,6 +278,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("n64-synthetic-smoke.z64")
             } else if system == wasmulator_core_api::SystemId::Dc {
                 String::from("dc-synthetic-smoke.bin")
+            } else if system == wasmulator_core_api::SystemId::Saturn {
+                String::from("saturn-synthetic-smoke.bin")
+            } else if system == wasmulator_core_api::SystemId::Sega32x {
+                String::from("32x-synthetic-smoke.32x")
             } else {
                 system.as_str().to_string()
             }

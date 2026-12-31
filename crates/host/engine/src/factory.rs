@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 16-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 18-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -9,6 +9,11 @@ use wasmulator_core_api::{
     BlockStorage, Machine, MemoryBlockStorage, OwnedFramebuffer, SystemDescriptor, SystemId,
 };
 
+#[cfg(feature = "sys-32x")]
+use wasmulator_32x::{
+    parse_32x_region, region_slug as sega32x_region_slug, Sega32xConfig, Sega32xMachine,
+    Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
+};
 #[cfg(feature = "sys-dc")]
 use wasmulator_dc::{
     DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions,
@@ -40,6 +45,10 @@ use wasmulator_pce::{PceConfig, PceHardwareProfile, PceMachine};
 use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxMachine};
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::{
+    SaturnCartSlot, SaturnConfig, SaturnMachine, SaturnPadMode, SaturnRegion, SaturnVideoOptions,
+};
 #[cfg(feature = "sys-sms")]
 use wasmulator_sms::{SmsConfig, SmsMachine, SmsProfile};
 #[cfg(feature = "sys-snes")]
@@ -500,8 +509,322 @@ pub fn apply_dc_runtime_config(
     Ok(None)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::Saturn` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaturnRuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub cart_slot: Option<String>,
+    pub pad_mode: Option<String>,
+    pub internal_scale: Option<u8>,
+    pub mesh_smooth_alpha: Option<bool>,
+    pub deinterlace_bob: Option<bool>,
+    pub use_wasm_jit: Option<bool>,
+}
+
+impl SaturnRuntimeConfigUpdate {
+    /// Returns `true` when no Saturn runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.cart_slot.is_none()
+            && self.pad_mode.is_none()
+            && self.internal_scale.is_none()
+            && self.mesh_smooth_alpha.is_none()
+            && self.deinterlace_bob.is_none()
+            && self.use_wasm_jit.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Saturn` runtime configuration returned by
+/// [`apply_saturn_runtime_config`] and [`inspect_saturn_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaturnRuntimeConfigSnapshot {
+    pub region: String,
+    pub cart_slot: String,
+    pub pad_mode: String,
+    pub internal_scale: u8,
+    pub mesh_smooth_alpha: bool,
+    pub deinterlace: String,
+    pub deinterlace_bob: bool,
+    pub use_wasm_jit: bool,
+    pub recommended_rewind_stride: u8,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-saturn")]
+fn snapshot_saturn_machine(
+    saturn: &SaturnMachine,
+    clear_rewind: bool,
+) -> SaturnRuntimeConfigSnapshot {
+    let cfg = saturn.config();
+    let video = saturn.video_options();
+    SaturnRuntimeConfigSnapshot {
+        region: String::from(cfg.region.as_str()),
+        cart_slot: String::from(cfg.cart_slot.as_str()),
+        pad_mode: String::from(cfg.pad_mode.as_str()),
+        internal_scale: video.internal_scale,
+        mesh_smooth_alpha: video.mesh_smooth_alpha,
+        deinterlace: String::from(if video.deinterlace_bob {
+            "bob"
+        } else {
+            "weave"
+        }),
+        deinterlace_bob: video.deinterlace_bob,
+        use_wasm_jit: cfg.use_wasm_jit,
+        recommended_rewind_stride: cfg.cart_slot.recommended_rewind_stride(),
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Sega Saturn runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`SaturnMachine`] (or `sys-saturn` is disabled).
+#[must_use]
+pub fn inspect_saturn_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<SaturnRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-saturn")]
+    if let Some(saturn) = machine.as_any().downcast_ref::<SaturnMachine>() {
+        return Some(snapshot_saturn_machine(saturn, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`SaturnRuntimeConfigUpdate`] to a live [`SaturnMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`SaturnMachine`] (or `sys-saturn` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_saturn_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &SaturnRuntimeConfigUpdate,
+) -> Result<Option<SaturnRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-saturn")]
+    if let Some(saturn) = machine.as_any_mut().downcast_mut::<SaturnMachine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(SaturnRegion::Auto),
+                "ntsc-j" | "ntsc_j" | "jp" | "jpn" | "japan" => Some(SaturnRegion::NtscJ),
+                "ntsc-u" | "ntsc_u" | "ntsc" | "us" | "usa" => Some(SaturnRegion::NtscU),
+                "pal" | "eu" | "eur" | "europe" => Some(SaturnRegion::Pal),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Saturn region '{raw}' (expected 'auto', 'ntsc-j', 'ntsc-u', or 'pal')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_cart = match update.cart_slot.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(SaturnCartSlot::Auto),
+                "none" | "empty" => Some(SaturnCartSlot::None),
+                "ram-1m" | "ram1m" | "1m" | "1mb" => Some(SaturnCartSlot::Ram1M),
+                "ram-4m" | "ram4m" | "4m" | "4mb" => Some(SaturnCartSlot::Ram4M),
+                "bup-512k" | "bup512k" | "512k" => Some(SaturnCartSlot::Bup512K),
+                "bup-4m" | "bup4m" => Some(SaturnCartSlot::Bup4M),
+                "rom" => Some(SaturnCartSlot::Rom),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Saturn cartridge slot '{raw}' (expected 'auto', 'none', 'ram-1m', 'ram-4m', 'bup-512k', 'bup-4m', or 'rom')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_pad = match update.pad_mode.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "standard-6btn" | "standard" | "6btn" | "6button" | "6-button" | "digital" => {
+                    Some(SaturnPadMode::Standard6Btn)
+                }
+                "3d-pad" | "3dpad" | "3d" | "analog" => Some(SaturnPadMode::Pad3D),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Saturn pad mode '{raw}' (expected 'standard-6btn' or '3d-pad')"
+                    )));
+                }
+            },
+        };
+
+        let prev_region = saturn.config().region;
+        let prev_cart = saturn.config().cart_slot;
+
+        if let Some(region) = parsed_region {
+            saturn.set_region(region);
+        }
+        if let Some(cart) = parsed_cart {
+            saturn.set_cart_slot(cart);
+        }
+        if let Some(pad) = parsed_pad {
+            saturn.set_pad_mode(pad);
+        }
+        if let Some(use_wasm_jit) = update.use_wasm_jit {
+            saturn.set_use_wasm_jit(use_wasm_jit);
+        }
+
+        let mut video = saturn.video_options();
+        let mut video_changed = false;
+        if let Some(scale) = update.internal_scale {
+            video.internal_scale = scale.clamp(1, 4);
+            video_changed = true;
+        }
+        if let Some(mesh) = update.mesh_smooth_alpha {
+            video.mesh_smooth_alpha = mesh;
+            video_changed = true;
+        }
+        if let Some(bob) = update.deinterlace_bob {
+            video.deinterlace_bob = bob;
+            video_changed = true;
+        }
+        if video_changed {
+            saturn.set_video_options(video);
+        }
+
+        let clear_rewind =
+            saturn.config().region != prev_region || saturn.config().cart_slot != prev_cart;
+        return Ok(Some(snapshot_saturn_machine(saturn, clear_rewind)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Sega32x` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sega32xRuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub pad_mode: Option<String>,
+    pub composite_blend: Option<bool>,
+    pub use_wasm_jit: Option<bool>,
+}
+
+impl Sega32xRuntimeConfigUpdate {
+    /// Returns `true` when no Sega 32X runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.pad_mode.is_none()
+            && self.composite_blend.is_none()
+            && self.use_wasm_jit.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Sega32x` runtime configuration returned by
+/// [`apply_sega32x_runtime_config`] and [`inspect_sega32x_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sega32xRuntimeConfigSnapshot {
+    pub region: String,
+    pub pad_mode: String,
+    pub composite_blend: bool,
+    pub use_wasm_jit: bool,
+    pub timing_changed: bool,
+}
+
+#[cfg(feature = "sys-32x")]
+fn snapshot_sega32x_machine(
+    m32x: &Sega32xMachine,
+    timing_changed: bool,
+) -> Sega32xRuntimeConfigSnapshot {
+    let cfg = m32x.config();
+    Sega32xRuntimeConfigSnapshot {
+        region: String::from(sega32x_region_slug(cfg.region)),
+        pad_mode: String::from(if cfg.pad_mode.is_six_button() {
+            "6button"
+        } else {
+            "3button"
+        }),
+        composite_blend: cfg.video_options.composite_blend,
+        use_wasm_jit: cfg.use_wasm_jit,
+        timing_changed,
+    }
+}
+
+/// Inspects the active Sega 32X runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`Sega32xMachine`] (or `sys-32x` is disabled).
+#[must_use]
+pub fn inspect_sega32x_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<Sega32xRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-32x")]
+    if let Some(m32x) = machine.as_any().downcast_ref::<Sega32xMachine>() {
+        return Some(snapshot_sega32x_machine(m32x, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`Sega32xRuntimeConfigUpdate`] to a live [`Sega32xMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`Sega32xMachine`] (or `sys-32x` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_sega32x_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &Sega32xRuntimeConfigUpdate,
+) -> Result<Option<Sega32xRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-32x")]
+    if let Some(m32x) = machine.as_any_mut().downcast_mut::<Sega32xMachine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" | "0" => Some(Sega32xRegion::Auto),
+                "ntsc-u" | "ntsc_u" | "ntsc" | "usa" | "us" | "u" | "1" => {
+                    Some(Sega32xRegion::NtscU)
+                }
+                "ntsc-j" | "ntsc_j" | "jpn" | "jp" | "japan" | "j" | "2" => {
+                    Some(Sega32xRegion::NtscJ)
+                }
+                "pal" | "eur" | "eu" | "europe" | "e" | "3" => Some(Sega32xRegion::Pal),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Sega 32X region '{raw}' (expected 'auto', 'ntsc-u', 'ntsc-j', or 'pal')"
+                    )));
+                }
+            },
+        };
+
+        let parsed_six_button = match update.pad_mode.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "6button" | "6-button" | "6btn" | "6" => Some(true),
+                "3button" | "3-button" | "3btn" | "3" => Some(false),
+                _ => {
+                    return Err(NativeEngineError::Config(format!(
+                        "unknown Sega 32X pad mode '{raw}' (expected '3button' or '6button')"
+                    )));
+                }
+            },
+        };
+
+        let mut timing_changed = false;
+        if let Some(region) = parsed_region {
+            timing_changed = m32x.set_region(region);
+        }
+        if let Some(six_button) = parsed_six_button {
+            m32x.set_pad_mode(six_button);
+        }
+        if let Some(composite_blend) = update.composite_blend {
+            m32x.set_video_options(Sega32xVideoOptions { composite_blend });
+        }
+        if let Some(use_wasm_jit) = update.use_wasm_jit {
+            m32x.set_use_wasm_jit(use_wasm_jit);
+        }
+
+        return Ok(Some(snapshot_sega32x_machine(m32x, timing_changed)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
-/// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast).
+/// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast,
+/// Sega Saturn, and Sega 32X).
 #[must_use]
 pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJitRuntimeStats> {
     #[cfg(feature = "sys-psp")]
@@ -531,6 +854,25 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
             jit_hits: dc.native_jit().jit_hits(),
         });
     }
+    #[cfg(feature = "sys-saturn")]
+    if let Some(saturn) = machine.as_any().downcast_ref::<SaturnMachine>() {
+        return Some(NativeJitRuntimeStats {
+            enabled: saturn.native_jit_enabled(),
+            active: saturn.master_native_jit().is_native_active(),
+            compilations: saturn.master_native_jit().compilations(),
+            jit_hits: saturn.master_native_jit().jit_hits(),
+        });
+    }
+    #[cfg(feature = "sys-32x")]
+    if let Some(m32x) = machine.as_any().downcast_ref::<Sega32xMachine>() {
+        return Some(NativeJitRuntimeStats {
+            enabled: m32x.use_native_jit(),
+            active: m32x.master_native_jit().is_native_active(),
+            compilations: m32x.master_native_jit().compilations()
+                + m32x.slave_native_jit().compilations(),
+            jit_hits: m32x.master_native_jit().jit_hits() + m32x.slave_native_jit().jit_hits(),
+        });
+    }
     let _ = machine;
     None
 }
@@ -539,7 +881,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(16);
+    let mut out = Vec::with_capacity(18);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -562,6 +904,8 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::Pc88);
     #[cfg(feature = "sys-md")]
     out.push(SystemId::Md);
+    #[cfg(feature = "sys-32x")]
+    out.push(SystemId::Sega32x);
     #[cfg(feature = "sys-sms")]
     out.push(SystemId::Sms);
     #[cfg(feature = "sys-x68k")]
@@ -572,6 +916,8 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::N64);
     #[cfg(feature = "sys-dc")]
     out.push(SystemId::Dc);
+    #[cfg(feature = "sys-saturn")]
+    out.push(SystemId::Saturn);
     out
 }
 
@@ -598,7 +944,17 @@ pub struct LoadSystemParams {
     pub synthetic_smoke: bool,
     #[serde(default)]
     pub profile: Option<String>,
-    #[serde(alias = "dcRegion", alias = "dc_region", default)]
+    #[serde(
+        alias = "dcRegion",
+        alias = "dc_region",
+        alias = "saturnRegion",
+        alias = "saturn_region",
+        alias = "sega32xRegion",
+        alias = "sega32x_region",
+        alias = "32xRegion",
+        alias = "32x_region",
+        default
+    )]
     pub region: Option<String>,
     #[serde(rename = "internalScale", alias = "internal_scale", default)]
     pub internal_scale: Option<u8>,
@@ -697,6 +1053,77 @@ pub struct LoadSystemParams {
         default
     )]
     pub dc_maple_ports: Option<Vec<String>>,
+    #[serde(rename = "saturnScale", alias = "saturn_scale", default)]
+    pub saturn_scale: Option<u8>,
+    #[serde(
+        rename = "saturnMeshSmoothAlpha",
+        alias = "saturn_mesh_smooth_alpha",
+        alias = "saturnMeshSmooth",
+        alias = "saturn_mesh_smooth",
+        alias = "meshSmoothAlpha",
+        alias = "mesh_smooth_alpha",
+        default
+    )]
+    pub saturn_mesh_smooth: Option<bool>,
+    #[serde(
+        rename = "saturnDeinterlaceBob",
+        alias = "saturn_deinterlace_bob",
+        alias = "deinterlaceBob",
+        alias = "deinterlace_bob",
+        default
+    )]
+    pub saturn_deinterlace_bob: Option<bool>,
+    #[serde(
+        rename = "saturnDeinterlace",
+        alias = "saturn_deinterlace",
+        alias = "deinterlace",
+        default
+    )]
+    pub saturn_deinterlace: Option<String>,
+    #[serde(
+        rename = "saturnCartSlot",
+        alias = "saturn_cart_slot",
+        alias = "cartSlot",
+        alias = "cart_slot",
+        default
+    )]
+    pub saturn_cart_slot: Option<String>,
+    #[serde(
+        rename = "saturnPadMode",
+        alias = "saturn_pad_mode",
+        default
+    )]
+    pub saturn_pad_mode: Option<String>,
+    #[serde(rename = "saturnWasmJit", alias = "saturn_wasm_jit", default)]
+    pub saturn_wasm_jit: Option<bool>,
+    #[serde(
+        rename = "sega32xPadMode",
+        alias = "sega32x_pad_mode",
+        alias = "32xPadMode",
+        alias = "32x_pad_mode",
+        default
+    )]
+    pub sega32x_pad_mode: Option<String>,
+    #[serde(
+        rename = "sega32xCompositeBlend",
+        alias = "sega32x_composite_blend",
+        alias = "32xCompositeBlend",
+        alias = "32x_composite_blend",
+        alias = "compositeBlend",
+        alias = "composite_blend",
+        default
+    )]
+    pub sega32x_composite_blend: Option<bool>,
+    #[serde(
+        rename = "sega32xWasmJit",
+        alias = "sega32x_wasm_jit",
+        alias = "32xWasmJit",
+        alias = "32x_wasm_jit",
+        default
+    )]
+    pub sega32x_wasm_jit: Option<bool>,
+    #[serde(rename = "useWasmJit", alias = "use_wasm_jit", default)]
+    pub use_wasm_jit: Option<bool>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -1062,12 +1489,106 @@ pub fn create_native_machine_with_jit(
                 "sys-dc feature disabled",
             )))
         }
+        SystemId::Saturn => {
+            #[cfg(feature = "sys-saturn")]
+            {
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(SaturnRegion::parse_str)
+                    .unwrap_or(SaturnRegion::Auto);
+                let cart_slot = params
+                    .saturn_cart_slot
+                    .as_deref()
+                    .map(SaturnCartSlot::parse_str)
+                    .unwrap_or(SaturnCartSlot::Auto);
+                let pad_mode = params
+                    .saturn_pad_mode
+                    .as_deref()
+                    .map(SaturnPadMode::parse_str)
+                    .unwrap_or(SaturnPadMode::Standard6Btn);
+                let sat_scale = params
+                    .saturn_scale
+                    .or(params.internal_scale)
+                    .unwrap_or(1)
+                    .clamp(1, 4);
+                let deinterlace_bob = params.saturn_deinterlace_bob.unwrap_or_else(|| {
+                    params
+                        .saturn_deinterlace
+                        .as_deref()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("bob"))
+                });
+                let use_wasm_jit = params.saturn_wasm_jit.or(params.use_wasm_jit).unwrap_or(false);
+                let cfg = SaturnConfig {
+                    region,
+                    cart_slot,
+                    pad_mode,
+                    video: SaturnVideoOptions {
+                        internal_scale: sat_scale,
+                        mesh_smooth_alpha: params.saturn_mesh_smooth.unwrap_or(false),
+                        deinterlace_bob,
+                    },
+                    use_wasm_jit,
+                };
+                let mut machine = SaturnMachine::with_config(cfg);
+                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                    machine.set_native_jit_enabled(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-saturn"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-saturn feature disabled",
+            )))
+        }
+        SystemId::Sega32x => {
+            #[cfg(feature = "sys-32x")]
+            {
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(parse_32x_region)
+                    .unwrap_or(Sega32xRegion::Auto);
+                let pad_mode = match params.sega32x_pad_mode.as_deref() {
+                    Some(raw)
+                        if matches!(
+                            raw.trim().to_ascii_lowercase().as_str(),
+                            "3button" | "3-button" | "3btn" | "3"
+                        ) =>
+                    {
+                        Sega32xPadMode::ThreeButton
+                    }
+                    _ => Sega32xPadMode::SixButton,
+                };
+                let use_wasm_jit = params
+                    .sega32x_wasm_jit
+                    .or(params.use_wasm_jit)
+                    .unwrap_or(false);
+                let cfg = Sega32xConfig {
+                    region,
+                    pad_mode,
+                    video_options: Sega32xVideoOptions {
+                        composite_blend: params.sega32x_composite_blend.unwrap_or(false),
+                    },
+                    use_wasm_jit,
+                };
+                let mut machine = Sega32xMachine::with_config(cfg);
+                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                    machine.set_use_native_jit(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-32x"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-32x feature disabled",
+            )))
+        }
     }
 }
 
-/// Mounts a multi-track `.cue` disc into a PSX or PCE [`NativeMachine`], resolving sibling track
-/// files through `open_track`. Returns `Ok(true)` if handled as a `.cue` disc, or `Ok(false)` if
-/// `system` does not require special `.cue` multi-track mounting.
+/// Mounts a multi-track `.cue` disc into a PSX, PCE, or Saturn [`NativeMachine`], resolving sibling
+/// track files through `open_track`. Returns `Ok(true)` if handled as a `.cue` disc, or `Ok(false)`
+/// if `system` does not require special `.cue` multi-track mounting.
 pub fn mount_cue_disc<F, E>(
     machine: &mut dyn NativeMachine,
     system: SystemId,
@@ -1108,6 +1629,23 @@ where
         }
         if let Some(pce) = machine.as_any_mut().downcast_mut::<PceMachine>() {
             pce.mount_cue_disc(cue_text, files)?;
+            return Ok(true);
+        }
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    if system == SystemId::Saturn {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid Saturn .cue: {e}")))?;
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cf in &sheet.files {
+            files.push(
+                open_track(&cf.filename)
+                    .map_err(|e| NativeEngineError::Media(e.to_string()))?,
+            );
+        }
+        if let Some(saturn) = machine.as_any_mut().downcast_mut::<SaturnMachine>() {
+            saturn.mount_cue(cue_text, files)?;
             return Ok(true);
         }
     }
@@ -1186,8 +1724,8 @@ pub fn mount_synthetic_smoke(
             let rom = wasmulator_n64::build_synthetic_smoke_z64();
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
-        // `DcMachine::with_config` preloads its clean-room built-in SH-4 smoke workload.
-        SystemId::Dc => {}
+        // `DcMachine`, `SaturnMachine`, and `Sega32xMachine` preload their clean-room built-in smoke workloads.
+        SystemId::Dc | SystemId::Saturn | SystemId::Sega32x => {}
         _ => {}
     }
     Ok(())
@@ -1301,12 +1839,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_16_systems() {
+    fn native_factory_instantiates_all_18_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            16,
-            "all-systems default feature must compile all 16 systems"
+            18,
+            "all-systems default feature must compile all 18 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -1661,5 +2199,229 @@ mod tests {
         let snap = inspect_dc_runtime_config(machine.as_ref()).expect("DC runtime config");
         assert_eq!(snap.region, "pal");
         assert_eq!(snap.cable, "rgb");
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn saturn_factory_runs_smoke_cue_firmware_bup_config_and_native_jit() {
+        use wasmulator_saturn::{
+            build_sh2_elf, build_synthetic_saturn_cue_and_tracks, build_synthetic_smoke_bin,
+            SATURN_BIOS_BYTES, SATURN_BOOT_ENTRY_PC, SATURN_BUP_INT_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("saturn"),
+            region: Some(String::from("ntsc-u")),
+            saturn_scale: Some(2),
+            saturn_mesh_smooth: Some(true),
+            saturn_deinterlace_bob: Some(true),
+            saturn_cart_slot: Some(String::from("ram-4m")),
+            saturn_pad_mode: Some(String::from("3d-pad")),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::Saturn, &params, true).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Saturn);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Saturn).unwrap();
+
+        let snap0 = inspect_saturn_runtime_config(machine.as_ref()).expect("Saturn config");
+        assert_eq!(snap0.region, "ntsc-u");
+        assert_eq!(snap0.cart_slot, "ram-4m");
+        assert_eq!(snap0.pad_mode, "3d-pad");
+        assert_eq!(snap0.internal_scale, 2);
+        assert!(snap0.mesh_smooth_alpha);
+        assert!(snap0.deinterlace_bob);
+        assert_eq!(snap0.deinterlace, "bob");
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("Saturn display 0");
+        assert!(d0.presented);
+        assert!(d0.width >= 320 && d0.height >= 224);
+
+        let jit_stats = inspect_native_jit_stats(machine.as_ref()).expect("Saturn JIT stats");
+        assert_eq!(jit_stats.enabled, native_jit_supported());
+
+        // Atomic runtime config update + invalid cart rejection
+        let upd = SaturnRuntimeConfigUpdate {
+            region: Some(String::from("pal")),
+            cart_slot: Some(String::from("ram-1m")),
+            pad_mode: Some(String::from("standard-6btn")),
+            internal_scale: Some(4),
+            mesh_smooth_alpha: Some(false),
+            deinterlace_bob: Some(false),
+            use_wasm_jit: Some(false),
+        };
+        let snap1 = apply_saturn_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("Saturn updated");
+        assert_eq!(snap1.region, "pal");
+        assert_eq!(snap1.cart_slot, "ram-1m");
+        assert_eq!(snap1.pad_mode, "standard-6btn");
+        assert_eq!(snap1.internal_scale, 4);
+        assert!(!snap1.mesh_smooth_alpha);
+        assert!(!snap1.deinterlace_bob);
+        assert!(snap1.clear_rewind);
+
+        let bad = SaturnRuntimeConfigUpdate {
+            region: Some(String::from("ntsc-j")),
+            cart_slot: Some(String::from("bogus-cart")),
+            ..Default::default()
+        };
+        assert!(apply_saturn_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_saturn_runtime_config(machine.as_ref())
+                .unwrap()
+                .region,
+            "pal"
+        );
+
+        // Mount .cue multi-track disc, SH-2 BE ELF, optional BYO saturn-bios, and 32 KiB BUP save.
+        let mut ir_m =
+            create_native_machine_with_jit(SystemId::Saturn, &LoadSystemParams::default(), false)
+                .unwrap();
+        let (cue_text, track01, track02) = build_synthetic_saturn_cue_and_tracks(
+            "CLEAN-ROOM SATURN",
+            "JTUE",
+            &build_synthetic_smoke_bin(),
+            8,
+        );
+        let mounted = mount_cue_disc(ir_m.as_mut(), SystemId::Saturn, &cue_text, |name| {
+            let bytes = if name.contains("01") {
+                track01.clone()
+            } else {
+                track02.clone()
+            };
+            Ok::<Box<dyn BlockStorage>, std::io::Error>(Box::new(
+                MemoryBlockStorage::new_read_only(bytes),
+            ))
+        })
+        .unwrap();
+        assert!(mounted);
+        ir_m.mount_firmware("saturn-bios", vec![0u8; SATURN_BIOS_BYTES])
+            .unwrap();
+        ir_m.mount_media(
+            1,
+            Box::new(MemoryBlockStorage::new_writable(vec![
+                0u8;
+                SATURN_BUP_INT_BYTES
+            ])),
+        )
+        .unwrap();
+        let elf = build_sh2_elf(
+            SATURN_BOOT_ENTRY_PC,
+            SATURN_BOOT_ENTRY_PC,
+            &build_synthetic_smoke_bin(),
+        );
+        ir_m.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(elf)))
+            .unwrap();
+        let mut sfb = allocate_framebuffer_for_descriptor(ir_m.descriptor());
+        let mut saudio = VecAudioSink::with_capacity_frames(2048);
+        sfb.begin_frame();
+        let mut sctx = FrameContext::new(&input, &mut sfb, &mut saudio);
+        assert!(ir_m.run_frame(&mut sctx).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-32x")]
+    #[test]
+    fn sega32x_factory_runs_smoke_firmware_sram_config_and_native_jit() {
+        use wasmulator_32x::{
+            build_synthetic_32x_smoke_rom, SEGA32X_BOOT_G_BYTES, SEGA32X_BOOT_M_BYTES,
+            SEGA32X_BOOT_S_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("32x"),
+            region: Some(String::from("ntsc-u")),
+            sega32x_pad_mode: Some(String::from("6button")),
+            sega32x_composite_blend: Some(true),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::Sega32x, &params, true).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Sega32x);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Sega32x).unwrap();
+
+        let snap0 = inspect_sega32x_runtime_config(machine.as_ref()).expect("32X config");
+        assert_eq!(snap0.region, "ntsc-u");
+        assert_eq!(snap0.pad_mode, "6button");
+        assert!(snap0.composite_blend);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("32X display 0");
+        assert!(d0.presented);
+        assert_eq!((d0.width, d0.height), (320, 224));
+
+        let jit_stats = inspect_native_jit_stats(machine.as_ref()).expect("32X JIT stats");
+        assert_eq!(jit_stats.enabled, native_jit_supported());
+
+        // Atomic runtime config update + invalid pad mode rejection
+        let upd = Sega32xRuntimeConfigUpdate {
+            region: Some(String::from("pal")),
+            pad_mode: Some(String::from("3button")),
+            composite_blend: Some(false),
+            use_wasm_jit: Some(false),
+        };
+        let snap1 = apply_sega32x_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("32X updated");
+        assert_eq!(snap1.region, "pal");
+        assert_eq!(snap1.pad_mode, "3button");
+        assert!(!snap1.composite_blend);
+        assert!(snap1.timing_changed);
+
+        let bad = Sega32xRuntimeConfigUpdate {
+            region: Some(String::from("ntsc-j")),
+            pad_mode: Some(String::from("9button")),
+            ..Default::default()
+        };
+        assert!(apply_sega32x_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_sega32x_runtime_config(machine.as_ref())
+                .unwrap()
+                .region,
+            "pal"
+        );
+
+        // Mount .32x ROM + optional BYO 32x-g / 32x-m / 32x-s firmware + writable SRAM slot 1.
+        let mut ir_m =
+            create_native_machine_with_jit(SystemId::Sega32x, &LoadSystemParams::default(), false)
+                .unwrap();
+        ir_m.mount_firmware("32x-g", vec![0u8; SEGA32X_BOOT_G_BYTES])
+            .unwrap();
+        ir_m.mount_firmware("32x-m", vec![0u8; SEGA32X_BOOT_M_BYTES])
+            .unwrap();
+        ir_m.mount_firmware("32x-s", vec![0u8; SEGA32X_BOOT_S_BYTES])
+            .unwrap();
+        ir_m.mount_media(
+            0,
+            Box::new(MemoryBlockStorage::new_read_only(
+                build_synthetic_32x_smoke_rom(),
+            )),
+        )
+        .unwrap();
+        ir_m.mount_media(
+            1,
+            Box::new(MemoryBlockStorage::new_writable(vec![0u8; 8192])),
+        )
+        .unwrap();
+        let mut fb2 = allocate_framebuffer_for_descriptor(ir_m.descriptor());
+        let mut audio2 = VecAudioSink::with_capacity_frames(2048);
+        fb2.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb2, &mut audio2);
+        assert!(ir_m.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
     }
 }

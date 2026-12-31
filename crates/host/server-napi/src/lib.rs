@@ -267,12 +267,14 @@ mod tests {
         assert_eq!(local_server_protocol_version(), 1);
 
         let systems = available_systems();
-        assert_eq!(systems.len(), 16);
+        assert_eq!(systems.len(), 18);
         assert!(systems.iter().any(|s| s == "nes"));
         assert!(systems.iter().any(|s| s == "nds"));
         assert!(systems.iter().any(|s| s == "psp"));
         assert!(systems.iter().any(|s| s == "n64"));
         assert!(systems.iter().any(|s| s == "dc"));
+        assert!(systems.iter().any(|s| s == "saturn"));
+        assert!(systems.iter().any(|s| s == "32x"));
     }
 
     #[test]

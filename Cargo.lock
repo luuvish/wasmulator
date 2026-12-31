@@ -2492,6 +2492,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-32x"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-sh2",
+ "wasmulator-cpu-z80",
+ "wasmulator-md",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
 name = "wasmulator-cdrom-drive"
 version = "0.1.0"
 dependencies = [
@@ -2515,6 +2532,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "toml",
+ "wasmulator-32x",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-dc",
@@ -2533,6 +2551,7 @@ dependencies = [
  "wasmulator-psp",
  "wasmulator-psx",
  "wasmulator-runtime",
+ "wasmulator-saturn",
  "wasmulator-sms",
  "wasmulator-snes",
  "wasmulator-x68k",
@@ -2605,6 +2624,16 @@ dependencies = [
 
 [[package]]
 name = "wasmulator-cpu-mips-vr4300i"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmulator-jit-native",
+ "wasmulator-jit-wasm",
+]
+
+[[package]]
+name = "wasmulator-cpu-sh2"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -2824,6 +2853,7 @@ name = "wasmulator-native-engine"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "wasmulator-32x",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-dc",
@@ -2841,6 +2871,7 @@ dependencies = [
  "wasmulator-psp",
  "wasmulator-psx",
  "wasmulator-runtime",
+ "wasmulator-saturn",
  "wasmulator-sms",
  "wasmulator-snes",
  "wasmulator-x68k",
@@ -2997,6 +3028,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-saturn"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-sh2",
+ "wasmulator-runtime",
+ "wasmulator-saturn-vdp",
+ "wasmulator-sound-scsp",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-saturn-vdp"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasmulator-core-api",
+]
+
+[[package]]
 name = "wasmulator-server-napi"
 version = "0.1.0"
 dependencies = [
@@ -3113,6 +3173,15 @@ dependencies = [
 name = "wasmulator-sound-psx-spu"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-sound-scsp"
+version = "0.1.0"
+dependencies = [
+ "postcard",
  "serde",
  "serde_json",
 ]

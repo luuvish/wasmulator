@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (16-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (18-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -18,10 +18,12 @@ use wasmulator_core_api::{
 };
 use wasmulator_native_engine::{
     allocate_framebuffer_for_descriptor, apply_dc_runtime_config, apply_n64_runtime_config,
-    create_native_machine_with_jit, inspect_dc_runtime_config, inspect_n64_runtime_config,
-    mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke, native_jit_supported,
-    resolve_jit_backend, resolve_media_slot_for_path, DcRuntimeConfigUpdate, JitBackendKind,
-    LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine, DEFAULT_REWIND_CAP_MB,
+    apply_saturn_runtime_config, apply_sega32x_runtime_config, create_native_machine_with_jit,
+    inspect_dc_runtime_config, inspect_n64_runtime_config, inspect_saturn_runtime_config,
+    inspect_sega32x_runtime_config, mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke,
+    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, DcRuntimeConfigUpdate,
+    JitBackendKind, LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine,
+    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate, DEFAULT_REWIND_CAP_MB,
     MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
@@ -384,10 +386,14 @@ impl ServerSession {
         let mut primary_codec = self.last_video_codec;
 
         // Render and encode presented displays (display 0 primary, display 1 secondary e.g. NDS/DC VMU).
-        // N64 and Dreamcast always route non-empty `WGP1` frames through `HostWgpuRenderer::execute_wgp1`
-        // even at `internalScale == 1` so N64 Compute LLE / HLE RDP and DC PVR2 OIT + Modifier Volumes
+        // N64, Dreamcast, and Saturn always route non-empty `WGP1` frames through
+        // `HostWgpuRenderer::execute_wgp1` even at `internalScale == 1` so N64 Compute LLE/HLE RDP,
+        // DC PVR2 OIT + Modifier Volumes, and Saturn VDP1 (`SHADER_SATURN_VDP1`) Virtual RTT
         // pipelines stay live at 1×..4×.
-        let always_wgp1_3d = matches!(self.active_system, Some(SystemId::N64 | SystemId::Dc));
+        let always_wgp1_3d = matches!(
+            self.active_system,
+            Some(SystemId::N64 | SystemId::Dc | SystemId::Saturn)
+        );
         let supports_gpu_3d = machine.descriptor().supports_gpu_3d;
         let use_wgp1_3d = supports_gpu_3d
             && !self.gpu_commands.is_empty()
@@ -595,7 +601,13 @@ impl ServerSession {
 
         let use_native_jit = self.jit_backend == JitBackendKind::Cranelift;
         let mut machine = create_native_machine_with_jit(system, &load, use_native_jit)?;
-        self.internal_3d_scale = load.internal_scale.unwrap_or(1).clamp(1, 4);
+        self.internal_3d_scale = if system == SystemId::Saturn {
+            load.saturn_scale.or(load.internal_scale)
+        } else {
+            load.internal_scale
+        }
+        .unwrap_or(1)
+        .clamp(1, 4);
 
         // Mount jailed local ROM, inline base64 ROM, or optional clean-room synthetic smoke ROM.
         if let Some(rel_path) = load.path.as_deref().or(load.rel_path.as_deref()) {
@@ -763,10 +775,27 @@ impl ServerSession {
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
 
+        let saturn_video_obj = params
+            .get("saturnVideoOptions")
+            .or_else(|| params.get("saturn_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let sega32x_video_obj = params
+            .get("sega32xVideoOptions")
+            .or_else(|| params.get("sega32x_video_options"))
+            .or_else(|| params.get("32xVideoOptions"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
         let mut scale_updated: Option<u8> = None;
         if let Some(scale) = params
             .get("internalScale")
             .or_else(|| params.get("internal_scale"))
+            .or_else(|| params.get("saturnScale"))
+            .or_else(|| params.get("saturn_scale"))
             .or_else(|| {
                 n64_video_obj.and_then(|obj| {
                     obj.get("internalScale")
@@ -775,6 +804,12 @@ impl ServerSession {
             })
             .or_else(|| {
                 dc_video_obj.and_then(|obj| {
+                    obj.get("internalScale")
+                        .or_else(|| obj.get("internal_scale"))
+                })
+            })
+            .or_else(|| {
+                saturn_video_obj.and_then(|obj| {
                     obj.get("internalScale")
                         .or_else(|| obj.get("internal_scale"))
                 })
@@ -964,6 +999,179 @@ impl ServerSession {
             parse_dc_maple_ports_param(maple_val, &mut dc_update.maple_ports)?;
         }
 
+        // Parse Sega Saturn runtime config RPC fields (all keys from saturn-control.ts & shell-policy.ts + snake_case aliases).
+        let saturn_deinterlace_bob = if let Some(b) = params
+            .get("saturnDeinterlaceBob")
+            .or_else(|| params.get("saturn_deinterlace_bob"))
+            .or_else(|| params.get("deinterlaceBob"))
+            .or_else(|| params.get("deinterlace_bob"))
+            .or_else(|| {
+                saturn_video_obj.and_then(|obj| {
+                    obj.get("deinterlaceBob")
+                        .or_else(|| obj.get("deinterlace_bob"))
+                })
+            })
+            .and_then(|v| v.as_bool())
+        {
+            Some(b)
+        } else if let Some(raw) = params
+            .get("saturnDeinterlace")
+            .or_else(|| params.get("saturn_deinterlace"))
+            .or_else(|| {
+                if self.active_system == Some(SystemId::Saturn) {
+                    params.get("deinterlace")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| saturn_video_obj.and_then(|obj| obj.get("deinterlace")))
+            .and_then(|v| v.as_str())
+        {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "bob" => Some(true),
+                "weave" => Some(false),
+                _ => {
+                    return Err(ServerError::Config(format!(
+                        "unknown Saturn deinterlace mode '{raw}' (expected 'weave' or 'bob')"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let saturn_update = SaturnRuntimeConfigUpdate {
+            region: params
+                .get("saturnRegion")
+                .or_else(|| params.get("saturn_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Saturn) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            cart_slot: params
+                .get("saturnCartSlot")
+                .or_else(|| params.get("saturn_cart_slot"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Saturn) {
+                        params.get("cartSlot").or_else(|| params.get("cart_slot"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            pad_mode: params
+                .get("saturnPadMode")
+                .or_else(|| params.get("saturn_pad_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Saturn) {
+                        params.get("padMode").or_else(|| params.get("pad_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            internal_scale: scale_updated,
+            mesh_smooth_alpha: params
+                .get("saturnMeshSmoothAlpha")
+                .or_else(|| params.get("saturn_mesh_smooth_alpha"))
+                .or_else(|| params.get("saturnMeshSmooth"))
+                .or_else(|| params.get("saturn_mesh_smooth"))
+                .or_else(|| params.get("meshSmoothAlpha"))
+                .or_else(|| params.get("mesh_smooth_alpha"))
+                .or_else(|| {
+                    saturn_video_obj.and_then(|obj| {
+                        obj.get("meshSmoothAlpha")
+                            .or_else(|| obj.get("mesh_smooth_alpha"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            deinterlace_bob: saturn_deinterlace_bob,
+            use_wasm_jit: params
+                .get("saturnWasmJit")
+                .or_else(|| params.get("saturn_wasm_jit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Saturn) {
+                        params
+                            .get("useWasmJit")
+                            .or_else(|| params.get("use_wasm_jit"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
+        // Parse Sega 32X runtime config RPC fields (all keys from sega32x-control.ts & shell-policy.ts + snake_case aliases).
+        let sega32x_update = Sega32xRuntimeConfigUpdate {
+            region: params
+                .get("sega32xRegion")
+                .or_else(|| params.get("sega32x_region"))
+                .or_else(|| params.get("32xRegion"))
+                .or_else(|| params.get("32x_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Sega32x) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            pad_mode: params
+                .get("sega32xPadMode")
+                .or_else(|| params.get("sega32x_pad_mode"))
+                .or_else(|| params.get("32xPadMode"))
+                .or_else(|| params.get("32x_pad_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Sega32x) {
+                        params
+                            .get("padMode")
+                            .or_else(|| params.get("pad_mode"))
+                            .or_else(|| params.get("mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            composite_blend: params
+                .get("sega32xCompositeBlend")
+                .or_else(|| params.get("sega32x_composite_blend"))
+                .or_else(|| params.get("32xCompositeBlend"))
+                .or_else(|| params.get("32x_composite_blend"))
+                .or_else(|| params.get("compositeBlend"))
+                .or_else(|| params.get("composite_blend"))
+                .or_else(|| {
+                    sega32x_video_obj.and_then(|obj| {
+                        obj.get("compositeBlend")
+                            .or_else(|| obj.get("composite_blend"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            use_wasm_jit: params
+                .get("sega32xWasmJit")
+                .or_else(|| params.get("sega32x_wasm_jit"))
+                .or_else(|| params.get("32xWasmJit"))
+                .or_else(|| params.get("32x_wasm_jit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Sega32x) {
+                        params
+                            .get("useWasmJit")
+                            .or_else(|| params.get("use_wasm_jit"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -1077,6 +1285,58 @@ impl ServerSession {
             }
         }
 
+        let mut saturn_snapshot = None;
+        if self.active_system == Some(SystemId::Saturn) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !saturn_update.is_empty() {
+                    let affects_video_or_mode = saturn_update.region.is_some()
+                        || saturn_update.cart_slot.is_some()
+                        || saturn_update.internal_scale.is_some()
+                        || saturn_update.mesh_smooth_alpha.is_some()
+                        || saturn_update.deinterlace_bob.is_some();
+                    if let Some(snap) =
+                        apply_saturn_runtime_config(machine.as_mut(), &saturn_update)?
+                    {
+                        if affects_video_or_mode {
+                            invalidate_cached_3d = true;
+                        }
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            if !explicit_rw_stride {
+                                let mut updated_rw = self.rewind.config();
+                                updated_rw.stride = snap.recommended_rewind_stride.clamp(1, 10);
+                                self.rewind.set_config(updated_rw);
+                            }
+                            self.encoder.reset_all_displays();
+                            invalidate_cached_3d = true;
+                        }
+                        saturn_snapshot = Some(snap);
+                    }
+                } else {
+                    saturn_snapshot = inspect_saturn_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut sega32x_snapshot = None;
+        if self.active_system == Some(SystemId::Sega32x) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !sega32x_update.is_empty() {
+                    if let Some(snap) =
+                        apply_sega32x_runtime_config(machine.as_mut(), &sega32x_update)?
+                    {
+                        if snap.timing_changed {
+                            self.rewind.clear();
+                            self.encoder.reset_all_displays();
+                        }
+                        sega32x_snapshot = Some(snap);
+                    }
+                } else {
+                    sega32x_snapshot = inspect_sega32x_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -1093,6 +1353,12 @@ impl ServerSession {
         }
         if let Some(snap) = dc_snapshot {
             out["dcConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = saturn_snapshot {
+            out["saturnConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = sega32x_snapshot {
+            out["sega32xConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -1376,7 +1642,10 @@ impl ServerSession {
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
 
-                let always_wgp1_3d = matches!(self.active_system, Some(SystemId::N64 | SystemId::Dc));
+                let always_wgp1_3d = matches!(
+                    self.active_system,
+                    Some(SystemId::N64 | SystemId::Dc | SystemId::Saturn)
+                );
                 let use_wgp1_3d = supports_gpu_3d
                     && !self.gpu_commands.is_empty()
                     && (self.internal_3d_scale > 1 || always_wgp1_3d);
@@ -1755,12 +2024,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_16_systems() {
+    fn native_factory_instantiates_all_18_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            16,
-            "all-systems default feature must compile all 16 systems"
+            18,
+            "all-systems default feature must compile all 18 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -2869,5 +3138,291 @@ mod tests {
             (1280, 960),
             "Rewind@4x without WGP1 snapshot must cleanly upscale to base*4"
         );
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn saturn_session_executes_wgp1_at_1x_and_4x_forwards_config_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. Load Saturn with saturnRegion alias + syntheticSmoke at 1x.
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "saturn",
+                "syntheticSmoke": true,
+                "saturnRegion": "ntsc-u"
+            }),
+        ));
+        assert!(load_resp.ok, "Saturn load failed: {:?}", load_resp.error);
+        assert_eq!(session.internal_3d_scale, 1);
+
+        // Live 1x Saturn frames MUST execute HostWgpuRenderer::execute_wgp1 (SHADER_SATURN_VDP1 = 6).
+        let mut dims_1x = None;
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            for m in msgs {
+                match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                        dims_1x = Some((v.header.width, v.header.height));
+                    }
+                    ServerMessage::AudioPacket(a) => {
+                        assert_eq!(a.sample_rate, 48_000);
+                        assert_eq!(a.channels, 2);
+                    }
+                    ServerMessage::FrameMeta(fm) => {
+                        assert!(fm.cycles_executed > 0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (base_w, base_h) = dims_1x.expect("Saturn 1x VideoPacket");
+        assert!(base_w >= 320 && base_h >= 224);
+        assert!(
+            session.cached_3d_frame.is_some(),
+            "Saturn 1x frame with WGP1 SHADER_SATURN_VDP1 must execute execute_wgp1"
+        );
+
+        // 2. Forward ALL Saturn SetConfig keys matching saturn-control.ts & shell-policy.ts (incl. 4x scale).
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "saturnRegion": "pal",
+                "saturnCartSlot": "ram-4m",
+                "saturnPadMode": "3d-pad",
+                "saturnMeshSmoothAlpha": true,
+                "saturnDeinterlace": "bob",
+                "useWasmJit": false,
+                "internalScale": 4,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "Saturn set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["internalScale"], 4);
+        assert_eq!(cfg_res["saturnConfig"]["region"], "pal");
+        assert_eq!(cfg_res["saturnConfig"]["cartSlot"], "ram-4m");
+        assert_eq!(cfg_res["saturnConfig"]["padMode"], "3d-pad");
+        assert_eq!(cfg_res["saturnConfig"]["internalScale"], 4);
+        assert_eq!(cfg_res["saturnConfig"]["meshSmoothAlpha"], true);
+        assert_eq!(cfg_res["saturnConfig"]["deinterlace"], "bob");
+        assert_eq!(cfg_res["saturnConfig"]["deinterlaceBob"], true);
+        assert_eq!(cfg_res["saturnConfig"]["useWasmJit"], false);
+        assert_eq!(cfg_res["saturnConfig"]["clearRewind"], true);
+        assert!(session.cached_3d_frame.is_none());
+
+        // Step 5 frames at 4x -> must stream (base_w * 4, base_h * 4)!
+        let mut dims_4x = None;
+        for seq in 4..=8u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 20_000,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("Saturn 4x VideoPacket");
+            dims_4x = Some((vp.header.width, vp.header.height));
+            assert_eq!(
+                (vp.header.width, vp.header.height),
+                (base_w * 4, base_h * 4),
+                "Saturn 4x frame must stream scaled 4x dimensions"
+            );
+        }
+        assert_eq!(dims_4x, Some((base_w * 4, base_h * 4)));
+
+        // Reject invalid Saturn config key atomically without mutating state.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "saturnCartSlot": "invalid-cart" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 3. Rewind 2 frames at 4x: MUST retain 4x scaled dimensions (never snap back to 1x)!
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "Saturn 4x rewind failed: {:?}", rw_resp.error);
+        let d0_rw = extra
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                    Some((v.header.width, v.header.height))
+                }
+                _ => None,
+            })
+            .expect("expected rewound Saturn VideoPacket");
+        assert_eq!(
+            d0_rw,
+            (base_w * 4, base_h * 4),
+            "Saturn Rewind@4x must retain 4x resolution"
+        );
+
+        // 4. SaveState + LoadState round-trip.
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok, "Saturn save_state failed: {:?}", save_resp.error);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "saturn");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(
+            load_state_resp.ok,
+            "Saturn load_state failed: {:?}",
+            load_state_resp.error
+        );
+        assert_eq!(load_state_resp.result.unwrap()["system"], "saturn");
+    }
+
+    #[cfg(feature = "sys-32x")]
+    #[test]
+    fn sega32x_session_runs_forwards_config_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. Load Sega 32X with sega32xRegion alias + syntheticSmoke.
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "32x",
+                "syntheticSmoke": true,
+                "sega32xRegion": "ntsc-u"
+            }),
+        ));
+        assert!(load_resp.ok, "32X load failed: {:?}", load_resp.error);
+
+        // Step 4 live 2D frames and verify VideoPacket (320x224), 48 kHz AudioPacket, and FrameMeta.
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let mut saw_video = false;
+            let mut saw_audio = false;
+            let mut saw_meta = false;
+            for m in msgs {
+                match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => {
+                        assert_eq!((v.header.width, v.header.height), (320, 224));
+                        saw_video = true;
+                    }
+                    ServerMessage::AudioPacket(a) => {
+                        assert_eq!(a.sample_rate, 48_000);
+                        assert_eq!(a.channels, 2);
+                        saw_audio = true;
+                    }
+                    ServerMessage::FrameMeta(fm) => {
+                        assert!(fm.cycles_executed > 0);
+                        saw_meta = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_video && saw_audio && saw_meta);
+        }
+
+        // 2. Forward ALL Sega 32X SetConfig keys from sega32x-control.ts & shell-policy.ts.
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "sega32xRegion": "pal",
+                "sega32xPadMode": "3button",
+                "sega32xCompositeBlend": true,
+                "useWasmJit": false,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "32X set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["sega32xConfig"]["region"], "pal");
+        assert_eq!(cfg_res["sega32xConfig"]["padMode"], "3button");
+        assert_eq!(cfg_res["sega32xConfig"]["compositeBlend"], true);
+        assert_eq!(cfg_res["sega32xConfig"]["useWasmJit"], false);
+        assert_eq!(cfg_res["sega32xConfig"]["timingChanged"], true);
+
+        // Reject invalid 32X config atomically.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "sega32xPadMode": "invalid-pad" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 3. Step frames after region switch (rewind cleared), then SaveState + LoadState + Rewind.
+        for seq in 5..=9u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 20_000,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok, "32X save_state failed: {:?}", save_resp.error);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "32x");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(
+            load_state_resp.ok,
+            "32X load_state failed: {:?}",
+            load_state_resp.error
+        );
+        assert_eq!(load_state_resp.result.unwrap()["system"], "32x");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "32X rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty(), "32X rewind must emit restored video packet");
     }
 }

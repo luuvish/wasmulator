@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -68,7 +68,7 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU / Saturn Backup RAM / 32X SRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1, Saturn 32 KiB Internal Backup RAM `.bup`/`.sav` slot 1, 32X Battery SRAM/EEPROM `.srm`/`.sav`/`.eep` slot 1; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -110,7 +110,8 @@ pub struct RunArgs {
     /// `psx-bios=psx_bios.bin`, `pce-syscard=syscard3.pce`,
     /// `pc88-n88=n88.rom`, `pc88-n88-0..3=...`, `pc88-disk=disk.rom`, `pc88-kanji=kanji.rom`,
     /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`,
-    /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
+    /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`,
+    /// `32x-g=32x_g_bios.bin`, `32x-m=32x_m_bios.bin`, `32x-s=32x_s_bios.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -471,6 +472,70 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub dc_wasm_jit: bool,
 
+    /// Internal Sega Saturn VDP1 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "saturn-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub saturn_scale: Option<u8>,
+
+    /// Enable or disable Sega Saturn VDP1 smooth 50% mesh alpha (`true`/`false`; defaults to `false` [hardware checkerboard dither]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_mesh_smooth: Option<bool>,
+
+    /// Disable Sega Saturn VDP1 smooth mesh alpha (use authentic checkerboard dither).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_mesh_smooth")]
+    pub no_saturn_mesh_smooth: bool,
+
+    /// Enable or disable Sega Saturn VDP2 Bob deinterlacing (`true` = Bob, `false` = Weave [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_deinterlace_bob: Option<bool>,
+
+    /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    pub no_saturn_deinterlace_bob: bool,
+
+    /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
+    #[arg(long)]
+    pub saturn_cart: Option<String>,
+
+    /// Enable or disable Sega Saturn 3D Control Pad analog mode (`true` = 3D Pad, `false` = Standard 6-Button [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_3d_pad: Option<bool>,
+
+    /// Disable Sega Saturn 3D Control Pad mode (use Standard 6-Button Control Pad).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_3d_pad")]
+    pub no_saturn_3d_pad: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega Saturn (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub saturn_wasm_jit: bool,
+
+    /// Enable or disable Sega 32X 6-Button controller mode (`true` = 6-Button [default], `false` = 3-Button).
+    #[arg(long = "32x-six-button", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_six_button: Option<bool>,
+
+    /// Disable Sega 32X 6-Button controller mode (use 3-Button Mega Drive pad).
+    #[arg(
+        long = "no-32x-six-button",
+        default_value_t = false,
+        conflicts_with = "sega32x_six_button"
+    )]
+    pub no_sega32x_six_button: bool,
+
+    /// Enable or disable Sega 32X horizontal composite/dither pseudo-transparency blend (`true`/`false`; defaults to `false`).
+    #[arg(long = "32x-composite", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_composite: Option<bool>,
+
+    /// Disable Sega 32X horizontal composite/dither pseudo-transparency blend.
+    #[arg(
+        long = "no-32x-composite",
+        default_value_t = false,
+        conflicts_with = "sega32x_composite"
+    )]
+    pub no_sega32x_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
+    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    pub sega32x_wasm_jit: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -529,8 +594,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -539,7 +604,7 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -575,7 +640,7 @@ pub struct BenchArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -935,6 +1000,70 @@ pub struct BenchArgs {
     /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub dc_wasm_jit: bool,
+
+    /// Internal Sega Saturn VDP1 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "saturn-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub saturn_scale: Option<u8>,
+
+    /// Enable or disable Sega Saturn VDP1 smooth 50% mesh alpha (`true`/`false`; defaults to `false` [hardware checkerboard dither]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_mesh_smooth: Option<bool>,
+
+    /// Disable Sega Saturn VDP1 smooth mesh alpha (use authentic checkerboard dither).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_mesh_smooth")]
+    pub no_saturn_mesh_smooth: bool,
+
+    /// Enable or disable Sega Saturn VDP2 Bob deinterlacing (`true` = Bob, `false` = Weave [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_deinterlace_bob: Option<bool>,
+
+    /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    pub no_saturn_deinterlace_bob: bool,
+
+    /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
+    #[arg(long)]
+    pub saturn_cart: Option<String>,
+
+    /// Enable or disable Sega Saturn 3D Control Pad analog mode (`true` = 3D Pad, `false` = Standard 6-Button [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_3d_pad: Option<bool>,
+
+    /// Disable Sega Saturn 3D Control Pad mode (use Standard 6-Button Control Pad).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_3d_pad")]
+    pub no_saturn_3d_pad: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega Saturn (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub saturn_wasm_jit: bool,
+
+    /// Enable or disable Sega 32X 6-Button controller mode (`true` = 6-Button [default], `false` = 3-Button).
+    #[arg(long = "32x-six-button", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_six_button: Option<bool>,
+
+    /// Disable Sega 32X 6-Button controller mode (use 3-Button Mega Drive pad).
+    #[arg(
+        long = "no-32x-six-button",
+        default_value_t = false,
+        conflicts_with = "sega32x_six_button"
+    )]
+    pub no_sega32x_six_button: bool,
+
+    /// Enable or disable Sega 32X horizontal composite/dither pseudo-transparency blend (`true`/`false`; defaults to `false`).
+    #[arg(long = "32x-composite", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_composite: Option<bool>,
+
+    /// Disable Sega 32X horizontal composite/dither pseudo-transparency blend.
+    #[arg(
+        long = "no-32x-composite",
+        default_value_t = false,
+        conflicts_with = "sega32x_composite"
+    )]
+    pub no_sega32x_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
+    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    pub sega32x_wasm_jit: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1051,6 +1180,20 @@ impl Default for BenchArgs {
             dc_widescreen: false,
             dc_maple: Vec::new(),
             dc_wasm_jit: false,
+            saturn_scale: None,
+            saturn_mesh_smooth: None,
+            no_saturn_mesh_smooth: false,
+            saturn_deinterlace_bob: None,
+            no_saturn_deinterlace_bob: false,
+            saturn_cart: None,
+            saturn_3d_pad: None,
+            no_saturn_3d_pad: false,
+            saturn_wasm_jit: false,
+            sega32x_six_button: None,
+            no_sega32x_six_button: false,
+            sega32x_composite: None,
+            no_sega32x_composite: false,
+            sega32x_wasm_jit: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1117,8 +1260,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1126,7 +1269,7 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1162,7 +1305,7 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1522,6 +1665,70 @@ pub struct DebugArgs {
     /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub dc_wasm_jit: bool,
+
+    /// Internal Sega Saturn VDP1 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "saturn-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub saturn_scale: Option<u8>,
+
+    /// Enable or disable Sega Saturn VDP1 smooth 50% mesh alpha (`true`/`false`; defaults to `false` [hardware checkerboard dither]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_mesh_smooth: Option<bool>,
+
+    /// Disable Sega Saturn VDP1 smooth mesh alpha (use authentic checkerboard dither).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_mesh_smooth")]
+    pub no_saturn_mesh_smooth: bool,
+
+    /// Enable or disable Sega Saturn VDP2 Bob deinterlacing (`true` = Bob, `false` = Weave [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_deinterlace_bob: Option<bool>,
+
+    /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    pub no_saturn_deinterlace_bob: bool,
+
+    /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
+    #[arg(long)]
+    pub saturn_cart: Option<String>,
+
+    /// Enable or disable Sega Saturn 3D Control Pad analog mode (`true` = 3D Pad, `false` = Standard 6-Button [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_3d_pad: Option<bool>,
+
+    /// Disable Sega Saturn 3D Control Pad mode (use Standard 6-Button Control Pad).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_3d_pad")]
+    pub no_saturn_3d_pad: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega Saturn (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub saturn_wasm_jit: bool,
+
+    /// Enable or disable Sega 32X 6-Button controller mode (`true` = 6-Button [default], `false` = 3-Button).
+    #[arg(long = "32x-six-button", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_six_button: Option<bool>,
+
+    /// Disable Sega 32X 6-Button controller mode (use 3-Button Mega Drive pad).
+    #[arg(
+        long = "no-32x-six-button",
+        default_value_t = false,
+        conflicts_with = "sega32x_six_button"
+    )]
+    pub no_sega32x_six_button: bool,
+
+    /// Enable or disable Sega 32X horizontal composite/dither pseudo-transparency blend (`true`/`false`; defaults to `false`).
+    #[arg(long = "32x-composite", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_composite: Option<bool>,
+
+    /// Disable Sega 32X horizontal composite/dither pseudo-transparency blend.
+    #[arg(
+        long = "no-32x-composite",
+        default_value_t = false,
+        conflicts_with = "sega32x_composite"
+    )]
+    pub no_sega32x_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
+    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    pub sega32x_wasm_jit: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1547,8 +1754,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `sms`, `x68k`, `pc98`, `n64`, `dc`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1556,7 +1763,7 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU save file (`.srm`/`.sav`/`.mcr`/`.vmu`, slot 1).
+    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`, slot 1).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1592,7 +1799,7 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
@@ -1952,6 +2159,70 @@ pub struct TuiArgs {
     /// Enable Stage 2A WASM-JIT SH-4 CPU backend on Dreamcast (defaults to Stage 1 IR).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub dc_wasm_jit: bool,
+
+    /// Internal Sega Saturn VDP1 resolution scale factor (`1..=4`, default `1`).
+    #[arg(long, visible_alias = "saturn-3d-scale", value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub saturn_scale: Option<u8>,
+
+    /// Enable or disable Sega Saturn VDP1 smooth 50% mesh alpha (`true`/`false`; defaults to `false` [hardware checkerboard dither]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_mesh_smooth: Option<bool>,
+
+    /// Disable Sega Saturn VDP1 smooth mesh alpha (use authentic checkerboard dither).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_mesh_smooth")]
+    pub no_saturn_mesh_smooth: bool,
+
+    /// Enable or disable Sega Saturn VDP2 Bob deinterlacing (`true` = Bob, `false` = Weave [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_deinterlace_bob: Option<bool>,
+
+    /// Disable Sega Saturn VDP2 Bob deinterlacing (use Weave deinterlacing).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_deinterlace_bob")]
+    pub no_saturn_deinterlace_bob: bool,
+
+    /// Sega Saturn Expansion Cartridge Slot (`auto` [default], `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
+    #[arg(long)]
+    pub saturn_cart: Option<String>,
+
+    /// Enable or disable Sega Saturn 3D Control Pad analog mode (`true` = 3D Pad, `false` = Standard 6-Button [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub saturn_3d_pad: Option<bool>,
+
+    /// Disable Sega Saturn 3D Control Pad mode (use Standard 6-Button Control Pad).
+    #[arg(long, default_value_t = false, conflicts_with = "saturn_3d_pad")]
+    pub no_saturn_3d_pad: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega Saturn (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub saturn_wasm_jit: bool,
+
+    /// Enable or disable Sega 32X 6-Button controller mode (`true` = 6-Button [default], `false` = 3-Button).
+    #[arg(long = "32x-six-button", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_six_button: Option<bool>,
+
+    /// Disable Sega 32X 6-Button controller mode (use 3-Button Mega Drive pad).
+    #[arg(
+        long = "no-32x-six-button",
+        default_value_t = false,
+        conflicts_with = "sega32x_six_button"
+    )]
+    pub no_sega32x_six_button: bool,
+
+    /// Enable or disable Sega 32X horizontal composite/dither pseudo-transparency blend (`true`/`false`; defaults to `false`).
+    #[arg(long = "32x-composite", num_args = 0..=1, default_missing_value = "true")]
+    pub sega32x_composite: Option<bool>,
+
+    /// Disable Sega 32X horizontal composite/dither pseudo-transparency blend.
+    #[arg(
+        long = "no-32x-composite",
+        default_value_t = false,
+        conflicts_with = "sega32x_composite"
+    )]
+    pub no_sega32x_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT Dual SH-2 CPU backend on Sega 32X (defaults to Stage 1 IR).
+    #[arg(long = "32x-wasm-jit", default_value_t = false, conflicts_with = "native_jit")]
+    pub sega32x_wasm_jit: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2077,13 +2348,104 @@ pub const fn resolve_gb_color_correction(explicit: Option<bool>, disable: bool) 
     resolve_bool_override(explicit, disable)
 }
 
+/// Resolves `--saturn-3d-pad` / `--no-saturn-3d-pad` into canonical Saturn pad mode slugs.
+pub fn resolve_saturn_pad_mode(explicit: Option<bool>, disable: bool) -> Option<String> {
+    resolve_bool_override(explicit, disable).map(|is_3d| {
+        if is_3d {
+            String::from("3d-pad")
+        } else {
+            String::from("standard-6btn")
+        }
+    })
+}
+
+/// Resolves `--32x-six-button` / `--no-32x-six-button` into canonical Sega 32X pad mode slugs.
+pub fn resolve_sega32x_pad_mode(explicit: Option<bool>, disable: bool) -> Option<String> {
+    resolve_bool_override(explicit, disable).map(|six_btn| {
+        if six_btn {
+            String::from("6button")
+        } else {
+            String::from("3button")
+        }
+    })
+}
+
 /// Parses a `--system` CLI flag into [`SystemId`].
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64, dc)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn)"
         ))
     })
+}
+
+/// Probes an existing `.elf` file's ELF32 header (`ELFDATA2MSB`, `e_machine == EM_SH = 42`) to
+/// distinguish Sega Saturn Big-Endian SH-2 homebrew ELFs (`libyaul`/Jo Engine) from Dreamcast
+/// Little-Endian SH-4 ELFs and PSP Allegrex MIPS32 ELFs.
+fn probe_elf_is_sh2_be(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 20];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    hdr[0..4] == *b"\x7FELF"
+        && hdr[4] == 1
+        && hdr[5] == 2
+        && u16::from_be_bytes([hdr[18], hdr[19]]) == 42
+}
+
+/// Probes an existing `.iso` or `.bin` file's header for a Sega Saturn `IP.BIN` signature
+/// (`SEGA SEGASATURN` at sector offset 0 or raw 2352-byte sector offset 16).
+fn probe_sector0_is_saturn(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 15 {
+        return false;
+    }
+    buf.starts_with(b"SEGA SEGASATURN") || (n >= 31 && &buf[16..31] == b"SEGA SEGASATURN")
+}
+
+/// Probes an existing `.cue` sheet's first referenced track file for a Sega Saturn `IP.BIN`
+/// (`SEGA SEGASATURN`) signature.
+fn probe_cue_is_saturn(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("FILE ") {
+            let rest = trimmed[5..].trim();
+            let filename = if let Some(after_q) = rest.strip_prefix('"') {
+                after_q.split('"').next()
+            } else {
+                rest.split_whitespace().next()
+            };
+            if let Some(fname) = filename {
+                let direct = base_dir.join(fname);
+                if direct.is_file() && probe_sector0_is_saturn(&direct) {
+                    return true;
+                }
+                if let Some(leaf) = Path::new(fname).file_name() {
+                    let fallback = base_dir.join(leaf);
+                    if fallback.is_file() && probe_sector0_is_saturn(&fallback) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
 }
 
 /// Probes an existing `.elf` file's ELF32 header (`e_machine == EM_SH = 42`) to distinguish
@@ -2213,8 +2575,13 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("ids")
     {
         Some(SystemId::Nds)
-    } else if ext.eq_ignore_ascii_case("cue")
-        || ext.eq_ignore_ascii_case("psexe")
+    } else if ext.eq_ignore_ascii_case("cue") {
+        if probe_cue_is_saturn(path) {
+            Some(SystemId::Saturn)
+        } else {
+            Some(SystemId::Psx)
+        }
+    } else if ext.eq_ignore_ascii_case("psexe")
         || ext.eq_ignore_ascii_case("psx")
         || ext.eq_ignore_ascii_case("m3u")
     {
@@ -2226,13 +2593,17 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
             Some(SystemId::Psx)
         }
     } else if ext.eq_ignore_ascii_case("iso") {
-        if probe_iso_is_psx(path) {
+        if probe_sector0_is_saturn(path) {
+            Some(SystemId::Saturn)
+        } else if probe_iso_is_psx(path) {
             Some(SystemId::Psx)
         } else {
             Some(SystemId::Psp)
         }
     } else if ext.eq_ignore_ascii_case("elf") {
-        if probe_elf_is_sh4(path) {
+        if probe_elf_is_sh2_be(path) {
+            Some(SystemId::Saturn)
+        } else if probe_elf_is_sh4(path) {
             Some(SystemId::Dc)
         } else {
             Some(SystemId::Psp)
@@ -2253,6 +2624,12 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("smd")
     {
         Some(SystemId::Md)
+    } else if ext.eq_ignore_ascii_case("32x") {
+        Some(SystemId::Sega32x)
+    } else if ext.eq_ignore_ascii_case("bup")
+        || (ext.eq_ignore_ascii_case("bin") && probe_sector0_is_saturn(path))
+    {
+        Some(SystemId::Saturn)
     } else if ext.eq_ignore_ascii_case("sms")
         || ext.eq_ignore_ascii_case("gg")
         || ext.eq_ignore_ascii_case("sg")
@@ -2324,7 +2701,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|sms|x68k|pc98|n64|dc> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup)",
     )))
 }
 
@@ -2764,11 +3141,12 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
-        } else if matches!(system, SystemId::Md | SystemId::Sms)
+        } else if matches!(system, SystemId::Md | SystemId::Sms | SystemId::Sega32x)
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("srm")
                     || e.eq_ignore_ascii_case("sav")
                     || e.eq_ignore_ascii_case("eep")
+                    || e.eq_ignore_ascii_case("ram")
             })
         {
             if extra.iter().any(|&(s, _)| s == 1) {
@@ -2778,6 +3156,32 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((1, path));
+        } else if system == SystemId::Saturn
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("bup")
+                    || e.eq_ignore_ascii_case("bup1")
+                    || e.eq_ignore_ascii_case("bup2")
+                    || e.eq_ignore_ascii_case("sav")
+            })
+        {
+            let is_bup2 = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bup2"));
+            let slot_id = if is_bup2 {
+                2
+            } else if !extra.iter().any(|&(s, _)| s == 1) {
+                1
+            } else {
+                2
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else if system == SystemId::N64
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("eep")
@@ -3516,17 +3920,23 @@ mod tests {
         assert_eq!(parse_system_id("N64").unwrap(), SystemId::N64);
         assert_eq!(parse_system_id("dc").unwrap(), SystemId::Dc);
         assert_eq!(parse_system_id("DC").unwrap(), SystemId::Dc);
-        let err = parse_system_id("saturn").unwrap_err().to_string();
+        assert_eq!(parse_system_id("saturn").unwrap(), SystemId::Saturn);
+        assert_eq!(parse_system_id("SATURN").unwrap(), SystemId::Saturn);
+        assert_eq!(parse_system_id("32x").unwrap(), SystemId::Sega32x);
+        assert_eq!(parse_system_id("32X").unwrap(), SystemId::Sega32x);
+        let err = parse_system_id("neogeo").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
         assert!(err.contains("pce"), "error should list pce: {err}");
         assert!(err.contains("md"), "error should list md: {err}");
+        assert!(err.contains("32x"), "error should list 32x: {err}");
         assert!(err.contains("sms"), "error should list sms: {err}");
         assert!(err.contains("x68k"), "error should list x68k: {err}");
         assert!(err.contains("pc98"), "error should list pc98: {err}");
         assert!(err.contains("n64"), "error should list n64: {err}");
         assert!(err.contains("dc"), "error should list dc: {err}");
+        assert!(err.contains("saturn"), "error should list saturn: {err}");
     }
 
     #[test]
@@ -4757,7 +5167,7 @@ mod tests {
         };
         assert_eq!(tui.n64_pak, vec!["1=none", "3=rumble"]);
 
-        // `--system` help docs on run/bench/debug/tui must list all 16 systems cleanly.
+        // `--system` help docs on run/bench/debug/tui must list all 18 systems cleanly.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
         for sub_name in ["run", "bench", "debug", "tui"] {
@@ -4767,8 +5177,8 @@ mod tests {
                 .clone();
             let help = sub.render_long_help().to_string();
             for slug in [
-                "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "sms",
-                "x68k", "pc98", "n64", "dc",
+                "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "32x",
+                "sms", "x68k", "pc98", "n64", "dc", "saturn",
             ] {
                 assert!(
                     help.contains(slug),
@@ -4923,5 +5333,176 @@ mod tests {
             extra,
             vec![(1, PathBuf::from("a1.vmu")), (2, PathBuf::from("b1.vmu2"))]
         );
+    }
+
+    #[test]
+    fn parses_saturn_and_32x_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("saturn").unwrap(), SystemId::Saturn);
+        assert_eq!(parse_system_id("32x").unwrap(), SystemId::Sega32x);
+        assert_eq!(parse_system_id("sega32x").unwrap(), SystemId::Sega32x);
+
+        assert_eq!(
+            infer_system_from_path(Path::new("internal.bup")),
+            Some(SystemId::Saturn)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("demo.32x")),
+            Some(SystemId::Sega32x)
+        );
+        assert_eq!(
+            resolve_system_id(None, &[String::from("demo.32x")], &[]).unwrap(),
+            SystemId::Sega32x
+        );
+
+        let cli_sat = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "saturn",
+            "--media",
+            "game.cue",
+            "--media",
+            "int.bup",
+            "--media",
+            "cart.bup2",
+            "--firmware",
+            "saturn-bios=bios.bin",
+            "--saturn-scale",
+            "4",
+            "--saturn-mesh-smooth",
+            "--saturn-deinterlace-bob",
+            "--saturn-cart",
+            "ram-4m",
+            "--saturn-3d-pad",
+            "--saturn-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Run(run_sat) = cli_sat.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_sat.saturn_scale, Some(4));
+        assert_eq!(
+            resolve_bool_override(run_sat.saturn_mesh_smooth, run_sat.no_saturn_mesh_smooth),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_bool_override(
+                run_sat.saturn_deinterlace_bob,
+                run_sat.no_saturn_deinterlace_bob
+            ),
+            Some(true)
+        );
+        assert_eq!(run_sat.saturn_cart.as_deref(), Some("ram-4m"));
+        assert_eq!(
+            resolve_saturn_pad_mode(run_sat.saturn_3d_pad, run_sat.no_saturn_3d_pad).as_deref(),
+            Some("3d-pad")
+        );
+        assert!(run_sat.saturn_wasm_jit);
+
+        let (sat_primary, sat_extra) = collect_all_media_slots(
+            SystemId::Saturn,
+            &run_sat.media,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sat_primary, Some(PathBuf::from("game.cue")));
+        assert_eq!(
+            sat_extra,
+            vec![
+                (1, PathBuf::from("int.bup")),
+                (2, PathBuf::from("cart.bup2")),
+            ]
+        );
+
+        let cli_32x = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.32x",
+            "--media",
+            "demo.srm",
+            "--firmware",
+            "32x-g=g.bin",
+            "--firmware",
+            "32x-m=m.bin",
+            "--firmware",
+            "32x-s=s.bin",
+            "--no-32x-six-button",
+            "--32x-composite",
+            "--32x-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Run(run_32x) = cli_32x.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            resolve_sega32x_pad_mode(run_32x.sega32x_six_button, run_32x.no_sega32x_six_button)
+                .as_deref(),
+            Some("3button")
+        );
+        assert_eq!(
+            resolve_bool_override(run_32x.sega32x_composite, run_32x.no_sega32x_composite),
+            Some(true)
+        );
+        assert!(run_32x.sega32x_wasm_jit);
+
+        // Negation conflicts must error cleanly.
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "saturn",
+            "--saturn-3d-pad",
+            "--no-saturn-3d-pad",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "32x",
+            "--32x-six-button",
+            "--no-32x-six-button",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "32x",
+            "--32x-composite",
+            "--no-32x-composite",
+        ])
+        .is_err());
+
+        // Help docs on run/bench/debug/tui must document Saturn & 32X firmware & flags.
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for sub_name in ["run", "bench", "debug", "tui"] {
+            let mut sub = root_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"))
+                .clone();
+            let help = sub.render_long_help().to_string();
+            for needle in [
+                "saturn-bios",
+                "32x-g",
+                "32x-m",
+                "32x-s",
+                "--saturn-scale",
+                "--saturn-cart",
+                "--32x-six-button",
+                "--32x-composite",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "subcommand '{sub_name}' help is missing '{needle}'"
+                );
+            }
+        }
     }
 }

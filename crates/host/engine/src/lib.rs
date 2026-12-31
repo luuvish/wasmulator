@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Shared OS native execution engine for wasmulator (`crates/host/engine`).
 //!
-//! Provides the canonical 16-system native machine factory, Stage 2B Cranelift native
+//! Provides the canonical 18-system native machine factory, Stage 2B Cranelift native
 //! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
 //! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
 //!
@@ -28,12 +28,15 @@ pub use error::NativeEngineError;
 pub use factory::build_synthetic_nds_rom;
 pub use factory::{
     allocate_framebuffer_for_descriptor, apply_dc_runtime_config, apply_n64_runtime_config,
-    available_system_slugs, available_systems, build_synthetic_nes_rom, create_native_machine,
+    apply_saturn_runtime_config, apply_sega32x_runtime_config, available_system_slugs,
+    available_systems, build_synthetic_nes_rom, create_native_machine,
     create_native_machine_with_jit, inspect_dc_runtime_config, inspect_n64_runtime_config,
-    inspect_native_jit_stats, mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke,
-    native_jit_supported, resolve_jit_backend, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate,
-    JitBackendKind, LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate,
-    NativeJitRuntimeStats, NativeMachine,
+    inspect_native_jit_stats, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
+    mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate, JitBackendKind,
+    LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeJitRuntimeStats,
+    NativeMachine, SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate,
+    Sega32xRuntimeConfigSnapshot, Sega32xRuntimeConfigUpdate,
 };
 pub use storage::{
     infer_system_from_extension, open_host_file_lru, resolve_media_slot_for_path,

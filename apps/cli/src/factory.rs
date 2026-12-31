@@ -5,12 +5,16 @@ use std::any::Any;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(feature = "sys-psx", feature = "sys-pce"))]
+#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
 use wasmulator_cdrom_drive::parse_cue;
 #[cfg(feature = "sys-dc")]
 use wasmulator_cdrom_drive::parse_gdi;
-#[cfg(feature = "sys-psx")]
+#[cfg(any(feature = "sys-psx", feature = "sys-saturn"))]
 use wasmulator_cdrom_drive::{parse_m3u, OpenedDisc};
+#[cfg(feature = "sys-32x")]
+use wasmulator_32x::{
+    Sega32xConfig, Sega32xMachine, Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
+};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
@@ -52,6 +56,10 @@ use wasmulator_pce::{
 use wasmulator_psp::{PspConfig, PspMachine};
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxConfig, PsxControllerMode, PsxMachine, PsxRegion, PsxVideoOptions};
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::{
+    SaturnCartSlot, SaturnConfig, SaturnMachine, SaturnPadMode, SaturnRegion, SaturnVideoOptions,
+};
 use wasmulator_runtime::{CheatEngine, LruBlockCache, DEFAULT_WASM_CACHE_BLOCKS};
 #[cfg(feature = "sys-x68k")]
 use wasmulator_runtime::{WCOV_HEADER_LEN, WCOV_MAGIC};
@@ -257,6 +265,31 @@ pub(crate) mod dc_firmware_ids {
     pub const FLASH: &str = "dc-flash";
 }
 
+#[allow(dead_code)]
+pub(crate) mod saturn_media_slots {
+    pub const DISC: u8 = 0;
+    pub const BUP_INTERNAL: u8 = 1;
+    pub const BUP_CART: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod saturn_firmware_ids {
+    pub const BIOS: &str = "saturn-bios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod sega32x_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod sega32x_firmware_ids {
+    pub const BOOT_G: &str = "32x-g";
+    pub const BOOT_M: &str = "32x-m";
+    pub const BOOT_S: &str = "32x-s";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -269,7 +302,9 @@ pub(crate) mod dc_firmware_ids {
     feature = "sys-sms",
     feature = "sys-x68k",
     feature = "sys-pc98",
-    feature = "sys-dc"
+    feature = "sys-dc",
+    feature = "sys-saturn",
+    feature = "sys-32x"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -444,6 +479,25 @@ const _: () = {
     assert!(const_str_eq(dc_firmware_ids::FLASH, fw::FLASH));
 };
 
+#[cfg(feature = "sys-saturn")]
+const _: () = {
+    use wasmulator_saturn::{firmware_ids as fw, media_slots as slots};
+    assert!(saturn_media_slots::DISC == slots::DISC);
+    assert!(saturn_media_slots::BUP_INTERNAL == slots::BUP_INTERNAL);
+    assert!(saturn_media_slots::BUP_CART == slots::BUP_CART);
+    assert!(const_str_eq(saturn_firmware_ids::BIOS, fw::BIOS));
+};
+
+#[cfg(feature = "sys-32x")]
+const _: () = {
+    use wasmulator_32x::{firmware_ids as fw, media_slots as slots};
+    assert!(sega32x_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(sega32x_media_slots::SAVE == slots::SAVE);
+    assert!(const_str_eq(sega32x_firmware_ids::BOOT_G, fw::BOOT_G));
+    assert!(const_str_eq(sega32x_firmware_ids::BOOT_M, fw::BOOT_M));
+    assert!(const_str_eq(sega32x_firmware_ids::BOOT_S, fw::BOOT_S));
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -456,11 +510,13 @@ const _: () = {
     feature = "sys-pce",
     feature = "sys-pc88",
     feature = "sys-md",
+    feature = "sys-32x",
     feature = "sys-sms",
     feature = "sys-x68k",
     feature = "sys-pc98",
     feature = "sys-n64",
-    feature = "sys-dc"
+    feature = "sys-dc",
+    feature = "sys-saturn"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1143,6 +1199,50 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Saturn => match lowered.as_str() {
+            "saturn-bios" | "saturn_bios" | "saturnbios" | "saturn-boot" | "boot" => {
+                String::from(saturn_firmware_ids::BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(saturn_firmware_ids::BIOS)
+            }
+            _ => lowered,
+        },
+        SystemId::Sega32x => match lowered.as_str() {
+            "32x-g" | "32x_g" | "32xg" | "g" | "genesis" | "m68k" | "68k" => {
+                String::from(sega32x_firmware_ids::BOOT_G)
+            }
+            "32x-m" | "32x_m" | "32xm" | "m" | "master" | "msh2" => {
+                String::from(sega32x_firmware_ids::BOOT_M)
+            }
+            "32x-s" | "32x_s" | "32xs" | "s" | "slave" | "ssh2" => {
+                String::from(sega32x_firmware_ids::BOOT_S)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("_g") || fname.contains("-g") || fname.contains("68k") {
+                    String::from(sega32x_firmware_ids::BOOT_G)
+                } else if fname.contains("_m") || fname.contains("-m") || fname.contains("master") {
+                    String::from(sega32x_firmware_ids::BOOT_M)
+                } else if fname.contains("_s") || fname.contains("-s") || fname.contains("slave") {
+                    String::from(sega32x_firmware_ids::BOOT_S)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        256 => String::from(sega32x_firmware_ids::BOOT_G),
+                        2_048 => String::from(sega32x_firmware_ids::BOOT_M),
+                        1_024 => String::from(sega32x_firmware_ids::BOOT_S),
+                        _ => String::from(sega32x_firmware_ids::BOOT_M),
+                    }
+                } else {
+                    String::from(sega32x_firmware_ids::BOOT_M)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1284,6 +1384,24 @@ pub struct MachineLaunchConfig {
     pub dc_maple: Vec<String>,
     /// Enable Stage 2A `Sh4WasmJitBackend` on Dreamcast (`false` = Stage 1 IR).
     pub dc_wasm_jit: bool,
+    /// Internal Sega Saturn VDP1 resolution scale factor (`1..=4`, default `1`).
+    pub saturn_scale: Option<u8>,
+    /// Optional Sega Saturn VDP1 smooth 50% mesh alpha (`None` defaults to `false` [checkerboard dither]).
+    pub saturn_mesh_smooth: Option<bool>,
+    /// Optional Sega Saturn VDP2 Bob deinterlacing (`None` defaults to `false` [Weave]).
+    pub saturn_deinterlace_bob: Option<bool>,
+    /// Optional Sega Saturn Expansion Cartridge Slot (`auto`, `none`, `ram-1m`, `ram-4m`, `bup-512k`, `bup-4m`, `rom`).
+    pub saturn_cart_slot: Option<String>,
+    /// Optional Sega Saturn controller pad mode (`standard-6btn` [default] or `3d-pad`).
+    pub saturn_pad_mode: Option<String>,
+    /// Enable Stage 2A `Sh2WasmJitBackend` on Sega Saturn (`false` = Stage 1 IR).
+    pub saturn_wasm_jit: bool,
+    /// Optional Sega 32X controller pad mode (`6button` [default] or `3button`).
+    pub sega32x_pad_mode: Option<String>,
+    /// Optional Sega 32X horizontal composite/dither blend override (`None` defaults to `false`).
+    pub sega32x_composite_blend: Option<bool>,
+    /// Enable Stage 2A `Sh2WasmJitBackend` on Sega 32X (`false` = Stage 1 IR).
+    pub sega32x_wasm_jit: bool,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1366,6 +1484,15 @@ impl MachineLaunchConfig {
             dc_show_vmu_lcd: None,
             dc_maple: Vec::new(),
             dc_wasm_jit: false,
+            saturn_scale: None,
+            saturn_mesh_smooth: None,
+            saturn_deinterlace_bob: None,
+            saturn_cart_slot: None,
+            saturn_pad_mode: None,
+            saturn_wasm_jit: false,
+            sega32x_pad_mode: None,
+            sega32x_composite_blend: None,
+            sega32x_wasm_jit: false,
             writable_file_backing: true,
         }
     }
@@ -2114,6 +2241,166 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Dc, "sys-dc"))
                 }
             }
+            SystemId::Saturn => {
+                #[cfg(feature = "sys-saturn")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => SaturnRegion::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => SaturnRegion::Auto,
+                            "ntsc-j" | "ntsc_j" | "jp" | "jpn" | "japan" => SaturnRegion::NtscJ,
+                            "ntsc-u" | "ntsc_u" | "ntsc" | "us" | "usa" => SaturnRegion::NtscU,
+                            "pal" | "eu" | "eur" | "europe" => SaturnRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Saturn region '{raw}' (expected one of: auto, ntsc-j, ntsc-u, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let cart_slot = match config.saturn_cart_slot.as_deref() {
+                        None => SaturnCartSlot::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => SaturnCartSlot::Auto,
+                            "none" | "empty" => SaturnCartSlot::None,
+                            "ram-1m" | "ram1m" | "1m" | "1mb" => SaturnCartSlot::Ram1M,
+                            "ram-4m" | "ram4m" | "4m" | "4mb" => SaturnCartSlot::Ram4M,
+                            "bup-512k" | "bup512k" | "512k" => SaturnCartSlot::Bup512K,
+                            "bup-4m" | "bup4m" => SaturnCartSlot::Bup4M,
+                            "rom" => SaturnCartSlot::Rom,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Saturn cartridge slot '{raw}' (expected one of: auto, none, ram-1m, ram-4m, bup-512k, bup-4m, rom)"
+                                )));
+                            }
+                        },
+                    };
+                    let pad_mode = match config.saturn_pad_mode.as_deref() {
+                        None => SaturnPadMode::Standard6Btn,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "standard-6btn" | "standard" | "6btn" | "6button" | "6-button"
+                            | "digital" => SaturnPadMode::Standard6Btn,
+                            "3d-pad" | "3dpad" | "3d" | "analog" => SaturnPadMode::Pad3D,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Saturn pad mode '{raw}' (expected one of: standard-6btn, 3d-pad)"
+                                )));
+                            }
+                        },
+                    };
+                    let scale = match config.saturn_scale {
+                        None => 1,
+                        Some(s @ 1..=4) => s,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Saturn VDP1 scale '{other}' (expected 1..=4)"
+                            )));
+                        }
+                    };
+                    if config.native_jit && config.saturn_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --saturn-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let sat_cfg = SaturnConfig {
+                        region,
+                        cart_slot,
+                        pad_mode,
+                        video: SaturnVideoOptions {
+                            internal_scale: scale,
+                            mesh_smooth_alpha: config.saturn_mesh_smooth.unwrap_or(false),
+                            deinterlace_bob: config.saturn_deinterlace_bob.unwrap_or(false),
+                        },
+                        use_wasm_jit: config.saturn_wasm_jit,
+                    };
+                    #[cfg_attr(not(feature = "native-jit"), allow(unused_mut))]
+                    let mut machine = SaturnMachine::with_config(sat_cfg);
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_native_jit_enabled(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-saturn"))]
+                {
+                    Err(disabled_system_error(SystemId::Saturn, "sys-saturn"))
+                }
+            }
+            SystemId::Sega32x => {
+                #[cfg(feature = "sys-32x")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => Sega32xRegion::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => Sega32xRegion::Auto,
+                            "ntsc" | "ntsc-u" | "ntsc_u" | "usa" | "us" | "u" | "1" => {
+                                Sega32xRegion::NtscU
+                            }
+                            "ntsc-j" | "ntsc_j" | "jpn" | "jp" | "japan" | "j" | "2" => {
+                                Sega32xRegion::NtscJ
+                            }
+                            "pal" | "eur" | "eu" | "europe" | "e" | "3" => Sega32xRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Sega 32X region '{raw}' (expected one of: auto, ntsc-u, ntsc-j, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let pad_mode = match config.sega32x_pad_mode.as_deref() {
+                        None => Sega32xPadMode::SixButton,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "6button" | "6-button" | "6btn" | "6" => Sega32xPadMode::SixButton,
+                            "3button" | "3-button" | "3btn" | "3" => Sega32xPadMode::ThreeButton,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Sega 32X pad mode '{raw}' (expected one of: 3button, 6button)"
+                                )));
+                            }
+                        },
+                    };
+                    if config.native_jit && config.sega32x_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --32x-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let cfg_32x = Sega32xConfig {
+                        region,
+                        pad_mode,
+                        video_options: Sega32xVideoOptions {
+                            composite_blend: config.sega32x_composite_blend.unwrap_or(false),
+                        },
+                        use_wasm_jit: config.sega32x_wasm_jit,
+                    };
+                    #[cfg_attr(not(feature = "native-jit"), allow(unused_mut))]
+                    let mut machine = Sega32xMachine::with_config(cfg_32x);
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_use_native_jit(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-32x"))]
+                {
+                    Err(disabled_system_error(SystemId::Sega32x, "sys-32x"))
+                }
+            }
         }
     }
 }
@@ -2196,7 +2483,12 @@ pub fn flush_pc98_persistent_media(
 /// Opens a read-only streaming [`BlockStorage`] for optical discs / executables:
 /// always streams via [`FileBlockStorage`] (wrapping in a 64 KiB `LruBlockCache` when
 /// `> 64 MiB`) so 700 MiB+ CD-ROM images mount instantaneously with zero full-file RAM copy.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-dc"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-dc",
+    feature = "sys-saturn"
+))]
 fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
     let fbs = FileBlockStorage::open_read_only(path)?;
     if fbs.len() > SMALL_MEDIA_RAM_THRESHOLD {
@@ -2211,7 +2503,12 @@ fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, Cli
 
 /// Resolves a `.cue`/`.gdi` track filename against `base_dir` with case-insensitive fallback
 /// so sheets referencing e.g. `Seektest2.iso` vs `seektest2.iso` work on Linux & macOS.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-dc"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-dc",
+    feature = "sys-saturn"
+))]
 fn resolve_cue_track_path(base_dir: &Path, filename: &str) -> PathBuf {
     let exact = base_dir.join(filename);
     if exact.is_file() {
@@ -2390,6 +2687,101 @@ fn mount_dc_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), C
     }
     let storage = open_optical_stream_storage(path)?;
     machine.mount_media(dc_media_slots::DISC, storage)?;
+    Ok(())
+}
+
+/// Opens a single Saturn CD-ROM disc entry (`.cue`, `.chd`, `.iso`, `.bin`) as a boxed [`CdImage`].
+#[cfg(feature = "sys-saturn")]
+fn open_saturn_optical_entry(
+    path: &Path,
+) -> Result<Box<dyn wasmulator_cdrom_drive::CdImage>, CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cue_file in &sheet.files {
+            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
+        }
+        let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Saturn .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Box::new(opened))
+    } else {
+        let storage = open_optical_stream_storage(path)?;
+        let opened = OpenedDisc::open_auto(storage).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Saturn disc '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Box::new(opened))
+    }
+}
+
+/// Mounts a Sega Saturn CD-ROM disc or SH-2 executable path (`.cue`, `.m3u`, `.chd`, `.iso`,
+/// `.bin`, `.elf`) onto `machine` via streaming [`FileBlockStorage`].
+#[cfg(feature = "sys-saturn")]
+fn mount_saturn_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid Saturn .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for cue_file in &sheet.files {
+            let file_path = resolve_cue_track_path(base_dir, &cue_file.filename);
+            files.push(open_optical_stream_storage(&file_path)?);
+        }
+        let saturn = machine
+            .as_any_mut()
+            .downcast_mut::<SaturnMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".cue mounting requires a SaturnMachine instance",
+                ))
+            })?;
+        saturn.mount_cue(&cue_text, files)?;
+        return Ok(());
+    }
+    if ext == "m3u" {
+        let m3u_text = fs::read_to_string(path)?;
+        let playlist = parse_m3u(&m3u_text);
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut entries = playlist.entries.iter();
+        let first_rel = entries.next().ok_or_else(|| {
+            CliError::InvalidArgument(format!("empty .m3u playlist '{}'", path.display()))
+        })?;
+        let first_path = base_dir.join(first_rel);
+        mount_saturn_disc_path(machine, &first_path)?;
+        if let Some(saturn) = machine.as_any_mut().downcast_mut::<SaturnMachine>() {
+            for rel in entries {
+                let extra_path = base_dir.join(rel);
+                let disc = open_saturn_optical_entry(&extra_path)?;
+                saturn.bus_mut().cdblock.tray.add_disc(disc);
+            }
+        }
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(saturn_media_slots::DISC, storage)?;
     Ok(())
 }
 
@@ -2682,6 +3074,39 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::Saturn {
+            if slot_id == saturn_media_slots::DISC {
+                #[cfg(feature = "sys-saturn")]
+                {
+                    mount_saturn_disc_path(machine, path)?;
+                    continue;
+                }
+                #[cfg(not(feature = "sys-saturn"))]
+                {
+                    return Err(disabled_system_error(SystemId::Saturn, "sys-saturn"));
+                }
+            }
+            if matches!(
+                slot_id,
+                saturn_media_slots::BUP_INTERNAL | saturn_media_slots::BUP_CART
+            ) {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Sega32x {
+            if slot_id == sega32x_media_slots::CARTRIDGE {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == sega32x_media_slots::SAVE {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -2762,6 +3187,9 @@ pub fn mount_launch_assets(
             || (config.system == SystemId::Sms && slot.slot_id == sms_media_slots::CARTRIDGE)
             || (config.system == SystemId::N64 && slot.slot_id == n64_media_slots::CARTRIDGE)
             || (config.system == SystemId::Dc && slot.slot_id == dc_media_slots::DISC)
+            || (config.system == SystemId::Saturn && slot.slot_id == saturn_media_slots::DISC)
+            || (config.system == SystemId::Sega32x
+                && slot.slot_id == sega32x_media_slots::CARTRIDGE)
         {
             continue;
         }
@@ -2887,7 +3315,13 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
             let content = fs::read_to_string(file_path)?;
             if matches!(
                 system,
-                SystemId::Nds | SystemId::Gba | SystemId::Psx | SystemId::N64 | SystemId::Dc
+                SystemId::Nds
+                    | SystemId::Gba
+                    | SystemId::Psx
+                    | SystemId::N64
+                    | SystemId::Dc
+                    | SystemId::Saturn
+                    | SystemId::Sega32x
             ) {
                 // Keep contiguous multi-line ARDS / GBA / PSX GameShark blocks intact so slide,
                 // offset, conditional, and multi-byte patch opcodes decode together; flush on
@@ -2981,6 +3415,8 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                 | SystemId::Psx
                 | SystemId::N64
                 | SystemId::Dc
+                | SystemId::Saturn
+                | SystemId::Sega32x
         ) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
@@ -4669,11 +5105,13 @@ mod tests {
             (SystemId::Pce, cfg!(feature = "sys-pce"), "sys-pce"),
             (SystemId::Pc88, cfg!(feature = "sys-pc88"), "sys-pc88"),
             (SystemId::Md, cfg!(feature = "sys-md"), "sys-md"),
+            (SystemId::Sega32x, cfg!(feature = "sys-32x"), "sys-32x"),
             (SystemId::Sms, cfg!(feature = "sys-sms"), "sys-sms"),
             (SystemId::X68k, cfg!(feature = "sys-x68k"), "sys-x68k"),
             (SystemId::Pc98, cfg!(feature = "sys-pc98"), "sys-pc98"),
             (SystemId::N64, cfg!(feature = "sys-n64"), "sys-n64"),
             (SystemId::Dc, cfg!(feature = "sys-dc"), "sys-dc"),
+            (SystemId::Saturn, cfg!(feature = "sys-saturn"), "sys-saturn"),
         ];
         for &(sys, enabled, feat) in cases {
             let cfg = MachineLaunchConfig::new(sys, None);
@@ -5323,5 +5761,125 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 4);
+    }
+
+    #[cfg(feature = "sys-saturn")]
+    #[test]
+    fn default_factory_creates_saturn_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Saturn, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.saturn_scale = Some(4);
+        cfg.saturn_mesh_smooth = Some(true);
+        cfg.saturn_deinterlace_bob = Some(true);
+        cfg.saturn_cart_slot = Some(String::from("ram-4m"));
+        cfg.saturn_pad_mode = Some(String::from("3d-pad"));
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Saturn);
+        let sat = machine.as_any().downcast_ref::<SaturnMachine>().unwrap();
+        assert_eq!(sat.config().region, SaturnRegion::Pal);
+        assert_eq!(sat.config().cart_slot, SaturnCartSlot::Ram4M);
+        assert_eq!(sat.config().pad_mode, SaturnPadMode::Pad3D);
+        assert_eq!(sat.video_options().internal_scale, 4);
+        assert!(sat.video_options().mesh_smooth_alpha);
+        assert!(sat.video_options().deinterlace_bob);
+
+        #[cfg(feature = "native-jit")]
+        {
+            let mut jit_cfg = MachineLaunchConfig::new(SystemId::Saturn, None);
+            jit_cfg.native_jit = true;
+            let jit_m = factory.create(&jit_cfg).unwrap();
+            let sat_jit = jit_m.as_any().downcast_ref::<SaturnMachine>().unwrap();
+            assert!(sat_jit.native_jit_enabled());
+        }
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Saturn, None);
+        bad.saturn_cart_slot = Some(String::from("bogus"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Saturn, "saturn-bios", Path::new("bios.bin")),
+            saturn_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Saturn, "bios", Path::new("saturn_bios.bin")),
+            saturn_firmware_ids::BIOS
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Saturn, Path::new("disc.cue")),
+            saturn_media_slots::DISC
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Saturn, Path::new("int.bup")),
+            saturn_media_slots::BUP_INTERNAL
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Saturn, Path::new("cart.bup2")),
+            saturn_media_slots::BUP_CART
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Saturn,
+            &[String::from("16012340 03E7,36012345 0063,06012348:16:CAFE")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-32x")]
+    #[test]
+    fn default_factory_creates_sega32x_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Sega32x, None);
+        cfg.region = Some(String::from("pal"));
+        cfg.sega32x_pad_mode = Some(String::from("3button"));
+        cfg.sega32x_composite_blend = Some(true);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Sega32x);
+        let m32x = machine.as_any().downcast_ref::<Sega32xMachine>().unwrap();
+        assert_eq!(m32x.config().region, Sega32xRegion::Pal);
+        assert_eq!(m32x.config().pad_mode, Sega32xPadMode::ThreeButton);
+        assert!(m32x.config().video_options.composite_blend);
+
+        #[cfg(feature = "native-jit")]
+        {
+            let mut jit_cfg = MachineLaunchConfig::new(SystemId::Sega32x, None);
+            jit_cfg.native_jit = true;
+            let jit_m = factory.create(&jit_cfg).unwrap();
+            let m32x_jit = jit_m.as_any().downcast_ref::<Sega32xMachine>().unwrap();
+            assert!(m32x_jit.use_native_jit());
+        }
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Sega32x, None);
+        bad.sega32x_pad_mode = Some(String::from("bogus"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sega32x, "32x-g", Path::new("g.bin")),
+            sega32x_firmware_ids::BOOT_G
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sega32x, "32x-m", Path::new("m.bin")),
+            sega32x_firmware_ids::BOOT_M
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Sega32x, "32x-s", Path::new("s.bin")),
+            sega32x_firmware_ids::BOOT_S
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Sega32x, Path::new("demo.32x")),
+            sega32x_media_slots::CARTRIDGE
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Sega32x, Path::new("demo.srm")),
+            sega32x_media_slots::SAVE
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Sega32x,
+            &[String::from("FF0010:0063,06001234:03E7,16001238 CAFE")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
     }
 }

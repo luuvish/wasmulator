@@ -103,11 +103,13 @@ const EXPECTED_SYSTEMS_SUBSET = [
   "pce",
   "pc88",
   "md",
+  "32x",
   "sms",
   "x68k",
   "pc98",
   "n64",
   "dc",
+  "saturn",
 ];
 
 function encodeEnvelope(msgType, flags, channel, payloadBuf) {
@@ -1413,7 +1415,7 @@ describe("@wasmulator/server native API & CLI flag parser", () => {
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
 
     const systems = availableSystems();
-    assert.equal(systems.length, 16);
+    assert.equal(systems.length, 18);
     for (const s of EXPECTED_SYSTEMS_SUBSET) {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }

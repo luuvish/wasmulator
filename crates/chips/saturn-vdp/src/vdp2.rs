@@ -357,7 +357,6 @@ impl Vdp2 {
         if self.regs.len() != VDP2_REG_COUNT {
             self.regs.resize(VDP2_REG_COUNT, 0);
         }
-        self.cram_epoch = self.cram_epoch.wrapping_add(1).max(1);
         self.weave_buf.clear();
         self.weave_dims = (0, 0);
     }

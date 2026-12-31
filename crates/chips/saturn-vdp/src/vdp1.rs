@@ -420,6 +420,7 @@ impl Vdp1Command {
 
 /// Kind of captured VDP1 GPU primitive for `WGP1` Pass 0 emission.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Vdp1PrimKind {
     /// Normal, scaled, or distorted textured sprite quad (`tex_mode = 1.0`).
     TexturedQuad,
@@ -433,6 +434,7 @@ pub enum Vdp1PrimKind {
 
 /// Clipping mode active when a VDP1 primitive was drawn.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Vdp1ClipMode {
     /// Only system clipping (`[0..=sys_x2, 0..=sys_y2]`).
     SystemOnly,
@@ -445,6 +447,7 @@ pub enum Vdp1ClipMode {
 /// Snapshotted decoded VDP1 sprite texture captured at draw time so subsequent guest VRAM
 /// overwrites never corrupt `WGP1` texture uploads.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Vdp1CapturedTexture {
     pub width: u16,
     pub height: u16,
@@ -459,6 +462,7 @@ pub struct Vdp1CapturedTexture {
 
 /// One captured VDP1 primitive recorded during command-table execution.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Vdp1CapturedPrimitive {
     pub kind: Vdp1PrimKind,
     /// 4 corners `[A, B, C, D]` in VDP1 screen coordinates (after local coordinate offset).
@@ -482,6 +486,7 @@ pub struct Vdp1CapturedPrimitive {
 
 /// Complete per-frame VDP1 snapshot captured at draw completion and promoted on buffer swap.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Vdp1CapturedFrame {
     pub primitives: Vec<Vdp1CapturedPrimitive>,
     pub textures: Vec<Vdp1CapturedTexture>,
@@ -522,14 +527,11 @@ pub struct Vdp1 {
     /// Set when guest CPU reads the VDP1 framebuffer (requests async RTT readback in `WGP1`).
     pub cpu_fb_read_requested: bool,
 
-    /// Snapshotted `WGP1` primitives for the active draw framebuffer (transient host cache).
-    #[cfg_attr(feature = "serde", serde(skip))]
+    /// Snapshotted `WGP1` primitives for the active draw framebuffer (preserved across SaveState).
     pub captured_draw: Vdp1CapturedFrame,
     /// Snapshotted `WGP1` primitives for the active display framebuffer (promoted on buffer swap).
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub captured_display: Vdp1CapturedFrame,
     /// True once at least one framebuffer swap has promoted a captured draw frame to display.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub has_swapped_capture: bool,
 }
 
@@ -575,7 +577,8 @@ impl Vdp1 {
         self.has_swapped_capture = false;
     }
 
-    /// Validates sizes and rebuilds transient `WGP1` caches after SaveState load.
+    /// Validates memory sizing invariants after SaveState load while preserving captured
+    /// `WGP1` draw/display command snapshots so the first post-load frame matches bit-for-bit.
     pub fn post_load_restore(&mut self) {
         if self.vram.len() != VDP1_VRAM_BYTES {
             self.vram.resize(VDP1_VRAM_BYTES, 0);
@@ -586,9 +589,6 @@ impl Vdp1 {
             }
         }
         self.draw_fb_idx &= 1;
-        self.captured_draw = Vdp1CapturedFrame::default();
-        self.captured_display = Vdp1CapturedFrame::default();
-        self.has_swapped_capture = false;
     }
 
     /// Returns the index (`0` or `1`) of the current display (front) framebuffer scanned by VDP2.

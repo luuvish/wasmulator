@@ -17,7 +17,8 @@ use wasmulator_runtime::{
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
-    resolve_gb_color_correction, resolve_system_id, RunArgs,
+    resolve_gb_color_correction, resolve_saturn_pad_mode, resolve_sega32x_pad_mode,
+    resolve_system_id, RunArgs,
 };
 use crate::error::CliError;
 use crate::factory::{
@@ -188,7 +189,7 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[11] & 0xFF,
             rec.flags & 0xFF,
         ),
-        SystemId::Md => format!(
+        SystemId::Md | SystemId::Sega32x => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -273,6 +274,30 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[11] & 0xFFFF,
             rec.regs[12],
             rec.regs[13],
+            rec.flags,
+        ),
+        SystemId::Saturn => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"r0\":\"0x{:08X}\",\"r1\":\"0x{:08X}\",\"r2\":\"0x{:08X}\",\"r3\":\"0x{:08X}\",\"r4\":\"0x{:08X}\",\"r5\":\"0x{:08X}\",\"r6\":\"0x{:08X}\",\"r7\":\"0x{:08X}\",\"r8\":\"0x{:08X}\",\"r9\":\"0x{:08X}\",\"r10\":\"0x{:08X}\",\"r11\":\"0x{:08X}\",\"r12\":\"0x{:08X}\",\"r13\":\"0x{:08X}\",\"r14\":\"0x{:08X}\",\"r15\":\"0x{:08X}\"}},\"flags\":\"0x{:08X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc,
+            rec.opcode & 0xFFFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
             rec.flags,
         ),
         _ => {
@@ -478,6 +503,27 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         dc_show_vmu_lcd: resolve_bool_override(args.dc_vmu_lcd, args.no_dc_vmu_lcd),
         dc_maple: args.dc_maple.clone(),
         dc_wasm_jit: args.dc_wasm_jit,
+        saturn_scale: args.saturn_scale,
+        saturn_mesh_smooth: resolve_bool_override(
+            args.saturn_mesh_smooth,
+            args.no_saturn_mesh_smooth,
+        ),
+        saturn_deinterlace_bob: resolve_bool_override(
+            args.saturn_deinterlace_bob,
+            args.no_saturn_deinterlace_bob,
+        ),
+        saturn_cart_slot: args.saturn_cart.clone(),
+        saturn_pad_mode: resolve_saturn_pad_mode(args.saturn_3d_pad, args.no_saturn_3d_pad),
+        saturn_wasm_jit: args.saturn_wasm_jit,
+        sega32x_pad_mode: resolve_sega32x_pad_mode(
+            args.sega32x_six_button,
+            args.no_sega32x_six_button,
+        ),
+        sega32x_composite_blend: resolve_bool_override(
+            args.sega32x_composite,
+            args.no_sega32x_composite,
+        ),
+        sega32x_wasm_jit: args.sega32x_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -637,6 +683,8 @@ fn run_machine_inner(
             const MAX_PC98_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_N64_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_DC_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_SATURN_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_SEGA32X_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -646,6 +694,8 @@ fn run_machine_inner(
                 SystemId::Pc98 => MAX_PC98_TRACE_STEPS_PER_FRAME,
                 SystemId::N64 => MAX_N64_TRACE_STEPS_PER_FRAME,
                 SystemId::Dc => MAX_DC_TRACE_STEPS_PER_FRAME,
+                SystemId::Saturn => MAX_SATURN_TRACE_STEPS_PER_FRAME,
+                SystemId::Sega32x => MAX_SEGA32X_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -696,7 +746,7 @@ fn run_machine_inner(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, MD, X68k, PC-98, N64, and DC `step_instruction` do not trigger VBlank/audio/video presentation;
+            // PSP, PSX, PCE, MD, X68k, PC-98, N64, DC, Saturn, and 32X `step_instruction` do not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
@@ -708,6 +758,8 @@ fn run_machine_inner(
                     | SystemId::Pc98
                     | SystemId::N64
                     | SystemId::Dc
+                    | SystemId::Saturn
+                    | SystemId::Sega32x
             ) && !completed
             {
                 let stats = if capture_audio {

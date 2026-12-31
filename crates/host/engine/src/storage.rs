@@ -280,6 +280,8 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "fdi" | "d98" | "hdm" | "nfd" | "hdi" | "nhd" | "thd" => Some(SystemId::Pc98),
         "z64" | "v64" | "n64" => Some(SystemId::N64),
         "gdi" | "cdi" | "vmu" | "vms" | "dci" => Some(SystemId::Dc),
+        "bup" => Some(SystemId::Saturn),
+        "32x" => Some(SystemId::Sega32x),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -320,6 +322,9 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::Dc, "vmu2" | "vmub" | "vmub1") => 2,
         (SystemId::Dc, "vmu3" | "vmuc" | "vmuc1") => 3,
         (SystemId::Dc, "vmu4" | "vmud" | "vmud1") => 4,
+        (SystemId::Saturn, "bup" | "sav" | "bup1" | "int") => 1,
+        (SystemId::Saturn, "bup2" | "cart" | "bupcart") => 2,
+        (SystemId::Sega32x, "srm" | "sav" | "eep" | "ram") => 1,
         _ => 0,
     }
 }
@@ -461,5 +466,45 @@ mod tests {
             resolve_media_slot_for_path(SystemId::Dc, Path::new("d1.vmu4")),
             4
         );
+    }
+
+    #[test]
+    fn infers_saturn_and_32x_extensions_and_media_slots() {
+        assert_eq!(infer_system_from_extension("bup"), Some(SystemId::Saturn));
+        assert_eq!(infer_system_from_extension("BUP"), Some(SystemId::Saturn));
+        assert_eq!(infer_system_from_extension("32x"), Some(SystemId::Sega32x));
+        assert_eq!(infer_system_from_extension("32X"), Some(SystemId::Sega32x));
+
+        for disc in ["game.cue", "game.chd", "game.iso", "homebrew.elf", "boot.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Saturn, Path::new(disc)),
+                0
+            );
+        }
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Saturn, Path::new("internal.bup")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Saturn, Path::new("internal.sav")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Saturn, Path::new("cart.bup2")),
+            2
+        );
+
+        for cart in ["game.32x", "game.md", "game.gen", "game.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Sega32x, Path::new(cart)),
+                0
+            );
+        }
+        for save in ["game.srm", "game.sav", "game.eep", "game.ram"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Sega32x, Path::new(save)),
+                1
+            );
+        }
     }
 }

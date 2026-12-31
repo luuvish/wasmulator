@@ -41,6 +41,10 @@ use wasmulator_pce::{
 use wasmulator_psp::PspMachine;
 #[cfg(feature = "sys-psx")]
 use wasmulator_psx::{PsxControllerMode, PsxMachine};
+#[cfg(feature = "sys-saturn")]
+use wasmulator_saturn::{SaturnMachine, SaturnPadMode};
+#[cfg(feature = "sys-32x")]
+use wasmulator_32x::{Sega32xEffectiveRegion, Sega32xMachine};
 use wasmulator_runtime::{
     load_machine_state, save_machine_state, CheatEngine, RamSearcher, RewindBuffer, RewindConfig,
     SchemaPolicy, SearchFilter, SearchWidth, WmovMovie,
@@ -161,6 +165,12 @@ pub struct InspectorCache {
     pub md_z80_registers: Vec<RegisterEntry>,
     pub n64_rsp_registers: Vec<RegisterEntry>,
     pub dc_arm7_registers: Vec<RegisterEntry>,
+    pub saturn_slave_registers: Vec<RegisterEntry>,
+    pub saturn_dsp_registers: Vec<RegisterEntry>,
+    pub saturn_m68k_registers: Vec<RegisterEntry>,
+    pub sega32x_z80_registers: Vec<RegisterEntry>,
+    pub sega32x_msh2_registers: Vec<RegisterEntry>,
+    pub sega32x_ssh2_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -199,6 +209,14 @@ pub struct InspectorCache {
     pub dc_pvr2_summary: Option<String>,
     pub dc_aica_gdrom_summary: Option<String>,
     pub dc_maple_vmu_summary: Option<String>,
+    pub saturn_cpu_summary: Option<String>,
+    pub saturn_vdp1_summary: Option<String>,
+    pub saturn_vdp2_summary: Option<String>,
+    pub saturn_scsp_cd_summary: Option<String>,
+    pub sega32x_cpu_summary: Option<String>,
+    pub sega32x_mars_comm_summary: Option<String>,
+    pub sega32x_vdp_summary: Option<String>,
+    pub sega32x_audio_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -413,6 +431,27 @@ pub struct TuiApp {
     pub dc_rumble_mask: u8,
     pub dc_maple_label: String,
 
+    /// Sega Saturn 3D Control Pad Analog Stick persistent deflection (`Shift+Arrows` nudges, `o` centers).
+    pub saturn_analog_x: i16,
+    pub saturn_analog_y: i16,
+    /// Transient directional Saturn 3D Control Pad analog pulse (`i`/`j`/`k`/`l` deflects for 6 frames).
+    saturn_analog_pulse_x: i16,
+    saturn_analog_pulse_y: i16,
+    saturn_analog_pulse_frames: u8,
+    /// Sega Saturn live hardware configuration badges & toggles (`F6`/`F11`/`F12`/`M`).
+    pub saturn_scale: u8,
+    pub saturn_mesh_smooth: bool,
+    pub saturn_deinterlace_bob: bool,
+    pub saturn_3d_pad: bool,
+    pub saturn_cart_label: String,
+    pub saturn_region_label: String,
+
+    /// Sega 32X live hardware configuration badges & toggles (`F6`/`F12`).
+    pub sega32x_region_label: String,
+    pub sega32x_six_button: bool,
+    pub sega32x_composite_blend: bool,
+    pub sega32x_aden: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -455,8 +494,16 @@ impl TuiApp {
             .map(|x| x.profile().recommended_rewind_stride(x.ram_mb()));
         #[cfg(not(feature = "sys-x68k"))]
         let x68k_stride: Option<u8> = None;
+        #[cfg(feature = "sys-saturn")]
+        let saturn_stride = machine
+            .as_any()
+            .downcast_ref::<SaturnMachine>()
+            .map(|s| s.bus().backup_cart.active_cart.recommended_rewind_stride());
+        #[cfg(not(feature = "sys-saturn"))]
+        let saturn_stride: Option<u8> = None;
         let stride = pce_stride
             .or(x68k_stride)
+            .or(saturn_stride)
             .unwrap_or(desc.default_rewind_stride)
             .max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
@@ -751,6 +798,82 @@ impl TuiApp {
             String::from("VGA"),
             String::from("NTSC"),
         );
+        #[cfg(feature = "sys-saturn")]
+        let (
+            saturn_scale,
+            saturn_mesh_smooth,
+            saturn_deinterlace_bob,
+            saturn_3d_pad,
+            saturn_cart_label,
+            saturn_region_label,
+        ) = machine
+            .as_any()
+            .downcast_ref::<SaturnMachine>()
+            .map(|sat| {
+                let c = sat.config();
+                let v = sat.video_options();
+                (
+                    v.internal_scale,
+                    v.mesh_smooth_alpha,
+                    v.deinterlace_bob,
+                    c.pad_mode == SaturnPadMode::Pad3D,
+                    sat.bus().backup_cart.active_cart.as_str().to_string(),
+                    if sat.effective_is_pal() {
+                        String::from("PAL")
+                    } else {
+                        String::from("NTSC")
+                    },
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    1,
+                    true,
+                    true,
+                    true,
+                    String::from("auto"),
+                    String::from("NTSC"),
+                )
+            });
+        #[cfg(not(feature = "sys-saturn"))]
+        let (
+            saturn_scale,
+            saturn_mesh_smooth,
+            saturn_deinterlace_bob,
+            saturn_3d_pad,
+            saturn_cart_label,
+            saturn_region_label,
+        ) = (
+            1,
+            true,
+            true,
+            true,
+            String::from("auto"),
+            String::from("NTSC"),
+        );
+        #[cfg(feature = "sys-32x")]
+        let (sega32x_region_label, sega32x_six_button, sega32x_composite_blend, sega32x_aden) =
+            machine
+                .as_any()
+                .downcast_ref::<Sega32xMachine>()
+                .map(|m32x| {
+                    let c = m32x.config();
+                    let reg = match m32x.effective_region() {
+                        Sega32xEffectiveRegion::NtscU => "NTSC-U",
+                        Sega32xEffectiveRegion::NtscJ => "NTSC-J",
+                        Sega32xEffectiveRegion::Pal => "PAL",
+                    };
+                    (
+                        reg.to_string(),
+                        c.pad_mode.is_six_button(),
+                        c.video_options.composite_blend,
+                        m32x.bus().mars.aden,
+                    )
+                })
+                .unwrap_or_else(|| (String::from("NTSC-U"), true, false, true));
+        #[cfg(not(feature = "sys-32x"))]
+        let (sega32x_region_label, sega32x_six_button, sega32x_composite_blend, sega32x_aden) =
+            (String::from("NTSC-U"), true, false, true);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -888,6 +1011,21 @@ impl TuiApp {
             dc_region_label,
             dc_rumble_mask: 0,
             dc_maple_label: String::from("A:VR B:VR C:VR D:VR"),
+            saturn_analog_x: 0,
+            saturn_analog_y: 0,
+            saturn_analog_pulse_x: 0,
+            saturn_analog_pulse_y: 0,
+            saturn_analog_pulse_frames: 0,
+            saturn_scale,
+            saturn_mesh_smooth,
+            saturn_deinterlace_bob,
+            saturn_3d_pad,
+            saturn_cart_label,
+            saturn_region_label,
+            sega32x_region_label,
+            sega32x_six_button,
+            sega32x_composite_blend,
+            sega32x_aden,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -1111,6 +1249,182 @@ impl TuiApp {
             dc.set_maple_port(0, next);
             self.refresh_inspector_cache();
             self.status_message = format!("DC Maple Port A: {}", next.as_str());
+        }
+    }
+
+    /// Returns the active Saturn 3D Control Pad Analog Stick `(lx, ly)` in `[-32767..=32767]`.
+    #[inline]
+    pub const fn saturn_analog_xy(&self) -> (i16, i16) {
+        if self.saturn_analog_pulse_frames > 0 {
+            let x = if self.saturn_analog_pulse_x != 0 {
+                self.saturn_analog_pulse_x
+            } else {
+                self.saturn_analog_x
+            };
+            let y = if self.saturn_analog_pulse_y != 0 {
+                self.saturn_analog_pulse_y
+            } else {
+                self.saturn_analog_y
+            };
+            (x, y)
+        } else {
+            (self.saturn_analog_x, self.saturn_analog_y)
+        }
+    }
+
+    /// Adjusts persistent Saturn 3D Control Pad analog deflection (clamped to `[-32767..=32767]`).
+    pub fn nudge_saturn_analog(&mut self, dx: i16, dy: i16) {
+        if self.machine.descriptor().id != SystemId::Saturn {
+            return;
+        }
+        self.saturn_analog_x =
+            (i32::from(self.saturn_analog_x) + i32::from(dx)).clamp(-32_767, 32_767) as i16;
+        self.saturn_analog_y =
+            (i32::from(self.saturn_analog_y) + i32::from(dy)).clamp(-32_767, 32_767) as i16;
+        self.status_message = format!(
+            "Saturn 3D Stick: ({}, {}) [o=Center]",
+            self.saturn_analog_x, self.saturn_analog_y
+        );
+    }
+
+    /// Pulses transient Saturn 3D Control Pad analog deflection for 6 frames (`i`/`j`/`k`/`l`).
+    pub fn pulse_saturn_analog(&mut self, x: i16, y: i16) {
+        if self.machine.descriptor().id != SystemId::Saturn {
+            return;
+        }
+        self.saturn_analog_pulse_x = x;
+        self.saturn_analog_pulse_y = y;
+        self.saturn_analog_pulse_frames = 6;
+    }
+
+    /// Recenters the Saturn 3D Control Pad analog stick to `(0, 0)`.
+    pub fn center_saturn_analog(&mut self) {
+        if self.machine.descriptor().id != SystemId::Saturn {
+            return;
+        }
+        self.saturn_analog_x = 0;
+        self.saturn_analog_y = 0;
+        self.saturn_analog_pulse_x = 0;
+        self.saturn_analog_pulse_y = 0;
+        self.saturn_analog_pulse_frames = 0;
+        self.status_message = String::from("Saturn 3D Stick centered (0, 0)");
+    }
+
+    /// Toggles Sega Saturn VDP1 smooth-alpha mesh transparency (`F6`).
+    pub fn toggle_saturn_mesh_smooth(&mut self) {
+        #[cfg(feature = "sys-saturn")]
+        {
+            let Some(sat) = self.machine.as_any_mut().downcast_mut::<SaturnMachine>() else {
+                return;
+            };
+            let mut opts = sat.video_options();
+            opts.mesh_smooth_alpha = !opts.mesh_smooth_alpha;
+            sat.set_video_options(opts);
+            self.saturn_mesh_smooth = opts.mesh_smooth_alpha;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Saturn VDP1 Mesh: {}",
+                if opts.mesh_smooth_alpha {
+                    "Smooth-Alpha"
+                } else {
+                    "Checkerboard"
+                }
+            );
+        }
+    }
+
+    /// Toggles Sega Saturn VDP2 interlaced deinterlace mode between Bob and Weave (`F11`).
+    pub fn toggle_saturn_deinterlace(&mut self) {
+        #[cfg(feature = "sys-saturn")]
+        {
+            let Some(sat) = self.machine.as_any_mut().downcast_mut::<SaturnMachine>() else {
+                return;
+            };
+            let mut opts = sat.video_options();
+            opts.deinterlace_bob = !opts.deinterlace_bob;
+            sat.set_video_options(opts);
+            self.saturn_deinterlace_bob = opts.deinterlace_bob;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Saturn VDP2 Deinterlace: {}",
+                if self.saturn_deinterlace_bob {
+                    "Bob"
+                } else {
+                    "Weave"
+                }
+            );
+        }
+    }
+
+    /// Cycles Sega Saturn VDP1 `SHADER_SATURN_VDP1` internal scale (`1x -> 2x -> 3x -> 4x -> 1x`, `F12`).
+    pub fn cycle_saturn_scale(&mut self) {
+        #[cfg(feature = "sys-saturn")]
+        {
+            let Some(sat) = self.machine.as_any_mut().downcast_mut::<SaturnMachine>() else {
+                return;
+            };
+            let mut opts = sat.video_options();
+            opts.internal_scale = (opts.internal_scale % 4) + 1;
+            sat.set_video_options(opts);
+            self.saturn_scale = opts.internal_scale;
+            self.refresh_inspector_cache();
+            self.status_message = format!("Saturn VDP1 Scale: {}x", opts.internal_scale);
+        }
+    }
+
+    /// Toggles Sega Saturn SMPC controller mode between 3D Control Pad and 6-Button Digital (`M`).
+    pub fn toggle_saturn_pad_mode(&mut self) {
+        #[cfg(feature = "sys-saturn")]
+        {
+            let Some(sat) = self.machine.as_any_mut().downcast_mut::<SaturnMachine>() else {
+                return;
+            };
+            let next = match sat.config().pad_mode {
+                SaturnPadMode::Pad3D => SaturnPadMode::Standard6Btn,
+                SaturnPadMode::Standard6Btn => SaturnPadMode::Pad3D,
+            };
+            sat.set_pad_mode(next);
+            self.saturn_3d_pad = next == SaturnPadMode::Pad3D;
+            self.refresh_inspector_cache();
+            self.status_message = format!("Saturn Pad Mode: {}", next.as_str());
+        }
+    }
+
+    /// Toggles Sega 32X controller pad mode between 6-Button and 3-Button (`F6`).
+    pub fn toggle_sega32x_pad_mode(&mut self) {
+        #[cfg(feature = "sys-32x")]
+        {
+            let Some(m32x) = self.machine.as_any_mut().downcast_mut::<Sega32xMachine>() else {
+                return;
+            };
+            let next = !m32x.config().pad_mode.is_six_button();
+            m32x.set_pad_mode(next);
+            self.sega32x_six_button = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("32X Pad Mode: 6-Button")
+            } else {
+                String::from("32X Pad Mode: 3-Button")
+            };
+        }
+    }
+
+    /// Toggles Sega 32X composite/dither blend filter live (`F12`).
+    pub fn toggle_sega32x_composite_blend(&mut self) {
+        #[cfg(feature = "sys-32x")]
+        {
+            let Some(m32x) = self.machine.as_any_mut().downcast_mut::<Sega32xMachine>() else {
+                return;
+            };
+            let mut opts = m32x.config().video_options;
+            opts.composite_blend = !opts.composite_blend;
+            m32x.set_video_options(opts);
+            self.sega32x_composite_blend = opts.composite_blend;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "32X Composite Blend: {}",
+                if opts.composite_blend { "ON" } else { "OFF" }
+            );
         }
     }
 
@@ -2738,6 +3052,250 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-saturn")]
+        let (
+            saturn_cpu_summary,
+            saturn_vdp1_summary,
+            saturn_vdp2_summary,
+            saturn_scsp_cd_summary,
+        ) = self
+            .machine
+            .as_any()
+            .downcast_ref::<SaturnMachine>()
+            .map(|sat| {
+                let c = sat.config();
+                let v = sat.video_options();
+                let bus = sat.bus();
+                self.saturn_scale = v.internal_scale;
+                self.saturn_mesh_smooth = v.mesh_smooth_alpha;
+                self.saturn_deinterlace_bob = v.deinterlace_bob;
+                self.saturn_3d_pad = c.pad_mode == SaturnPadMode::Pad3D;
+                self.saturn_cart_label = bus.backup_cart.active_cart.as_str().to_string();
+                self.saturn_region_label = if sat.effective_is_pal() {
+                    String::from("PAL")
+                } else {
+                    String::from("NTSC")
+                };
+
+                #[cfg(feature = "native-jit")]
+                let jit_lbl = if sat.native_jit_enabled() {
+                    format!(
+                        "Cranelift({}/{})",
+                        sat.master_native_jit().compilations(),
+                        sat.master_native_jit().jit_hits()
+                    )
+                } else if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                #[cfg(not(feature = "native-jit"))]
+                let jit_lbl = if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                let cpu_sum = format!(
+                    "MSH2:${:08X} SSH2:{}(${:08X}) DSP:${:02X}(cyc={}) 68k:{}(${:06X}) | {jit_lbl}",
+                    sat.master_cpu().pc(),
+                    if sat.slave_enabled() { "ON" } else { "OFF" },
+                    sat.slave_cpu().pc(),
+                    bus.scu.dsp.pc,
+                    bus.scu.dsp.cycles,
+                    if sat.m68k_enabled() { "ON" } else { "OFF" },
+                    sat.m68k().pc & 0x000F_FFFF,
+                );
+
+                let vid = wasmulator_core_api::DebugInspector::inspect_video_state(sat);
+                let wgp1_cmds = vid
+                    .extra_registers
+                    .iter()
+                    .find(|r| r.name == "WGP1_CMDS")
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                let vdp1_prims = bus.vdp.vdp1.captured_display.primitives.len();
+                let vdp1_sum = format!(
+                    "Prims:{vdp1_prims} Draws:{} {}x Mesh:{} TVMR:${:04X} EDSR:${:04X} WGP1:{wgp1_cmds}",
+                    bus.vdp.vdp1.frames_drawn,
+                    v.internal_scale,
+                    if v.mesh_smooth_alpha { "Smooth" } else { "Dith" },
+                    bus.vdp.vdp1.regs.tvmr,
+                    bus.vdp.vdp1.regs.edsr,
+                );
+                let tvmd = vid
+                    .extra_registers
+                    .iter()
+                    .find(|r| r.name == "TVMD")
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                let bgon = vid
+                    .extra_registers
+                    .iter()
+                    .find(|r| r.name == "BGON")
+                    .map(|r| r.value)
+                    .unwrap_or(0);
+                let vdp2_sum = format!(
+                    "{}x{} {} Deint:{} TVMD:${tvmd:04X} BGON:${bgon:04X} SCU-DMA:{}",
+                    vid.tile_atlas_width,
+                    vid.tile_atlas_height,
+                    self.saturn_region_label,
+                    if self.saturn_deinterlace_bob {
+                        "Bob"
+                    } else {
+                        "Weave"
+                    },
+                    bus.scu.dma_transfers,
+                );
+                let disc_tracks = bus
+                    .cdblock
+                    .tray
+                    .active_disc()
+                    .map(|d| d.toc().tracks.len())
+                    .unwrap_or(0);
+                let cd_lbl = if bus.cdblock.has_disc() {
+                    format!(
+                        "Disc({disc_tracks}tr,{}sec{})",
+                        bus.cdblock.sectors_read,
+                        if bus.cdblock.cdda_playing { ",CDDA" } else { "" }
+                    )
+                } else {
+                    String::from("HLE-Smoke")
+                };
+                let scsp_slots = bus.scsp.slots.iter().filter(|s| s.active).count();
+                let scsp_cd_sum = format!(
+                    "SCSP:{scsp_slots}/32 MVOL:{} | CD:{cd_lbl} | Cart:{} Pad:{}",
+                    bus.scsp.mvol,
+                    self.saturn_cart_label,
+                    c.pad_mode.as_str(),
+                );
+                (
+                    Some(cpu_sum),
+                    Some(vdp1_sum),
+                    Some(vdp2_sum),
+                    Some(scsp_cd_sum),
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-saturn"))]
+        let (
+            saturn_cpu_summary,
+            saturn_vdp1_summary,
+            saturn_vdp2_summary,
+            saturn_scsp_cd_summary,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
+        #[cfg(feature = "sys-32x")]
+        let (
+            sega32x_cpu_summary,
+            sega32x_mars_comm_summary,
+            sega32x_vdp_summary,
+            sega32x_audio_summary,
+        ) = self
+            .machine
+            .as_any()
+            .downcast_ref::<Sega32xMachine>()
+            .map(|m32x| {
+                let c = m32x.config();
+                let bus = m32x.bus();
+                self.sega32x_region_label = match m32x.effective_region() {
+                    Sega32xEffectiveRegion::NtscU => String::from("NTSC-U"),
+                    Sega32xEffectiveRegion::NtscJ => String::from("NTSC-J"),
+                    Sega32xEffectiveRegion::Pal => String::from("PAL"),
+                };
+                self.sega32x_six_button = c.pad_mode.is_six_button();
+                self.sega32x_composite_blend = c.video_options.composite_blend;
+                self.sega32x_aden = bus.mars.aden;
+
+                #[cfg(feature = "native-jit")]
+                let jit_lbl = if m32x.use_native_jit() {
+                    format!(
+                        "Cranelift({}/{})",
+                        m32x.master_native_jit().compilations()
+                            + m32x.slave_native_jit().compilations(),
+                        m32x.master_native_jit().jit_hits() + m32x.slave_native_jit().jit_hits()
+                    )
+                } else if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                #[cfg(not(feature = "native-jit"))]
+                let jit_lbl = if c.use_wasm_jit {
+                    String::from("WASM-JIT")
+                } else {
+                    String::from("Stage1-IR")
+                };
+                let cpu_sum = format!(
+                    "68k:${:06X} Z80:${:04X} MSH2:${:08X} SSH2:${:08X} | {jit_lbl}",
+                    m32x.m68k().pc & 0x00FF_FFFF,
+                    m32x.z80().pc,
+                    m32x.master_sh2().pc(),
+                    m32x.slave_sh2().pc(),
+                );
+                let mars = &bus.mars;
+                let mars_comm_sum = format!(
+                    "COMM:[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X}] ADEN:{} FM:{} RV:{} B{} FIFO:{}/8",
+                    mars.comm[0],
+                    mars.comm[1],
+                    mars.comm[2],
+                    mars.comm[3],
+                    mars.comm[4],
+                    mars.comm[5],
+                    mars.comm[6],
+                    mars.comm[7],
+                    u8::from(mars.aden),
+                    u8::from(mars.fm),
+                    u8::from(mars.rv),
+                    mars.rom_bank,
+                    mars.dreq_fifo.len(),
+                );
+                let v32 = &bus.vdp32x;
+                let vdp_sum = format!(
+                    "Mode:{} PRI:{} FS:{} SFT:{} Comp:{} | MD:{}x{} {}",
+                    v32.mode.label(),
+                    u8::from(v32.pri),
+                    v32.front_fb,
+                    u8::from(v32.sft),
+                    if v32.composite_blend { "ON" } else { "OFF" },
+                    bus.md.vdp.active_width(),
+                    bus.md.vdp.active_height(),
+                    self.sega32x_region_label,
+                );
+                let pwm = &bus.pwm;
+                let audio_sum = format!(
+                    "PWM:CTRL=${:04X} CYC={} L:{}/3 R:{}/3 | YM2612+PSG | Pad:{}",
+                    pwm.ctrl,
+                    pwm.cycle,
+                    pwm.left_fifo.len(),
+                    pwm.right_fifo.len(),
+                    if self.sega32x_six_button { "6B" } else { "3B" },
+                );
+                (
+                    Some(cpu_sum),
+                    Some(mars_comm_sum),
+                    Some(vdp_sum),
+                    Some(audio_sum),
+                )
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-32x"))]
+        let (
+            sega32x_cpu_summary,
+            sega32x_mars_comm_summary,
+            sega32x_vdp_summary,
+            sega32x_audio_summary,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -2794,6 +3352,36 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let saturn_slave_registers = if system == SystemId::Saturn && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let saturn_dsp_registers = if system == SystemId::Saturn && cpu_count >= 3 {
+            insp.read_registers(2)
+        } else {
+            Vec::new()
+        };
+        let saturn_m68k_registers = if system == SystemId::Saturn && cpu_count >= 4 {
+            insp.read_registers(3)
+        } else {
+            Vec::new()
+        };
+        let sega32x_z80_registers = if system == SystemId::Sega32x && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let sega32x_msh2_registers = if system == SystemId::Sega32x && cpu_count >= 3 {
+            insp.read_registers(2)
+        } else {
+            Vec::new()
+        };
+        let sega32x_ssh2_registers = if system == SystemId::Sega32x && cpu_count >= 4 {
+            insp.read_registers(3)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -2832,6 +3420,14 @@ impl TuiApp {
             (SystemId::N64, 1) => String::from("RCP RSP"),
             (SystemId::Dc, 0) => String::from("SH-4 (200 MHz)"),
             (SystemId::Dc, 1) => String::from("ARM7DI (AICA)"),
+            (SystemId::Saturn, 0) => String::from("Master SH-2"),
+            (SystemId::Saturn, 1) => String::from("Slave SH-2"),
+            (SystemId::Saturn, 2) => String::from("SCU DSP"),
+            (SystemId::Saturn, 3) => String::from("68EC000 (SCSP)"),
+            (SystemId::Sega32x, 0) => String::from("M68000"),
+            (SystemId::Sega32x, 1) => String::from("Z80 (Sound)"),
+            (SystemId::Sega32x, 2) => String::from("Master SH-2"),
+            (SystemId::Sega32x, 3) => String::from("Slave SH-2"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -2863,6 +3459,12 @@ impl TuiApp {
             md_z80_registers,
             n64_rsp_registers,
             dc_arm7_registers,
+            saturn_slave_registers,
+            saturn_dsp_registers,
+            saturn_m68k_registers,
+            sega32x_z80_registers,
+            sega32x_msh2_registers,
+            sega32x_ssh2_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -2901,6 +3503,14 @@ impl TuiApp {
             dc_pvr2_summary,
             dc_aica_gdrom_summary,
             dc_maple_vmu_summary,
+            saturn_cpu_summary,
+            saturn_vdp1_summary,
+            saturn_vdp2_summary,
+            saturn_scsp_cd_summary,
+            sega32x_cpu_summary,
+            sega32x_mars_comm_summary,
+            sega32x_vdp_summary,
+            sega32x_audio_summary,
         };
     }
 
@@ -2996,10 +3606,13 @@ impl TuiApp {
                 | SystemId::Pc98
                 | SystemId::N64
                 | SystemId::Dc
-        ) || (sys == SystemId::X68k && self.x68k_is_030)
+                | SystemId::Saturn
+        ) || (sys == SystemId::Sega32x && matches!(self.selected_cpu_id, 2 | 3))
+            || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
-        } else if (matches!(sys, SystemId::Snes | SystemId::Md) && self.selected_cpu_id != 1)
+        } else if (matches!(sys, SystemId::Snes | SystemId::Md | SystemId::Sega32x)
+            && self.selected_cpu_id != 1)
             || sys == SystemId::X68k
         {
             6
@@ -3119,10 +3732,12 @@ impl TuiApp {
                 | SystemId::Pc98
                 | SystemId::N64
                 | SystemId::Dc
-        ) || (sys == SystemId::X68k && self.x68k_is_030)
+                | SystemId::Saturn
+        ) || (sys == SystemId::Sega32x && matches!(cpu_id, 2 | 3))
+            || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
-        } else if (matches!(sys, SystemId::Snes | SystemId::Md) && cpu_id != 1)
+        } else if (matches!(sys, SystemId::Snes | SystemId::Md | SystemId::Sega32x) && cpu_id != 1)
             || sys == SystemId::X68k
         {
             6
@@ -3918,6 +4533,19 @@ impl TuiApp {
                 0
             };
             self.current_input.pad_axes[0] = [ax, ay, 0, 0, lt, rt];
+        } else if self.machine.descriptor().id == SystemId::Saturn {
+            let (ax, ay) = self.saturn_analog_xy();
+            let lt = if (mask & button_bits::L) != 0 {
+                32_767
+            } else {
+                0
+            };
+            let rt = if (mask & button_bits::R) != 0 {
+                32_767
+            } else {
+                0
+            };
+            self.current_input.pad_axes[0] = [ax, ay, 0, 0, lt, rt];
         } else {
             self.current_input.pad_axes[0] = [0; 6];
         }
@@ -3989,6 +4617,11 @@ impl TuiApp {
         if self.dc_analog_pulse_frames == 0 {
             self.dc_analog_pulse_x = 0;
             self.dc_analog_pulse_y = 0;
+        }
+        self.saturn_analog_pulse_frames = self.saturn_analog_pulse_frames.saturating_sub(1);
+        if self.saturn_analog_pulse_frames == 0 {
+            self.saturn_analog_pulse_x = 0;
+            self.saturn_analog_pulse_y = 0;
         }
         for cols in &mut self.key_hold_frames {
             for rem in cols.iter_mut() {
@@ -4179,6 +4812,67 @@ impl TuiApp {
         let is_x68k = self.machine.descriptor().id == SystemId::X68k;
         let is_n64 = self.machine.descriptor().id == SystemId::N64;
         let is_dc = self.machine.descriptor().id == SystemId::Dc;
+        let is_saturn = self.machine.descriptor().id == SystemId::Saturn;
+        let is_sega32x = self.machine.descriptor().id == SystemId::Sega32x;
+
+        if is_saturn {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_cpu_view();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_saturn_mesh_smooth();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_saturn_deinterlace();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.cycle_saturn_scale();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.toggle_saturn_pad_mode();
+                return Ok(());
+            }
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                match key.code {
+                    KeyCode::Up => {
+                        self.nudge_saturn_analog(0, -8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Down => {
+                        self.nudge_saturn_analog(0, 8_192);
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.nudge_saturn_analog(-8_192, 0);
+                        return Ok(());
+                    }
+                    KeyCode::Right => {
+                        self.nudge_saturn_analog(8_192, 0);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if is_sega32x {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_cpu_view();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_sega32x_pad_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_sega32x_composite_blend();
+                return Ok(());
+            }
+        }
 
         if is_dc {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
@@ -4648,6 +5342,12 @@ impl TuiApp {
             KeyCode::Char('7') if is_x68k => self.toggle_x68k_layer(2),
             KeyCode::Char('8') if is_x68k => self.toggle_x68k_layer(3),
             KeyCode::Char('9') if is_x68k => self.toggle_x68k_layer(4),
+            KeyCode::Char('5') if is_saturn => {
+                self.press_gamepad_bit(button_bits::C_RIGHT.trailing_zeros() as usize)
+            }
+            KeyCode::Char('6') if is_saturn => {
+                self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize)
+            }
             // Execution controls: Space passes through to Space key on MSX/PC-88/X68k/PC-98, pauses on consoles; `p`/F2 pause everywhere.
             KeyCode::Char(' ') => {
                 if is_msx {
@@ -4924,7 +5624,9 @@ impl TuiApp {
                     || is_pce
                     || is_md
                     || is_x68k
-                    || is_dc =>
+                    || is_dc
+                    || is_saturn
+                    || is_sega32x =>
             {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
@@ -4936,14 +5638,16 @@ impl TuiApp {
                     || is_pce
                     || is_md
                     || is_x68k
-                    || is_dc =>
+                    || is_dc
+                    || is_saturn
+                    || is_sega32x =>
             {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
             KeyCode::Char('a') if is_n64 => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_md || is_x68k => {
+            KeyCode::Char('w') if is_md || is_x68k || is_sega32x => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
             KeyCode::Char('w')
@@ -4954,7 +5658,8 @@ impl TuiApp {
                     || is_psx
                     || is_pce
                     || is_n64
-                    || is_dc =>
+                    || is_dc
+                    || is_saturn =>
             {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
@@ -4968,7 +5673,9 @@ impl TuiApp {
                     || is_md
                     || is_x68k
                     || is_n64
-                    || is_dc =>
+                    || is_dc
+                    || is_saturn
+                    || is_sega32x =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -4996,6 +5703,11 @@ impl TuiApp {
             KeyCode::Char('j') if is_dc => self.pulse_dc_analog(-28_000, 0),
             KeyCode::Char('l') if is_dc => self.pulse_dc_analog(28_000, 0),
             KeyCode::Char('o') if is_dc => self.center_dc_analog(),
+            KeyCode::Char('i') if is_saturn => self.pulse_saturn_analog(0, -28_000),
+            KeyCode::Char('k') if is_saturn => self.pulse_saturn_analog(0, 28_000),
+            KeyCode::Char('j') if is_saturn => self.pulse_saturn_analog(-28_000, 0),
+            KeyCode::Char('l') if is_saturn => self.pulse_saturn_analog(28_000, 0),
+            KeyCode::Char('o') if is_saturn => self.center_saturn_analog(),
             KeyCode::Char('l') if is_nds => self.toggle_nds_lid(),
             KeyCode::Char('t') if is_nds => self.toggle_nds_touch(),
             KeyCode::Char('k') if is_nds => self.pulse_nds_mic_blow(),
@@ -5021,7 +5733,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('s') => {
-                if is_md {
+                if is_md || is_sega32x {
                     self.press_gamepad_bit(button_bits::MODE.trailing_zeros() as usize)
                 } else {
                     self.press_gamepad_bit(button_bits::SELECT.trailing_zeros() as usize)

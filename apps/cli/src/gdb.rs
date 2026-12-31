@@ -14,7 +14,8 @@ use wasmulator_runtime::CheatEngine;
 
 use crate::cli::{
     collect_all_media_slots, parse_firmware_specs, resolve_bool_override,
-    resolve_gb_color_correction, resolve_system_id, DebugArgs,
+    resolve_gb_color_correction, resolve_saturn_pad_mode, resolve_sega32x_pad_mode,
+    resolve_system_id, DebugArgs,
 };
 use crate::error::CliError;
 use crate::factory::{
@@ -130,8 +131,135 @@ fn read_cpu_memory_for_cpu(
     addr: u32,
     out: &mut [u8],
 ) -> usize {
+    let regions = inspector.memory_regions();
+    // Sega Saturn Quad-CPU address routing (Master SH-2, Slave SH-2, SCU DSP, 68EC000 SCSP).
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("wram_h") && r.base_addr == 0x0600_0000)
+    {
+        if cpu_id == 3 {
+            if let Some(scsp) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("scsp_ram"))
+            {
+                if addr < scsp.size {
+                    return inspector.read_memory(scsp.id, addr, out);
+                }
+            }
+        }
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0600_0000..0x0610_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("wram_h"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0600_0000, out);
+            }
+        }
+        if (0x0020_0000..0x0030_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("wram_l"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0020_0000, out);
+            }
+        }
+        if (0x05C0_0000..0x05C8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp1_vram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05C0_0000, out);
+            }
+        }
+        if (0x05E0_0000..0x05E8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_vram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05E0_0000, out);
+            }
+        }
+        if (0x05F0_0000..0x05F0_1000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_cram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05F0_0000, out);
+            }
+        }
+        if (0x05A0_0000..0x05A8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("scsp_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x05A0_0000, out);
+            }
+        }
+        if phys < 0x0008_0000 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bios_rom"))
+            {
+                return inspector.read_memory(r.id, phys, out);
+            }
+        }
+        if (0x0018_0000..0x0018_8000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bup_int"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0018_0000, out);
+            }
+        }
+        if (0x0240_0000..0x0280_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("cart_ram"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0240_0000, out);
+            }
+        }
+    }
+    // Sega 32X Quad-CPU SH-2 address routing (Master SH-2 = cpu 2, Slave SH-2 = cpu 3).
+    if matches!(cpu_id, 2 | 3)
+        && regions
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case("bus_sh2"))
+    {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0600_0000..0x0604_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("sdram_32x"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0600_0000, out);
+            }
+        }
+        if (0x0400_0000..0x0402_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("dram_fb0"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0400_0000, out);
+            }
+        }
+        if (0x0402_0000..0x0404_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("dram_fb1"))
+            {
+                return inspector.read_memory(r.id, phys - 0x0402_0000, out);
+            }
+        }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("bus_sh2"))
+        {
+            return inspector.read_memory(r.id, phys, out);
+        }
+    }
     if cpu_id == 1 {
-        let regions = inspector.memory_regions();
         if regions
             .iter()
             .any(|r| r.name.eq_ignore_ascii_case("sp_dmem"))
@@ -298,6 +426,130 @@ fn write_cpu_memory_for_cpu(
             {
                 return inspector.write_memory(r.id, phys - 0x0020_0000, data);
             }
+        }
+        return 0;
+    }
+    // Sega Saturn Quad-CPU write routing (Master/Slave SH-2, SCU DSP, 68EC000 SCSP).
+    if let Some(wram_h) = regions
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case("wram_h") && r.base_addr == 0x0600_0000)
+    {
+        if cpu_id == 3 {
+            if let Some(scsp) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("scsp_ram"))
+            {
+                if addr < scsp.size {
+                    return inspector.write_memory(scsp.id, addr, data);
+                }
+            }
+        }
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0600_0000..0x0610_0000).contains(&phys) {
+            return inspector.write_memory(wram_h.id, phys - 0x0600_0000, data);
+        }
+        if (0x0020_0000..0x0030_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("wram_l"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0020_0000, data);
+            }
+        }
+        if (0x05C0_0000..0x05C8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp1_vram"))
+            {
+                return inspector.write_memory(r.id, phys - 0x05C0_0000, data);
+            }
+        }
+        if (0x05E0_0000..0x05E8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_vram"))
+            {
+                return inspector.write_memory(r.id, phys - 0x05E0_0000, data);
+            }
+        }
+        if (0x05F0_0000..0x05F0_1000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("vdp2_cram"))
+            {
+                return inspector.write_memory(r.id, phys - 0x05F0_0000, data);
+            }
+        }
+        if (0x05A0_0000..0x05A8_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("scsp_ram"))
+            {
+                return inspector.write_memory(r.id, phys - 0x05A0_0000, data);
+            }
+        }
+        if (0x0018_0000..0x0018_8000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("bup_int"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0018_0000, data);
+            }
+        }
+        if (0x0240_0000..0x0280_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("cart_ram"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0240_0000, data);
+            }
+        }
+        return 0;
+    }
+    // Sega 32X Quad-CPU SH-2 write routing (Master SH-2 = cpu 2, Slave SH-2 = cpu 3).
+    if matches!(cpu_id, 2 | 3)
+        && regions
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case("bus_sh2"))
+    {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x0600_0000..0x0604_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("sdram_32x"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0600_0000, data);
+            }
+        }
+        if (0x0400_0000..0x0402_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("dram_fb0"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0400_0000, data);
+            }
+        }
+        if (0x0402_0000..0x0404_0000).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("dram_fb1"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0402_0000, data);
+            }
+        }
+        if (0x0000_4200..0x0000_4400).contains(&phys) {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("cram_32x"))
+            {
+                return inspector.write_memory(r.id, phys - 0x0000_4200, data);
+            }
+        }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("bus_sh2"))
+        {
+            return inspector.write_memory(r.id, phys, data);
         }
         return 0;
     }
@@ -812,11 +1064,64 @@ pub const SH4_GDB_REGS: &[(&str, &str, u8)] = &[
     ("r7_bank", "R7_BANK", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol Hitachi SH-2 (`sh2`) big-endian register mapping
+/// (`SystemId::Saturn` cpu 0/1 & `SystemId::Sega32x` cpu 2/3):
+/// `R0..R15`, `PC`, `PR`, `GBR`, `VBR`, `MACH`, `MACL`, `SR` = 23 × 32-bit = 92 bytes (184 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const SH2_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("r0", "R0", 32),
+    ("r1", "R1", 32),
+    ("r2", "R2", 32),
+    ("r3", "R3", 32),
+    ("r4", "R4", 32),
+    ("r5", "R5", 32),
+    ("r6", "R6", 32),
+    ("r7", "R7", 32),
+    ("r8", "R8", 32),
+    ("r9", "R9", 32),
+    ("r10", "R10", 32),
+    ("r11", "R11", 32),
+    ("r12", "R12", 32),
+    ("r13", "R13", 32),
+    ("r14", "R14", 32),
+    ("r15", "R15", 32),
+    ("pc", "PC", 32),
+    ("pr", "PR", 32),
+    ("gbr", "GBR", 32),
+    ("vbr", "VBR", 32),
+    ("mach", "MACH", 32),
+    ("macl", "MACL", 32),
+    ("sr", "SR", 32),
+];
+
+/// Canonical GDB Remote Serial Protocol Sega Saturn SCU DSP (`SystemId::Saturn`, thread 3 / cpu 2)
+/// big-endian register mapping: 16 × 32-bit = 64 bytes (128 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const SCU_DSP_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("pc", "PC", 32),
+    ("top", "TOP", 32),
+    ("lop", "LOP", 32),
+    ("ct0", "CT0", 32),
+    ("ct1", "CT1", 32),
+    ("ct2", "CT2", 32),
+    ("ct3", "CT3", 32),
+    ("rx", "RX", 32),
+    ("ry", "RY", 32),
+    ("ac_hi", "AC_HI", 32),
+    ("ac_lo", "AC_LO", 32),
+    ("p_hi", "P_HI", 32),
+    ("p_lo", "P_LO", 32),
+    ("ra0", "RA0", 32),
+    ("wa0", "WA0", 32),
+    ("ppaf", "PPAF", 32),
+];
+
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
     (matches!(system, SystemId::Md | SystemId::X68k) && selected_cpu == 0)
-        || matches!(system, SystemId::N64)
+        || matches!(system, SystemId::N64 | SystemId::Saturn)
+        || (matches!(system, SystemId::Sega32x) && selected_cpu != 1)
 }
 
 /// Resolves the ordered `(gdb_name, inspector_name, bits, value)` GDB RSP register list for `system`.
@@ -864,7 +1169,20 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::Md | SystemId::X68k, 0) => M68K_GDB_REGS
+        (SystemId::Md | SystemId::X68k | SystemId::Sega32x, 0) | (SystemId::Saturn, 3) => {
+            M68K_GDB_REGS
+                .iter()
+                .map(|&(gdb_name, insp_name, bits)| {
+                    let value = regs
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                        .map(|r| u64::from(r.value))
+                        .unwrap_or(0);
+                    (gdb_name.to_string(), insp_name.to_string(), bits, value)
+                })
+                .collect()
+        }
+        (SystemId::Saturn, 0 | 1) | (SystemId::Sega32x, 2 | 3) => SH2_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -875,7 +1193,19 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _) | (SystemId::Md, 1) => Z80_GDB_REGS
+        (SystemId::Saturn, 2) => SCU_DSP_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _)
+        | (SystemId::Md | SystemId::Sega32x, 1) => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -1133,10 +1463,15 @@ fn build_target_xml(
         return xml;
     }
     match (system, selected_cpu) {
-        (SystemId::Md | SystemId::X68k, 0) => xml.push_str("<architecture>m68k</architecture>"),
-        (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _) | (SystemId::Md, 1) => {
-            xml.push_str("<architecture>z80</architecture>")
+        (SystemId::Md | SystemId::X68k | SystemId::Sega32x, 0) | (SystemId::Saturn, 3) => {
+            xml.push_str("<architecture>m68k</architecture>")
         }
+        (SystemId::Saturn, 0 | 1) | (SystemId::Sega32x, 2 | 3) => {
+            xml.push_str("<architecture>sh2</architecture>")
+        }
+        (SystemId::Saturn, 2) => xml.push_str("<architecture>scu-dsp</architecture>"),
+        (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _)
+        | (SystemId::Md | SystemId::Sega32x, 1) => xml.push_str("<architecture>z80</architecture>"),
         (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
         (SystemId::Nds | SystemId::Gba, _) | (SystemId::Dc, 1) => {
             xml.push_str("<architecture>arm</architecture>")
@@ -1149,8 +1484,17 @@ fn build_target_xml(
         || (system == SystemId::Dc && selected_cpu == 1)
     {
         "org.gnu.gdb.arm.core"
-    } else if matches!(system, SystemId::Md | SystemId::X68k) && selected_cpu == 0 {
+    } else if (matches!(system, SystemId::Md | SystemId::X68k | SystemId::Sega32x)
+        && selected_cpu == 0)
+        || (system == SystemId::Saturn && selected_cpu == 3)
+    {
         "org.gnu.gdb.m68k.core"
+    } else if (system == SystemId::Saturn && matches!(selected_cpu, 0 | 1))
+        || (system == SystemId::Sega32x && matches!(selected_cpu, 2 | 3))
+    {
+        "org.gnu.gdb.sh.core"
+    } else if system == SystemId::Saturn && selected_cpu == 2 {
+        "org.wasmulator.saturn.scudsp"
     } else if system == SystemId::Pc98 {
         "org.gnu.gdb.i386.core"
     } else {
@@ -1161,7 +1505,12 @@ fn build_target_xml(
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
         let type_attr = if lower == "pc" || lower == "eip" {
             " type=\"code_ptr\""
-        } else if lower == "sp" || lower == "esp" || lower == "s" || lower == "a7" {
+        } else if lower == "sp"
+            || lower == "esp"
+            || lower == "s"
+            || lower == "a7"
+            || (feature_name == "org.gnu.gdb.sh.core" && lower == "r15")
+        {
             " type=\"data_ptr\""
         } else {
             ""
@@ -1501,8 +1850,10 @@ impl GdbSession {
                                 | SystemId::Psx
                                 | SystemId::N64
                                 | SystemId::Dc
+                                | SystemId::Saturn
                         ) || (matches!(system, SystemId::Md | SystemId::X68k)
                             && self.selected_cpu == 0)
+                            || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
@@ -1544,8 +1895,10 @@ impl GdbSession {
                                 | SystemId::Psx
                                 | SystemId::N64
                                 | SystemId::Dc
+                                | SystemId::Saturn
                         ) || (matches!(system, SystemId::Md | SystemId::X68k)
                             && self.selected_cpu == 0)
+                            || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
                         } else {
@@ -1814,11 +2167,14 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     | SystemId::Pc98
                     | SystemId::N64
                     | SystemId::Dc
-            ) || addr > 0x00FF_FFFF
+                    | SystemId::Saturn
+            ) || (sys_id == SystemId::Sega32x && matches!(selected_cpu, 2 | 3))
+                || addr > 0x00FF_FFFF
             {
                 8
             } else if sys_id == SystemId::Snes
-                || (matches!(sys_id, SystemId::Md | SystemId::X68k) && selected_cpu == 0)
+                || (matches!(sys_id, SystemId::Md | SystemId::X68k | SystemId::Sega32x)
+                    && selected_cpu == 0)
                 || addr > 0xFFFF
             {
                 6
@@ -1856,11 +2212,65 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::N64, 1) => "RSP (RCP)",
                         (SystemId::Dc, 0) => "SH-4 (200 MHz)",
                         (SystemId::Dc, 1) => "ARM7DI (AICA)",
+                        (SystemId::Saturn, 0) => "Master SH-2 (28.63 MHz)",
+                        (SystemId::Saturn, 1) => "Slave SH-2 (28.63 MHz)",
+                        (SystemId::Saturn, 2) => "SCU DSP (14.3 MHz)",
+                        (SystemId::Saturn, 3) => "68EC000 (SCSP)",
+                        (SystemId::Sega32x, 0) => "M68000 (MD)",
+                        (SystemId::Sega32x, 1) => "Z80 (Sound)",
+                        (SystemId::Sega32x, 2) => "Master SH-2 (23 MHz)",
+                        (SystemId::Sega32x, 3) => "Slave SH-2 (23 MHz)",
                         _ => "CPU",
                     }
                 };
                 if let Some(arg) = tokens.get(1) {
-                    let parsed = if matches!(
+                    let parsed = if sys_id == SystemId::Saturn {
+                        if arg.eq_ignore_ascii_case("master")
+                            || arg.eq_ignore_ascii_case("sh2m")
+                            || arg.eq_ignore_ascii_case("msh2")
+                        {
+                            Ok(0u8)
+                        } else if arg.eq_ignore_ascii_case("slave")
+                            || arg.eq_ignore_ascii_case("sh2s")
+                            || arg.eq_ignore_ascii_case("ssh2")
+                        {
+                            Ok(1u8)
+                        } else if arg.eq_ignore_ascii_case("dsp")
+                            || arg.eq_ignore_ascii_case("scu")
+                            || arg.eq_ignore_ascii_case("scudsp")
+                        {
+                            Ok(2u8)
+                        } else if arg.eq_ignore_ascii_case("m68k")
+                            || arg.eq_ignore_ascii_case("68k")
+                            || arg.eq_ignore_ascii_case("scsp")
+                        {
+                            Ok(3u8)
+                        } else {
+                            arg.parse::<u8>()
+                        }
+                    } else if sys_id == SystemId::Sega32x {
+                        if arg.eq_ignore_ascii_case("m68k")
+                            || arg.eq_ignore_ascii_case("68k")
+                            || arg.eq_ignore_ascii_case("main")
+                        {
+                            Ok(0u8)
+                        } else if arg.eq_ignore_ascii_case("z80") || arg.eq_ignore_ascii_case("sub")
+                        {
+                            Ok(1u8)
+                        } else if arg.eq_ignore_ascii_case("master")
+                            || arg.eq_ignore_ascii_case("sh2m")
+                            || arg.eq_ignore_ascii_case("msh2")
+                        {
+                            Ok(2u8)
+                        } else if arg.eq_ignore_ascii_case("slave")
+                            || arg.eq_ignore_ascii_case("sh2s")
+                            || arg.eq_ignore_ascii_case("ssh2")
+                        {
+                            Ok(3u8)
+                        } else {
+                            arg.parse::<u8>()
+                        }
+                    } else if matches!(
                         sys_id,
                         SystemId::Pc88 | SystemId::Md | SystemId::N64 | SystemId::Dc
                     ) && (arg.eq_ignore_ascii_case("main")
@@ -2301,6 +2711,27 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         dc_show_vmu_lcd: resolve_bool_override(args.dc_vmu_lcd, args.no_dc_vmu_lcd),
         dc_maple: args.dc_maple.clone(),
         dc_wasm_jit: args.dc_wasm_jit,
+        saturn_scale: args.saturn_scale,
+        saturn_mesh_smooth: resolve_bool_override(
+            args.saturn_mesh_smooth,
+            args.no_saturn_mesh_smooth,
+        ),
+        saturn_deinterlace_bob: resolve_bool_override(
+            args.saturn_deinterlace_bob,
+            args.no_saturn_deinterlace_bob,
+        ),
+        saturn_cart_slot: args.saturn_cart.clone(),
+        saturn_pad_mode: resolve_saturn_pad_mode(args.saturn_3d_pad, args.no_saturn_3d_pad),
+        saturn_wasm_jit: args.saturn_wasm_jit,
+        sega32x_pad_mode: resolve_sega32x_pad_mode(
+            args.sega32x_six_button,
+            args.no_sega32x_six_button,
+        ),
+        sega32x_composite_blend: resolve_bool_override(
+            args.sega32x_composite,
+            args.no_sega32x_composite,
+        ),
+        sega32x_wasm_jit: args.sega32x_wasm_jit,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

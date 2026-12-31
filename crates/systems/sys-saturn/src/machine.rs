@@ -40,8 +40,8 @@ use wasmulator_runtime::{
     SATURN_CHEAT_REGION_WRAM_H, SATURN_CHEAT_REGION_WRAM_L,
 };
 use wasmulator_saturn_vdp::{
-    clamp_internal_scale, SaturnVideoConfig, Vdp1Regs, VDP1_FB_BYTES, VDP1_VRAM_BYTES,
-    VDP2_VRAM_BYTES,
+    clamp_internal_scale, SaturnVideoConfig, Vdp1CapturedFrame, Vdp1Regs, VDP1_FB_BYTES,
+    VDP1_VRAM_BYTES, VDP2_VRAM_BYTES,
 };
 use wasmulator_sound_scsp::{
     Dsp as ScspDsp, MidiFifo, ScspIntc, Slot as ScspSlot, SCSP_M68K_CYCLES_PER_SAMPLE,
@@ -90,6 +90,9 @@ struct VdpStateSnapshot {
     vdp1_draw_end_irq: bool,
     vdp1_frames_drawn: u64,
     vdp1_cpu_fb_read_requested: bool,
+    vdp1_captured_draw: Vdp1CapturedFrame,
+    vdp1_captured_display: Vdp1CapturedFrame,
+    vdp1_has_swapped_capture: bool,
     vdp2_cram: Vec<u8>,
     vdp2_regs: Vec<u16>,
     vdp2_is_pal: bool,
@@ -100,7 +103,6 @@ struct VdpStateSnapshot {
     vdp2_odd_field: bool,
     vdp2_cram_epoch: u64,
     video_cfg: SaturnVideoConfig,
-    frames_rendered: u64,
 }
 
 /// Guest-only SCSP + 68EC000 sound state serialized WITHOUT duplicating `512 KiB` Sound RAM.
@@ -1394,6 +1396,9 @@ impl Machine for SaturnMachine {
             vdp1_draw_end_irq: self.bus.vdp.vdp1.draw_end_irq,
             vdp1_frames_drawn: self.bus.vdp.vdp1.frames_drawn,
             vdp1_cpu_fb_read_requested: self.bus.vdp.vdp1.cpu_fb_read_requested,
+            vdp1_captured_draw: self.bus.vdp.vdp1.captured_draw.clone(),
+            vdp1_captured_display: self.bus.vdp.vdp1.captured_display.clone(),
+            vdp1_has_swapped_capture: self.bus.vdp.vdp1.has_swapped_capture,
             vdp2_cram: self.bus.vdp.vdp2.cram.clone(),
             vdp2_regs: self.bus.vdp.vdp2.regs.clone(),
             vdp2_is_pal: self.bus.vdp.vdp2.is_pal,
@@ -1404,7 +1409,6 @@ impl Machine for SaturnMachine {
             vdp2_odd_field: self.bus.vdp.vdp2.odd_field,
             vdp2_cram_epoch: self.bus.vdp.vdp2.cram_epoch,
             video_cfg: self.bus.vdp.video_cfg,
-            frames_rendered: self.bus.vdp.frames_rendered,
         };
         writer.write_section_serde("VDP", 1, &vdp_snap)?;
 
@@ -1537,6 +1541,9 @@ impl Machine for SaturnMachine {
         self.bus.vdp.vdp1.draw_end_irq = vdp_snap.vdp1_draw_end_irq;
         self.bus.vdp.vdp1.frames_drawn = vdp_snap.vdp1_frames_drawn;
         self.bus.vdp.vdp1.cpu_fb_read_requested = vdp_snap.vdp1_cpu_fb_read_requested;
+        self.bus.vdp.vdp1.captured_draw = vdp_snap.vdp1_captured_draw;
+        self.bus.vdp.vdp1.captured_display = vdp_snap.vdp1_captured_display;
+        self.bus.vdp.vdp1.has_swapped_capture = vdp_snap.vdp1_has_swapped_capture;
         self.bus.vdp.vdp2.cram = vdp_snap.vdp2_cram;
         self.bus.vdp.vdp2.regs = vdp_snap.vdp2_regs;
         self.bus.vdp.vdp2.is_pal = vdp_snap.vdp2_is_pal;
@@ -1547,7 +1554,6 @@ impl Machine for SaturnMachine {
         self.bus.vdp.vdp2.odd_field = vdp_snap.vdp2_odd_field;
         self.bus.vdp.vdp2.cram_epoch = vdp_snap.vdp2_cram_epoch;
         self.bus.vdp.video_cfg = vdp_snap.video_cfg;
-        self.bus.vdp.frames_rendered = vdp_snap.frames_rendered;
         self.bus.vdp.post_load_restore();
 
         self.m68k.load_state(&scsp_snap.m68k);
