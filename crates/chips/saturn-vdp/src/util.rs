@@ -167,24 +167,30 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
     const P4: u64 = 0x85EB_CA77_C2B2_AE63;
     const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
-    let round = |acc: u64, input: u64| -> u64 {
+    #[inline(always)]
+    fn round(acc: u64, input: u64) -> u64 {
         acc.wrapping_add(input.wrapping_mul(P2))
             .rotate_left(31)
             .wrapping_mul(P1)
-    };
-    let merge_round = |mut acc: u64, val: u64| -> u64 {
+    }
+    #[inline(always)]
+    fn merge_round(mut acc: u64, val: u64) -> u64 {
         let v = round(0, val);
         acc ^= v;
         acc.wrapping_mul(P1).wrapping_add(P4)
-    };
-    let read_u64 = |b: &[u8]| -> u64 {
+    }
+    #[inline(always)]
+    fn read_u64(b: &[u8]) -> u64 {
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    };
-    let read_u32 = |b: &[u8]| -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
+    }
+    #[inline(always)]
+    fn read_u32(b: &[u8]) -> u32 {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
 
     let len = data.len();
-    let mut i = 0usize;
     let mut h64: u64;
+    let rem: &[u8];
 
     if len >= 32 {
         let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
@@ -192,12 +198,13 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(P1);
 
-        while i + 32 <= len {
-            v1 = round(v1, read_u64(&data[i..i + 8]));
-            v2 = round(v2, read_u64(&data[i + 8..i + 16]));
-            v3 = round(v3, read_u64(&data[i + 16..i + 24]));
-            v4 = round(v4, read_u64(&data[i + 24..i + 32]));
-            i += 32;
+        let chunks = data.chunks_exact(32);
+        rem = chunks.remainder();
+        for c in chunks {
+            v1 = round(v1, read_u64(&c[0..8]));
+            v2 = round(v2, read_u64(&c[8..16]));
+            v3 = round(v3, read_u64(&c[16..24]));
+            v4 = round(v4, read_u64(&c[24..32]));
         }
 
         h64 = v1
@@ -211,26 +218,29 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
         h64 = merge_round(h64, v4);
     } else {
         h64 = seed.wrapping_add(P5);
+        rem = data;
     }
 
     h64 = h64.wrapping_add(len as u64);
 
-    while i + 8 <= len {
-        let k1 = round(0, read_u64(&data[i..i + 8]));
+    let mut i = 0usize;
+    let rem_len = rem.len();
+    while i + 8 <= rem_len {
+        let k1 = round(0, read_u64(&rem[i..i + 8]));
         h64 ^= k1;
         h64 = h64.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
         i += 8;
     }
 
-    if i + 4 <= len {
-        let k1 = u64::from(read_u32(&data[i..i + 4])).wrapping_mul(P1);
+    if i + 4 <= rem_len {
+        let k1 = u64::from(read_u32(&rem[i..i + 4])).wrapping_mul(P1);
         h64 ^= k1;
         h64 = h64.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
         i += 4;
     }
 
-    while i < len {
-        h64 ^= u64::from(data[i]).wrapping_mul(P5);
+    while i < rem_len {
+        h64 ^= u64::from(rem[i]).wrapping_mul(P5);
         h64 = h64.rotate_left(11).wrapping_mul(P1);
         i += 1;
     }
@@ -241,4 +251,163 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
     h64 = h64.wrapping_mul(P3);
     h64 ^= h64 >> 32;
     h64
+}
+
+/// Zero-allocation streaming `xxhash64` producing 100% bit-identical digests to [`xxhash64`].
+pub(crate) struct XxHash64 {
+    seed: u64,
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    buf: [u8; 32],
+    buf_len: usize,
+}
+
+impl XxHash64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    #[inline]
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            total_len: 0,
+            v1: seed.wrapping_add(Self::P1).wrapping_add(Self::P2),
+            v2: seed.wrapping_add(Self::P2),
+            v3: seed,
+            v4: seed.wrapping_sub(Self::P1),
+            buf: [0; 32],
+            buf_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    const fn round(acc: u64, input: u64) -> u64 {
+        acc.wrapping_add(input.wrapping_mul(Self::P2))
+            .rotate_left(31)
+            .wrapping_mul(Self::P1)
+    }
+
+    #[inline(always)]
+    const fn merge_round(mut acc: u64, val: u64) -> u64 {
+        let v = Self::round(0, val);
+        acc ^= v;
+        acc.wrapping_mul(Self::P1).wrapping_add(Self::P4)
+    }
+
+    #[inline(always)]
+    fn consume_stripe(&mut self, c: &[u8]) {
+        self.v1 = Self::round(
+            self.v1,
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+        );
+        self.v2 = Self::round(
+            self.v2,
+            u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+        );
+        self.v3 = Self::round(
+            self.v3,
+            u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]),
+        );
+        self.v4 = Self::round(
+            self.v4,
+            u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn write(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.buf_len > 0 {
+            let need = 32 - self.buf_len;
+            if bytes.len() < need {
+                self.buf[self.buf_len..self.buf_len + bytes.len()].copy_from_slice(bytes);
+                self.buf_len += bytes.len();
+                return;
+            }
+            self.buf[self.buf_len..32].copy_from_slice(&bytes[..need]);
+            let stripe = self.buf;
+            self.consume_stripe(&stripe);
+            self.buf_len = 0;
+            bytes = &bytes[need..];
+        }
+        let chunks = bytes.chunks_exact(32);
+        let rem = chunks.remainder();
+        for c in chunks {
+            self.consume_stripe(c);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> u64 {
+        let mut h64 = if self.total_len >= 32 {
+            let mut h = self
+                .v1
+                .rotate_left(1)
+                .wrapping_add(self.v2.rotate_left(7))
+                .wrapping_add(self.v3.rotate_left(12))
+                .wrapping_add(self.v4.rotate_left(18));
+            h = Self::merge_round(h, self.v1);
+            h = Self::merge_round(h, self.v2);
+            h = Self::merge_round(h, self.v3);
+            h = Self::merge_round(h, self.v4);
+            h
+        } else {
+            self.seed.wrapping_add(Self::P5)
+        };
+
+        h64 = h64.wrapping_add(self.total_len);
+        let rem = &self.buf[..self.buf_len];
+        let mut i = 0usize;
+        while i + 8 <= rem.len() {
+            let k1 = Self::round(
+                0,
+                u64::from_le_bytes([
+                    rem[i],
+                    rem[i + 1],
+                    rem[i + 2],
+                    rem[i + 3],
+                    rem[i + 4],
+                    rem[i + 5],
+                    rem[i + 6],
+                    rem[i + 7],
+                ]),
+            );
+            h64 ^= k1;
+            h64 = h64.rotate_left(27).wrapping_mul(Self::P1).wrapping_add(Self::P4);
+            i += 8;
+        }
+        if i + 4 <= rem.len() {
+            let k1 = u64::from(u32::from_le_bytes([
+                rem[i],
+                rem[i + 1],
+                rem[i + 2],
+                rem[i + 3],
+            ]))
+            .wrapping_mul(Self::P1);
+            h64 ^= k1;
+            h64 = h64.rotate_left(23).wrapping_mul(Self::P2).wrapping_add(Self::P3);
+            i += 4;
+        }
+        while i < rem.len() {
+            h64 ^= u64::from(rem[i]).wrapping_mul(Self::P5);
+            h64 = h64.rotate_left(11).wrapping_mul(Self::P1);
+            i += 1;
+        }
+        h64 ^= h64 >> 33;
+        h64 = h64.wrapping_mul(Self::P2);
+        h64 ^= h64 >> 29;
+        h64 = h64.wrapping_mul(Self::P3);
+        h64 ^= h64 >> 32;
+        h64
+    }
 }

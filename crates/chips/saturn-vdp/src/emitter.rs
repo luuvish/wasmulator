@@ -24,8 +24,7 @@
 //!     `BindVirtualRtt(0, 1)`) -> VDP2 front-priority overlay plane (`tex_mode = 2.0`,
 //!     alpha mask where `vdp2_priority > vdp1_priority`).
 
-use alloc::collections::BTreeSet;
-use alloc::vec;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 #[cfg(feature = "serde")]
@@ -247,13 +246,6 @@ struct PassBatch {
     index_count: u32,
 }
 
-struct PendingUpload {
-    content_hash: u64,
-    width: u16,
-    height: u16,
-    rgba: Vec<u8>,
-}
-
 /// Deterministic `WGP1` Emitter producing locked `SHADER_SATURN_VDP1` (`id = 6`) two-pass
 /// Virtual RTT (`rt = 1`) -> Primary Display (`rt = 0`) command streams.
 #[derive(Clone, Debug, Default)]
@@ -263,6 +255,11 @@ pub struct SaturnWgp1Emitter {
     batches: Vec<PassBatch>,
     scratch_vtx: Vec<u8>,
     scratch_idx: Vec<u8>,
+    scratch_tex_hashes: Vec<u64>,
+    scratch_tex_rgba: Vec<u8>,
+    /// Cache mapping `(raw_hash, cram_epoch, sp_decode_key)` -> decoded RGBA8888 content hash
+    /// so unchanged VDP1 textures skip per-texel CRAM decoding and hashing on subsequent frames.
+    tex_hash_cache: BTreeMap<(u64, u64, u16), u64>,
     uploaded_hashes: BTreeSet<u64>,
 }
 
@@ -274,6 +271,9 @@ impl SaturnWgp1Emitter {
             batches: Vec::with_capacity(64),
             scratch_vtx: Vec::with_capacity(1024 * SHADER_SATURN_VDP1_VERTEX_STRIDE as usize),
             scratch_idx: Vec::with_capacity(2048 * 2),
+            scratch_tex_hashes: Vec::with_capacity(64),
+            scratch_tex_rgba: Vec::with_capacity(4096),
+            tex_hash_cache: BTreeMap::new(),
             uploaded_hashes: BTreeSet::new(),
         }
     }
@@ -281,6 +281,7 @@ impl SaturnWgp1Emitter {
     /// Clears the host-uploaded texture hash cache (forces full re-upload on next frame).
     pub fn invalidate_texture_cache(&mut self) {
         self.uploaded_hashes.clear();
+        self.tex_hash_cache.clear();
     }
 
     /// Emits Pass 0 (`rt = 1` VDP1 Virtual RTT) and Pass 1 (`rt = 0` VDP2 + Virtual RTT composite)
@@ -300,6 +301,10 @@ impl SaturnWgp1Emitter {
 
         if self.uploaded_hashes.len() > MAX_UPLOADED_TEX_HASHES {
             self.uploaded_hashes.clear();
+            self.tex_hash_cache.clear();
+        }
+        if self.tex_hash_cache.len() > MAX_UPLOADED_TEX_HASHES {
+            self.tex_hash_cache.clear();
         }
 
         let base_w_u16 = composite.width.max(1);
@@ -314,29 +319,69 @@ impl SaturnWgp1Emitter {
             0
         };
 
-        // 1. Resolve all captured VDP1 sprite textures through VDP2 CRAM into RGBA8888 uploads.
-        let mut tex_hashes: Vec<u64> = Vec::with_capacity(vdp1_frame.textures.len());
-        let mut pending_uploads: Vec<PendingUpload> = Vec::new();
+        // 1. Resolve all captured VDP1 sprite textures through VDP2 CRAM and emit any new
+        //    UploadTexture commands directly BEFORE BeginPass (zero per-frame heap allocations).
+        self.scratch_tex_hashes.clear();
+        let sp_type = (vdp2.reg(vdp2_reg::SPCTL) & 0x7) as u8;
+        let col_mask: usize = match sp_type {
+            4 | 6 => 0x3FF,
+            7 => 0x1FF,
+            _ => 0x7FF,
+        };
+        let cram_bank = (((vdp2.reg(vdp2_reg::CRAOFB) >> 4) & 7) as usize) << 8;
+        let sp_decode_key = u16::from(sp_type) | (((cram_bank >> 8) as u16) << 3);
+        let cram_lut = vdp2.cram_rgba_lut_if_fresh();
+
         for tex in &vdp1_frame.textures {
-            let mut rgba = vec![0u8; tex.width as usize * tex.height as usize * 4];
-            for (i, &raw) in tex.raw_pixels.iter().enumerate() {
-                let c = decode_vdp1_texel_rgba8888(vdp2, raw, tex.transparent_pixel_disable);
-                let o = i * 4;
-                rgba[o..o + 4].copy_from_slice(&c);
+            let cache_key = (tex.raw_hash, vdp2.cram_epoch, sp_decode_key);
+            if let Some(&cached_hash) = self.tex_hash_cache.get(&cache_key) {
+                if self.uploaded_hashes.contains(&cached_hash) {
+                    self.scratch_tex_hashes.push(cached_hash);
+                    continue;
+                }
             }
-            let hash = hash_rgba_texture(tex.width, tex.height, &rgba, 0x5644_5031_5350_5201);
-            tex_hashes.push(hash);
+
+            let byte_len = tex.width as usize * tex.height as usize * 4;
+            self.scratch_tex_rgba.resize(byte_len, 0);
+            let spd = tex.transparent_pixel_disable;
+            for (i, &raw) in tex.raw_pixels.iter().enumerate() {
+                let c = if raw == 0 && !spd {
+                    [0, 0, 0, 0]
+                } else if (raw & 0x8000) != 0 {
+                    decode_saturn_rgb555(raw, 255)
+                } else {
+                    let col_idx = (raw as usize) & col_mask;
+                    if let Some(lut) = cram_lut {
+                        lut[(cram_bank + col_idx) & 0x7FF].to_ne_bytes()
+                    } else {
+                        vdp2.cram_color_rgba(cram_bank + col_idx)
+                    }
+                };
+                let o = i * 4;
+                self.scratch_tex_rgba[o..o + 4].copy_from_slice(&c);
+            }
+            let hash = hash_rgba_texture(
+                tex.width,
+                tex.height,
+                &self.scratch_tex_rgba[..byte_len],
+                0x5644_5031_5350_5201,
+            );
+            self.scratch_tex_hashes.push(hash);
+            self.tex_hash_cache.insert(cache_key, hash);
             if self.uploaded_hashes.insert(hash) {
-                pending_uploads.push(PendingUpload {
-                    content_hash: hash,
-                    width: tex.width,
-                    height: tex.height,
-                    rgba,
-                });
+                out.push_upload_texture(
+                    hash,
+                    tex.width,
+                    tex.height,
+                    TEX_FORMAT_RGBA8888,
+                    0,
+                    &self.scratch_tex_rgba[..byte_len],
+                );
             }
         }
 
-        // 2. Hash & schedule VDP2 Back-Priority and Front-Priority Overlay textures.
+        // 2. Hash & directly upload VDP2 Back-Priority and Front-Priority Overlay textures
+        //    (format = 0 RGBA8888, flags = 0 clamp+nearest) with zero intermediate clones!
         let vdp2_back_hash = hash_rgba_texture(
             base_w_u16,
             base_h_u16,
@@ -344,12 +389,14 @@ impl SaturnWgp1Emitter {
             0x5644_5032_4241_434B,
         );
         if self.uploaded_hashes.insert(vdp2_back_hash) {
-            pending_uploads.push(PendingUpload {
-                content_hash: vdp2_back_hash,
-                width: base_w_u16,
-                height: base_h_u16,
-                rgba: composite.vdp2_back_rgba.clone(),
-            });
+            out.push_upload_texture(
+                vdp2_back_hash,
+                base_w_u16,
+                base_h_u16,
+                TEX_FORMAT_RGBA8888,
+                0,
+                &composite.vdp2_back_rgba,
+            );
         }
 
         let vdp2_front_hash = if composite.has_front_overlay {
@@ -360,35 +407,26 @@ impl SaturnWgp1Emitter {
                 0x5644_5032_4652_4E54,
             );
             if self.uploaded_hashes.insert(h) {
-                pending_uploads.push(PendingUpload {
-                    content_hash: h,
-                    width: base_w_u16,
-                    height: base_h_u16,
-                    rgba: composite.vdp2_front_rgba.clone(),
-                });
+                out.push_upload_texture(
+                    h,
+                    base_w_u16,
+                    base_h_u16,
+                    TEX_FORMAT_RGBA8888,
+                    0,
+                    &composite.vdp2_front_rgba,
+                );
             }
             Some(h)
         } else {
             None
         };
 
-        // Upload all new textures BEFORE BeginPass (format = 0 RGBA8888, flags = 0 clamp+nearest).
-        for up in &pending_uploads {
-            out.push_upload_texture(
-                up.content_hash,
-                up.width,
-                up.height,
-                TEX_FORMAT_RGBA8888,
-                0,
-                &up.rgba,
-            );
-        }
-
         // ---- PASS 0: VDP1 Virtual RTT (render_target_id = 1) ----
         self.vertices.clear();
         self.indices.clear();
         self.batches.clear();
 
+        let tex_hashes = core::mem::take(&mut self.scratch_tex_hashes);
         let prim_count = vdp1_frame.primitives.len();
         for (idx, prim) in vdp1_frame.primitives.iter().enumerate() {
             let depth_z = 1.0 - ((idx + 1) as f32) / ((prim_count + 2) as f32);
@@ -405,6 +443,7 @@ impl SaturnWgp1Emitter {
                 vdp2,
             );
         }
+        self.scratch_tex_hashes = tex_hashes;
 
         let vdp1_clear_rgba = if (vdp1_frame.ewdr & 0x8000) != 0 {
             u32::from_le_bytes(decode_saturn_rgb555(vdp1_frame.ewdr, 255))
@@ -444,18 +483,22 @@ impl SaturnWgp1Emitter {
         out.push_set_viewport(0.0, 0.0, base_w, base_h, 0.0, 1.0);
         out.push_set_scissor(0, 0, base_w_u16, base_h_u16);
 
-        // Pack 3 fullscreen quads (or 2 when no front overlay) in one UploadVertices/UploadIndices.
-        let mut p1_verts: Vec<SaturnVdp1Vertex> = Vec::with_capacity(12);
-        let mut p1_indices: Vec<u16> = Vec::with_capacity(18);
+        // Pack 3 fullscreen quads (or 2 when no front overlay) on stack with zero heap allocations.
+        let mut p1_verts = [SaturnVdp1Vertex::default(); 12];
+        let mut p1_vlen = 0usize;
+        let mut p1_indices = [0u16; 18];
+        let mut p1_ilen = 0usize;
 
-        let push_fullscreen_quad = |verts: &mut Vec<SaturnVdp1Vertex>,
-                                    idxs: &mut Vec<u16>,
+        let push_fullscreen_quad = |verts: &mut [SaturnVdp1Vertex; 12],
+                                    vlen: &mut usize,
+                                    idxs: &mut [u16; 18],
+                                    ilen: &mut usize,
                                     depth_z: f32,
                                     tmode: f32,
                                     alpha: f32|
          -> u32 {
-            let base_v = verts.len() as u16;
-            let first_i = idxs.len() as u32;
+            let base_v = *vlen as u16;
+            let first_i = *ilen as u32;
             let corners = [
                 ([-1.0f32, 1.0], [0.0f32, 0.0]),
                 ([1.0, 1.0], [1.0, 0.0]),
@@ -463,13 +506,14 @@ impl SaturnWgp1Emitter {
                 ([-1.0, -1.0], [0.0, 1.0]),
             ];
             for (xy, uv) in corners {
-                verts.push(SaturnVdp1Vertex {
+                verts[*vlen] = SaturnVdp1Vertex {
                     pos: [xy[0], xy[1], depth_z, 1.0],
                     uv_tex: [uv[0], uv[1], tmode, 0.0],
                     gouraud_color: [0.0, 0.0, 0.0, alpha],
-                });
+                };
+                *vlen += 1;
             }
-            idxs.extend_from_slice(&[
+            idxs[*ilen..*ilen + 6].copy_from_slice(&[
                 base_v,
                 base_v + 1,
                 base_v + 2,
@@ -477,11 +521,19 @@ impl SaturnWgp1Emitter {
                 base_v + 2,
                 base_v + 3,
             ]);
+            *ilen += 6;
             first_i
         };
 
-        let back_first_idx =
-            push_fullscreen_quad(&mut p1_verts, &mut p1_indices, 0.9, tex_mode::VDP2_PLANE, 1.0);
+        let back_first_idx = push_fullscreen_quad(
+            &mut p1_verts,
+            &mut p1_vlen,
+            &mut p1_indices,
+            &mut p1_ilen,
+            0.9,
+            tex_mode::VDP2_PLANE,
+            1.0,
+        );
 
         // Compute Sprite layer VDP2 Color Offset & Color Calculation parameters for the RTT blit.
         let sp_off = vdp2.color_offset_for_layer(6);
@@ -506,7 +558,9 @@ impl SaturnWgp1Emitter {
         };
         let rtt_first_idx = push_fullscreen_quad(
             &mut p1_verts,
+            &mut p1_vlen,
             &mut p1_indices,
+            &mut p1_ilen,
             0.5,
             tex_mode::VDP1_RTT_BLIT,
             1.0,
@@ -515,7 +569,9 @@ impl SaturnWgp1Emitter {
         let front_first_idx = vdp2_front_hash.map(|_| {
             push_fullscreen_quad(
                 &mut p1_verts,
+                &mut p1_vlen,
                 &mut p1_indices,
+                &mut p1_ilen,
                 0.1,
                 tex_mode::VDP2_PLANE,
                 1.0,
@@ -523,19 +579,19 @@ impl SaturnWgp1Emitter {
         });
 
         self.scratch_vtx.clear();
-        for v in &p1_verts {
+        for v in &p1_verts[..p1_vlen] {
             v.write_le_bytes(&mut self.scratch_vtx);
         }
         self.scratch_idx.clear();
-        for &i in &p1_indices {
+        for &i in &p1_indices[..p1_ilen] {
             self.scratch_idx.extend_from_slice(&i.to_le_bytes());
         }
         out.push_upload_vertices(
             SHADER_SATURN_VDP1_VERTEX_STRIDE,
-            p1_verts.len() as u32,
+            p1_vlen as u32,
             &self.scratch_vtx,
         );
-        out.push_upload_indices(INDEX_FORMAT_U16, p1_indices.len() as u32, &self.scratch_idx);
+        out.push_upload_indices(INDEX_FORMAT_U16, p1_ilen as u32, &self.scratch_idx);
 
         // Draw 1: VDP2 Back-Priority RGBA8888 plane (`tex_mode = 2.0`, `opaque`)
         let back_pflags =

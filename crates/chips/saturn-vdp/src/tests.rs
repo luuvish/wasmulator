@@ -1107,3 +1107,190 @@ fn vdp2_nbg2_nbg3_2x2_cells_line_color_screen_sprite_window_and_rbg1() {
     // At (18,2): NBG3 blue (0,0,255) blended 50/50 with Line Color white (255,255,255) = (127,127,255)!
     assert_eq!(px(18, 2), [127, 127, 255, 255]);
 }
+
+#[test]
+fn streaming_xxhash64_matches_slice_xxhash64_bit_exact() {
+    let seed = 0x5341_5456_4450_3101u64;
+    let mut data = Vec::with_capacity(256);
+    for i in 0..256usize {
+        data.push((i.wrapping_mul(37).wrapping_add(13)) as u8);
+    }
+    for len in [0usize, 1, 3, 4, 7, 8, 15, 31, 32, 33, 63, 64, 95, 127, 256] {
+        let expected = xxhash64(&data[..len], seed);
+        for chunk_sz in [1usize, 2, 3, 7, 16, 32, 64] {
+            let mut h = util::XxHash64::new(seed);
+            for chunk in data[..len].chunks(chunk_sz) {
+                h.write(chunk);
+            }
+            assert_eq!(
+                h.finish(),
+                expected,
+                "streaming xxhash64 mismatch at len={len}, chunk={chunk_sz}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vdp2_cram_lut_cache_tracks_modes_writes_and_post_load_invalidation() {
+    let mut vdp2 = Vdp2::new();
+
+    // Mode 0: 1024 mirrored RGB555
+    vdp2.reg_write_u16(vdp2_reg::RAMCTL, 0x0000);
+    let c0 = encode_saturn_rgb555(31, 10, 5, false);
+    vdp2.cram_write_u16(6, c0); // index 3
+    let lut0 = *vdp2.ensure_cram_rgba_lut();
+    assert_eq!(lut0[3].to_ne_bytes(), decode_saturn_rgb555(c0, 255));
+    assert_eq!(lut0[1027].to_ne_bytes(), decode_saturn_rgb555(c0, 255));
+
+    // Mode 1: 2048 full RGB555 (upper half distinct from lower half)
+    vdp2.reg_write_u16(vdp2_reg::RAMCTL, 0x1000);
+    let c1 = encode_saturn_rgb555(4, 28, 30, false);
+    vdp2.cram_write_u16(1027 * 2, c1);
+    let lut1 = *vdp2.ensure_cram_rgba_lut();
+    assert_eq!(lut1[3].to_ne_bytes(), decode_saturn_rgb555(c0, 255));
+    assert_eq!(lut1[1027].to_ne_bytes(), decode_saturn_rgb555(c1, 255));
+
+    // Mode 2: 1024 RGB888
+    vdp2.reg_write_u16(vdp2_reg::RAMCTL, 0x2000);
+    vdp2.cram_write_u32(12, encode_saturn_rgb888(12, 134, 245, false)); // index 3
+    let lut2 = *vdp2.ensure_cram_rgba_lut();
+    assert_eq!(lut2[3].to_ne_bytes(), [12, 134, 245, 255]);
+    assert_eq!(lut2[1027].to_ne_bytes(), [12, 134, 245, 255]);
+
+    // Simulate SaveState direct RAM overwrite + post_load_restore() invalidation
+    vdp2.cram[12..16].copy_from_slice(&encode_saturn_rgb888(99, 88, 77, false).to_be_bytes());
+    vdp2.post_load_restore();
+    assert!(vdp2.cram_rgba_lut_if_fresh().is_none());
+    let lut3 = *vdp2.ensure_cram_rgba_lut();
+    assert_eq!(lut3[3].to_ne_bytes(), [99, 88, 77, 255]);
+}
+
+#[test]
+fn vdp2_composite_reuses_buffers_and_clears_front_overlay_across_frames() {
+    let mut vdp = SaturnVdp::new();
+    setup_basic_vdp2(&mut vdp, 4); // Sprite pri = 4
+    vdp.vdp2.reg_write_u16(vdp2_reg::BGON, 0x0001); // NBG0
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRINA, 0x0006); // NBG0 pri = 6 (> Sprite pri 4)
+    vdp.vdp2.reg_write_u16(vdp2_reg::PNCN0, 0x8000); // 1-word PNB
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPABN0, 0x0101);
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPCDN0, 0x0101);
+    vdp.vdp2.cram_write_u16(2, encode_saturn_rgb555(31, 0, 0, false));
+    for b in 0..32u32 {
+        vdp.vdp2.vram_write_u8(0x0020 + b, 0x11);
+    }
+    vdp.vdp2.vram_write_u16(0x02000, 0x0001);
+
+    // Draw a sprite at (0..=7, 0..=7) under NBG0 -> creates front overlay
+    let blue = encode_saturn_rgb555(0, 0, 31, true);
+    vdp.vdp1.fb_write_u16(0, blue);
+    vdp.vdp1_swap_framebuffers();
+
+    let ptr_rgba_1 = {
+        let out = vdp.render_frame();
+        assert!(out.has_front_overlay);
+        assert_eq!(out.vdp2_front_rgba[3], 255);
+        out.rgba.as_ptr()
+    };
+
+    // Lower NBG0 priority below Sprite -> front overlay must clear cleanly while reusing buffers!
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRINA, 0x0002);
+    let ptr_rgba_2 = {
+        let out = vdp.render_frame();
+        assert!(!out.has_front_overlay);
+        assert_eq!(out.vdp2_front_rgba[3], 0);
+        assert_eq!(&out.rgba[0..4], &[0, 0, 255, 255]);
+        out.rgba.as_ptr()
+    };
+    assert_eq!(
+        ptr_rgba_1, ptr_rgba_2,
+        "render_frame must reuse last_composite buffer without reallocating"
+    );
+}
+
+#[test]
+fn vdp2_fast_paths_match_general_paths_bit_exact_for_nbg_and_rbg() {
+    let mut vdp = SaturnVdp::new();
+    vdp.vdp2.reg_write_u16(vdp2_reg::TVMD, 0x8000); // 320x224
+    vdp.vdp2.reg_write_u16(vdp2_reg::BGON, 0x0011); // NBG0 + RBG0
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRINA, 0x0004); // NBG0 pri 4
+    vdp.vdp2.reg_write_u16(vdp2_reg::PRIR, 0x0002); // RBG0 pri 2
+    vdp.vdp2.reg_write_u16(vdp2_reg::PNCN0, 0x8000); // 1-word PNB
+    vdp.vdp2.reg_write_u16(vdp2_reg::PNCR, 0x8000);
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPABN0, 0x0101);
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPCDN0, 0x0101);
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPABRA, 0x0202);
+    vdp.vdp2.reg_write_u16(vdp2_reg::MPCDRA, 0x0202);
+    vdp.vdp2.reg_write_u16(vdp2_reg::SCXIN0, 5); // Non-tile-aligned scroll!
+    vdp.vdp2.reg_write_u16(vdp2_reg::SCYIN0, 3);
+    vdp.vdp2.reg_write_u16(vdp2_reg::RPTAL, (0x08000 >> 1) as u16);
+
+    for i in 1..16u16 {
+        vdp.vdp2
+            .cram_write_u16(u32::from(i) * 2, encode_saturn_rgb555((i * 2) as u8, (31 - i) as u8, i as u8, false));
+    }
+    // Tile 1 (asymmetric pattern with H/V flip sensitivity and transparent nibbles)
+    for y in 0..8u32 {
+        for bx in 0..4u32 {
+            let hi = ((y + bx) % 5) as u8;
+            let lo = ((y * 2 + bx + 1) % 6) as u8;
+            vdp.vdp2.vram_write_u8(0x0020 + y * 4 + bx, (hi << 4) | lo);
+        }
+    }
+    // Fill NBG0 and RBG0 pages with mixed flips and palettes
+    for idx in 0..256u32 {
+        let flips = ((idx & 3) << 10) as u16;
+        vdp.vdp2.vram_write_u16(0x02000 + idx * 2, flips | 0x0001);
+        vdp.vdp2.vram_write_u16(0x04000 + idx * 2, flips | 0x0001);
+    }
+    write_rot_table(
+        &mut vdp.vdp2,
+        0x08000,
+        -12.5,
+        7.25,
+        0.125,
+        0.95,
+        0.875,
+        -0.25,
+        [0.875, -0.25, 0.0, 0.25, 0.875, 0.0],
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+
+    // Render via unwindowed fast paths
+    let fast_rgba = vdp.render_frame().rgba.clone();
+
+    // Enable an all-screen W0 window [0..=639, 0..=223] on both NBG0 & RBG0 to force the general path!
+    vdp.vdp2.reg_write_u16(vdp2_reg::WPSX0, 0);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WPEX0, 700);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WPSY0, 0);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WPEY0, 223);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLA, 0x0003); // NBG0 inside W0
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLC, 0x0003); // RBG0 inside W0
+    let general_rgba = vdp.render_frame().rgba.clone();
+
+    assert_eq!(
+        fast_rgba, general_rgba,
+        "NBG0/RBG0 4bpp fast paths must match general paths 100% bit-for-bit"
+    );
+
+    // Also verify 8bpp (256-color) + CNSM=1 fast paths match general paths 100% bit-for-bit!
+    vdp.vdp2.reg_write_u16(vdp2_reg::CHCTLA, 0x0010); // NBG0 8bpp cell
+    vdp.vdp2.reg_write_u16(vdp2_reg::CHCTLB, 0x1000); // RBG0 8bpp cell
+    vdp.vdp2.reg_write_u16(vdp2_reg::PNCN0, 0xC000); // 1-word PNB + CNSM=1
+    vdp.vdp2.reg_write_u16(vdp2_reg::PNCR, 0xC000);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLA, 0x0000);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLC, 0x0000);
+    let fast_8bpp = vdp.render_frame().rgba.clone();
+
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLA, 0x0003);
+    vdp.vdp2.reg_write_u16(vdp2_reg::WCTLC, 0x0003);
+    let general_8bpp = vdp.render_frame().rgba.clone();
+    assert_eq!(
+        fast_8bpp, general_8bpp,
+        "NBG0/RBG0 8bpp+CNSM fast paths must match general paths 100% bit-for-bit"
+    );
+}

@@ -7,11 +7,10 @@
 //! `q_persp` weights for distorted quads) for the locked `WGP1` `SHADER_SATURN_VDP1` emitter.
 
 use alloc::vec;
-use alloc::vec::Vec;
 
 use crate::util::{
     clamp_i32, decode_gouraud_5bit, rgb555_apply_gouraud, rgb555_half_blend, rgb555_half_lum,
-    xxhash64,
+    XxHash64,
 };
 use crate::vdp1::{
     Vdp1, Vdp1CapturedPrimitive, Vdp1CapturedTexture, Vdp1ClipMode, Vdp1Command, Vdp1PrimKind,
@@ -83,15 +82,17 @@ pub fn decode_vdp1_sprite_raw(vram: &[u8], cmd: &Vdp1Command) -> Option<Vdp1Capt
     }
 
     let mut raw_pixels = vec![0u16; w * h];
-    for row in 0..h {
-        let mut end_codes_seen = 0u8;
-        for col in 0..w {
-            let dst_idx = row * w + col;
-            match cm {
-                0 | 1 => {
-                    // 4bpp (16 colors): 2 pixels per byte (high nibble = even x, low nibble = odd x).
-                    let byte_addr = (base + (row * w + col) / 2) & (VDP1_VRAM_BYTES - 1);
-                    let byte = vram[byte_addr];
+    let vram_mask = VDP1_VRAM_BYTES - 1;
+    match cm {
+        0 | 1 => {
+            let is_clut = cm == 1;
+            let color_bank = cmdcolr & 0xFFF0;
+            for row in 0..h {
+                let mut end_codes_seen = 0u8;
+                let row_px = row * w;
+                for col in 0..w {
+                    let px_idx = row_px + col;
+                    let byte = vram[(base + (px_idx >> 1)) & vram_mask];
                     let nib = if (col & 1) == 0 {
                         (byte >> 4) & 0xF
                     } else {
@@ -107,16 +108,27 @@ pub fn decode_vdp1_sprite_raw(vram: &[u8], cmd: &Vdp1Command) -> Option<Vdp1Capt
                     if !spd && nib == 0 {
                         continue;
                     }
-                    raw_pixels[dst_idx] = if cm == 0 {
-                        (cmdcolr & 0xFFF0) | (nib as u16)
-                    } else {
+                    raw_pixels[px_idx] = if is_clut {
                         lut[nib as usize]
+                    } else {
+                        color_bank | (nib as u16)
                     };
                 }
-                2..=4 => {
-                    // 8bpp (64 / 128 / 256 color bank).
-                    let byte_addr = (base + row * w + col) & (VDP1_VRAM_BYTES - 1);
-                    let px = vram[byte_addr];
+            }
+        }
+        2..=4 => {
+            let mask: u16 = match cm {
+                2 => 0x003F,
+                3 => 0x007F,
+                _ => 0x00FF,
+            };
+            let color_bank = cmdcolr & !mask;
+            for row in 0..h {
+                let mut end_codes_seen = 0u8;
+                let row_px = row * w;
+                for col in 0..w {
+                    let px_idx = row_px + col;
+                    let px = vram[(base + px_idx) & vram_mask];
                     if !ecd && px == 0xFF {
                         end_codes_seen += 1;
                         if end_codes_seen >= 2 {
@@ -127,17 +139,18 @@ pub fn decode_vdp1_sprite_raw(vram: &[u8], cmd: &Vdp1Command) -> Option<Vdp1Capt
                     if !spd && px == 0 {
                         continue;
                     }
-                    let mask: u16 = match cm {
-                        2 => 0x003F,
-                        3 => 0x007F,
-                        _ => 0x00FF,
-                    };
-                    raw_pixels[dst_idx] = (cmdcolr & !mask) | ((px as u16) & mask);
+                    raw_pixels[px_idx] = color_bank | ((px as u16) & mask);
                 }
-                5 => {
-                    // 16bpp direct RGB555.
-                    let byte_addr = (base + (row * w + col) * 2) & (VDP1_VRAM_BYTES - 1);
-                    let p1 = (byte_addr + 1) & (VDP1_VRAM_BYTES - 1);
+            }
+        }
+        5 => {
+            for row in 0..h {
+                let mut end_codes_seen = 0u8;
+                let row_px = row * w;
+                for col in 0..w {
+                    let px_idx = row_px + col;
+                    let byte_addr = (base + px_idx * 2) & vram_mask;
+                    let p1 = (byte_addr + 1) & vram_mask;
                     let px = u16::from_be_bytes([vram[byte_addr], vram[p1]]);
                     if !ecd && px == 0x7FFF {
                         end_codes_seen += 1;
@@ -149,24 +162,27 @@ pub fn decode_vdp1_sprite_raw(vram: &[u8], cmd: &Vdp1Command) -> Option<Vdp1Capt
                     if !spd && px == 0x0000 {
                         continue;
                     }
-                    raw_pixels[dst_idx] = px;
+                    raw_pixels[px_idx] = px;
                 }
-                _ => {}
             }
         }
+        _ => {}
     }
 
-    // Compute deterministic 64-bit hash over texture dimensions + SPD + raw pixel words.
-    let mut hash_buf = Vec::with_capacity(8 + raw_pixels.len() * 2);
-    hash_buf.extend_from_slice(&(w as u16).to_le_bytes());
-    hash_buf.extend_from_slice(&(h as u16).to_le_bytes());
-    hash_buf.push(u8::from(spd));
-    hash_buf.push(cm);
-    hash_buf.extend_from_slice(&cmdcolr.to_le_bytes());
+    // Compute deterministic 64-bit hash over texture dimensions + SPD + raw pixel words
+    // using zero-allocation streaming xxhash64 (100% bit-identical to buffered xxhash64).
+    let mut hasher = XxHash64::new(0x5341_5456_4450_3101);
+    let mut hdr = [0u8; 8];
+    hdr[0..2].copy_from_slice(&(w as u16).to_le_bytes());
+    hdr[2..4].copy_from_slice(&(h as u16).to_le_bytes());
+    hdr[4] = u8::from(spd);
+    hdr[5] = cm;
+    hdr[6..8].copy_from_slice(&cmdcolr.to_le_bytes());
+    hasher.write(&hdr);
     for &p in &raw_pixels {
-        hash_buf.extend_from_slice(&p.to_le_bytes());
+        hasher.write(&p.to_le_bytes());
     }
-    let raw_hash = xxhash64(&hash_buf, 0x5341_5456_4450_3101);
+    let raw_hash = hasher.finish();
 
     Some(Vdp1CapturedTexture {
         width: w as u16,
@@ -324,6 +340,7 @@ impl Vdp1 {
     /// checkerboard/smooth-alpha, Gouraud shading, half-luminance, half-transparent, shadow,
     /// and `MON` MSB-on shadow flags.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn plot_pixel(
         &mut self,
         x: i32,
@@ -347,11 +364,12 @@ impl Vdp1 {
         let uy = y as usize;
         let is_8bpp = self.regs.is_8bpp();
         let stride = self.regs.fb_stride_pixels();
+        let fb = &mut self.fb[self.draw_fb_idx];
 
         if is_8bpp {
             let off = uy * stride + ux;
             if off < VDP1_FB_BYTES {
-                self.fb[self.draw_fb_idx][off] = (src & 0xFF) as u8;
+                fb[off] = (src & 0xFF) as u8;
             }
             return;
         }
@@ -361,23 +379,41 @@ impl Vdp1 {
             return;
         }
 
-        let dst = u16::from_be_bytes([
-            self.fb[self.draw_fb_idx][off],
-            self.fb[self.draw_fb_idx][off + 1],
-        ]);
+        let cc = cmd.color_calc_mode();
+        let cc_mode = cc & 3;
+        let msb_on = cmd.msb_on();
+        let smooth_mesh = mesh && mesh_smooth_alpha;
+
+        // Fast path for opaque / half-lum pixels (skips reading existing destination pixel!).
+        if !msb_on && !smooth_mesh && (cc_mode == 0 || cc_mode == 2) {
+            let is_rgb = (src & 0x8000) != 0;
+            if is_rgb {
+                if let Some([gr, gg, gb]) = gouraud_rgb {
+                    src = rgb555_apply_gouraud(src, gr, gg, gb);
+                }
+                if cc_mode == 2 {
+                    src = rgb555_half_lum(src);
+                }
+            }
+            let b = src.to_be_bytes();
+            fb[off] = b[0];
+            fb[off + 1] = b[1];
+            return;
+        }
+
+        let dst = u16::from_be_bytes([fb[off], fb[off + 1]]);
 
         // MON (MSB-on): forces bit 15 of existing pixel to 1 without modifying RGB/palette bits.
-        if cmd.msb_on() {
+        if msb_on {
             if dst != 0 {
                 let out = dst | 0x8000;
                 let b = out.to_be_bytes();
-                self.fb[self.draw_fb_idx][off] = b[0];
-                self.fb[self.draw_fb_idx][off + 1] = b[1];
+                fb[off] = b[0];
+                fb[off + 1] = b[1];
             }
             return;
         }
 
-        let cc = cmd.color_calc_mode();
         let is_rgb = (src & 0x8000) != 0;
 
         // Apply Gouraud shading on RGB pixels when CC bit 2 is set.
@@ -387,7 +423,7 @@ impl Vdp1 {
             }
         }
 
-        let out = match cc & 3 {
+        let out = match cc_mode {
             1 => {
                 // Shadow: halve existing RGB framebuffer pixel, or ignore non-RGB destination.
                 if (dst & 0x8000) != 0 {
@@ -416,15 +452,15 @@ impl Vdp1 {
         };
 
         // Smooth mesh alpha toggle blends 50/50 with RGB destination instead of checkerboard discard.
-        let final_px = if mesh && mesh_smooth_alpha && (out & 0x8000) != 0 && (dst & 0x8000) != 0 {
+        let final_px = if smooth_mesh && (out & 0x8000) != 0 && (dst & 0x8000) != 0 {
             rgb555_half_blend(out, dst)
         } else {
             out
         };
 
         let b = final_px.to_be_bytes();
-        self.fb[self.draw_fb_idx][off] = b[0];
-        self.fb[self.draw_fb_idx][off + 1] = b[1];
+        fb[off] = b[0];
+        fb[off + 1] = b[1];
     }
 
     fn intern_captured_texture(&mut self, tex: Vdp1CapturedTexture) -> usize {
@@ -890,7 +926,10 @@ impl Vdp1 {
             .clamp(0, max_y_fb.max(0));
         let bb_w = (bb_max_x - bb_min_x + 1).max(0) as usize;
         let bb_h = (bb_max_y - bb_min_y + 1).max(0) as usize;
-        let mut visited = vec![0u8; (bb_w * bb_h).div_ceil(8)];
+        let vis_bytes = (bb_w * bb_h).div_ceil(8);
+        let mut visited = core::mem::take(&mut self.raster_visited);
+        visited.clear();
+        visited.resize(vis_bytes, 0);
         let mark_new = |vis: &mut [u8], x: i32, y: i32| -> bool {
             if x < bb_min_x || x > bb_max_x || y < bb_min_y || y > bb_max_y {
                 return false;
@@ -954,6 +993,7 @@ impl Vdp1 {
                 self.plot_pixel(px_x, px_y, px, cmd, g_val, clip_mode, mesh_smooth_alpha);
             }
         }
+        self.raster_visited = visited;
     }
 
     #[allow(clippy::too_many_arguments)]

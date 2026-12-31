@@ -64,8 +64,8 @@ pub use vdp2::{
     VDP2_REG_COUNT, VDP2_VRAM_BYTES, VDP2_VRAM_MASK,
 };
 pub use vdp2_render::{
-    decode_sprite_pixel, decode_vdp1_texel_rgba8888, render_vdp2_composite, DecodedSpritePixel,
-    LayerId, SaturnCompositeOutput,
+    decode_sprite_pixel, decode_vdp1_texel_rgba8888, render_vdp2_composite,
+    render_vdp2_composite_into, DecodedSpritePixel, LayerId, SaturnCompositeOutput,
 };
 
 /// Unified Sega Saturn Video Subsystem pairing VDP1 (Quad/Sprite Engine) and VDP2
@@ -174,13 +174,15 @@ impl SaturnVdp {
     }
 
     /// Renders the complete deterministic SW VDP2 + VDP1 composite into `self.last_composite`
-    /// (updating both final SW RGBA8888 and split VDP2 back/front planes for `WGP1` Pass 1).
+    /// (updating both final SW RGBA8888 and split VDP2 back/front planes for `WGP1` Pass 1)
+    /// while reusing persistent scratch buffers with zero per-frame heap allocations.
     pub fn render_frame(&mut self) -> &SaturnCompositeOutput {
-        self.last_composite = render_vdp2_composite(
+        render_vdp2_composite_into(
             &mut self.vdp2,
             &self.vdp1,
             self.video_cfg.deinterlace,
             true,
+            &mut self.last_composite,
         );
         self.composite_fresh = true;
         self.frames_rendered = self.frames_rendered.wrapping_add(1);
@@ -217,14 +219,16 @@ impl SaturnVdp {
             || self.last_composite.height != disp_h
             || self.last_composite.rgba.len() != disp_w as usize * disp_h as usize * 4
         {
-            self.last_composite = render_vdp2_composite(
+            render_vdp2_composite_into(
                 &mut self.vdp2,
                 &self.vdp1,
                 self.video_cfg.deinterlace,
                 true,
+                &mut self.last_composite,
             );
         }
         self.composite_fresh = false;
+        self.vdp2.ensure_cram_rgba_lut();
         let readback = self.vdp1.cpu_fb_read_requested;
         self.vdp1.cpu_fb_read_requested = false;
         let vdp1_snap = self.vdp1.active_captured_frame();

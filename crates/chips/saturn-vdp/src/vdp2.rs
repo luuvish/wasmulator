@@ -306,6 +306,12 @@ pub struct Vdp2 {
     pub weave_buf: Vec<u8>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub weave_dims: (u16, u16),
+    /// Cached 2048-entry CRAM RGBA8888 lookup table (`u32::from_ne_bytes([r, g, b, 255])`),
+    /// lazily rebuilt whenever `cram_epoch` changes (transient, excluded from SaveState).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) cram_rgba_lut: Vec<u32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) cram_lut_epoch: u64,
 }
 
 impl Default for Vdp2 {
@@ -329,6 +335,8 @@ impl Vdp2 {
             cram_epoch: 1,
             weave_buf: Vec::new(),
             weave_dims: (0, 0),
+            cram_rgba_lut: Vec::new(),
+            cram_lut_epoch: 0,
         }
     }
 
@@ -344,6 +352,7 @@ impl Vdp2 {
         self.cram_epoch = self.cram_epoch.wrapping_add(1).max(1);
         self.weave_buf.clear();
         self.weave_dims = (0, 0);
+        self.cram_lut_epoch = 0;
     }
 
     /// Restores memory sizing invariants after SaveState deserialization.
@@ -359,6 +368,7 @@ impl Vdp2 {
         }
         self.weave_buf.clear();
         self.weave_dims = (0, 0);
+        self.cram_lut_epoch = 0;
     }
 
     // ---- Register Access (`0x000..=0x11E`) ----
@@ -542,10 +552,72 @@ impl Vdp2 {
         self.cram_epoch = self.cram_epoch.wrapping_add(1).max(1);
     }
 
+    /// Ensures the cached 2048-entry CRAM RGBA8888 LUT (`u32::from_ne_bytes([r, g, b, 255])`)
+    /// is synchronized with `cram` and `RAMCTL.CRMD`, rebuilding lazily only when `cram_epoch`
+    /// changes. All three CRAM modes mirror/populate all 2048 entries so callers can index
+    /// directly via `lut[idx & 0x7FF]` with zero mode branches or bounds checks.
+    pub fn ensure_cram_rgba_lut(&mut self) -> &[u32; 2048] {
+        if self.cram_lut_epoch != self.cram_epoch || self.cram_rgba_lut.len() != 2048 {
+            if self.cram_rgba_lut.len() != 2048 {
+                self.cram_rgba_lut.resize(2048, 0);
+            }
+            match self.cram_mode() {
+                CramMode::Rgb555Mirrored1024 => {
+                    for i in 0..1024usize {
+                        let off = i * 2;
+                        let word = u16::from_be_bytes([self.cram[off], self.cram[off + 1]]);
+                        let px = u32::from_ne_bytes(decode_saturn_rgb555(word, 255));
+                        self.cram_rgba_lut[i] = px;
+                        self.cram_rgba_lut[i + 1024] = px;
+                    }
+                }
+                CramMode::Rgb555Full2048 => {
+                    for i in 0..2048usize {
+                        let off = i * 2;
+                        let word = u16::from_be_bytes([self.cram[off], self.cram[off + 1]]);
+                        self.cram_rgba_lut[i] = u32::from_ne_bytes(decode_saturn_rgb555(word, 255));
+                    }
+                }
+                CramMode::Rgb888Full1024 => {
+                    for i in 0..1024usize {
+                        let off = i * 4;
+                        let word = u32::from_be_bytes([
+                            self.cram[off],
+                            self.cram[off + 1],
+                            self.cram[off + 2],
+                            self.cram[off + 3],
+                        ]);
+                        let px = u32::from_ne_bytes(decode_saturn_rgb888(word, 255));
+                        self.cram_rgba_lut[i] = px;
+                        self.cram_rgba_lut[i + 1024] = px;
+                    }
+                }
+            }
+            self.cram_lut_epoch = self.cram_epoch;
+        }
+        self.cram_rgba_lut
+            .as_slice()
+            .try_into()
+            .expect("cram_rgba_lut always has 2048 entries")
+    }
+
+    /// Returns a reference to the cached 2048-entry CRAM RGBA8888 LUT if it is already up to date.
+    #[inline]
+    pub fn cram_rgba_lut_if_fresh(&self) -> Option<&[u32; 2048]> {
+        if self.cram_lut_epoch == self.cram_epoch && self.cram_rgba_lut.len() == 2048 {
+            self.cram_rgba_lut.as_slice().try_into().ok()
+        } else {
+            None
+        }
+    }
+
     /// Looks up color entry `index` in CRAM according to `RAMCTL.CRMD` (RGB555 or RGB888)
     /// and returns `[r, g, b, 255]`.
     #[inline]
     pub fn cram_color_rgba(&self, index: usize) -> [u8; 4] {
+        if self.cram_lut_epoch == self.cram_epoch && self.cram_rgba_lut.len() == 2048 {
+            return self.cram_rgba_lut[index & 0x7FF].to_ne_bytes();
+        }
         match self.cram_mode() {
             CramMode::Rgb555Mirrored1024 => {
                 let off = (index & 0x3FF) * 2;

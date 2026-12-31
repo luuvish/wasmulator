@@ -533,6 +533,9 @@ pub struct Vdp1 {
     pub captured_display: Vdp1CapturedFrame,
     /// True once at least one framebuffer swap has promoted a captured draw frame to display.
     pub has_swapped_capture: bool,
+    /// Reusable visited-pixel bitset scratch buffer for SW quad rasterization (transient).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) raster_visited: Vec<u8>,
 }
 
 impl Default for Vdp1 {
@@ -557,6 +560,7 @@ impl Vdp1 {
             captured_draw: Vdp1CapturedFrame::default(),
             captured_display: Vdp1CapturedFrame::default(),
             has_swapped_capture: false,
+            raster_visited: Vec::new(),
         }
     }
 
@@ -575,6 +579,7 @@ impl Vdp1 {
         self.captured_draw.clear();
         self.captured_display.clear();
         self.has_swapped_capture = false;
+        self.raster_visited.clear();
     }
 
     /// Validates memory sizing invariants after SaveState load while preserving captured
@@ -764,32 +769,64 @@ impl Vdp1 {
         let fb = &mut self.fb[self.draw_fb_idx];
 
         if is_8bpp {
-            for y in y1..=y3 {
-                let row_off = y * stride;
-                let mut x = x1;
-                while x + 1 < x3 {
-                    let p = row_off + x;
-                    if p + 1 < VDP1_FB_BYTES {
-                        fb[p] = hi;
-                        fb[p + 1] = lo;
+            if hi == lo {
+                if x1 == 0 && x3 == stride {
+                    let start = (y1 * stride).min(VDP1_FB_BYTES);
+                    let end = ((y3 + 1) * stride).min(VDP1_FB_BYTES);
+                    if start < end {
+                        fb[start..end].fill(hi);
                     }
-                    x += 2;
+                } else {
+                    for y in y1..=y3 {
+                        let start = (y * stride + x1).min(VDP1_FB_BYTES);
+                        let end = (y * stride + x3).min(VDP1_FB_BYTES);
+                        if start < end {
+                            fb[start..end].fill(hi);
+                        }
+                    }
                 }
-                if x < x3 {
-                    let p = row_off + x;
-                    if p < VDP1_FB_BYTES {
-                        fb[p] = hi;
+            } else {
+                for y in y1..=y3 {
+                    let row_off = y * stride;
+                    let start = (row_off + x1).min(VDP1_FB_BYTES);
+                    let end = (row_off + x3).min(VDP1_FB_BYTES);
+                    if start < end {
+                        let slice = &mut fb[start..end];
+                        let mut chunks = slice.chunks_exact_mut(2);
+                        for pair in &mut chunks {
+                            pair[0] = hi;
+                            pair[1] = lo;
+                        }
+                        if let Some(last) = chunks.into_remainder().first_mut() {
+                            *last = hi;
+                        }
+                    }
+                }
+            }
+        } else if hi == lo {
+            if x1 == 0 && x3 == stride {
+                let start = (y1 * stride * 2).min(VDP1_FB_BYTES);
+                let end = ((y3 + 1) * stride * 2).min(VDP1_FB_BYTES);
+                if start < end {
+                    fb[start..end].fill(hi);
+                }
+            } else {
+                for y in y1..=y3 {
+                    let start = ((y * stride + x1) * 2).min(VDP1_FB_BYTES);
+                    let end = ((y * stride + x3) * 2).min(VDP1_FB_BYTES);
+                    if start < end {
+                        fb[start..end].fill(hi);
                     }
                 }
             }
         } else {
             for y in y1..=y3 {
-                let row_off = y * stride * 2;
-                for x in x1..x3 {
-                    let p = row_off + x * 2;
-                    if p + 1 < VDP1_FB_BYTES {
-                        fb[p] = hi;
-                        fb[p + 1] = lo;
+                let start = ((y * stride + x1) * 2).min(VDP1_FB_BYTES);
+                let end = ((y * stride + x3) * 2).min(VDP1_FB_BYTES);
+                if start < end {
+                    for pair in fb[start..end].chunks_exact_mut(2) {
+                        pair[0] = hi;
+                        pair[1] = lo;
                     }
                 }
             }
@@ -807,8 +844,9 @@ impl Vdp1 {
         // Flip double-buffer bank index so old draw becomes display, old display becomes draw.
         self.draw_fb_idx ^= 1;
 
-        // Promote captured WGP1 draw frame to display before erasing/re-drawing the next frame!
-        self.captured_display = self.captured_draw.clone();
+        // Promote captured WGP1 draw frame to display via swap (zero allocation; old display
+        // capacity is reused by the next frame's `captured_draw`).
+        core::mem::swap(&mut self.captured_display, &mut self.captured_draw);
         self.has_swapped_capture = true;
 
         // Erase the newly active draw framebuffer with EWDR over [EWLR..EWRR].
