@@ -550,3 +550,207 @@ fn test_savestate_serde_roundtrip() {
     assert_eq!(restored.cache().data_array_read32(0x10), 0xCAFE_BABE);
     assert_eq!(restored.periph().frt.frc, 0x4321);
 }
+
+#[test]
+fn test_four_way_parity_ftcsr_icf_poll_loops_and_zero_cycle_bailout_backoff() {
+    // Test all three O(1)-accelerated `FRT.FTCSR` (`0xFFFF_FE11`) `ICF` wait-loop shapes:
+    // 1. `MOV.B @R1, R0; TST #0x80, R0; BT -4` (non-delayed imm8)
+    // 2. `MOV.B @R1, R0; TST #0x80, R0; BT/S -4; NOP` (delayed imm8)
+    // 3. `MOV.B @R1, R2; TST R3, R2;    BT -4` (register mask `R3 = 0x80`)
+    // plus FTI wake-up mid-run AND FRT `OCFA`/`OCFB`/`OVF` changing lower FTCSR bits mid-skip!
+    let variants: &[(&str, &[u16])] = &[
+        (
+            "ftcsr_imm_bt",
+            &[
+                0x6010, // 1000: MOV.B @R1, R0
+                0xC880, // 1002: TST #0x80, R0
+                0x89FC, // 1004: BT 0x0600_1000 (disp=-4)
+                0x7401, // 1006: ADD #1, R4 (executed after FTI wake!)
+                0xE500, // 1008: MOV #0, R5
+                0x2150, // 100A: MOV.B R5, @R1 (clear ICF)
+                0xAFFE, // 100C: BRA -2
+                0x0009, // 100E: NOP
+            ],
+        ),
+        (
+            "ftcsr_imm_bts",
+            &[
+                0x6010, // 1000: MOV.B @R1, R0
+                0xC880, // 1002: TST #0x80, R0
+                0x8DFC, // 1004: BT/S 0x0600_1000 (disp=-4)
+                0x0009, // 1006: NOP
+                0x7401, // 1008: ADD #1, R4
+                0xE500, // 100A: MOV #0, R5
+                0x2150, // 100C: MOV.B R5, @R1
+                0xAFFE, // 100E: BRA -2
+                0x0009, // 1010: NOP
+            ],
+        ),
+        (
+            "ftcsr_reg_bt",
+            &[
+                0x6210, // 1000: MOV.B @R1, R2
+                0x2238, // 1002: TST R3, R2
+                0x89FC, // 1004: BT 0x0600_1000 (disp=-4)
+                0x7401, // 1006: ADD #1, R4
+                0xE500, // 1008: MOV #0, R5
+                0x2150, // 100A: MOV.B R5, @R1
+                0xAFFE, // 100C: BRA -2
+                0x0009, // 100E: NOP
+            ],
+        ),
+    ];
+
+    for &(label, ops) in variants {
+        for &cclra in &[false, true] {
+            let mut bus = ParityBus::new(0x10000);
+            bus.load_code(0x0600_1000, ops);
+
+            let mut base = CpuSh2::with_executor(Sh2Interpreter);
+            base.set_sr(0);
+            base.set_pc(0x0600_1000);
+            base.set_gpr(1, 0xFFFF_FE11);
+            base.set_gpr(3, 0x0000_0080);
+            base.periph_mut().frt.tcr = 0; // ÷8
+            base.periph_mut().frt.ocra = 40;
+            base.periph_mut().frt.ocrb = 25;
+            if cclra {
+                base.periph_mut().frt.ftcsr = FrtState::FTCSR_CCLRA;
+            }
+            let init_state = base.save_state();
+
+            let mut c_interp = base;
+            let mut b_interp = bus.clone();
+
+            let mut c_ir = CpuSh2::with_executor(DecodedBlockCache::new());
+            c_ir.load_state(init_state.clone());
+            let mut b_ir = bus.clone();
+
+            let mut c_wasm = CpuSh2::with_executor(Sh2WasmJitBackend::with_hot_threshold(
+                EmbeddedWasmRunner::default(),
+                2,
+            ));
+            c_wasm.load_state(init_state.clone());
+            let mut b_wasm = bus.clone();
+
+            #[cfg(feature = "native-jit")]
+            let (mut c_nat, mut b_nat) = {
+                let mut c = CpuSh2::with_executor(Sh2NativeJitBackend::with_hot_threshold(2));
+                c.load_state(init_state);
+                (c, bus)
+            };
+
+            // Quanta intentionally include non-multiples of 5, tiny quanta, and full 512-cycle
+            // Saturn quanta; trigger FTI halfway through to verify exact wake-up parity!
+            let quanta = [1u32, 3, 5, 7, 10, 13, 512, 512, 512, 512, 512, 64, 128];
+            for (qi, &q) in quanta.iter().enumerate() {
+                if qi == 10 {
+                    c_interp.trigger_fti();
+                    c_ir.trigger_fti();
+                    c_wasm.trigger_fti();
+                    #[cfg(feature = "native-jit")]
+                    c_nat.trigger_fti();
+                }
+
+                let r0 = c_interp.step_block(&mut b_interp, q);
+                let r1 = c_ir.step_block(&mut b_ir, q);
+                let r2 = c_wasm.step_block(&mut b_wasm, q);
+                assert_eq!(r0, r1, "{label} cclra={cclra} q={qi}: interp vs IR cycles");
+                assert_eq!(
+                    c_interp.state(),
+                    c_ir.state(),
+                    "{label} cclra={cclra} q={qi}: interp vs IR state"
+                );
+                assert_eq!(r0, r2, "{label} cclra={cclra} q={qi}: interp vs wasm cycles");
+                assert_eq!(
+                    c_interp.state(),
+                    c_wasm.state(),
+                    "{label} cclra={cclra} q={qi}: interp vs wasm state"
+                );
+
+                #[cfg(feature = "native-jit")]
+                {
+                    let r3 = c_nat.step_block(&mut b_nat, q);
+                    assert_eq!(
+                        r0, r3,
+                        "{label} cclra={cclra} q={qi}: interp vs native cycles"
+                    );
+                    assert_eq!(
+                        c_interp.state(),
+                        c_nat.state(),
+                        "{label} cclra={cclra} q={qi}: interp vs native state"
+                    );
+                }
+            }
+            assert_eq!(
+                c_interp.gpr(4),
+                1,
+                "{label}: expected FTI wake-up to increment R4"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_four_way_parity_inlined_byte_word_mem_ops_and_scratchpad() {
+    let mut bus = ParityBus::new(0x10000);
+    bus.put_u32(0x0600_4000, 0x817F_FF02);
+    bus.put_u32(0x0600_4004, 0xAABB_CCDD);
+
+    // Exercises inlined `MOV.B`/`MOV.W` load, post-inc, disp, store, pre-dec (`n==m` & `n!=m`),
+    // plus 2 KiB Scratchpad (`0xC000_0000`) byte/word/long reads & writes!
+    let ops: [u16; 24] = [
+        0x6144, // 1000: MOV.B @R4+, R1  (0x81 -> sign-ext 0xFFFF_FF81, R4 += 1)
+        0x6344, // 1002: MOV.B @R4+, R3  (0x7F -> 0x0000_007F, R4 += 1 -> even!)
+        0x8441, // 1004: MOV.B @(1, R4), R0 (0x02)
+        0x2510, // 1006: MOV.B R1, @R5
+        0x8051, // 1008: MOV.B R0, @(1, R5)
+        0x6245, // 100A: MOV.W @R4+, R2  (0xFF02 -> sign-ext, R4 += 2)
+        0x8541, // 100C: MOV.W @(2, R4), R0 (0xCCDD -> sign-ext)
+        0x2521, // 100E: MOV.W R2, @R5
+        0x8151, // 1010: MOV.W R0, @(2, R5)
+        0x2625, // 1012: MOV.W R2, @-R6  (R6 -= 2)
+        0x2614, // 1014: MOV.B R1, @-R6  (R6 -= 1)
+        0x76FF, // 1016: ADD #-1, R6     (re-align R6 even for next iter!)
+        0x2774, // 1018: MOV.B R7, @-R7  (n == m pre-decrement edge case!)
+        0x2885, // 101A: MOV.W R8, @-R8  (n == m pre-decrement edge case!)
+        0x69A0, // 101C: MOV.B @R10, R9  (Scratchpad byte read)
+        0x6BA1, // 101E: MOV.W @R10, R11 (Scratchpad word read)
+        0x6CA2, // 1020: MOV.L @R10, R12 (Scratchpad long read)
+        0x319C, // 1022: ADD R9, R1
+        0x31BC, // 1024: ADD R11, R1
+        0x31CC, // 1026: ADD R12, R1
+        0x4D10, // 1028: DT R13
+        0x8FED, // 102A: BF/S 0x0600_1008 -> wait: 102A+4 - 38 = 1008? Let's loop to 100C: 102A+4 - 34 = 100C (disp=-17 = 0xEF)!
+        0x7504, // 102C: ADD #4, R5 (delay slot)
+        0xAFFE, // 102E: BRA -2
+    ];
+    let mut full = [0u16; 25];
+    full[..24].copy_from_slice(&ops);
+    full[21] = 0x8FEF; // BF/S 0x0600_100C (102A+4 - 34 = 100C)
+    full[24] = 0x0009; // NOP
+    bus.load_code(0x0600_1000, &full);
+
+    for cache_en in [false, true] {
+        assert_four_way_parity(
+            bus.clone(),
+            0x0600_1000,
+            &[17, 29, 53, 97, 256, 512],
+            true,
+            |cpu| {
+                if cache_en {
+                    cpu.cache_mut()
+                        .write_ccr(ccr_bit::CE | ccr_bit::TW | ccr_bit::CP);
+                }
+                cpu.cache_mut().data_array_write32(0x20, 0xFE12_3456);
+                cpu.set_gpr(4, 0x0600_4000);
+                cpu.set_gpr(5, 0x0600_5000);
+                cpu.set_gpr(6, 0x0600_6100);
+                cpu.set_gpr(7, 0x0600_6200);
+                cpu.set_gpr(8, 0x0600_6300);
+                cpu.set_gpr(10, 0xC000_0020);
+                cpu.set_gpr(13, 8);
+            },
+        );
+    }
+}

@@ -1043,15 +1043,17 @@ impl Scu {
     }
 
     /// Returns the highest-priority unmasked SCU interrupt `(irl_level, Some(vector))` for Master SH-2.
+    #[inline]
     pub fn highest_pending_irq(&self) -> Option<(u8, Option<u8>)> {
         let active = self.ist & !self.ims;
         if active == 0 {
             return None;
         }
-        for &(bit, level, vec) in &SCU_IRQ_TABLE {
-            if (active & bit) != 0 {
-                return Some((level, Some(vec)));
-            }
+        let lo = active & 0x3FFF;
+        if lo != 0 {
+            let idx = lo.trailing_zeros() as usize;
+            let (_, level, vec) = SCU_IRQ_TABLE[idx];
+            return Some((level, Some(vec)));
         }
         let abus = active >> 16;
         if abus != 0 {

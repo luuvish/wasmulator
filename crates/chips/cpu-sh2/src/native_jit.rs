@@ -12,11 +12,11 @@
 use core::fmt;
 
 use wasmulator_jit_native::{
-    is_native_jit_supported, NativeBlockCodeCache, NativeCacheProbe, NativeJitStats,
+    is_native_jit_supported, NativeBlockCodeCache, NativeCacheProbe, NativeJitStats, CACHE_SLOTS,
     DEFAULT_HOT_THRESHOLD,
 };
 
-use crate::cache::{translate_fetch_pc, BlockExecutor, DecodedBlockCache};
+use crate::cache::{translate_fetch_pc, BlockExecutor, ChainPolicy, DecodedBlockCache};
 use crate::jit_lower::{
     invalidate_ir_range, is_direct_jit_mode, is_direct_jit_pc, jit_ctx_off, lower_sh2_block_to_ir,
     pack_state_to_ctx, unpack_ctx_to_state, Sh2BusAdapter, SH2_JIT_LAYOUT,
@@ -34,12 +34,19 @@ pub struct Sh2NativeJitStats {
     pub native_cache: NativeJitStats,
 }
 
+/// Maximum exponential backoff skip count for compiled slots that exit at 0 cycles
+/// (e.g. tight on-chip peripheral or scratchpad polling loops).
+const MAX_ZERO_CYCLE_BAIL_BACKOFF: u16 = 1024;
+
 /// Stage 2B Native Cranelift JIT [`BlockExecutor`] for Hitachi SH-2 (SH7604).
 pub struct Sh2NativeJitBackend {
     native_cache: Option<NativeBlockCodeCache>,
     init_failed: bool,
     ir_fallback: DecodedBlockCache,
     ctx: [u8; jit_ctx_off::SIZE],
+    /// Per-slot `(remaining_skip, current_limit)` exponential backoff for 0-cycle guard exits.
+    bail_backoff: Box<[(u16, u16)]>,
+    has_bail_backoff: bool,
     hot_threshold: u32,
     last_icache_epoch: u64,
     jit_hits: u64,
@@ -86,10 +93,20 @@ impl Sh2NativeJitBackend {
             init_failed: !is_native_jit_supported(),
             ir_fallback: DecodedBlockCache::new(),
             ctx: [0u8; jit_ctx_off::SIZE],
+            bail_backoff: vec![(0u16, 0u16); CACHE_SLOTS].into_boxed_slice(),
+            has_bail_backoff: false,
             hot_threshold: hot_threshold.max(1),
             last_icache_epoch: 0,
             jit_hits: 0,
             ir_hits: 0,
+        }
+    }
+
+    #[inline]
+    fn clear_bail_backoff(&mut self) {
+        if self.has_bail_backoff {
+            self.bail_backoff.fill((0, 0));
+            self.has_bail_backoff = false;
         }
     }
 
@@ -242,12 +259,18 @@ impl BlockExecutor for Sh2NativeJitBackend {
 
             let start_pc = state.pc;
             let direct_mode = is_direct_jit_mode(state);
+            let mut jit_backoff = false;
 
             // 6. Hot native Cranelift execution loop.
             if direct_mode {
                 if let Some(cache) = self.native_cache.as_mut() {
                     if let Some((first_slot, first_cycles, _)) = cache.lookup_slot(start_pc) {
-                        if first_cycles <= budget {
+                        let skip_rem = self.bail_backoff[first_slot].0;
+                        if skip_rem > 0 {
+                            self.bail_backoff[first_slot].0 = skip_rem - 1;
+                            jit_backoff = true;
+                        } else if first_cycles <= budget {
+                            let imask = state.imask();
                             pack_state_to_ctx(state, &mut self.ctx);
                             let mut jit_elapsed = 0u32;
                             let mut cur_slot = first_slot;
@@ -272,8 +295,26 @@ impl BlockExecutor for Sh2NativeJitBackend {
                                     }
                                 };
 
+                                if outcome.cycles == 0 {
+                                    // Guard failed on op 0 (e.g. on-chip peripheral or scratchpad
+                                    // access): exponentially back off to avoid FFI/ctx thrashing.
+                                    let prev_lim = self.bail_backoff[cur_slot].1;
+                                    let next_lim = prev_lim
+                                        .saturating_mul(2)
+                                        .clamp(2, MAX_ZERO_CYCLE_BAIL_BACKOFF);
+                                    self.bail_backoff[cur_slot] = (next_lim, next_lim);
+                                    self.has_bail_backoff = true;
+                                    if jit_elapsed == 0 {
+                                        jit_backoff = true;
+                                    }
+                                    break;
+                                }
+
                                 jit_elapsed = jit_elapsed.saturating_add(outcome.cycles);
                                 self.jit_hits = self.jit_hits.wrapping_add(1);
+                                if self.bail_backoff[cur_slot].1 != 0 {
+                                    self.bail_backoff[cur_slot] = (0, 0);
+                                }
 
                                 if outcome.wrote_memory {
                                     if (outcome.write_min ^ outcome.write_max) >= 0x2000_0000 {
@@ -291,12 +332,14 @@ impl BlockExecutor for Sh2NativeJitBackend {
                                         yielded = true;
                                         break;
                                     }
-                                    if bus.external_irq().is_some() || bus.nmi_pending() {
+                                    if bus.nmi_pending()
+                                        || bus.external_irq().is_some_and(|(lvl, _)| lvl > imask)
+                                    {
                                         break;
                                     }
                                 }
 
-                                if outcome.cycles == 0 || jit_elapsed >= budget {
+                                if jit_elapsed >= budget {
                                     break;
                                 }
 
@@ -307,7 +350,8 @@ impl BlockExecutor for Sh2NativeJitBackend {
                                 let next_rem = budget - jit_elapsed;
                                 match cache.lookup_slot(outcome.next_pc) {
                                     Some((next_slot, next_cycles, _))
-                                        if next_cycles <= next_rem =>
+                                        if next_cycles <= next_rem
+                                            && self.bail_backoff[next_slot].0 == 0 =>
                                     {
                                         cur_slot = next_slot;
                                     }
@@ -315,14 +359,17 @@ impl BlockExecutor for Sh2NativeJitBackend {
                                 }
                             }
 
-                            unpack_ctx_to_state(&self.ctx, state);
-                            state.advance_cycles(jit_elapsed);
-                            elapsed = elapsed.saturating_add(jit_elapsed);
+                            if jit_elapsed > 0 {
+                                unpack_ctx_to_state(&self.ctx, state);
+                                state.advance_cycles(jit_elapsed);
+                                elapsed = elapsed.saturating_add(jit_elapsed);
+                                if yielded {
+                                    break;
+                                }
+                                continue;
+                            }
                             if yielded {
                                 break;
-                            }
-                            if jit_elapsed > 0 {
-                                continue;
                             }
                         }
                     }
@@ -350,15 +397,15 @@ impl BlockExecutor for Sh2NativeJitBackend {
                 .ir_fallback
                 .lookup_or_decode(bus, &state.cache, start_pc, start_paddr);
 
+            let first_op_jit = self
+                .ir_fallback
+                .slot(ir_idx)
+                .ops()
+                .first()
+                .is_some_and(|op| op.is_jit_supported());
+
             // Profile hotness and compile via Cranelift once threshold is reached.
-            if direct_mode
-                && self
-                    .ir_fallback
-                    .slot(ir_idx)
-                    .ops()
-                    .first()
-                    .is_some_and(|op| op.is_jit_supported())
-            {
+            if direct_mode && !jit_backoff && first_op_jit {
                 if let Some(cache) = self.native_cache.as_mut() {
                     if let NativeCacheProbe::PromoteNeeded = cache.probe_and_count(start_pc) {
                         let decoded = self.ir_fallback.slot(ir_idx);
@@ -367,17 +414,16 @@ impl BlockExecutor for Sh2NativeJitBackend {
                         match lower_sh2_block_to_ir(decoded) {
                             Some(ir_block) => {
                                 let max_block_cycles = ir_block.guest_cycles;
-                                if cache
-                                    .compile_and_insert_span(
-                                        &ir_block,
-                                        &SH2_JIT_LAYOUT,
-                                        code_start_off,
-                                        code_len_bytes,
-                                    )
-                                    .is_ok()
-                                    && max_block_cycles <= budget
-                                {
-                                    continue;
+                                if let Ok(slot_idx) = cache.compile_and_insert_span(
+                                    &ir_block,
+                                    &SH2_JIT_LAYOUT,
+                                    code_start_off,
+                                    code_len_bytes,
+                                ) {
+                                    self.bail_backoff[slot_idx] = (0, 0);
+                                    if max_block_cycles <= budget {
+                                        continue;
+                                    }
                                 }
                             }
                             None => {
@@ -388,16 +434,35 @@ impl BlockExecutor for Sh2NativeJitBackend {
                 }
             }
 
-            // 8. Stage 1 IR fallback with direct byte-exact SMC invalidation.
+            // 8. Stage 1 IR fallback using inline fast-path + exact byte-range SMC hook.
             self.ir_hits = self.ir_hits.wrapping_add(1);
             let native_cache = &mut self.native_cache;
-            let (added, yielded) =
+            let (added, yielded) = if direct_mode {
+                let policy = if jit_backoff || !first_op_jit {
+                    ChainPolicy::SelfOnly(start_pc)
+                } else {
+                    ChainPolicy::SingleBlock
+                };
+                self.ir_fallback.run_chained_with_hook(
+                    state,
+                    bus,
+                    ir_idx,
+                    budget,
+                    policy,
+                    |span| {
+                        if let Some(cache) = native_cache.as_mut() {
+                            cache.invalidate_range(span.first_paddr, span.last_paddr);
+                        }
+                    },
+                )
+            } else {
                 self.ir_fallback
                     .run_decoded_slot_with_hook(ir_idx, state, bus, budget, |span| {
                         if let Some(cache) = native_cache.as_mut() {
                             cache.invalidate_range(span.first_paddr, span.last_paddr);
                         }
-                    });
+                    })
+            };
             elapsed = elapsed.saturating_add(added);
             self.sync_epochs(state);
             if yielded {
@@ -426,6 +491,7 @@ impl BlockExecutor for Sh2NativeJitBackend {
 
     #[inline]
     fn invalidate_all(&mut self) {
+        self.clear_bail_backoff();
         self.ir_fallback.invalidate_all();
         if let Some(cache) = self.native_cache.as_mut() {
             cache.invalidate_all();

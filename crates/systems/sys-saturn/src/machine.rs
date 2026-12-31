@@ -50,7 +50,7 @@ use wasmulator_sound_scsp::{
 
 use crate::bus::{
     MasterBusView, SaturnBus, SaturnPeripheralsSnapshot, ScspM68kBus, SlaveBusView,
-    SATURN_BASE_DIRTY_RAM_BYTES,
+    BUS_WRITER_EXTERNAL, BUS_WRITER_MASTER, BUS_WRITER_SLAVE, SATURN_BASE_DIRTY_RAM_BYTES,
 };
 use crate::hle_bios::{
     handle_hle_syscall, install_hle_bios_boot_env, HLE_SLAVE_IDLE_PC, SATURN_SLAVE_ENTRY_MAILBOX,
@@ -345,16 +345,30 @@ impl SaturnMachine {
         &self.master_wasm_jit
     }
 
+    #[cfg(feature = "wasm-jit")]
+    #[inline]
+    pub const fn slave_wasm_jit(&self) -> &Sh2WasmJitBackend {
+        &self.slave_wasm_jit
+    }
+
     #[cfg(feature = "native-jit")]
     #[inline]
     pub const fn master_native_jit(&self) -> &Sh2NativeJitBackend {
         &self.master_native_jit
     }
 
+    #[cfg(feature = "native-jit")]
+    #[inline]
+    pub const fn slave_native_jit(&self) -> &Sh2NativeJitBackend {
+        &self.slave_native_jit
+    }
+
     /// Enables or disables Stage 2A `Sh2WasmJitBackend` (`false` = Stage 1 IR cache).
     #[inline]
     pub fn set_use_wasm_jit(&mut self, enabled: bool) {
         self.config.use_wasm_jit = enabled;
+        self.master_cpu.invalidate_all();
+        self.slave_cpu.invalidate_all();
         #[cfg(feature = "wasm-jit")]
         {
             self.master_wasm_jit.invalidate_all();
@@ -367,6 +381,8 @@ impl SaturnMachine {
     #[inline]
     pub fn set_native_jit_enabled(&mut self, enabled: bool) {
         if enabled != self.use_native_jit {
+            self.master_cpu.invalidate_all();
+            self.slave_cpu.invalidate_all();
             self.master_native_jit.invalidate_all();
             self.slave_native_jit.invalidate_all();
         }
@@ -521,58 +537,93 @@ impl SaturnMachine {
         }
     }
 
-    fn invalidate_phys_page(&mut self, phys: u32) {
+    fn invalidate_master_phys_page(&mut self, phys: u32) {
         self.master_cpu.invalidate_page(phys);
-        self.slave_cpu.invalidate_page(phys);
         #[cfg(feature = "wasm-jit")]
-        {
-            self.master_wasm_jit.invalidate_page(phys);
-            self.slave_wasm_jit.invalidate_page(phys);
-        }
+        self.master_wasm_jit.invalidate_page(phys);
         #[cfg(feature = "native-jit")]
-        {
-            self.master_native_jit.invalidate_page(phys);
-            self.slave_native_jit.invalidate_page(phys);
-        }
+        self.master_native_jit.invalidate_page(phys);
     }
 
-    fn flush_smc_invalidations(&mut self) {
-        if !self.bus.smc_any {
+    fn invalidate_slave_phys_page(&mut self, phys: u32) {
+        self.slave_cpu.invalidate_page(phys);
+        #[cfg(feature = "wasm-jit")]
+        self.slave_wasm_jit.invalidate_page(phys);
+        #[cfg(feature = "native-jit")]
+        self.slave_native_jit.invalidate_page(phys);
+    }
+
+    fn flush_smc_for_master(&mut self) {
+        if !self.bus.smc_master_any {
             return;
         }
-        let mut h_words = self.bus.smc_wram_h;
-        let mut l_words = self.bus.smc_wram_l;
-        self.bus.smc_wram_h = [0; 4];
-        self.bus.smc_wram_l = [0; 4];
-        self.bus.smc_any = false;
+        let h_words = self.bus.smc_master_wram_h;
+        let l_words = self.bus.smc_master_wram_l;
+        self.bus.smc_master_wram_h = [0; 4];
+        self.bus.smc_master_wram_l = [0; 4];
+        self.bus.smc_master_any = false;
 
-        for (wi, w_ref) in h_words.iter_mut().enumerate() {
-            let mut w = *w_ref;
+        for (wi, mut w) in h_words.into_iter().enumerate() {
             let base = wi << 6;
             while w != 0 {
                 let tz = w.trailing_zeros() as usize;
                 let phys = 0x0600_0000u32 | (((base + tz) << PAGE_SHIFT) as u32);
-                self.invalidate_phys_page(phys);
+                self.invalidate_master_phys_page(phys);
                 w &= w - 1;
             }
         }
-        for (wi, w_ref) in l_words.iter_mut().enumerate() {
-            let mut w = *w_ref;
+        for (wi, mut w) in l_words.into_iter().enumerate() {
             let base = wi << 6;
             while w != 0 {
                 let tz = w.trailing_zeros() as usize;
                 let phys = 0x0020_0000u32 | (((base + tz) << PAGE_SHIFT) as u32);
-                self.invalidate_phys_page(phys);
+                self.invalidate_master_phys_page(phys);
                 w &= w - 1;
             }
         }
+    }
+
+    fn flush_smc_for_slave(&mut self) {
+        if !self.bus.smc_slave_any {
+            return;
+        }
+        let h_words = self.bus.smc_slave_wram_h;
+        let l_words = self.bus.smc_slave_wram_l;
+        self.bus.smc_slave_wram_h = [0; 4];
+        self.bus.smc_slave_wram_l = [0; 4];
+        self.bus.smc_slave_any = false;
+
+        for (wi, mut w) in h_words.into_iter().enumerate() {
+            let base = wi << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let phys = 0x0600_0000u32 | (((base + tz) << PAGE_SHIFT) as u32);
+                self.invalidate_slave_phys_page(phys);
+                w &= w - 1;
+            }
+        }
+        for (wi, mut w) in l_words.into_iter().enumerate() {
+            let base = wi << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let phys = 0x0020_0000u32 | (((base + tz) << PAGE_SHIFT) as u32);
+                self.invalidate_slave_phys_page(phys);
+                w &= w - 1;
+            }
+        }
+    }
+
+    fn flush_smc_invalidations(&mut self) {
+        self.flush_smc_for_master();
+        self.flush_smc_for_slave();
     }
 
     // ---- Dual SH-2 Execution & Bus Event Servicing ----
 
     fn execute_master_quantum(&mut self, max_cycles: u32) -> u32 {
-        self.flush_smc_invalidations();
+        self.flush_smc_for_master();
         self.bus.yield_requested = false;
+        self.bus.active_writer = BUS_WRITER_MASTER;
         let mut view = MasterBusView(&mut self.bus);
 
         #[cfg(feature = "native-jit")]
@@ -604,6 +655,7 @@ impl SaturnMachine {
         #[cfg(all(not(feature = "native-jit"), not(feature = "wasm-jit")))]
         let ran = self.master_cpu.step_block(&mut view, max_cycles);
 
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
         self.service_pending_events(ran);
         ran
     }
@@ -612,8 +664,9 @@ impl SaturnMachine {
         if !self.slave_enabled || max_cycles == 0 {
             return 0;
         }
-        self.flush_smc_invalidations();
+        self.flush_smc_for_slave();
         self.bus.yield_requested = false;
+        self.bus.active_writer = BUS_WRITER_SLAVE;
         let mut view = SlaveBusView(&mut self.bus);
 
         #[cfg(feature = "native-jit")]
@@ -645,6 +698,7 @@ impl SaturnMachine {
         #[cfg(all(not(feature = "native-jit"), not(feature = "wasm-jit")))]
         let ran = self.slave_cpu.step_block(&mut view, max_cycles);
 
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
         self.service_pending_events(0);
         ran
     }
@@ -1597,9 +1651,13 @@ impl Machine for SaturnMachine {
         self.resampler.restore(&sched.resampler);
         self.audio_scratch.clear();
         self.bus.mark_all_dirty();
-        self.bus.smc_wram_h = [0; 4];
-        self.bus.smc_wram_l = [0; 4];
-        self.bus.smc_any = false;
+        self.bus.smc_master_wram_h = [0; 4];
+        self.bus.smc_master_wram_l = [0; 4];
+        self.bus.smc_master_any = false;
+        self.bus.smc_slave_wram_h = [0; 4];
+        self.bus.smc_slave_wram_l = [0; 4];
+        self.bus.smc_slave_any = false;
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
 
         Ok(())
     }

@@ -65,6 +65,12 @@ pub const SATURN_BASE_DIRTY_RAM_BYTES: usize = SATURN_WRAM_H_BYTES
 /// Number of `u64` words covering WRAM-H (`256` pages = 4 words) and WRAM-L (`256` pages = 4 words).
 pub const WRAM_SMC_WORDS: usize = WRAM_H_PAGES / 64;
 
+/// Active bus writer tag used to avoid redundant coarse 4 KiB page flushes on the writing SH-2
+/// (whose own executor already performs byte-exact 64-byte sub-page SMC invalidation).
+pub const BUS_WRITER_EXTERNAL: u8 = 0;
+pub const BUS_WRITER_MASTER: u8 = 1;
+pub const BUS_WRITER_SLAVE: u8 = 2;
+
 /// Serializable guest-only Saturn peripheral snapshot (excludes raw `MAIN_RAM` bulk buffers).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaturnPeripheralsSnapshot {
@@ -132,10 +138,17 @@ pub struct SaturnBus {
     pub dirty_scsp_ram: DirtyPageBitset,
     pub dirty_cart_ram: DirtyPageBitset,
 
-    /// Main-RAM-only exact 4 KiB SMC invalidation bitsets (`WRAM-H` & `WRAM-L`) for Dual SH-2!
-    pub smc_wram_h: [u64; WRAM_SMC_WORDS],
-    pub smc_wram_l: [u64; WRAM_SMC_WORDS],
-    pub smc_any: bool,
+    /// Main-RAM-only exact 4 KiB cross-CPU / DMA SMC invalidation bitsets (`WRAM-H` & `WRAM-L`):
+    /// - `smc_master_*`: pages written by Slave SH-2, SCU DMA, HLE BIOS, or cheats -> flush on Master.
+    /// - `smc_slave_*`: pages written by Master SH-2, SCU DMA, HLE BIOS, or cheats -> flush on Slave.
+    pub smc_master_wram_h: [u64; WRAM_SMC_WORDS],
+    pub smc_master_wram_l: [u64; WRAM_SMC_WORDS],
+    pub smc_master_any: bool,
+    pub smc_slave_wram_h: [u64; WRAM_SMC_WORDS],
+    pub smc_slave_wram_l: [u64; WRAM_SMC_WORDS],
+    pub smc_slave_any: bool,
+    /// Current writer tag (`BUS_WRITER_EXTERNAL` / `BUS_WRITER_MASTER` / `BUS_WRITER_SLAVE`).
+    pub active_writer: u8,
 
     /// Memory-watchpoint hooks for `DebugInspector` read/write breakpoints.
     pub track_mem_access: bool,
@@ -176,9 +189,13 @@ impl SaturnBus {
             dirty_vdp2_vram: DirtyPageBitset::new(VDP2_VRAM_PAGES),
             dirty_scsp_ram: DirtyPageBitset::new(SCSP_RAM_PAGES),
             dirty_cart_ram: DirtyPageBitset::new(MAX_CART_RAM_PAGES),
-            smc_wram_h: [0; WRAM_SMC_WORDS],
-            smc_wram_l: [0; WRAM_SMC_WORDS],
-            smc_any: false,
+            smc_master_wram_h: [0; WRAM_SMC_WORDS],
+            smc_master_wram_l: [0; WRAM_SMC_WORDS],
+            smc_master_any: false,
+            smc_slave_wram_h: [0; WRAM_SMC_WORDS],
+            smc_slave_wram_l: [0; WRAM_SMC_WORDS],
+            smc_slave_any: false,
+            active_writer: BUS_WRITER_EXTERNAL,
             track_mem_access: false,
             last_mem_access: None,
         };
@@ -233,16 +250,32 @@ impl SaturnBus {
     pub fn mark_wram_h_page(&mut self, off: usize) {
         let page = (off >> PAGE_SHIFT) & (WRAM_H_PAGES - 1);
         self.dirty_wram_h.mark_dirty(page);
-        self.smc_wram_h[page >> 6] |= 1u64 << (page & 63);
-        self.smc_any = true;
+        let word = page >> 6;
+        let bit = 1u64 << (page & 63);
+        if self.active_writer != BUS_WRITER_MASTER {
+            self.smc_master_wram_h[word] |= bit;
+            self.smc_master_any = true;
+        }
+        if self.active_writer != BUS_WRITER_SLAVE {
+            self.smc_slave_wram_h[word] |= bit;
+            self.smc_slave_any = true;
+        }
     }
 
     #[inline]
     pub fn mark_wram_l_page(&mut self, off: usize) {
         let page = (off >> PAGE_SHIFT) & (WRAM_L_PAGES - 1);
         self.dirty_wram_l.mark_dirty(page);
-        self.smc_wram_l[page >> 6] |= 1u64 << (page & 63);
-        self.smc_any = true;
+        let word = page >> 6;
+        let bit = 1u64 << (page & 63);
+        if self.active_writer != BUS_WRITER_MASTER {
+            self.smc_master_wram_l[word] |= bit;
+            self.smc_master_any = true;
+        }
+        if self.active_writer != BUS_WRITER_SLAVE {
+            self.smc_slave_wram_l[word] |= bit;
+            self.smc_slave_any = true;
+        }
     }
 
     #[inline]
@@ -252,11 +285,25 @@ impl SaturnBus {
         }
         let first = (start >> PAGE_SHIFT).min(WRAM_H_PAGES - 1);
         let last = ((start + len - 1) >> PAGE_SHIFT).min(WRAM_H_PAGES - 1);
+        let to_master = self.active_writer != BUS_WRITER_MASTER;
+        let to_slave = self.active_writer != BUS_WRITER_SLAVE;
         for p in first..=last {
             self.dirty_wram_h.mark_dirty(p);
-            self.smc_wram_h[p >> 6] |= 1u64 << (p & 63);
+            let word = p >> 6;
+            let bit = 1u64 << (p & 63);
+            if to_master {
+                self.smc_master_wram_h[word] |= bit;
+            }
+            if to_slave {
+                self.smc_slave_wram_h[word] |= bit;
+            }
         }
-        self.smc_any = true;
+        if to_master {
+            self.smc_master_any = true;
+        }
+        if to_slave {
+            self.smc_slave_any = true;
+        }
     }
 
     #[inline]
@@ -266,11 +313,25 @@ impl SaturnBus {
         }
         let first = (start >> PAGE_SHIFT).min(WRAM_L_PAGES - 1);
         let last = ((start + len - 1) >> PAGE_SHIFT).min(WRAM_L_PAGES - 1);
+        let to_master = self.active_writer != BUS_WRITER_MASTER;
+        let to_slave = self.active_writer != BUS_WRITER_SLAVE;
         for p in first..=last {
             self.dirty_wram_l.mark_dirty(p);
-            self.smc_wram_l[p >> 6] |= 1u64 << (p & 63);
+            let word = p >> 6;
+            let bit = 1u64 << (p & 63);
+            if to_master {
+                self.smc_master_wram_l[word] |= bit;
+            }
+            if to_slave {
+                self.smc_slave_wram_l[word] |= bit;
+            }
         }
-        self.smc_any = true;
+        if to_master {
+            self.smc_master_any = true;
+        }
+        if to_slave {
+            self.smc_slave_any = true;
+        }
     }
 
     #[inline]
@@ -410,10 +471,11 @@ impl SaturnBus {
             self.last_mem_access = Some((a, 1, false));
         }
         match a {
+            0x0600_0000..=0x07FF_FFFF => self.wram_h[(a as usize) & (SATURN_WRAM_H_BYTES - 1)],
+            0x0020_0000..=0x003F_FFFF => self.wram_l[(a as usize) & (SATURN_WRAM_L_BYTES - 1)],
             0x0000_0000..=0x000F_FFFF => self.bios_rom[(a as usize) & (SATURN_BIOS_BYTES - 1)],
             0x0010_0000..=0x0017_FFFF => self.smpc.read_u8(a),
             0x0018_0000..=0x001F_FFFF => self.backup_cart.read_internal_bup_u8(a),
-            0x0020_0000..=0x003F_FFFF => self.wram_l[(a as usize) & (SATURN_WRAM_L_BYTES - 1)],
             0x0200_0000..=0x03FF_FFFF => self.backup_cart.read_cs0_u8(a),
             0x0400_0000..=0x04FF_FFFF => self.backup_cart.read_cs1_u8(a),
             0x0580_0000..=0x058F_FFFF => {
@@ -457,7 +519,6 @@ impl SaturnBus {
                 let shift = (3 - (a & 3)) * 8;
                 (v >> shift) as u8
             }
-            0x0600_0000..=0x07FF_FFFF => self.wram_h[(a as usize) & (SATURN_WRAM_H_BYTES - 1)],
             _ => 0xFF,
         }
     }
@@ -583,6 +644,16 @@ impl SaturnBus {
             self.last_mem_access = Some((a, 1, true));
         }
         match a {
+            0x0600_0000..=0x07FF_FFFF => {
+                let idx = (a as usize) & (SATURN_WRAM_H_BYTES - 1);
+                self.wram_h[idx] = val;
+                self.mark_wram_h_page(idx);
+            }
+            0x0020_0000..=0x003F_FFFF => {
+                let idx = (a as usize) & (SATURN_WRAM_L_BYTES - 1);
+                self.wram_l[idx] = val;
+                self.mark_wram_l_page(idx);
+            }
             0x0010_0000..=0x0017_FFFF => {
                 self.smpc.write_u8(a, val);
                 if !self.smpc.pending_events.is_empty() {
@@ -590,11 +661,6 @@ impl SaturnBus {
                 }
             }
             0x0018_0000..=0x001F_FFFF => self.backup_cart.write_internal_bup_u8(a, val),
-            0x0020_0000..=0x003F_FFFF => {
-                let idx = (a as usize) & (SATURN_WRAM_L_BYTES - 1);
-                self.wram_l[idx] = val;
-                self.mark_wram_l_page(idx);
-            }
             0x0100_0000..=0x017F_FFFF => {
                 self.pending_slave_fti = true;
                 self.minit_pulses = self.minit_pulses.wrapping_add(1);
@@ -633,11 +699,6 @@ impl SaturnBus {
             0x05E0_0000..=0x05EF_FFFF => {
                 self.vdp.vdp2.vram_write_u8(a, val);
                 self.mark_vdp2_vram_page(a as usize);
-            }
-            0x0600_0000..=0x07FF_FFFF => {
-                let idx = (a as usize) & (SATURN_WRAM_H_BYTES - 1);
-                self.wram_h[idx] = val;
-                self.mark_wram_h_page(idx);
             }
             _ => {}
         }

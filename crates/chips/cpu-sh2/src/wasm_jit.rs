@@ -18,7 +18,9 @@ use wasmulator_jit_wasm::{
     WasmJitCompiler, CACHE_SLOTS, DEFAULT_HOT_THRESHOLD,
 };
 
-use crate::cache::{translate_fetch_pc, BlockExecutor, DecodedBlock, DecodedBlockCache};
+use crate::cache::{
+    translate_fetch_pc, BlockExecutor, ChainPolicy, DecodedBlock, DecodedBlockCache,
+};
 use crate::jit_lower::{
     invalidate_ir_range, is_direct_jit_mode, is_direct_jit_pc, jit_ctx_off, lower_sh2_block_to_ir,
     pack_state_to_ctx, unpack_ctx_to_state, Sh2BusAdapter, SH2_JIT_LAYOUT,
@@ -68,11 +70,16 @@ pub fn execute_ir_reference<B: Sh2Bus>(
     Ok(outcome)
 }
 
+/// Maximum exponential backoff skip count for compiled slots that exit at 0 cycles.
+const MAX_ZERO_CYCLE_BAIL_BACKOFF: u16 = 1024;
+
 /// Stage 2A WebAssembly 1.0 MVP JIT [`BlockExecutor`] for Hitachi SH-2 (SH7604).
 #[derive(Clone)]
 pub struct Sh2WasmJitBackend<H: WasmBlockHost = EmbeddedWasmRunner> {
     wasm_cache: BlockCodeCache<H>,
     slot_cycles: Box<[u32]>,
+    bail_backoff: Box<[(u16, u16)]>,
+    has_bail_backoff: bool,
     ir_fallback: DecodedBlockCache,
     ctx: [u8; jit_ctx_off::SIZE],
     last_icache_epoch: u64,
@@ -108,11 +115,21 @@ impl<H: WasmBlockHost> Sh2WasmJitBackend<H> {
         Self {
             wasm_cache: BlockCodeCache::with_hot_threshold(host, hot_threshold),
             slot_cycles: vec![0u32; CACHE_SLOTS].into_boxed_slice(),
+            bail_backoff: vec![(0u16, 0u16); CACHE_SLOTS].into_boxed_slice(),
+            has_bail_backoff: false,
             ir_fallback: DecodedBlockCache::new(),
             ctx: [0u8; jit_ctx_off::SIZE],
             last_icache_epoch: 0,
             jit_hits: 0,
             ir_hits: 0,
+        }
+    }
+
+    #[inline]
+    fn clear_bail_backoff(&mut self) {
+        if self.has_bail_backoff {
+            self.bail_backoff.fill((0, 0));
+            self.has_bail_backoff = false;
         }
     }
 
@@ -154,6 +171,7 @@ impl<H: WasmBlockHost> Sh2WasmJitBackend<H> {
     fn sync_epochs(&mut self, state: &Sh2State) {
         if state.icache_epoch != self.last_icache_epoch {
             self.last_icache_epoch = state.icache_epoch;
+            self.clear_bail_backoff();
             self.ir_fallback.invalidate_all();
             self.wasm_cache.invalidate_all();
         }
@@ -238,11 +256,17 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
 
             let start_pc = state.pc;
             let direct_mode = is_direct_jit_mode(state);
+            let mut jit_backoff = false;
 
             // 6. Hot Stage 2A WASM-JIT loop (stays in `self.ctx` across chained hits).
             if direct_mode {
                 if let Some(first_slot) = self.wasm_cache.lookup_slot(start_pc) {
-                    if self.slot_cycles[first_slot] <= budget {
+                    let skip_rem = self.bail_backoff[first_slot].0;
+                    if skip_rem > 0 {
+                        self.bail_backoff[first_slot].0 = skip_rem - 1;
+                        jit_backoff = true;
+                    } else if self.slot_cycles[first_slot] <= budget {
+                        let imask = state.imask();
                         pack_state_to_ctx(state, &mut self.ctx);
                         let mut jit_elapsed = 0u32;
                         let mut cur_slot = first_slot;
@@ -267,8 +291,24 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
                                 }
                             };
 
+                            if outcome.cycles == 0 {
+                                let prev_lim = self.bail_backoff[cur_slot].1;
+                                let next_lim = prev_lim
+                                    .saturating_mul(2)
+                                    .clamp(2, MAX_ZERO_CYCLE_BAIL_BACKOFF);
+                                self.bail_backoff[cur_slot] = (next_lim, next_lim);
+                                self.has_bail_backoff = true;
+                                if jit_elapsed == 0 {
+                                    jit_backoff = true;
+                                }
+                                break;
+                            }
+
                             jit_elapsed = jit_elapsed.saturating_add(outcome.cycles);
                             self.jit_hits = self.jit_hits.wrapping_add(1);
+                            if self.bail_backoff[cur_slot].1 != 0 {
+                                self.bail_backoff[cur_slot] = (0, 0);
+                            }
 
                             if outcome.wrote_memory {
                                 if (outcome.write_min ^ outcome.write_max) >= 0x2000_0000 {
@@ -286,12 +326,14 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
                                     yielded = true;
                                     break;
                                 }
-                                if bus.external_irq().is_some() || bus.nmi_pending() {
+                                if bus.nmi_pending()
+                                    || bus.external_irq().is_some_and(|(lvl, _)| lvl > imask)
+                                {
                                     break;
                                 }
                             }
 
-                            if outcome.cycles == 0 || jit_elapsed >= budget {
+                            if jit_elapsed >= budget {
                                 break;
                             }
 
@@ -301,21 +343,27 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
 
                             let next_rem = budget - jit_elapsed;
                             match self.wasm_cache.lookup_slot(outcome.next_pc) {
-                                Some(next_slot) if self.slot_cycles[next_slot] <= next_rem => {
+                                Some(next_slot)
+                                    if self.slot_cycles[next_slot] <= next_rem
+                                        && self.bail_backoff[next_slot].0 == 0 =>
+                                {
                                     cur_slot = next_slot;
                                 }
                                 _ => break,
                             }
                         }
 
-                        unpack_ctx_to_state(&self.ctx, state);
-                        state.advance_cycles(jit_elapsed);
-                        elapsed = elapsed.saturating_add(jit_elapsed);
+                        if jit_elapsed > 0 {
+                            unpack_ctx_to_state(&self.ctx, state);
+                            state.advance_cycles(jit_elapsed);
+                            elapsed = elapsed.saturating_add(jit_elapsed);
+                            if yielded {
+                                break;
+                            }
+                            continue;
+                        }
                         if yielded {
                             break;
-                        }
-                        if jit_elapsed > 0 {
-                            continue;
                         }
                     }
                 }
@@ -341,15 +389,15 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
                 .ir_fallback
                 .lookup_or_decode(bus, &state.cache, start_pc, start_paddr);
 
+            let first_op_jit = self
+                .ir_fallback
+                .slot(ir_idx)
+                .ops()
+                .first()
+                .is_some_and(|op| op.is_jit_supported());
+
             // Profile hotness and compile via `wasmulator-jit-wasm` once threshold reached.
-            if direct_mode
-                && self
-                    .ir_fallback
-                    .slot(ir_idx)
-                    .ops()
-                    .first()
-                    .is_some_and(|op| op.is_jit_supported())
-            {
+            if direct_mode && !jit_backoff && first_op_jit {
                 if let CacheProbe::PromoteNeeded = self.wasm_cache.probe_and_count(start_pc) {
                     let decoded = self.ir_fallback.slot(ir_idx);
                     let code_start_off = (decoded.start_paddr() & 0xFFF) as u16;
@@ -364,6 +412,7 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
                                 code_len_bytes,
                             ) {
                                 self.slot_cycles[slot_idx] = max_block_cycles;
+                                self.bail_backoff[slot_idx] = (0, 0);
                                 if max_block_cycles <= budget {
                                     continue;
                                 }
@@ -376,14 +425,31 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
                 }
             }
 
-            // 8. Stage 1 IR fallback with direct byte-exact SMC invalidation.
+            // 8. Stage 1 IR fallback using inline fast-path + exact byte-range SMC hook.
             self.ir_hits = self.ir_hits.wrapping_add(1);
             let wasm_cache = &mut self.wasm_cache;
-            let (added, yielded) =
+            let (added, yielded) = if direct_mode {
+                let policy = if jit_backoff || !first_op_jit {
+                    ChainPolicy::SelfOnly(start_pc)
+                } else {
+                    ChainPolicy::SingleBlock
+                };
+                self.ir_fallback.run_chained_with_hook(
+                    state,
+                    bus,
+                    ir_idx,
+                    budget,
+                    policy,
+                    |span| {
+                        wasm_cache.invalidate_range(span.first_paddr, span.last_paddr);
+                    },
+                )
+            } else {
                 self.ir_fallback
                     .run_decoded_slot_with_hook(ir_idx, state, bus, budget, |span| {
                         wasm_cache.invalidate_range(span.first_paddr, span.last_paddr);
-                    });
+                    })
+            };
             elapsed = elapsed.saturating_add(added);
             self.sync_epochs(state);
             if yielded {
@@ -408,6 +474,7 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
 
     #[inline]
     fn invalidate_all(&mut self) {
+        self.clear_bail_backoff();
         self.ir_fallback.invalidate_all();
         self.wasm_cache.invalidate_all();
     }

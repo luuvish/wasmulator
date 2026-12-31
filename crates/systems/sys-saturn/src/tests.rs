@@ -1017,3 +1017,50 @@ fn wasmulator_saturn_bridge_api_matches_web_loader_contract() {
     assert!(audio_frames > 0);
     assert!(w.gpu_cmd_buffer_len() > 12);
 }
+
+#[cfg(feature = "native-jit")]
+#[test]
+fn same_page_data_write_preserves_subpage_smc_isolation_in_saturn_native_jit() {
+    // Master SH-2 executes a hot loop at 0x0600_4000..0x0600_4030 while writing a counter
+    // to 0x2600_4800 (SAME 4 KiB WRAM-H page, disjoint 64-byte line!).
+    // Per-writer SMC tracking must NOT flush Master's own 4 KiB page coarsely across quanta,
+    // preserving 0 false Cranelift SMC invalidations!
+    let mut asm = Sh2Asm::new(SATURN_BOOT_ENTRY_PC);
+    asm.mov_l_const(2, 0x2600_4800); // same 4 KiB page (page 4) as code at 0x0600_4000!
+    asm.mov_imm(3, 0);
+    let lp = asm.cur_idx();
+    asm.add_imm(3, 1);
+    asm.st_l(3, 2);
+    asm.mov_imm(4, 120);
+    asm.sub_reg(3, 4);
+    asm.tst_reg(4, 4);
+    asm.bf_to(lp);
+    let done = asm.cur_idx();
+    asm.sleep();
+    asm.bra_to(done);
+    asm.nop();
+    let bin = asm.finish();
+
+    let mut m = SaturnMachine::new_with_native_jit();
+    m.mount_media(
+        media_slots::DISC,
+        Box::new(MemoryBlockStorage::new_read_only(bin)),
+    )
+    .expect("mount mixed code+data test bin");
+
+    let mut video = CaptureVideoSink::new();
+    let mut audio = CaptureAudioSink::new();
+    let mut gpu = GpuCommandBuffer::with_capacity(64 * 1024);
+    step_frame(&mut m, &InputFrame::default(), &mut video, &mut audio, &mut gpu);
+
+    assert_eq!(read_wram_h_u32(&m, 0x0600_4800), 120);
+    let stats = m.master_native_jit().stats();
+    assert!(
+        stats.jit_hits > 0,
+        "expected hot mixed-page loop to execute in Cranelift native-jit"
+    );
+    assert_eq!(
+        stats.native_cache.smc_invalidations, 0,
+        "disjoint same-page data write must incur ZERO false full-page SMC invalidations"
+    );
+}

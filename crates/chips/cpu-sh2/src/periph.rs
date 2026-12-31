@@ -554,22 +554,24 @@ impl FrtState {
                 }
 
                 // Remaining ticks after clearing FRC to 0 at tick `dist_a`.
+                // Starting from `FRC == 0`, reaching `OCRA` and clearing back to `0` takes
+                // exactly `period = if ocra == 0 { 65536 } else { ocra }` ticks.
                 let rem = ticks - dist_a;
-                let period = ocra + 1;
+                let period = if ocra == 0 { 65536 } else { ocra };
                 if rem == 0 {
                     self.frc = 0;
                 } else {
                     let full_cycles = rem / period;
                     let tail = rem % period;
+                    let db_from_zero = if ocrb == 0 { 65536 } else { ocrb };
                     if full_cycles > 0 {
-                        // At least one full `[0..=ocra]` sweep occurred!
-                        if ocrb <= ocra {
+                        if db_from_zero <= period {
                             self.ftcsr |= Self::FTCSR_OCFB;
                         }
-                        if ocra == 0xFFFF {
+                        if period == 65536 {
                             self.ftcsr |= Self::FTCSR_OVF;
                         }
-                    } else if tail > 0 && ocrb <= tail && ocrb <= ocra {
+                    } else if tail > 0 && db_from_zero <= tail {
                         self.ftcsr |= Self::FTCSR_OCFB;
                     }
                     self.frc = tail as u16;

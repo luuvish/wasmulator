@@ -194,6 +194,34 @@ impl BlockExecutor for Sh2Interpreter {
     fn invalidate_all(&mut self) {}
 }
 
+/// Pre-classified tight self-polling wait loop shape for exact O(1) cycle skipping.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PollLoopKind {
+    None = 0,
+    /// Unconditional pure self-spin (`BRA -2; NOP`, 3 cycles/iter).
+    BraSelf = 1,
+    /// `MOV.B @Rm, R0; TST #0x80, R0; BT start` or `BT/S start; NOP` (5 cycles/iter),
+    /// polling SH7604 on-chip `FRT.FTCSR` (`0xFFFF_FE11`) bit 7 (`ICF`).
+    FtcsrIcfImm = 2,
+    /// `MOV.B @Rm, Rn; TST Rk, Rn; BT start` or `BT/S start; NOP` (5 cycles/iter),
+    /// polling SH7604 on-chip `FRT.FTCSR` (`0xFFFF_FE11`) bit 7 (`ICF`) with register mask.
+    FtcsrIcfReg = 3,
+}
+
+/// Controls block-to-block chaining inside [`DecodedBlockCache::run_chained_with_hook`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainPolicy {
+    /// Chain freely across all valid decoded external-memory blocks (Stage 1 IR default).
+    All,
+    /// Execute only the starting block without chaining (cold JIT profiling).
+    #[cfg(feature = "jit-wasm")]
+    SingleBlock,
+    /// Chain only back to the exact starting PC (hot JIT-backoff / non-JIT self-loop).
+    #[cfg(feature = "jit-wasm")]
+    SelfOnly(u32),
+}
+
 /// One pre-decoded SH-2 basic block residing strictly within a single 4 KiB page.
 #[derive(Clone, Debug)]
 pub struct DecodedBlock {
@@ -225,6 +253,8 @@ pub struct DecodedBlock {
     pub(crate) has_branch_pair: bool,
     /// True if block is an unconditional pure self-spin (`BRA -2; NOP`, 3 cycles/iter).
     pub(crate) is_idle_loop: bool,
+    /// Pre-classified wait-loop kind for exact O(1) skipping.
+    pub(crate) poll_kind: PollLoopKind,
     /// True if every op in `ops[..len]` is lowerable by Stage 2A/2B JIT.
     pub(crate) all_jit_supported: bool,
     /// Whether this slot holds a valid decoded block.
@@ -251,6 +281,7 @@ impl DecodedBlock {
             len: 0,
             has_branch_pair: false,
             is_idle_loop: false,
+            poll_kind: PollLoopKind::None,
             all_jit_supported: false,
             valid: false,
             ops: [DecodedOp::empty(); MAX_BLOCK_OPS],
@@ -429,6 +460,40 @@ pub(crate) fn decode_block_into<B: Sh2Bus>(
         && slot.ops[0].imm == -2
         && slot.ops[1].kind == OpKind::Nop;
 
+    // Classify exact 5-cycle on-chip `FRT.FTCSR` (`0xFFFF_FE11`) `ICF` (bit 7) wait loops:
+    //   `MOV.B @Rm, R0; TST #0x80, R0; BT -4` (or `BT/S -4; NOP`)
+    //   `MOV.B @Rm, Rn; TST Rk, Rn;    BT -4` (or `BT/S -4; NOP`)
+    let is_self_bt5 = (count == 3
+        && !has_branch_pair
+        && slot.ops[2].kind == OpKind::Bt
+        && slot.ops[2].imm == -4)
+        || (count == 4
+            && has_branch_pair
+            && slot.ops[2].kind == OpKind::Bts
+            && slot.ops[2].imm == -4
+            && slot.ops[3].kind == OpKind::Nop);
+
+    let poll_kind = if is_idle_loop {
+        PollLoopKind::BraSelf
+    } else if is_self_bt5 && slot.ops[0].kind == OpKind::MovBLoad && slot.ops[0].m != slot.ops[0].n
+    {
+        if slot.ops[0].n == 0
+            && slot.ops[1].kind == OpKind::TstImm
+            && ((slot.ops[1].imm as u16) & 0xFF) == 0x80
+        {
+            PollLoopKind::FtcsrIcfImm
+        } else if slot.ops[1].kind == OpKind::Tst
+            && ((slot.ops[1].n == slot.ops[0].n && slot.ops[1].m != slot.ops[0].n)
+                || (slot.ops[1].m == slot.ops[0].n && slot.ops[1].n != slot.ops[0].n))
+        {
+            PollLoopKind::FtcsrIcfReg
+        } else {
+            PollLoopKind::None
+        }
+    } else {
+        PollLoopKind::None
+    };
+
     let start_off = (start_paddr & 0xFFF) as u16;
     let end_off = start_off
         .saturating_add(((count as u16).saturating_mul(2)).saturating_sub(1))
@@ -447,6 +512,7 @@ pub(crate) fn decode_block_into<B: Sh2Bus>(
     slot.len = count as u8;
     slot.has_branch_pair = has_branch_pair;
     slot.is_idle_loop = is_idle_loop;
+    slot.poll_kind = poll_kind;
     slot.all_jit_supported = all_jit;
     slot.valid = true;
 }
@@ -770,6 +836,34 @@ impl DecodedBlockCache {
         &self.entries[idx]
     }
 
+    /// Returns `true` when `block` is polling on-chip `FRT.FTCSR` (`0xFFFF_FE11`) bit 7 (`ICF`)
+    /// while `ICF == 0`, guaranteeing every iteration until the next external `FTI` pulse takes
+    /// the self-branch in exactly `5` cycles (with `R0`/`Rn` updated from `FTCSR` on the final
+    /// iteration executed normally).
+    #[inline(always)]
+    fn ftcsr_icf_poll_active(block: &DecodedBlock, state: &Sh2State) -> bool {
+        match block.poll_kind {
+            PollLoopKind::FtcsrIcfImm => {
+                let addr_reg = block.ops[0].m as usize;
+                state.r[addr_reg] == 0xFFFF_FE11
+                    && (state.periph.frt.ftcsr & crate::periph::FrtState::FTCSR_ICF) == 0
+            }
+            PollLoopKind::FtcsrIcfReg => {
+                let load_n = block.ops[0].n;
+                let addr_reg = block.ops[0].m as usize;
+                let mask_reg = if block.ops[1].n == load_n {
+                    block.ops[1].m as usize
+                } else {
+                    block.ops[1].n as usize
+                };
+                state.r[addr_reg] == 0xFFFF_FE11
+                    && (state.r[mask_reg] & 0x7F) == 0
+                    && (state.periph.frt.ftcsr & crate::periph::FrtState::FTCSR_ICF) == 0
+            }
+            _ => false,
+        }
+    }
+
     /// Execute one already-decoded block slot `idx` with budget `remaining_cycles`,
     /// invoking `on_store_dirty(span)` for every physical byte range written by stores.
     pub(crate) fn run_decoded_slot_with_hook<B: Sh2Bus, F: FnMut(StoreSpan)>(
@@ -803,6 +897,16 @@ impl DecodedBlockCache {
         }
 
         let mut added = 0u32;
+
+        // O(1) exact on-chip `FRT.FTCSR` (`0xFFFF_FE11`) `ICF` wait-loop fast-skip:
+        // skip `N - 1` iterations analytically, then execute the final iteration normally so
+        // `R0`/`Rn` captures the exact post-tick `FTCSR` value (including `OCFA`/`OCFB`/`OVF`).
+        if timer_cap >= 10 && Self::ftcsr_icf_poll_active(&self.entries[idx], state) {
+            let skip = ((timer_cap / 5) - 1) * 5;
+            state.advance_cycles(skip);
+            added = skip;
+        }
+
         let straight_end = if has_branch_pair {
             block_len - 2
         } else {
@@ -882,13 +986,16 @@ impl DecodedBlockCache {
     }
 
     /// High-throughput Stage 1 block-chaining executor with inline hot ALU/load/store/branch
-    /// execution and batched FRT/WDT cycle accounting (preserving 100% bit-exact parity).
-    fn run_chained<B: Sh2Bus>(
+    /// execution, O(1) idle/`FRT.FTCSR` wait-loop skipping, and batched FRT/WDT cycle accounting
+    /// (preserving 100% bit-exact parity).
+    pub(crate) fn run_chained_with_hook<B: Sh2Bus, F: FnMut(StoreSpan)>(
         &mut self,
         state: &mut Sh2State,
         bus: &mut B,
         start_idx: usize,
         remaining_cycles: u32,
+        chain_policy: ChainPolicy,
+        mut on_store_dirty: F,
     ) -> (u32, bool) {
         let timer_cap = match state.cycles_until_timer_irq() {
             Some(d) => remaining_cycles.min(d),
@@ -914,25 +1021,40 @@ impl DecodedBlockCache {
             let block_phys_page = self.entries[idx].phys_page;
             let block_code_start = block_phys_page | u32::from(self.entries[idx].code_start_off);
             let block_code_end = block_phys_page | u32::from(self.entries[idx].code_end_off);
-            let is_idle_loop = self.entries[idx].is_idle_loop;
+            let poll_kind = self.entries[idx].poll_kind;
             let has_branch_pair = self.entries[idx].has_branch_pair;
             let fallthrough_slot = usize::from(self.entries[idx].fallthrough_slot);
             let branch_slot = usize::from(self.entries[idx].branch_slot);
 
-            // O(1) pure self-spin idle loop fast-skip (`BRA -2; NOP`, 3 cycles/iter).
-            if is_idle_loop {
-                let rem = timer_cap - total_added;
-                if rem >= 3 {
-                    if pending_cycles > 0 {
-                        state.advance_cycles(pending_cycles);
-                        pending_cycles = 0;
+            // O(1) pure self-spin idle loop (`BRA -2; NOP`) & `FRT.FTCSR.ICF` wait-loop skipping.
+            match poll_kind {
+                PollLoopKind::None => {}
+                PollLoopKind::BraSelf => {
+                    let rem = timer_cap - total_added;
+                    if rem >= 3 {
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let skip = (rem / 3) * 3;
+                        bus.idle_cycles(skip);
+                        state.advance_cycles(skip);
+                        total_added = total_added.saturating_add(skip);
+                        yielded = bus.should_yield();
+                        break 'chain;
                     }
-                    let skip = (rem / 3) * 3;
-                    bus.idle_cycles(skip);
-                    state.advance_cycles(skip);
-                    total_added = total_added.saturating_add(skip);
-                    yielded = bus.should_yield();
-                    break 'chain;
+                }
+                PollLoopKind::FtcsrIcfImm | PollLoopKind::FtcsrIcfReg => {
+                    let rem = timer_cap - total_added;
+                    if rem >= 10 && Self::ftcsr_icf_poll_active(&self.entries[idx], state) {
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let skip = ((rem / 5) - 1) * 5;
+                        state.advance_cycles(skip);
+                        total_added = total_added.saturating_add(skip);
+                    }
                 }
             }
 
@@ -1158,6 +1280,119 @@ impl DecodedBlockCache {
                         total_added += 1;
                         pending_cycles += 1;
                     }
+                    OpKind::MovBLoad | OpKind::MovBLoadPost | OpKind::MovBLoadDisp => {
+                        let (vaddr, dst_reg) = match op.kind {
+                            OpKind::MovBLoadDisp => (
+                                state.r[m].wrapping_add((op.imm as u16 as u32) & 0xF),
+                                0usize,
+                            ),
+                            _ => (state.r[m], n),
+                        };
+                        if vaddr < 0x4000_0000 {
+                            let val = if cache_en && vaddr < 0x2000_0000 {
+                                state.cache.read8(vaddr, bus)
+                            } else {
+                                bus.read8(vaddr & 0x1FFF_FFFF)
+                            };
+                            if op.kind == OpKind::MovBLoadPost && n != m {
+                                state.r[m] = vaddr.wrapping_add(1);
+                            }
+                            state.r[dst_reg] = val as i8 as i32 as u32;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
+                        if vaddr == 0xFFFF_FE11 && op.kind != OpKind::MovBLoadPost {
+                            if pending_cycles > 0 {
+                                state.advance_cycles(pending_cycles);
+                                pending_cycles = 0;
+                            }
+                            state.r[dst_reg] = state.periph.frt.ftcsr as i8 as i32 as u32;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
+                        if (vaddr >> 29) == 6 {
+                            let val = state.cache.data_array_read8(vaddr & 0xFFF);
+                            if op.kind == OpKind::MovBLoadPost && n != m {
+                                state.r[m] = vaddr.wrapping_add(1);
+                            }
+                            state.r[dst_reg] = val as i8 as i32 as u32;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
+                        state.pc = pc;
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let res = execute_op(state, bus, op);
+                        total_added = total_added.saturating_add(res.cycles);
+                        pc = state.pc;
+                        if let Some(span) = res.store {
+                            self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
+                        }
+                        if res.yielded || bus.should_yield() {
+                            yielded = true;
+                        }
+                        break 'chain;
+                    }
+                    OpKind::MovWLoad | OpKind::MovWLoadPost | OpKind::MovWLoadDisp => {
+                        let (vaddr, dst_reg) = match op.kind {
+                            OpKind::MovWLoadDisp => (
+                                state.r[m].wrapping_add(((op.imm as u16 as u32) & 0xF) << 1),
+                                0usize,
+                            ),
+                            _ => (state.r[m], n),
+                        };
+                        if (vaddr & 1) == 0 && vaddr < 0x4000_0000 {
+                            let val = if cache_en && vaddr < 0x2000_0000 {
+                                state.cache.read16(vaddr, bus)
+                            } else {
+                                bus.read16(vaddr & 0x1FFF_FFFF)
+                            };
+                            if op.kind == OpKind::MovWLoadPost && n != m {
+                                state.r[m] = vaddr.wrapping_add(2);
+                            }
+                            state.r[dst_reg] = val as i16 as i32 as u32;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
+                        if (vaddr & 1) == 0 && (vaddr >> 29) == 6 {
+                            let val = state.cache.data_array_read16(vaddr & 0xFFF);
+                            if op.kind == OpKind::MovWLoadPost && n != m {
+                                state.r[m] = vaddr.wrapping_add(2);
+                            }
+                            state.r[dst_reg] = val as i16 as i32 as u32;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
+                        state.pc = pc;
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let res = execute_op(state, bus, op);
+                        total_added = total_added.saturating_add(res.cycles);
+                        pc = state.pc;
+                        if let Some(span) = res.store {
+                            self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
+                        }
+                        if res.yielded || bus.should_yield() {
+                            yielded = true;
+                        }
+                        break 'chain;
+                    }
                     OpKind::MovLLoad | OpKind::MovLLoadPost | OpKind::MovLLoadDisp => {
                         let vaddr = match op.kind {
                             OpKind::MovLLoadDisp => {
@@ -1180,6 +1415,17 @@ impl DecodedBlockCache {
                             pending_cycles += 1;
                             continue;
                         }
+                        if (vaddr & 3) == 0 && (vaddr >> 29) == 6 {
+                            let val = state.cache.data_array_read32(vaddr & 0xFFF);
+                            if op.kind == OpKind::MovLLoadPost && n != m {
+                                state.r[m] = vaddr.wrapping_add(4);
+                            }
+                            state.r[n] = val;
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            continue;
+                        }
                         state.pc = pc;
                         if pending_cycles > 0 {
                             state.advance_cycles(pending_cycles);
@@ -1190,6 +1436,7 @@ impl DecodedBlockCache {
                         pc = state.pc;
                         if let Some(span) = res.store {
                             self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
                         }
                         if res.yielded || bus.should_yield() {
                             yielded = true;
@@ -1252,6 +1499,131 @@ impl DecodedBlockCache {
                         }
                         break 'chain;
                     }
+                    OpKind::MovBStore | OpKind::MovBStoreDisp | OpKind::MovBStorePre => {
+                        let (vaddr, val, update_pre) = match op.kind {
+                            OpKind::MovBStore => (state.r[n], state.r[m] as u8, false),
+                            OpKind::MovBStoreDisp => (
+                                state.r[n].wrapping_add((op.imm as u16 as u32) & 0xF),
+                                state.r[0] as u8,
+                                false,
+                            ),
+                            _ => {
+                                let a = state.r[n].wrapping_sub(1);
+                                let v = if n == m { a as u8 } else { state.r[m] as u8 };
+                                (a, v, true)
+                            }
+                        };
+                        if vaddr < 0x4000_0000 {
+                            let paddr = vaddr & 0x1FFF_FFFF;
+                            if cache_en && vaddr < 0x2000_0000 {
+                                state.cache.write8(paddr, val, bus);
+                            } else {
+                                bus.write8(paddr, val);
+                            }
+                            if update_pre {
+                                state.r[n] = vaddr;
+                            }
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            let p = paddr & PAGE_MASK;
+                            let w_lo = (paddr & 0xFFF) as u16;
+                            self.invalidate_page_span(p, w_lo, w_lo);
+                            on_store_dirty(StoreSpan::single(paddr, 1));
+                            if bus.should_yield() {
+                                yielded = true;
+                                break 'chain;
+                            }
+                            let self_modified =
+                                paddr <= block_code_end && block_code_start <= paddr;
+                            if self_modified || state.has_deliverable_interrupt(bus) {
+                                break 'chain;
+                            }
+                            continue;
+                        }
+                        state.pc = pc;
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let res = execute_op(state, bus, op);
+                        total_added = total_added.saturating_add(res.cycles);
+                        pc = state.pc;
+                        if let Some(span) = res.store {
+                            self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
+                        }
+                        if state.icache_epoch != self.last_icache_epoch {
+                            self.sync_epochs(state);
+                        }
+                        if res.yielded || bus.should_yield() {
+                            yielded = true;
+                        }
+                        break 'chain;
+                    }
+                    OpKind::MovWStore | OpKind::MovWStoreDisp | OpKind::MovWStorePre => {
+                        let (vaddr, val, update_pre) = match op.kind {
+                            OpKind::MovWStore => (state.r[n], state.r[m] as u16, false),
+                            OpKind::MovWStoreDisp => (
+                                state.r[n].wrapping_add(((op.imm as u16 as u32) & 0xF) << 1),
+                                state.r[0] as u16,
+                                false,
+                            ),
+                            _ => {
+                                let a = state.r[n].wrapping_sub(2);
+                                let v = if n == m { a as u16 } else { state.r[m] as u16 };
+                                (a, v, true)
+                            }
+                        };
+                        if (vaddr & 1) == 0 && vaddr < 0x4000_0000 {
+                            let paddr = vaddr & 0x1FFF_FFFF;
+                            if cache_en && vaddr < 0x2000_0000 {
+                                state.cache.write16(paddr, val, bus);
+                            } else {
+                                bus.write16(paddr, val);
+                            }
+                            if update_pre {
+                                state.r[n] = vaddr;
+                            }
+                            pc = pc.wrapping_add(2);
+                            total_added += 1;
+                            pending_cycles += 1;
+                            let p = paddr & PAGE_MASK;
+                            let w_lo = (paddr & 0xFFF) as u16;
+                            let w_hi = w_lo.saturating_add(1).min(4095);
+                            self.invalidate_page_span(p, w_lo, w_hi);
+                            on_store_dirty(StoreSpan::single(paddr, 2));
+                            if bus.should_yield() {
+                                yielded = true;
+                                break 'chain;
+                            }
+                            let self_modified = paddr <= block_code_end
+                                && block_code_start <= paddr.wrapping_add(1);
+                            if self_modified || state.has_deliverable_interrupt(bus) {
+                                break 'chain;
+                            }
+                            continue;
+                        }
+                        state.pc = pc;
+                        if pending_cycles > 0 {
+                            state.advance_cycles(pending_cycles);
+                            pending_cycles = 0;
+                        }
+                        let res = execute_op(state, bus, op);
+                        total_added = total_added.saturating_add(res.cycles);
+                        pc = state.pc;
+                        if let Some(span) = res.store {
+                            self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
+                        }
+                        if state.icache_epoch != self.last_icache_epoch {
+                            self.sync_epochs(state);
+                        }
+                        if res.yielded || bus.should_yield() {
+                            yielded = true;
+                        }
+                        break 'chain;
+                    }
                     OpKind::MovLStore | OpKind::MovLStoreDisp | OpKind::MovLStorePre => {
                         let (vaddr, update_pre) = match op.kind {
                             OpKind::MovLStore => (state.r[n], false),
@@ -1283,6 +1655,7 @@ impl DecodedBlockCache {
                             let w_lo = (paddr & 0xFFF) as u16;
                             let w_hi = w_lo.saturating_add(3).min(4095);
                             self.invalidate_page_span(p, w_lo, w_hi);
+                            on_store_dirty(StoreSpan::single(paddr, 4));
                             if bus.should_yield() {
                                 yielded = true;
                                 break 'chain;
@@ -1304,6 +1677,7 @@ impl DecodedBlockCache {
                         pc = state.pc;
                         if let Some(span) = res.store {
                             self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
                         }
                         if state.icache_epoch != self.last_icache_epoch {
                             self.sync_epochs(state);
@@ -1337,6 +1711,16 @@ impl DecodedBlockCache {
                         if total_added >= timer_cap {
                             break 'chain;
                         }
+                        let can_chain = match chain_policy {
+                            ChainPolicy::All => true,
+                            #[cfg(feature = "jit-wasm")]
+                            ChainPolicy::SingleBlock => false,
+                            #[cfg(feature = "jit-wasm")]
+                            ChainPolicy::SelfOnly(target_pc) => pc == target_pc,
+                        };
+                        if !can_chain {
+                            break 'chain;
+                        }
                         let next_idx = if taken { branch_slot } else { fallthrough_slot };
                         let ns = &self.entries[next_idx];
                         if ns.valid
@@ -1363,6 +1747,7 @@ impl DecodedBlockCache {
                         let mut break_chain = res.broke_block || state.sleeping || op.is_mem_op();
                         if let Some(span) = res.store {
                             self.invalidate_range(span.first_paddr, span.last_paddr);
+                            on_store_dirty(span);
                             let self_modified = span.first_paddr <= block_code_end
                                 && block_code_start <= span.last_paddr;
                             if self_modified || state.has_deliverable_interrupt(bus) {
@@ -1404,6 +1789,7 @@ impl DecodedBlockCache {
                 pc = state.pc;
                 if let Some(span) = bres.store {
                     self.invalidate_range(span.first_paddr, span.last_paddr);
+                    on_store_dirty(span);
                 }
                 if bres.yielded || bus.should_yield() {
                     yielded = true;
@@ -1428,6 +1814,7 @@ impl DecodedBlockCache {
                         || delay_op.is_mem_op();
                     if let Some(span) = dres.store {
                         self.invalidate_range(span.first_paddr, span.last_paddr);
+                        on_store_dirty(span);
                         if state.has_deliverable_interrupt(bus) {
                             break_chain = true;
                         }
@@ -1440,7 +1827,18 @@ impl DecodedBlockCache {
                         yielded = true;
                         break 'chain;
                     }
-                    if break_chain || total_added >= timer_cap || !is_external_fetch_pc(pc) {
+                    let can_chain = match chain_policy {
+                        ChainPolicy::All => true,
+                        #[cfg(feature = "jit-wasm")]
+                        ChainPolicy::SingleBlock => false,
+                        #[cfg(feature = "jit-wasm")]
+                        ChainPolicy::SelfOnly(target_pc) => pc == target_pc,
+                    };
+                    if break_chain
+                        || !can_chain
+                        || total_added >= timer_cap
+                        || !is_external_fetch_pc(pc)
+                    {
                         break 'chain;
                     }
                     let next_idx = Self::slot_index(pc);
@@ -1464,7 +1862,14 @@ impl DecodedBlockCache {
                 yielded = true;
                 break 'chain;
             }
-            if total_added >= timer_cap || !is_external_fetch_pc(pc) {
+            let can_chain = match chain_policy {
+                ChainPolicy::All => true,
+                #[cfg(feature = "jit-wasm")]
+                ChainPolicy::SingleBlock => false,
+                #[cfg(feature = "jit-wasm")]
+                ChainPolicy::SelfOnly(target_pc) => pc == target_pc,
+            };
+            if !can_chain || total_added >= timer_cap || !is_external_fetch_pc(pc) {
                 break 'chain;
             }
             let ns = &self.entries[fallthrough_slot];
@@ -1671,7 +2076,14 @@ impl BlockExecutor for DecodedBlockCache {
             // 6. Lookup/decode and execute cached block (chaining for external code).
             let idx = self.lookup_or_decode(bus, &state.cache, start_pc, start_paddr);
             let (added, yielded) = if is_external_fetch_pc(start_pc) {
-                self.run_chained(state, bus, idx, max_cycles - elapsed)
+                self.run_chained_with_hook(
+                    state,
+                    bus,
+                    idx,
+                    max_cycles - elapsed,
+                    ChainPolicy::All,
+                    |_| {},
+                )
             } else {
                 self.run_decoded_slot_with_hook(idx, state, bus, max_cycles - elapsed, |_| {})
             };
