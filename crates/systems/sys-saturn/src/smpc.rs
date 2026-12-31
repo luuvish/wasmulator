@@ -480,8 +480,8 @@ impl Smpc {
                         self.intback_periph_cursor = 0;
                         self.sr = 0x80;
                         self.sf = false;
-                    } else if (val & 0x80) != 0 {
-                        // Continue INTBACK peripheral sequence -> populate next 32-byte chunk
+                    } else {
+                        // Continue INTBACK peripheral sequence (accepts alternating 0x80 and 0x00!)
                         self.emit_next_intback_periph_chunk();
                     }
                 }
@@ -614,8 +614,8 @@ impl Smpc {
             self.oreg[31] = smpc_cmd::INTBACK;
 
             if want_periph && !self.intback_periph_buf.is_empty() {
-                // SR = 0x40 (status ready, more peripheral data waiting for continue)
-                self.sr = 0x40;
+                // SR = 0x60: status ready (bit 7 = 0), PDL = 1 (bit 6), PDE = 1 (bit 5: peripheral data follows)
+                self.sr = 0x60;
                 self.intback_continue_pending = true;
             } else {
                 self.sr = 0x40;
@@ -663,6 +663,7 @@ impl Smpc {
     /// Loads up to 32 bytes from `intback_periph_buf` into `OREG[0..32]` and raises SMPC IRQ.
     fn emit_next_intback_periph_chunk(&mut self) {
         self.oreg.fill(0xFF);
+        let is_first = self.intback_periph_cursor == 0;
         let rem = self
             .intback_periph_buf
             .len()
@@ -675,8 +676,8 @@ impl Smpc {
 
         let more = self.intback_periph_cursor < self.intback_periph_buf.len();
         self.intback_continue_pending = more;
-        // SR bit 7 = PDE (peripheral data enable), bit 5 = more data pending, bit 6 = 0
-        self.sr = 0x80 | if more { 0x20 } else { 0x00 };
+        // SR bit 7 = 1 (peripheral phase), bit 6 = PDL (1 on first chunk), bit 5 = PDE (more follows)
+        self.sr = 0x80 | if is_first { 0x40 } else { 0x00 } | if more { 0x20 } else { 0x00 };
         self.sf = false;
         self.pending_events.push(SmpcEvent::RaiseSmpcIrq);
     }

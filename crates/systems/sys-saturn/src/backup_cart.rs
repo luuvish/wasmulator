@@ -39,6 +39,20 @@ pub fn is_backup_ram_formatted(buf: &[u8]) -> bool {
     buf.len() >= 16 && &buf[0..16] == BUP_FORMAT_MAGIC
 }
 
+/// Returns `true` if a Cartridge Backup RAM buffer contains non-empty user data beyond an
+/// empty/all-zero buffer or blank freshly-formatted `"BackUpRam Format"` block-0 header.
+#[inline]
+pub fn cart_bup_has_user_data(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    if is_backup_ram_formatted(buf) {
+        buf.get(64..).is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    } else {
+        buf.iter().any(|&b| b != 0)
+    }
+}
+
 /// Parsed clean-room Saturn Backup RAM directory entry (`BUP_Dir` / `BUP_Read` / `BUP_Write`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BupFileEntry {
@@ -113,16 +127,17 @@ impl BackupAndCart {
     pub fn apply_slot_resolution(&mut self) {
         let resolved = match self.configured_slot {
             SaturnCartSlot::Auto => {
-                if self.cart_bup_mounted {
+                if let Some(hint) = self.disc_cart_hint {
+                    hint
+                } else if self.cart_bup_mounted && cart_bup_has_user_data(&self.cart_bup) {
                     if self.cart_bup.len() > SATURN_BUP_CART_512K_BYTES {
                         SaturnCartSlot::Bup4M
                     } else {
                         SaturnCartSlot::Bup512K
                     }
-                } else if let Some(hint) = self.disc_cart_hint {
-                    hint
                 } else {
                     // Default Auto to 4 MiB Extended RAM Cart so RAM-cart titles work immediately.
+                    // An empty/all-zero/blank-formatted OPFS cart backup buffer never overrides Auto.
                     SaturnCartSlot::Ram4M
                 }
             }
@@ -603,6 +618,62 @@ impl BackupAndCart {
         }
     }
 
+    /// Lists all save files matching `prefix` (empty prefix matches every file) on `dev` (`0` or `1`).
+    pub fn bup_list_dir(&self, dev: u32, prefix: &[u8]) -> Option<Vec<BupFileEntry>> {
+        let (buf, bsz) = self.bup_device_slice(dev)?;
+        if !is_backup_ram_formatted(buf) {
+            return None;
+        }
+        let total_blocks = buf.len() / bsz;
+        let mut out = Vec::new();
+        for blk in 2..total_blocks {
+            let head = blk * bsz;
+            if buf[head] == 0x80 {
+                let raw_name = &buf[head + 4..head + 15];
+                let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(11);
+                if !prefix.is_empty() && !raw_name[..name_len].starts_with(prefix) {
+                    continue;
+                }
+                let mut filename = [0u8; 12];
+                filename[..11].copy_from_slice(raw_name);
+                let mut comment = [0u8; 11];
+                comment[..10].copy_from_slice(&buf[head + 16..head + 26]);
+                let language = buf[head + 15];
+                let date = u32::from_be_bytes([
+                    buf[head + 26],
+                    buf[head + 27],
+                    buf[head + 28],
+                    buf[head + 29],
+                ]);
+                let data_size = u32::from_be_bytes([
+                    buf[head + 30],
+                    buf[head + 31],
+                    buf[head + 32],
+                    buf[head + 33],
+                ]);
+                let mut block_count = 1u16;
+                let mut next = u16::from_be_bytes([buf[head + 34], buf[head + 35]]) as usize;
+                let mut guard = 0usize;
+                while next >= 2 && next < total_blocks && guard < total_blocks {
+                    guard += 1;
+                    block_count = block_count.saturating_add(1);
+                    let base = next * bsz;
+                    next = u16::from_be_bytes([buf[base + 2], buf[base + 3]]) as usize;
+                }
+                out.push(BupFileEntry {
+                    filename,
+                    comment,
+                    language,
+                    date,
+                    data_size,
+                    start_block: blk as u16,
+                    block_count,
+                });
+            }
+        }
+        Some(out)
+    }
+
     fn find_bup_entry(buf: &[u8], bsz: usize, name: &[u8]) -> Option<BupFileEntry> {
         if !is_backup_ram_formatted(buf) {
             return None;
@@ -632,6 +703,15 @@ impl BackupAndCart {
                     buf[head + 32],
                     buf[head + 33],
                 ]);
+                let mut block_count = 1u16;
+                let mut next = u16::from_be_bytes([buf[head + 34], buf[head + 35]]) as usize;
+                let mut guard = 0usize;
+                while next >= 2 && next < total_blocks && guard < total_blocks {
+                    guard += 1;
+                    block_count = block_count.saturating_add(1);
+                    let base = next * bsz;
+                    next = u16::from_be_bytes([buf[base + 2], buf[base + 3]]) as usize;
+                }
                 return Some(BupFileEntry {
                     filename,
                     comment,
@@ -639,7 +719,7 @@ impl BackupAndCart {
                     date,
                     data_size,
                     start_block: blk as u16,
-                    block_count: 1,
+                    block_count,
                 });
             }
         }

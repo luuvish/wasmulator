@@ -32,7 +32,8 @@ use wasmulator_sound_scsp::{Scsp, SCSP_RAM_BYTES};
 use crate::backup_cart::BackupAndCart;
 use crate::cdblock::{CdBlock, CdBlockSnapshot};
 use crate::hle_bios::{
-    build_clean_room_hle_bios_rom, HleBiosState, HLE_SYSCALL_MMIO_BASE, HLE_SYSCALL_MMIO_END,
+    build_clean_room_hle_bios_rom, HleBiosState, HLE_SCU_HANDLER_TABLE_BASE,
+    HLE_SCU_HANDLER_TABLE_END, HLE_SYSCALL_MMIO_BASE, HLE_SYSCALL_MMIO_END,
 };
 use crate::profile::{
     SaturnCartSlot, SaturnPadMode, SaturnRegion, SATURN_BIOS_BYTES, SATURN_CART_RAM_4M_BYTES,
@@ -608,6 +609,12 @@ impl SaturnBus {
                 ])
             }
             0x0000_0000..=0x000F_FFFF => {
+                if self.hle_bios_active
+                    && (HLE_SCU_HANDLER_TABLE_BASE..=HLE_SCU_HANDLER_TABLE_END).contains(&a)
+                {
+                    let idx = ((a - HLE_SCU_HANDLER_TABLE_BASE) >> 2) as usize;
+                    return self.hle_bios.scu_int_handlers[idx];
+                }
                 let idx = (a as usize) & (SATURN_BIOS_BYTES - 1);
                 u32::from_be_bytes([
                     self.bios_rom[idx],

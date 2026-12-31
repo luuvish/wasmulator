@@ -407,11 +407,11 @@ impl ScuDsp {
         val
     }
 
-    fn read_d1_src(&mut self, code: u32) -> u32 {
+    fn read_d1_src(&mut self, code: u32, alu_res: i64) -> u32 {
         match code & 0xF {
             0..=7 => self.read_ram_src(code),
-            9 => (self.ac as u64 & 0xFFFF_FFFF) as u32, // ALL (AC[31:0])
-            10 => ((self.ac >> 16) as u64 & 0xFFFF_FFFF) as u32, // ALH (AC[47:16])
+            9 => (alu_res as u64 & 0xFFFF_FFFF) as u32, // ALL (ALU output [31:0])
+            10 => ((alu_res >> 16) as u64 & 0xFFFF_FFFF) as u32, // ALH (ALU output [47:16])
             _ => 0,
         }
     }
@@ -485,6 +485,8 @@ impl ScuDsp {
             // Operation command (`00xx_xxxx`)
             0b00 => {
                 // 1. Evaluate ALU using pre-cycle AC and P.
+                //    Note: D1-Bus `ALL`/`ALH` read this cycle's ALU output (`alu_res`, which equals
+                //    pre-cycle `self.ac` on ALU NOP) even when Y-Bus executes `CLR A` in parallel!
                 let alu_op = (word >> 26) & 0xF;
                 let al = (self.ac as u64 & 0xFFFF_FFFF) as u32;
                 let pl = (self.p as u64 & 0xFFFF_FFFF) as u32;
@@ -639,7 +641,7 @@ impl ScuDsp {
                         self.write_dest(d1_dst, imm);
                     }
                     3 => {
-                        let val = self.read_d1_src(word & 0xF);
+                        let val = self.read_d1_src(word & 0xF, alu_res);
                         self.write_dest(d1_dst, val);
                     }
                     _ => {}
@@ -689,7 +691,7 @@ impl ScuDsp {
                             // LPS: repeat next instruction LOP + 1 times
                             self.lps_active = true;
                         } else if self.lop != 0 {
-                            // BTM: decrement LOP and branch back to TOP (with delay slot)
+                            // BTM: decrement LOP and branch back to TOP after 1 delay slot
                             self.lop -= 1;
                             self.delayed_pc = Some(self.top);
                         }
@@ -720,10 +722,14 @@ impl ScuDsp {
         let indirect_len = (word & (1 << 13)) != 0;
         let to_external = (word & (1 << 12)) != 0;
         let add_code = (word >> 15) & 7;
-        let stride_dwords: u32 = if add_code == 0 {
-            0
-        } else {
-            1u32 << (add_code - 1)
+        // Official SCU DSP DMA `add` field (bits 17..15) in 32-bit dword units:
+        //   0 -> +0 B (0 dwords), 1 -> +2 B (16-bit B-bus: 1 dword/pair),
+        //   2 -> +4 B (1 dword),  3 -> +8 B (2 dwords), 4 -> +16 B (4 dwords),
+        //   5 -> +32 B (8 dwords), 6 -> +64 B (16 dwords), 7 -> +128 B (32 dwords).
+        let stride_dwords: u32 = match add_code {
+            0 => 0,
+            1 | 2 => 1,
+            c => 1u32 << (c - 2),
         };
         let ram_sel = ((word >> 8) & 7) as usize;
         let count: u32 = if indirect_len {
@@ -1251,7 +1257,7 @@ impl Scu {
             // `[byte_count: u32, dst_addr: u32, src_addr: u32]` (bit 31 of src_addr terminates table).
             let mut tbl_addr = ch.write_addr & 0x07FF_FFFC;
             let mut entries_done = 0u32;
-            while entries_done < 256 {
+            while entries_done < 65_536 {
                 entries_done += 1;
                 let raw_cnt = bus.dma_read_u32(tbl_addr);
                 let dst_addr = bus.dma_read_u32(tbl_addr.wrapping_add(4)) & 0x07FF_FFFF;
@@ -1310,10 +1316,9 @@ impl Scu {
         write_step: u32,
     ) -> (u32, u32) {
         let mut rem = bytes;
-        let is_b_bus_dst = (0x05A0_0000..=0x05FB_FFFF).contains(&dst);
 
-        if is_b_bus_dst && write_step == 2 {
-            // 16-bit B-Bus transfers (common for VDP2 CRAM/Regs & SCSP registers).
+        if write_step == 2 {
+            // 16-bit write step (+2 bytes/transfer) for both B-Bus (VDP2/SCSP) and WRAM/A-Bus!
             while rem >= 2 {
                 let w = bus.dma_read_u16(src & !1);
                 bus.dma_write_u16(dst & !1, w);

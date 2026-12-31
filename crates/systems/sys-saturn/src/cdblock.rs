@@ -173,6 +173,12 @@ pub struct CdBlockSnapshot {
     pub dtr_buf: Vec<u8>,
     pub dtr_cursor: usize,
     pub dtr_mode: DtrMode,
+    #[serde(default)]
+    pub cur_dir_lba: u32,
+    #[serde(default)]
+    pub cur_dir_size: u32,
+    #[serde(default)]
+    pub cur_dir_offset: usize,
     pub cdda_playing: bool,
     pub cdda_fad: u32,
     pub cdda_sample_idx: usize,
@@ -207,6 +213,10 @@ pub struct CdBlock {
     pub dtr_mode: DtrMode,
     /// Cached ISO9660 directory listing for HLE `0x70..=0x74` commands.
     iso_dir: Vec<CdIsoEntry>,
+    /// Active ISO9660 directory extent LBA, size, and read offset (tracked across `0x70`/`0x71`).
+    cur_dir_lba: u32,
+    cur_dir_size: u32,
+    cur_dir_offset: usize,
     /// Red Book CD-DA playback state.
     pub cdda_playing: bool,
     pub cdda_fad: u32,
@@ -251,6 +261,9 @@ impl CdBlock {
             dtr_cursor: 0,
             dtr_mode: DtrMode::Idle,
             iso_dir: Vec::new(),
+            cur_dir_lba: 0,
+            cur_dir_size: 0,
+            cur_dir_offset: 0,
             cdda_playing: false,
             cdda_fad: PREGAP_SECTORS,
             cdda_sample_idx: 0,
@@ -298,6 +311,9 @@ impl CdBlock {
             self.status = cd_status::NO_DISC;
             self.auth_status = 0;
             self.iso_dir.clear();
+            self.cur_dir_lba = 0;
+            self.cur_dir_size = 0;
+            self.cur_dir_offset = 0;
         }
         self.write_status_response();
     }
@@ -333,6 +349,9 @@ impl CdBlock {
         self.cdda_playing = false;
         self.cdda_pcm.clear();
         self.iso_dir.clear();
+        self.cur_dir_lba = 0;
+        self.cur_dir_size = 0;
+        self.cur_dir_offset = 0;
         self.write_status_response();
     }
 
@@ -491,21 +510,45 @@ impl CdBlock {
         }
     }
 
-    fn resolve_pos_arg(&self, hi_word: u16, lo_word: u16, default_fad: u32) -> u32 {
-        let raw = ((u32::from(hi_word & 0xFF)) << 16) | u32::from(lo_word);
-        let ptype = (hi_word >> 7) & 1;
+    fn resolve_pos_arg(
+        &self,
+        hi_word: u16,
+        lo_word: u16,
+        default_fad: u32,
+        is_end: bool,
+    ) -> u32 {
+        let hi_byte = (hi_word & 0xFF) as u8;
+        let raw = (u32::from(hi_byte) << 16) | u32::from(lo_word);
         if raw == 0x00FF_FFFF {
             return default_fad;
         }
-        if ptype != 0 {
-            // Direct FAD
+        if (hi_byte & 0x80) != 0 {
+            // Direct FAD (bit 7 = 1)
             raw & 0x007F_FFFF
-        } else if (hi_word & 0xFF) == 0 {
-            // Track / Index
+        } else if hi_byte == 0 {
+            // Track / Index mode (`hi_byte == 0`):
+            // - `idx == 0`: track pregap start (`start_lba + 150`)
+            // - `is_end && idx >= 99` (e.g. `Index 99` = `0x63` / `0x99` / `0xFF`): track end (`end_lba + 150`)
+            // - otherwise (`idx >= 1`): track `INDEX 01` (`index1_lba + 150`)
             let trk = ((lo_word >> 8) & 0xFF) as u8;
+            let idx = (lo_word & 0xFF) as u8;
             if let Ok(disc) = self.tray.active_disc() {
+                if trk == 0 || trk == 0xFF {
+                    return if is_end {
+                        disc.total_sectors().saturating_add(PREGAP_SECTORS)
+                    } else {
+                        default_fad
+                    };
+                }
                 if let Some(t) = disc.toc().tracks.iter().find(|t| t.number == trk) {
-                    return t.start_lba.saturating_add(PREGAP_SECTORS);
+                    let lba = if is_end && idx >= 99 {
+                        t.end_lba
+                    } else if idx == 0 {
+                        t.start_lba
+                    } else {
+                        t.index1_lba
+                    };
+                    return lba.saturating_add(PREGAP_SECTORS);
                 }
             }
             PREGAP_SECTORS
@@ -625,23 +668,28 @@ impl CdBlock {
                     self.status = cd_status::NO_DISC;
                     self.write_status_response();
                 } else {
-                    let start = self.resolve_pos_arg(c0, c1, self.cur_fad);
-                    let len_or_end = if (c2 & 0x80) != 0 {
+                    let start = self.resolve_pos_arg(c0, c1, self.cur_fad, false);
+                    let disc_end_fad = self
+                        .tray
+                        .active_disc()
+                        .map(|d| d.total_sectors().saturating_add(PREGAP_SECTORS))
+                        .unwrap_or(start.saturating_add(1));
+                    let len_or_end = if (c2 & 0xFF) == 0xFF && c3 == 0xFFFF {
+                        disc_end_fad
+                    } else if (c2 & 0x80) != 0 {
                         // FAD length
                         let count = ((u32::from(c2 & 0x7F)) << 16) | u32::from(c3);
                         start.saturating_add(count)
-                    } else if c2 == 0xFFFF && c3 == 0xFFFF {
-                        self.tray
-                            .active_disc()
-                            .map(|d| d.total_sectors().saturating_add(PREGAP_SECTORS))
-                            .unwrap_or(start + 1)
                     } else {
-                        self.resolve_pos_arg(c2, c3, start.saturating_add(1))
+                        self.resolve_pos_arg(c2, c3, disc_end_fad, true)
                     };
                     self.start_fad = start.max(PREGAP_SECTORS);
                     self.cur_fad = self.start_fad;
                     self.end_fad = len_or_end.max(self.start_fad.saturating_add(1));
-                    self.repeat_count = ((c2 >> 8) & 0x0F) as u8;
+                    let play_mode = ((c2 >> 8) & 0xFF) as u8;
+                    if play_mode != 0xFF {
+                        self.repeat_count = play_mode & 0x0F;
+                    }
                     self.cur_repeat = 0;
                     self.status = cd_status::PLAY;
 
@@ -655,7 +703,8 @@ impl CdBlock {
                     self.cdda_playing = is_audio;
                     if is_audio {
                         self.cdda_fad = self.cur_fad;
-                        self.cdda_sample_idx = CDDA_STEREO_SAMPLES_PER_SECTOR;
+                        self.cdda_pcm.clear();
+                        self.cdda_sample_idx = 0;
                     }
                     self.write_status_response();
                 }
@@ -663,7 +712,7 @@ impl CdBlock {
             // 0x11: Seek Disc
             0x11 => {
                 if self.tray.has_disc() {
-                    let target = self.resolve_pos_arg(c0, c1, self.cur_fad);
+                    let target = self.resolve_pos_arg(c0, c1, self.cur_fad, false);
                     self.cur_fad = target.max(PREGAP_SECTORS);
                     self.status = cd_status::PAUSE;
                     self.cdda_playing = false;
@@ -844,7 +893,7 @@ impl CdBlock {
                         }
                     }
                 }
-                self.hirq |= hirq::EFLS;
+                self.hirq |= hirq::ESEL;
                 self.write_status_response();
             }
             // 0x50: Get Buffer Size
@@ -990,18 +1039,45 @@ impl CdBlock {
                 self.cr[2] = 0;
                 self.cr[3] = 0;
             }
-            // 0x70: Change Directory / 0x71: Read Directory
-            0x70 | 0x71 => {
-                self.refresh_root_iso_dir();
+            // 0x70: Change Directory
+            0x70 => {
+                let fid = ((u32::from(c2 & 0xFF)) << 16) | u32::from(c3);
+                if fid == 0x00FF_FFFF {
+                    self.refresh_root_iso_dir();
+                } else if let Some(entry) = self.iso_dir.get(fid as usize).cloned() {
+                    if entry.is_dir {
+                        let lba = entry.fad.saturating_sub(PREGAP_SECTORS);
+                        self.refresh_iso_dir_at(lba, entry.size);
+                    }
+                }
+                self.cur_dir_offset = 0;
+                self.hirq |= hirq::EFLS;
+                self.write_status_response();
+            }
+            // 0x71: Read Directory
+            0x71 => {
+                let fid = ((u32::from(c2 & 0xFF)) << 16) | u32::from(c3);
+                if self.cur_dir_size > 0 {
+                    self.refresh_iso_dir_at(self.cur_dir_lba, self.cur_dir_size);
+                } else {
+                    self.refresh_root_iso_dir();
+                }
+                self.cur_dir_offset = if fid == 0x00FF_FFFF {
+                    0
+                } else {
+                    (fid as usize).min(self.iso_dir.len())
+                };
                 self.hirq |= hirq::EFLS;
                 self.write_status_response();
             }
             // 0x72: Get File System Scope
             0x72 => {
+                let start = self.cur_dir_offset.max(2).min(self.iso_dir.len());
+                let count = self.iso_dir.len().saturating_sub(start).min(254) as u16;
                 self.cr[0] = u16::from(self.status) << 8;
-                self.cr[1] = self.iso_dir.len() as u16;
+                self.cr[1] = count;
                 self.cr[2] = 0x0100;
-                self.cr[3] = 0;
+                self.cr[3] = start as u16;
                 self.hirq |= hirq::EFLS;
             }
             // 0x73: Get File Info
@@ -1009,12 +1085,14 @@ impl CdBlock {
                 let fid = ((u32::from(c2 & 0xFF)) << 16) | u32::from(c3);
                 self.dtr_buf.clear();
                 if fid == 0x00FF_FFFF {
-                    let entries = self.iso_dir.clone();
-                    for entry in &entries {
-                        self.push_cd_file_info(entry);
+                    let start = self.cur_dir_offset.max(2).min(self.iso_dir.len());
+                    let end = self.iso_dir.len().min(start + 254);
+                    let entries = self.iso_dir[start..end].to_vec();
+                    for (idx, entry) in entries.iter().enumerate() {
+                        self.push_cd_file_info(entry, (start + idx) as u8);
                     }
                 } else if let Some(entry) = self.iso_dir.get(fid as usize).cloned() {
-                    self.push_cd_file_info(&entry);
+                    self.push_cd_file_info(&entry, fid as u8);
                 }
                 self.dtr_cursor = 0;
                 self.dtr_mode = DtrMode::Read;
@@ -1075,13 +1153,13 @@ impl CdBlock {
         self.hirq |= hirq::CMOK;
     }
 
-    fn push_cd_file_info(&mut self, entry: &CdIsoEntry) {
+    fn push_cd_file_info(&mut self, entry: &CdIsoEntry, fid: u8) {
         // 12-byte Saturn CD Block file info record: [FAD: u32 BE][Size: u32 BE][Gap, Unit, Fid, Attr]
         self.dtr_buf.extend_from_slice(&entry.fad.to_be_bytes());
         self.dtr_buf.extend_from_slice(&entry.size.to_be_bytes());
         self.dtr_buf.push(0);
         self.dtr_buf.push(0);
-        self.dtr_buf.push(0);
+        self.dtr_buf.push(fid);
         self.dtr_buf.push(if entry.is_dir { 0x02 } else { 0x00 });
     }
 
@@ -1108,7 +1186,7 @@ impl CdBlock {
                     } else {
                         0x41u32
                     };
-                    let fad = tr.start_lba.saturating_add(PREGAP_SECTORS) & 0x00FF_FFFF;
+                    let fad = tr.index1_lba.saturating_add(PREGAP_SECTORS) & 0x00FF_FFFF;
                     entries[(tr.number - 1) as usize] = (ctrl << 24) | fad;
                 }
             }
@@ -1202,10 +1280,18 @@ impl CdBlock {
         p.drain(start..end);
     }
 
-    /// Reads one data sector during `PLAY` mode at 2× CD-ROM speed (~150 sectors/sec, ~2–3/frame)
-    /// and routes it through connected filters into its destination partition.
+    /// Advances periodic Subcode-Q (`HIRQ.SCDQ`) and reads data sectors during `PLAY` mode at
+    /// 2× CD-ROM speed (~150 sectors/sec, ~2–3/frame) through connected filters into partitions.
     pub fn step_data_frame(&mut self, is_pal: bool) {
-        if self.status != cd_status::PLAY || self.cdda_playing || !self.tray.has_disc() {
+        if !self.tray.has_disc() {
+            return;
+        }
+        // Real Saturn SH-1 CD Block asserts periodic Subcode-Q ready (~75 Hz, >= 1x/frame)
+        // whenever a disc is mounted and spinning (including PAUSE, STANDBY, SEEK, SCAN, PLAY).
+        if !matches!(self.status, cd_status::OPEN | cd_status::NO_DISC) {
+            self.hirq |= hirq::SCDQ;
+        }
+        if self.status != cd_status::PLAY || self.cdda_playing {
             return;
         }
         // 2x CD-ROM = 150 sectors/sec -> 2.5 sectors/frame (NTSC 60Hz) or 3 sectors/frame (PAL 50Hz).
@@ -1336,23 +1422,102 @@ impl CdBlock {
 
     fn refresh_root_iso_dir(&mut self) {
         self.iso_dir.clear();
+        self.cur_dir_lba = 0;
+        self.cur_dir_size = 0;
+        self.cur_dir_offset = 0;
         let Ok(disc) = self.tray.active_disc_mut() else {
             return;
         };
         let Ok(pvd) = Iso9660Fs::read_pvd(disc) else {
             return;
         };
-        let Ok(entries) = Iso9660Fs::list_directory(disc, &pvd.root_directory) else {
+        let root_lba = pvd.root_directory.lba;
+        let root_size = pvd.root_directory.size;
+        self.refresh_iso_dir_at(root_lba, root_size);
+    }
+
+    fn refresh_iso_dir_at(&mut self, dir_lba: u32, dir_size: u32) {
+        self.iso_dir.clear();
+        self.cur_dir_lba = dir_lba;
+        self.cur_dir_size = dir_size;
+        let Ok(disc) = self.tray.active_disc_mut() else {
             return;
         };
-        for rec in entries {
-            self.iso_dir.push(CdIsoEntry {
-                name: strip_iso_version(&rec.name).to_string(),
-                fad: rec.lba.saturating_add(PREGAP_SECTORS),
-                size: rec.size,
-                is_dir: rec.is_directory(),
-            });
+        let sector_count = dir_size.div_ceil(USER_DATA_SIZE as u32).clamp(1, 32);
+        let mut sector = [0u8; USER_DATA_SIZE];
+        let mut dot_entry: Option<CdIsoEntry> = None;
+        let mut dotdot_entry: Option<CdIsoEntry> = None;
+        let mut children: Vec<CdIsoEntry> = Vec::new();
+
+        for s in 0..sector_count {
+            if disc
+                .read_sector_data(dir_lba.saturating_add(s), &mut sector)
+                .is_err()
+            {
+                break;
+            }
+            let mut pos = 0usize;
+            while pos < USER_DATA_SIZE {
+                let rec_len = sector[pos] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 34 || pos + rec_len > USER_DATA_SIZE {
+                    break;
+                }
+                let rec = &sector[pos..pos + rec_len];
+                let lba = u32::from_le_bytes([rec[2], rec[3], rec[4], rec[5]]);
+                let size = u32::from_le_bytes([rec[10], rec[11], rec[12], rec[13]]);
+                let is_dir = (rec[25] & 0x02) != 0;
+                let nlen = rec[32] as usize;
+                if 33 + nlen <= rec_len {
+                    let raw_name = &rec[33..33 + nlen];
+                    if raw_name == [0x00] {
+                        dot_entry = Some(CdIsoEntry {
+                            name: String::from("."),
+                            fad: lba.saturating_add(PREGAP_SECTORS),
+                            size,
+                            is_dir: true,
+                        });
+                    } else if raw_name == [0x01] {
+                        dotdot_entry = Some(CdIsoEntry {
+                            name: String::from(".."),
+                            fad: lba.saturating_add(PREGAP_SECTORS),
+                            size,
+                            is_dir: true,
+                        });
+                    } else {
+                        let raw_str: String = raw_name
+                            .iter()
+                            .map(|&b| if b.is_ascii() { b as char } else { '_' })
+                            .collect();
+                        children.push(CdIsoEntry {
+                            name: strip_iso_version(&raw_str).to_string(),
+                            fad: lba.saturating_add(PREGAP_SECTORS),
+                            size,
+                            is_dir,
+                        });
+                    }
+                }
+                pos += rec_len;
+            }
         }
+
+        let fallback_self = CdIsoEntry {
+            name: String::from("."),
+            fad: dir_lba.saturating_add(PREGAP_SECTORS),
+            size: dir_size,
+            is_dir: true,
+        };
+        let fallback_parent = CdIsoEntry {
+            name: String::from(".."),
+            fad: dir_lba.saturating_add(PREGAP_SECTORS),
+            size: dir_size,
+            is_dir: true,
+        };
+        self.iso_dir.push(dot_entry.unwrap_or(fallback_self));
+        self.iso_dir.push(dotdot_entry.unwrap_or(fallback_parent));
+        self.iso_dir.extend(children);
     }
 
     pub fn snapshot(&self) -> CdBlockSnapshot {
@@ -1378,6 +1543,9 @@ impl CdBlock {
             dtr_buf: self.dtr_buf.clone(),
             dtr_cursor: self.dtr_cursor,
             dtr_mode: self.dtr_mode,
+            cur_dir_lba: self.cur_dir_lba,
+            cur_dir_size: self.cur_dir_size,
+            cur_dir_offset: self.cur_dir_offset,
             cdda_playing: self.cdda_playing,
             cdda_fad: self.cdda_fad,
             cdda_sample_idx: self.cdda_sample_idx,
@@ -1416,12 +1584,19 @@ impl CdBlock {
         self.dtr_buf = snap.dtr_buf;
         self.dtr_cursor = snap.dtr_cursor;
         self.dtr_mode = snap.dtr_mode;
+        self.cur_dir_lba = snap.cur_dir_lba;
+        self.cur_dir_size = snap.cur_dir_size;
+        self.cur_dir_offset = snap.cur_dir_offset;
         self.cdda_playing = snap.cdda_playing;
         self.cdda_fad = snap.cdda_fad;
         self.cdda_sample_idx = snap.cdda_sample_idx;
         self.cdda_pcm.clear();
         self.sectors_read = snap.sectors_read;
         self.sector_step_accum = snap.sector_step_accum;
-        self.refresh_root_iso_dir();
+        if self.cur_dir_size > 0 {
+            self.refresh_iso_dir_at(self.cur_dir_lba, self.cur_dir_size);
+        } else {
+            self.refresh_root_iso_dir();
+        }
     }
 }

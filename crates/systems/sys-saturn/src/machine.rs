@@ -22,12 +22,12 @@
 //!   Quad-CPU `DebugInspector`, and `BuiltInSmoke`.
 
 use serde::{Deserialize, Serialize};
-use wasmulator_cdrom_drive::{CdImage, OpenedDisc};
+use wasmulator_cdrom_drive::{parse_cue, CdImage, OpenedDisc, TrackMode, RAW_SECTOR_SIZE};
 use wasmulator_core_api::{
     AudioSink, BlockStorage, Breakpoint, BreakpointKind, CheatTable, CheatWidth, CoreError,
-    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, Machine, ResetKind,
-    SaveStateReader, SaveStateWriter, ShaderPipelineId, StepStats, SystemDescriptor, SystemId,
-    CANONICAL_SAMPLE_RATE_HZ,
+    CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, Machine,
+    MemoryBlockStorage, ResetKind, SaveStateReader, SaveStateWriter, ShaderPipelineId, StepStats,
+    SystemDescriptor, SystemId, CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_cpu_m68k::{CpuM68k, M68kSaveState};
 #[cfg(feature = "native-jit")]
@@ -194,6 +194,7 @@ pub struct SaturnMachine {
     cheats: CheatEngine,
     bup_internal_storage: Option<Box<dyn BlockStorage>>,
     bup_cart_storage: Option<Box<dyn BlockStorage>>,
+    staged_cue_tracks: Vec<(String, Vec<u8>)>,
     pub(crate) media_kind: LoadedMediaKind,
     user_program_bytes: Option<Vec<u8>>,
     pub(crate) entry_pc: u32,
@@ -266,6 +267,7 @@ impl SaturnMachine {
             cheats: CheatEngine::new(),
             bup_internal_storage: None,
             bup_cart_storage: None,
+            staged_cue_tracks: Vec::new(),
             media_kind: LoadedMediaKind::BuiltInSmoke,
             user_program_bytes: None,
             entry_pc: SATURN_BOOT_ENTRY_PC,
@@ -439,6 +441,80 @@ impl SaturnMachine {
             .set_video_config(self.config.video.to_vdp_video_config());
         self.bus.vdp.set_pal(self.effective_is_pal());
         self.bus.smpc.pad_mode = self.config.pad_mode;
+    }
+
+    /// Stages a companion `.cue` track file in memory prior to calling [`Self::load_cue_manifest`].
+    pub fn mount_cue_track(&mut self, name: &str, bytes: Vec<u8>) {
+        let key = cue_track_basename(name);
+        if let Some((_, existing)) = self
+            .staged_cue_tracks
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            *existing = bytes;
+        } else {
+            self.staged_cue_tracks.push((key.to_string(), bytes));
+        }
+    }
+
+    /// Clears all staged `.cue` companion track blobs.
+    pub fn clear_cue_tracks(&mut self) {
+        self.staged_cue_tracks.clear();
+    }
+
+    /// Parses `cue_text` and mounts the resulting multi-track Sega Saturn CD-ROM using track blobs
+    /// previously staged via [`Self::mount_cue_track`]. Missing optional audio-only track files
+    /// fall back to silent audio sectors while missing data tracks fail cleanly.
+    pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        let sheet = parse_cue(cue_text)
+            .map_err(|e| CoreError::InvalidMedia(format!("failed to parse Saturn CUE: {e}")))?;
+
+        let mut resolved: Vec<Option<usize>> = Vec::with_capacity(sheet.files.len());
+        let mut use_counts = vec![0usize; self.staged_cue_tracks.len()];
+        for cf in &sheet.files {
+            let want = cue_track_basename(&cf.filename);
+            if let Some(idx) = self
+                .staged_cue_tracks
+                .iter()
+                .position(|(k, _)| k.eq_ignore_ascii_case(want))
+            {
+                resolved.push(Some(idx));
+                use_counts[idx] += 1;
+            } else if !cf.tracks.is_empty()
+                && cf.tracks.iter().all(|t| matches!(t.mode, TrackMode::Audio))
+            {
+                // Optional Red Book audio track omitted from archive (e.g. Disasteroids.zip)
+                resolved.push(None);
+            } else {
+                return Err(CoreError::InvalidMedia(format!(
+                    "missing staged CUE track file '{}'",
+                    cf.filename
+                )));
+            }
+        }
+
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+        for entry in resolved {
+            if let Some(idx) = entry {
+                use_counts[idx] -= 1;
+                let bytes = if use_counts[idx] == 0 {
+                    core::mem::take(&mut self.staged_cue_tracks[idx].1)
+                } else {
+                    self.staged_cue_tracks[idx].1.clone()
+                };
+                files.push(Box::new(MemoryBlockStorage::new_read_only(bytes)));
+            } else {
+                // Silent 1-sector raw audio fallback
+                files.push(Box::new(MemoryBlockStorage::new_read_only(vec![
+                    0u8;
+                    RAW_SECTOR_SIZE
+                ])));
+            }
+        }
+
+        let result = self.mount_cue(cue_text, files);
+        self.staged_cue_tracks.clear();
+        result
     }
 
     /// Mounts a `.cue` sheet backed by per-track [`BlockStorage`] files (data + optional CD-DA).
@@ -771,10 +847,18 @@ impl SaturnMachine {
                         self.reset(ResetKind::Soft);
                         return;
                     }
-                    SmpcEvent::ClockChange(_) => {
+                    SmpcEvent::ClockChange(spd) => {
                         self.slave_enabled = false;
                         self.m68k_enabled = false;
                         self.bus.smpc.nmi_pending = true;
+                        if self.bus.hle_bios_active {
+                            self.bus.write_u32_phys(
+                                0x0600_0324,
+                                u32::from(spd == SaturnClockSpeed::Clk352),
+                            );
+                            self.master_cpu.cache_mut().associative_purge(0x0600_0324);
+                            self.slave_cpu.cache_mut().associative_purge(0x0600_0324);
+                        }
                     }
                     SmpcEvent::RequestNmi => {
                         self.bus.smpc.nmi_pending = true;
@@ -1703,4 +1787,8 @@ impl Machine for SaturnMachine {
     fn media_fingerprint(&self) -> [u8; 32] {
         self.media_fingerprint
     }
+}
+
+fn cue_track_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name).trim()
 }

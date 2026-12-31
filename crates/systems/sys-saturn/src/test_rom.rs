@@ -753,7 +753,9 @@ pub fn build_synthetic_smoke_bin() -> Vec<u8> {
     m.write16(0x25F8_00B0, 0x0000); // RPMD (Param A)
     m.write16(0x25F8_00BC, 0x0000); // RPTAU
     m.write16(0x25F8_00BE, 0x4000); // RPTAL (0x4000 << 1 = 0x08000)
-    m.write16(0x25F8_00F0, 0x0606); // PRISA (Sprite prio 6)
+    m.write16(0x25F8_00E0, 0x0020); // SPCTL: SPCLMD=1 (RGB555 sprites enabled!), Type 0
+    m.write16(0x25F8_00F0, 0x0606); // PRISA (Sprite prio 0/1 = 6)
+    m.write16(0x25F8_00F2, 0x0606); // PRISB (Sprite prio 2/3 = 6)
     m.write16(0x25F8_00F8, 0x0003); // PRINA (NBG0 prio 3)
     m.write16(0x25F8_00FC, 0x0002); // PRIR  (RBG0 prio 2)
     m.write16(0x25F8_00EC, 0x0041); // CCCTL (NBG0 + Sprite color calc)
@@ -829,8 +831,8 @@ pub fn build_synthetic_smoke_bin() -> Vec<u8> {
     // Issue SMPC SNDON (0x06) to release 68EC000!
     m.write8(0x2010_001F, 0x06);
 
-    // ---- Start Slave SH-2 via Mailbox `0x2600_0240` + SMPC `SSHON` (`0x02`) ----
-    m.write32(0x2600_0240, smoke_addr::SLAVE_CODE);
+    // ---- Start Slave SH-2 via Official Mailbox `0x2600_0250` + SMPC `SSHON` (`0x02`) ----
+    m.write32(0x2600_0250, smoke_addr::SLAVE_CODE);
     m.write8(0x2010_001F, 0x02); // SSHON
 
     m.flush_literal_pool();

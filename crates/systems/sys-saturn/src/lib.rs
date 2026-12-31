@@ -42,7 +42,8 @@ pub mod test_rom;
 mod tests;
 
 pub use backup_cart::{
-    format_backup_ram, is_backup_ram_formatted, BackupAndCart, BupFileEntry, BUP_FORMAT_MAGIC,
+    cart_bup_has_user_data, format_backup_ram, is_backup_ram_formatted, BackupAndCart,
+    BupFileEntry, BUP_FORMAT_MAGIC,
 };
 pub use bus::{
     MasterBusView, SaturnBus, SaturnPeripheralsSnapshot, ScspM68kBus, SlaveBusView,
@@ -55,14 +56,14 @@ pub use cdblock::{
 pub use debug::SATURN_MEMORY_REGIONS;
 pub use hle_bios::{
     build_clean_room_hle_bios_rom, handle_hle_syscall, hle_syscall, install_hle_bios_boot_env,
-    HleBiosState, HLE_DEFAULT_RTE_PC, HLE_SLAVE_IDLE_PC, HLE_SYSCALL_MMIO_BASE,
-    SATURN_MASTER_INITIAL_SP, SATURN_MASTER_VBR, SATURN_SLAVE_ENTRY_MAILBOX,
-    SATURN_SLAVE_INITIAL_SP, SATURN_SLAVE_VBR,
+    scu_trampoline_addr, HleBiosState, HLE_DEFAULT_RTE_PC, HLE_SCU_HANDLER_TABLE_BASE,
+    HLE_SCU_TRAMPOLINE_BASE, HLE_SLAVE_IDLE_PC, HLE_SYSCALL_MMIO_BASE, SATURN_MASTER_INITIAL_SP,
+    SATURN_MASTER_VBR, SATURN_SLAVE_ENTRY_MAILBOX, SATURN_SLAVE_INITIAL_SP, SATURN_SLAVE_VBR,
 };
 pub use loader::{
-    is_sh2_elf, load_disc_boot_binary, load_elf_sh2, load_flat_bin, open_auto_media,
-    AutoDetectedMedia, BootLoadResult, LoadedMediaKind, SaturnIpBinInfo, ELF_MACHINE_SH, ELF_MAGIC,
-    SATURN_BOOT_ENTRY_PC, SATURN_IP_LOAD_ADDR,
+    is_sh2_elf, load_disc_boot_binary, load_elf_sh2, load_flat_bin, looks_like_cue_sheet,
+    open_auto_media, AutoDetectedMedia, BootLoadResult, LoadedMediaKind, SaturnIpBinInfo,
+    ELF_MACHINE_SH, ELF_MAGIC, SATURN_BOOT_ENTRY_PC, SATURN_IP_LOAD_ADDR,
 };
 pub use machine::{SaturnMachine, SaturnSchedulerState, SATURN_SCHEMA_VERSION};
 pub use profile::{
@@ -184,6 +185,25 @@ impl WasmulatorSaturn {
     /// Returns current Sega Saturn video options serialized as JSON.
     pub fn video_options_json(&self) -> String {
         self.bridge().machine().video_options().to_json_string()
+    }
+
+    /// Stages a companion `.cue` track file (`game.bin`, `track02.wav`, `game.iso`, etc.)
+    /// prior to calling [`Self::load_cue_manifest`].
+    pub fn mount_cue_track(&mut self, name: &str, bytes: &[u8]) {
+        self.bridge_mut()
+            .machine_mut()
+            .mount_cue_track(name, bytes.to_vec());
+    }
+
+    /// Parses a Sega Saturn `.cue` manifest using previously staged track files from
+    /// [`Self::mount_cue_track`] and boots the resulting CD-ROM disc image.
+    pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .load_cue_manifest(cue_text)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
     }
 
     /// Hot-swaps an in-memory Sega Saturn CD-ROM / ELF / BIN image without resetting RAM (for discs).

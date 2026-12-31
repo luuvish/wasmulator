@@ -238,6 +238,35 @@ pub fn load_flat_bin(bin: &[u8], wram_h: &mut [u8]) -> Result<u32, CoreError> {
     Ok(SATURN_BOOT_ENTRY_PC)
 }
 
+/// Returns `true` if `bytes` looks like an ASCII `.cue` sheet (`FILE ` + `TRACK ` directives)
+/// so raw `.cue` text is rejected cleanly instead of being misexecuted as an SH-2 FlatBin.
+pub fn looks_like_cue_sheet(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let Ok(text) = core::str::from_utf8(trimmed) else {
+        return false;
+    };
+    let mut has_file = false;
+    let mut has_track = false;
+    for line in text.lines() {
+        let t = line.trim_start().as_bytes();
+        if t.len() >= 5
+            && t[..4].eq_ignore_ascii_case(b"FILE")
+            && (t[4] == b' ' || t[4] == b'\t')
+        {
+            has_file = true;
+        } else if t.len() >= 6
+            && t[..5].eq_ignore_ascii_case(b"TRACK")
+            && (t[5] == b' ' || t[5] == b'\t')
+        {
+            has_track = true;
+        }
+        if has_file && has_track {
+            return true;
+        }
+    }
+    false
+}
+
 /// Auto-detects optical disc (`.chd` / `.iso` / `.bin` track), SH-2 `.elf`, or flat `.bin`.
 pub fn open_auto_media(mut storage: Box<dyn BlockStorage>) -> Result<AutoDetectedMedia, CoreError> {
     let total_len = storage.len();
@@ -253,7 +282,7 @@ pub fn open_auto_media(mut storage: Box<dyn BlockStorage>) -> Result<AutoDetecte
         return Ok(AutoDetectedMedia::Disc(Box::new(disc)));
     }
 
-    // Peek header bytes to distinguish ELF32-MSB, Saturn disc image, or flat SH-2 homebrew BIN.
+    // Peek header bytes to distinguish ELF32-MSB, raw .cue text, Saturn disc image, or SH-2 BIN.
     let peek_len = total_len.min(64 * 1024) as usize;
     let mut head = vec![0u8; peek_len];
     let _ = storage.read_at(0, &mut head)?;
@@ -265,6 +294,12 @@ pub fn open_auto_media(mut storage: Box<dyn BlockStorage>) -> Result<AutoDetecte
             bytes,
             fingerprint: fp,
         });
+    }
+
+    if looks_like_cue_sheet(&head) {
+        return Err(CoreError::InvalidMedia(String::from(
+            "raw Sega Saturn .cue sheet cannot be mounted without its companion track files (.bin/.iso/.wav); mount the .cue together with all referenced tracks via mount_cue_track + load_cue_manifest",
+        )));
     }
 
     // Check for raw 2352-byte CD sync pattern, IP.BIN at LBA 0, or ISO9660 PVD at LBA 16.
