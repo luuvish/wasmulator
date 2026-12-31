@@ -403,7 +403,7 @@ impl DebugInspector for VbMachine {
         layers.push(VideoLayerInfo {
             id: 0,
             name: format!("VIP Stereo ({})", self.config.stereo_mode.as_str()),
-            enabled: (vip.dpctrl & 0x0002) != 0,
+            enabled: (vip.dpctrl & 0x0102) == 0x0102,
             width: out_w,
             height: out_h,
         });
@@ -425,12 +425,20 @@ impl DebugInspector for VbMachine {
                 2 => "Affine BG",
                 _ => "OBJ",
             };
-            let w_px = (u16::from_le_bytes([vip.vram[base + 14], vip.vram[base + 15]]) & 0x3FF) + 1;
-            let h_px = (u16::from_le_bytes([vip.vram[base + 16], vip.vram[base + 17]]) & 0x3FF) + 1;
+            let raw_w = u16::from_le_bytes([vip.vram[base + 14], vip.vram[base + 15]]);
+            let raw_h = u16::from_le_bytes([vip.vram[base + 16], vip.vram[base + 17]]);
+            let w_span = if bgm == 2 {
+                i32::from(raw_w & 0x03FF) + 1
+            } else {
+                i32::from(((raw_w << 3) as i16) >> 3) + 1
+            };
+            let h_span = i32::from(((raw_h << 4) as i16) >> 4) + 1;
+            let w_px = w_span.clamp(0, 4096) as u16;
+            let h_px = h_span.clamp(0, 2048) as u16;
             layers.push(VideoLayerInfo {
                 id: (w as u8) + 1,
                 name: format!("W{w:02} {kind_str}"),
-                enabled: true,
+                enabled: bgm == 3 || (w_span > 0 && h_span > 0),
                 width: if bgm == 3 { 384 } else { w_px },
                 height: if bgm == 3 { 224 } else { h_px },
             });
@@ -449,7 +457,7 @@ impl DebugInspector for VbMachine {
             let jca = u16::from_le_bytes([vip.vram[obase + 6], vip.vram[obase + 7]]);
             if (jp & 0xC000) != 0 {
                 let s_jx = (((jx << 6) as i16) >> 6) as i32;
-                let s_jp = (((jp << 2) as i16) >> 2) as i32;
+                let s_jp = (((jp << 6) as i16) >> 6) as i32;
                 oam_summary.push(format!(
                     "OBJ#{idx:04} JX={s_jx} JY={} JP={s_jp} CHR=0x{:03X} E={}{}",
                     jy & 0xFF,

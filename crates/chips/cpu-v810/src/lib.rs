@@ -199,6 +199,22 @@ pub trait V810Bus {
     fn should_yield(&self) -> bool {
         false
     }
+
+    /// Canonical 4 KiB page address for self-modifying code (SMC) block invalidation.
+    ///
+    /// Systems with aliased/mirrored writable RAM regions (e.g., Virtual Boy's 27-bit
+    /// bus mirroring `64 KiB` WRAM across `$0500_0000..$05FF_FFFF`) override this so
+    /// writes through any mirror invalidate cached blocks executing from any alias.
+    #[inline]
+    fn canonical_smc_page(&self, addr: u32) -> u32 {
+        addr & PAGE_MASK
+    }
+
+    /// Optional hook called immediately before a data store (`ST.*`/`OUT.*`) with the
+    /// CPU's current elapsed cycle timestamp, allowing cycle-sensitive peripherals
+    /// (such as the Virtual Boy VSU) to catch up lazily before mutating audio state.
+    #[inline(always)]
+    fn on_store_cycles(&mut self, _cycles: u64) {}
 }
 
 /// Side-effect-free trace snapshot captured immediately before executing an instruction.
@@ -436,11 +452,11 @@ impl<E: BlockExecutor> CpuV810<E> {
             let p0 = span.first_addr & PAGE_MASK;
             let p1 = span.last_addr & PAGE_MASK;
             if p0 == p1 {
-                self.executor.invalidate_page(p0);
+                self.executor.invalidate_page(bus.canonical_smc_page(p0));
             } else if p1 > p0 && (((p1 - p0) >> PAGE_SHIFT) + 1) <= 16 {
                 let mut p = p0;
                 while p <= p1 {
-                    self.executor.invalidate_page(p);
+                    self.executor.invalidate_page(bus.canonical_smc_page(p));
                     match p.checked_add(1u32 << PAGE_SHIFT) {
                         Some(next) => p = next,
                         None => break,

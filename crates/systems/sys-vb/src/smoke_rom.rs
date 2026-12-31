@@ -327,23 +327,22 @@ pub fn build_synthetic_smoke_rom() -> Vec<u8> {
     a.st_h(&mut p, 10, 0x6A, 7); // JPLT1
 
     // 4. Populate VIP Column Tables (`$0003_DC00` Left & `$0003_DE00` Right, 96 entries)
-    //    with authentic intensity shading (slightly dimmer edges `0x90..0xFE`, full bright center `0xFE`).
+    //    with authentic mirror-velocity Column Length values (`0xFE` at slow outer edges,
+    //    `0x50` across the fast screen center, Repeat = `0x00` in high byte).
     a.mov32(&mut p, 0x0003_DC00, 10); // Left col table ptr
     a.mov32(&mut p, 0x0003_DE00, 11); // Right col table ptr
     a.mov_imm5(&mut p, 0, 12); // i = 0
     a.mov32(&mut p, 96, 13); // limit = 96
     let col_loop = p;
-    // val = (i < 8) ? (0x90 + i * 14) : 0xFE
+    // val = (i < 8) ? 0xFE : 0x50 (hardware velocity curve: slow edge, fast center)
     a.cmp_imm5(&mut p, 8, 12);
-    let b_full = p;
+    let b_center = p;
     a.emit16(&mut p, 0); // placeholder BGE
-    a.mov_reg(&mut p, 12, 14);
-    a.shl_imm5(&mut p, 3, 14); // i * 8
-    a.addi(&mut p, 0x90, 14, 14);
+    a.mov32(&mut p, 0x00FE, 14);
     let b_store_col = p;
     a.emit16(&mut p, 0); // placeholder BR
-    let col_full = p;
-    a.mov32(&mut p, 0xFE, 14);
+    let col_center = p;
+    a.mov32(&mut p, 0x0050, 14);
     let col_store = p;
     a.st_h(&mut p, 14, 0, 10);
     a.st_h(&mut p, 14, 0, 11);
@@ -352,7 +351,7 @@ pub fn build_synthetic_smoke_rom() -> Vec<u8> {
     a.add_imm5(&mut p, 1, 12);
     a.cmp_reg(&mut p, 13, 12);
     a.bcond_to(&mut p, COND_BLT, col_loop);
-    a.patch_bcond(b_full, 0xE, col_full); // BGE
+    a.patch_bcond(b_center, 0xE, col_center); // BGE
     a.patch_bcond(b_store_col, 0x5, col_store); // BR
 
     // 5. Upload 4 crisp 8×8 2bpp characters to contiguous Character RAM (`$0007_8000`):

@@ -186,10 +186,11 @@ impl VbMachine {
         }
         self.bus.timer.tick(cycles);
         self.bus.gamepad.tick(cycles);
-        self.bus.vsu.advance_cycles(cycles);
+        self.bus.misc_hw.tick(cycles);
+        self.bus.catch_up_vsu(self.cpu.cycles());
     }
 
-    /// Computes exact CPU cycles until the next scheduled VIP, Timer, or Gamepad hardware event,
+    /// Computes exact CPU cycles until the next scheduled VIP, Timer, Link, or Gamepad hardware event,
     /// capped to `frame_end - self.frame_cycle`.
     #[inline]
     fn cycles_to_next_event(&self, frame_end: u32) -> u32 {
@@ -205,6 +206,10 @@ impl VbMachine {
         let pad_next = self.bus.gamepad.cycles_to_next_event();
         if pad_next < delta {
             delta = pad_next;
+        }
+        let link_next = self.bus.misc_hw.cycles_to_next_link_event();
+        if link_next < delta {
+            delta = link_next;
         }
         delta.max(1)
     }
@@ -565,6 +570,9 @@ impl Machine for VbMachine {
         self.bus.misc_hw = meta.misc_hw;
 
         self.cpu.restore_snapshot(cpu_snap);
+        let restored_cycles = self.cpu.cycles();
+        self.bus.vsu_last_sync_cycles = restored_cycles;
+        self.bus.cpu_cycle_cursor = restored_cycles;
         self.bus.restore_main_ram_bytes(main_ram);
         self.bus.sram.load_state(&sram_st);
         self.bus.vip.load_state(&vip_st);

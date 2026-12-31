@@ -1970,3 +1970,149 @@ fn fatal_triple_exception_halts_until_reset_and_trace_snapshot() {
     assert!(!cpu.halted());
     assert_eq!(cpu.pc(), vec_addr::RESET);
 }
+
+#[derive(Clone)]
+struct MirroredSmcBus {
+    ram: Vec<u8>,
+    store_cycle_log: Vec<u64>,
+}
+
+impl MirroredSmcBus {
+    fn new() -> Self {
+        Self {
+            ram: vec![0u8; 64 * 1024],
+            store_cycle_log: Vec::new(),
+        }
+    }
+
+    fn put_h16(&mut self, addr: u32, hw: u16) {
+        let off = (addr as usize) & 0xFFFF;
+        let [lo, hi] = hw.to_le_bytes();
+        self.ram[off] = lo;
+        self.ram[(off + 1) & 0xFFFF] = hi;
+    }
+}
+
+impl V810Bus for MirroredSmcBus {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.ram[(addr as usize) & 0xFFFF]
+    }
+
+    fn read16(&mut self, addr: u32) -> u16 {
+        let off = (addr as usize) & 0xFFFE;
+        u16::from_le_bytes([self.ram[off], self.ram[off + 1]])
+    }
+
+    fn read32(&mut self, addr: u32) -> u32 {
+        let off = (addr as usize) & 0xFFFC;
+        u32::from_le_bytes([
+            self.ram[off],
+            self.ram[off + 1],
+            self.ram[off + 2],
+            self.ram[off + 3],
+        ])
+    }
+
+    fn write8(&mut self, addr: u32, val: u8) {
+        self.ram[(addr as usize) & 0xFFFF] = val;
+    }
+
+    fn write16(&mut self, addr: u32, val: u16) {
+        let off = (addr as usize) & 0xFFFE;
+        let [lo, hi] = val.to_le_bytes();
+        self.ram[off] = lo;
+        self.ram[off + 1] = hi;
+    }
+
+    fn write32(&mut self, addr: u32, val: u32) {
+        let off = (addr as usize) & 0xFFFC;
+        self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn peek16(&self, addr: u32) -> u16 {
+        let off = (addr as usize) & 0xFFFE;
+        u16::from_le_bytes([self.ram[off], self.ram[off + 1]])
+    }
+
+    fn canonical_smc_page(&self, addr: u32) -> u32 {
+        // Mirror 64 KiB WRAM across Region 5 (`$0500_0000..$05FF_FFFF`) as on Virtual Boy.
+        let masked = addr & 0x07FF_FFFF;
+        if (masked >> 24) == 5 {
+            0x0500_0000 | (masked & 0xF000)
+        } else {
+            masked & wasmulator_cpu_v810::PAGE_MASK
+        }
+    }
+
+    fn on_store_cycles(&mut self, cycles: u64) {
+        self.store_cycle_log.push(cycles);
+    }
+}
+
+#[test]
+fn mirrored_bus_canonical_smc_page_invalidates_cached_block_and_matches_interpreter() {
+    fn build_bus() -> MirroredSmcBus {
+        let mut bus = MirroredSmcBus::new();
+        // Subroutine at $0500_1000: `add 1, r1; jmp [r31]`
+        bus.put_h16(0x0500_1000, enc_fmt2(0x11, 1, 1));
+        bus.put_h16(0x0500_1002, enc_fmt1(0x06, 31, 0));
+
+        // Main program at $0500_2000 (CHCW.ICE == 0):
+        // 1. JAL $0500_1000 -> executes `add 1, r1` (caches block at $0500_1000) -> r1 = 1
+        // 2. Patch $0501_1000 (mirror of $0500_1000!) with `add 9, r1`
+        // 3. JAL $0500_1000 -> MUST see patched instruction via canonical SMC invalidation -> r1 = 10
+        // 4. HALT
+        let mut pc = 0x0500_2000u32;
+        let put16 = |b: &mut MirroredSmcBus, p: &mut u32, hw: u16| {
+            b.put_h16(*p, hw);
+            *p = p.wrapping_add(2);
+        };
+        let put32 = |b: &mut MirroredSmcBus, p: &mut u32, (h0, h1): (u16, u16)| {
+            put16(b, p, h0);
+            put16(b, p, h1);
+        };
+
+        let d1 = 0x0500_1000i32 - pc as i32;
+        put32(&mut bus, &mut pc, enc_fmt4(0x2B, d1)); // jal $0500_1000
+                                                      // r5 = $0501_1000 (mirror!)
+        put32(&mut bus, &mut pc, enc_fmt5_6(0x2F, 0, 5, 0x0501)); // movhi 0x0501, r0, r5
+        put32(&mut bus, &mut pc, enc_fmt5_6(0x2C, 5, 5, 0x1000)); // ori 0x1000, r5, r5
+                                                                  // r6 = enc(`add 9, r1`)
+        put32(
+            &mut bus,
+            &mut pc,
+            enc_fmt5_6(0x2C, 0, 6, enc_fmt2(0x11, 9, 1)),
+        );
+        // st.h r6, 0[r5] -> writes to mirror $0501_1000!
+        put32(&mut bus, &mut pc, enc_fmt5_6(0x35, 5, 6, 0));
+        let d2 = 0x0500_1000i32 - pc as i32;
+        put32(&mut bus, &mut pc, enc_fmt4(0x2B, d2)); // jal $0500_1000
+        put16(&mut bus, &mut pc, enc_fmt2(0x1A, 0, 0)); // halt
+        bus
+    }
+
+    let mut bus_i = build_bus();
+    let mut bus_c = build_bus();
+    let mut cpu_i = CpuV810::<V810Interpreter>::new_interpreter();
+    let mut cpu_c = CpuV810::<V810BlockCache>::new();
+    cpu_i.set_pc(0x0500_2000);
+    cpu_i.set_psw(0);
+    cpu_c.set_pc(0x0500_2000);
+    cpu_c.set_psw(0);
+
+    for _ in 0..20 {
+        let ci = cpu_i.step_block(&mut bus_i, 100);
+        let cc = cpu_c.step_block(&mut bus_c, 100);
+        assert_eq!(ci, cc);
+        assert_eq!(cpu_i.state(), cpu_c.state());
+        if cpu_i.halted() {
+            break;
+        }
+    }
+
+    assert!(cpu_c.halted());
+    assert_eq!(cpu_c.gpr(1), 10); // 1 + 9 (NOT 2 from stale block cache!)
+    assert_eq!(bus_i.store_cycle_log, bus_c.store_cycle_log);
+    assert_eq!(bus_c.store_cycle_log.len(), 1);
+    assert!(bus_c.store_cycle_log[0] > 0);
+}

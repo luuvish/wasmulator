@@ -29,9 +29,12 @@ use crate::profile::{
 };
 use crate::smoke_rom::{build_synthetic_smoke_rom, smoke_addrs, SMOKE_ROM_BYTES};
 use crate::sram::{VbSram, VB_SRAM_DEFAULT_BYTES, VB_SRAM_MAX_BYTES};
-use crate::timer::{tcr_bits, VB_TIMER_PERIOD_100US, VB_TIMER_PERIOD_20US};
+use crate::timer::{
+    ccr_bits, tcr_bits, VB_LINK_TRANSFER_CYCLES, VB_TIMER_PERIOD_100US, VB_TIMER_PERIOD_20US,
+};
 use crate::vip::{
-    dp_bits, vip_irq, VbVip, VIP_DRAM_BYTES, VRAM_COLTABLE_L_OFFSET, VRAM_COLTABLE_R_OFFSET,
+    dp_bits, vip_irq, xp_bits, VbVip, VIP_DRAM_BYTES, VIP_LFB_END_CYCLE, VIP_LFB_START_CYCLE,
+    VIP_RFB_END_CYCLE, VIP_RFB_START_CYCLE, VRAM_COLTABLE_L_OFFSET, VRAM_COLTABLE_R_OFFSET,
     VRAM_OAM_OFFSET, VRAM_WORLDS_OFFSET,
 };
 use crate::vsu::{VbVsu, VSU_CYCLES_PER_SAMPLE, VSU_NOISE_TAP_BITS};
@@ -183,18 +186,30 @@ fn gamepad_serial_dual_dpad_mapping_and_irq() {
     assert_ne!(hw & vb_hw_pad_bits::R_LEFT, 0);
     assert_ne!(hw & vb_hw_pad_bits::R_DOWN, 0);
 
-    // Hardware serial read (`HW_SI`) raises `SI_STAT` for 640 cycles then fires Level 0 IRQ when unmasked.
+    // Hardware serial read (`HW_SI`) with no buttons pressed raises `SI_STAT` for 640 cycles
+    // and completes WITHOUT raising Level 0 Key IRQ (Level 0 IRQ fires on button presses!).
     let mut m = VbMachine::new();
-    inp.set_button(0, vb_button_bits::A | vb_button_bits::START, true);
-    m.bus_mut().gamepad.latch_input(&inp);
+    let neutral = InputFrame::neutral();
+    m.bus_mut().gamepad.latch_input(&neutral);
     m.bus_mut().write8(0x0200_0028, scr_bits::HW_SI); // K_INT_INH = 0
+    assert_eq!(m.bus_mut().read8(0x0200_0028) & 0x4C, 0x4C); // bits 6, 3, 2 read as 1
     assert_ne!(m.bus_mut().read8(0x0200_0028) & scr_bits::SI_STAT, 0);
     assert!(!m.bus().gamepad.irq_active());
 
     m.bus_mut().gamepad.tick(VB_GAMEPAD_READ_CYCLES);
     assert_eq!(m.bus_mut().read8(0x0200_0028) & scr_bits::SI_STAT, 0);
+    assert!(!m.bus().gamepad.irq_active());
+
+    // Pressing A + START while K_INT_INH == 0 triggers Level 0 Key IRQ (`$FFFF_FE00`),
+    // and a subsequent `HW_SI` latches the buttons into `SDLR`/`SDHR`.
+    inp.set_button(0, vb_button_bits::A | vb_button_bits::START, true);
+    m.bus_mut().gamepad.latch_input(&inp);
     assert!(m.bus().gamepad.irq_active());
     assert_eq!(m.bus().pending_irq(), Some((0, 0xFFFF_FE00)));
+    m.bus_mut()
+        .write8(0x0200_0028, scr_bits::K_INT_INH | scr_bits::HW_SI);
+    assert!(!m.bus().gamepad.irq_active()); // K_INT_INH = 1 clears Level 0 IRQ
+    m.bus_mut().gamepad.tick(VB_GAMEPAD_READ_CYCLES);
     let data = u16::from(m.bus_mut().read8(0x0200_0010))
         | (u16::from(m.bus_mut().read8(0x0200_0014)) << 8);
     assert_ne!(data & vb_hw_pad_bits::A, 0);
@@ -339,11 +354,13 @@ fn vip_all_world_types_parallax_scale_and_coltable_shading() {
     assert_eq!(vip.get_fb_pixel(1, 0, 30, 8), 2);
     assert_eq!(vip.get_fb_pixel(0, 0, 30, 8), 0);
 
-    // 3) Affine BG row 0 (`y=16`): 2x zoomed tile (16 screen pixels wide), shifted by `mp=2` between eyes!
+    // 3) Affine BG row 0 (`y=16`): 2x zoomed tile (16 screen pixels wide), asymmetric `mp=+2`
+    //    leaves Left unshifted (`x=0..16`) and shifts Right by `+2` (`x=0..14`)!
     assert_eq!(vip.get_fb_pixel(0, 0, 12, 16), 2);
     assert_eq!(vip.get_fb_pixel(1, 0, 12, 16), 2);
-    assert_eq!(vip.get_fb_pixel(0, 0, 17, 16), 2);
-    assert_eq!(vip.get_fb_pixel(1, 0, 17, 16), 0);
+    assert_eq!(vip.get_fb_pixel(0, 0, 15, 16), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 15, 16), 0);
+    assert_eq!(vip.get_fb_pixel(0, 0, 16, 16), 0);
 
     // 4) OBJ 0 (`y=24`): JX=100, JP=5 -> Left at x=95..103, Right at x=105..113!
     assert_eq!(vip.get_fb_pixel(0, 0, 96, 24), 3);
@@ -367,21 +384,22 @@ fn vip_all_world_types_parallax_scale_and_coltable_shading() {
     assert_eq!(vip.get_fb_pixel(1, 0, 115, 24), 3);
     assert_eq!(vip.get_fb_pixel(0, 0, 100, 24), 0);
 
-    // 7) Verify BRT1..3 base levels & Column-Table shading (`0xFE` full vs `0x7F` half intensity).
+    // 7) Verify BRT1..3 base levels & that Column-Table low-byte Column Length does NOT dim flat-panel luminance.
     assert_eq!(vip.base_brightness_levels(), [0, 64, 128, 255]);
     vip.coltable_l_written = true;
     vip.coltable_r_written = true;
-    vip.vram[VRAM_COLTABLE_L_OFFSET] = 0x7F; // cols 0..3 at ~50%
-    vip.vram[VRAM_COLTABLE_L_OFFSET + 2] = 0xFE; // cols 4..7 at 100%
-    vip.vram[VRAM_COLTABLE_R_OFFSET] = 0xFE;
-    assert_eq!(vip.column_table_gain(0, 0), 128);
+    vip.vram[VRAM_COLTABLE_L_OFFSET] = 0x4E; // commercial center velocity value
+    vip.vram[VRAM_COLTABLE_L_OFFSET + 2] = 0xFE; // commercial outer edge velocity value
+    vip.vram[VRAM_COLTABLE_R_OFFSET] = 0x00;
+    assert_eq!(vip.column_table_gain(0, 0), 255);
     assert_eq!(vip.column_table_gain(0, 4), 255);
+    assert_eq!(vip.column_table_gain(1, 0), 255);
 }
 
 #[test]
 fn vip_all_five_stereo_modes_and_anaglyph_ghosting() {
     let mut vip = VbVip::new();
-    vip.dpctrl = dp_bits::DISP;
+    vip.dpctrl = dp_bits::DISP | dp_bits::SYNCE;
     vip.disp_fb = 0;
     vip.brt1 = 32;
     vip.brt2 = 64;
@@ -539,7 +557,7 @@ fn vsu_six_channels_sweep_modulation_noise_and_sstop() {
     vsu.write8(0x508, 0x00);
     vsu.write8(0x50C, 0x04); // freq = 0x400 (1024)
     vsu.write8(0x510, 0xF0);
-    vsu.write8(0x514, 0x10); // Sweep enable, sweep mode (bit 6 = 0)
+    vsu.write8(0x514, 0x40); // Sweep enable (bit 6 = 0x40), sweep mode (bit 4 = 0)
     vsu.write8(0x518, 0x00);
     vsu.write8(0x51C, 0x1A); // Fast clock, interval=1, dir=UP(8), shift=2 (+256)
     vsu.write8(0x500, 0x80);
@@ -1005,6 +1023,11 @@ fn vip_overplane_multibgmap_four_spt_groups_sbhit_and_timeerr() {
     }
 
     // Multi-BGMap (`SCX=1, SCY=0` -> 1024×512 spanning BGMap 0 & BGMap 1) + OVER (`0x0080`):
+    // Store overplane BGMap cell `0x0001` (Tile 1) in spare VRAM halfword index `0x1FFF` (`$03FFE`).
+    let over_idx: u16 = 0x1FFF;
+    let over_off = usize::from(over_idx) << 1;
+    vip.vram[over_off..over_off + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+
     // BGMap 1 (`$2000`, x = 512..1023) cell (0,0) = Tile 2
     vip.vram[0x2000..0x2002].copy_from_slice(&0x0002u16.to_le_bytes());
     let w31 = VRAM_WORLDS_OFFSET + 31 * 32;
@@ -1012,7 +1035,7 @@ fn vip_overplane_multibgmap_four_spt_groups_sbhit_and_timeerr() {
     vip.vram[w31 + 8..w31 + 10].copy_from_slice(&512u16.to_le_bytes()); // MX = 512 -> BGMap 1!
     vip.vram[w31 + 14..w31 + 16].copy_from_slice(&63u16.to_le_bytes());
     vip.vram[w31 + 16..w31 + 18].copy_from_slice(&15u16.to_le_bytes());
-    vip.vram[w31 + 20..w31 + 22].copy_from_slice(&0x0001u16.to_le_bytes()); // OVERPLANE = Tile 1
+    vip.vram[w31 + 20..w31 + 22].copy_from_slice(&over_idx.to_le_bytes()); // OVERPLANE -> VRAM[0x1FFF << 1] = Tile 1
 
     // World 30: OVER out-of-bounds test (MX = -8 -> negative src_x hits overplane Tile 1!)
     let w30 = VRAM_WORLDS_OFFSET + 30 * 32;
@@ -1021,7 +1044,7 @@ fn vip_overplane_multibgmap_four_spt_groups_sbhit_and_timeerr() {
     vip.vram[w30 + 8..w30 + 10].copy_from_slice(&((-8i16) as u16).to_le_bytes()); // MX = -8
     vip.vram[w30 + 14..w30 + 16].copy_from_slice(&7u16.to_le_bytes());
     vip.vram[w30 + 16..w30 + 18].copy_from_slice(&7u16.to_le_bytes());
-    vip.vram[w30 + 20..w30 + 22].copy_from_slice(&0x0001u16.to_le_bytes());
+    vip.vram[w30 + 20..w30 + 22].copy_from_slice(&over_idx.to_le_bytes());
 
     // 2 OBJ Worlds testing SPT3 (`obj 2`) and SPT2 (`obj 1` with HFlip!)
     let w29 = VRAM_WORLDS_OFFSET + 29 * 32;
@@ -1099,12 +1122,12 @@ fn vsu_interval_autostop_envelope_repeat_and_sweep_underflow() {
     vsu.advance_cycles(307_200); // repeat reloads initial level 2!
     assert_eq!(vsu.channels[1].env_level, 2);
 
-    // 3. Channel 5 downward sweep underflow disables channel cleanly.
+    // 3. Channel 5 downward sweep saturates cleanly at 0 and upward overflow disables channel.
     vsu.write8(0x504, 0xFF);
     vsu.write8(0x508, 0x01); // freq = 1
     vsu.write8(0x50C, 0x00);
     vsu.write8(0x510, 0xF0);
-    vsu.write8(0x514, 0x10); // sweep enable, sweep mode
+    vsu.write8(0x514, 0x40); // sweep enable (bit 6 = 0x40), sweep mode (bit 4 = 0)
     vsu.write8(0x51C, 0x10); // fast clock, interval=1, dir=DOWN(0), shift=0 (delta=freq)
     vsu.write8(0x500, 0x80);
     vsu.advance_cycles(20_000); // 1 - 1 = 0 (still valid)
@@ -1139,4 +1162,922 @@ fn step_cycles_completes_frames_cleanly_with_smoke_rom() {
     }
     assert!(completed >= 3);
     assert!(read_wram_u32(&m, smoke_addrs::FRAME_COUNT) >= 2);
+}
+
+// ============================================================================
+// Phase 18 Real-Hardware QA Regression Tests (P0 / P1 / P2 / P3)
+// ============================================================================
+
+#[test]
+fn p0_vip_overplane_vram_halfword_lookup() {
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+    vip.gplt[0] = 0xE4;
+    vip.gplt[1] = 0xFC; // maps pixel 1/2/3 -> shade 3
+    vip.draw_fb = 0;
+
+    // Tile 2: top row shade 1 (`0x5555`), bottom row shade 2 (`0xAAAA`).
+    vip.dram[0x6000 + 32..0x6000 + 34].copy_from_slice(&0x5555u16.to_le_bytes());
+    vip.dram[0x6000 + 32 + 14..0x6000 + 32 + 16].copy_from_slice(&0xAAAAu16.to_le_bytes());
+    // Tile 0x7FF (would be mistakenly drawn if `OVER = 0x1FFF` were used as a literal cell):
+    // fill with shade 1 on all rows so a literal-cell bug is unmistakably distinguishable!
+    let t7ff_base = (3 << 15) + 0x6000 + (0x1FF << 4);
+    for row in 0..8usize {
+        vip.dram[t7ff_base + row * 2..t7ff_base + row * 2 + 2]
+            .copy_from_slice(&0x5555u16.to_le_bytes());
+    }
+
+    // Store BGMap cell at VRAM halfword index `0x1FFF` (`vram[0x3FFE..0x4000]`):
+    // Tile 2, V-flip (`0x1000`), GPLT0 (`0x0000`) -> row 0 of tile 2 reads bottom row (shade 2)!
+    let over_index: u16 = 0x1FFF;
+    let over_byte_off = usize::from(over_index) << 1;
+    vip.vram[over_byte_off..over_byte_off + 2].copy_from_slice(&0x1002u16.to_le_bytes());
+
+    // World 31: Normal BG with OVER=1 (`0x0080`), MX = -8 (out-of-bounds -> uses overplane!).
+    let w31 = VRAM_WORLDS_OFFSET + 31 * 32;
+    vip.vram[w31..w31 + 2].copy_from_slice(&(0xC000u16 | 0x0080).to_le_bytes());
+    vip.vram[w31 + 8..w31 + 10].copy_from_slice(&((-8i16) as u16).to_le_bytes());
+    vip.vram[w31 + 14..w31 + 16].copy_from_slice(&7u16.to_le_bytes());
+    vip.vram[w31 + 16..w31 + 18].copy_from_slice(&7u16.to_le_bytes());
+    vip.vram[w31 + 20..w31 + 22].copy_from_slice(&over_index.to_le_bytes());
+    let w30 = VRAM_WORLDS_OFFSET + 30 * 32;
+    vip.vram[w30..w30 + 2].copy_from_slice(&0x0040u16.to_le_bytes());
+
+    vip.render_block(0, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    // Row 0 of V-flipped Tile 2 = shade 2 (NOT Tile 0x7FF shade 1!).
+    assert_eq!(vip.get_fb_pixel(0, 0, 0, 0), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 0, 7), 1);
+}
+
+#[test]
+fn p0_vip_column_table_velocity_curve_does_not_darken_center() {
+    let mut vip = VbVip::new();
+    vip.dpctrl = dp_bits::DISP | dp_bits::SYNCE;
+    vip.disp_fb = 0;
+    vip.brt1 = 32;
+    vip.brt2 = 64;
+    vip.brt3 = 32; // shade 3 = 255
+
+    // Load commercial Nintendo velocity curve: 0xFE at outer edges, 0x4E in center, plus 0x00 edge case.
+    vip.coltable_l_written = true;
+    vip.coltable_r_written = true;
+    for g in 0..96usize {
+        let len_byte: u8 = if !(4..92).contains(&g) {
+            0xFE
+        } else if g == 48 {
+            0x00
+        } else {
+            0x4E
+        };
+        vip.vram[VRAM_COLTABLE_L_OFFSET + g * 2] = len_byte;
+        vip.vram[VRAM_COLTABLE_R_OFFSET + g * 2] = len_byte;
+    }
+
+    // Light shade-3 pixels at outer edge (x=4), screen center (x=192), and zero-entry column (x=194).
+    for &x in &[4usize, 100, 192, 194, 376] {
+        vip.set_fb_pixel(0, 0, x, 10, 3);
+        vip.set_fb_pixel(1, 0, x, 10, 3);
+    }
+
+    let mut fb = OwnedFramebuffer::new_single(VB_DISPLAY_MAX_WIDTH, VB_DISPLAY_MAX_HEIGHT);
+    vip.present_to_sink(
+        &mut fb,
+        VbConfig {
+            stereo_mode: VbStereoMode::MonochromeRed,
+            eye_select: VbEyeSelect::Left,
+            anaglyph_ghosting: 0,
+            parallax_scale: 100,
+        },
+    );
+
+    let buf = fb.buffer(0).unwrap();
+    for &x in &[4usize, 100, 192, 194, 376] {
+        let off = (10 * 384 + x) * 4;
+        assert_eq!(
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]],
+            [255, 0, 0, 255],
+            "column {x} must remain full 255 brightness regardless of Column Length low byte"
+        );
+    }
+}
+
+#[test]
+fn p0_vip_affine_asymmetric_mp_positive_and_negative() {
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+    vip.gplt[0] = 0xE4;
+    vip.draw_fb = 0;
+
+    // Solid shade-2 Tile 1 at BGMap 0 tile (2, 0) -> texel x = 16..24.
+    for row in 0..8usize {
+        let base = 0x6000 + 16 + row * 2;
+        vip.dram[base..base + 2].copy_from_slice(&0xAAAAu16.to_le_bytes());
+    }
+    vip.vram[2 * 2..2 * 2 + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+
+    // World 31: Affine BG (`BGM=2`), GY=0, W=63, H=7, Param at VRAM `$10000` (`PARAM_BASE=0x8000`).
+    let w31 = VRAM_WORLDS_OFFSET + 31 * 32;
+    vip.vram[w31..w31 + 2].copy_from_slice(&0xE000u16.to_le_bytes());
+    vip.vram[w31 + 14..w31 + 16].copy_from_slice(&63u16.to_le_bytes());
+    vip.vram[w31 + 16..w31 + 18].copy_from_slice(&7u16.to_le_bytes());
+    vip.vram[w31 + 18..w31 + 20].copy_from_slice(&0x8000u16.to_le_bytes());
+    let w30 = VRAM_WORLDS_OFFSET + 30 * 32;
+    vip.vram[w30..w30 + 2].copy_from_slice(&0x0040u16.to_le_bytes());
+
+    // Row 0 (`y=0`): `mx = 0`, `mp = +4` (`>= 0`), `my = 0`, `dx = 512` (1.0), `dy = 0`:
+    //   Left unshifted (`mp_l = 0`) -> texel 16..24 appears at screen `x = 16..24`.
+    //   Right shifted by `+4` (`mp_r = +4`) -> texel 16..24 appears at screen `x = 12..20`.
+    vip.vram[0x10000..0x10002].copy_from_slice(&0i16.to_le_bytes());
+    vip.vram[0x10002..0x10004].copy_from_slice(&4i16.to_le_bytes());
+    vip.vram[0x10004..0x10006].copy_from_slice(&0i16.to_le_bytes());
+    vip.vram[0x10006..0x10008].copy_from_slice(&512i16.to_le_bytes());
+    vip.vram[0x10008..0x1000A].copy_from_slice(&0i16.to_le_bytes());
+
+    // Row 1 (`y=1`): `mx = 0`, `mp = -4` (`< 0`), `my = 0`, `dx = 512` (1.0), `dy = 0`:
+    //   Left shifted by `-mp = +4` (`mp_l = +4`) -> texel 16..24 appears at screen `x = 12..20`.
+    //   Right unshifted (`mp_r = 0`) -> texel 16..24 appears at screen `x = 16..24`.
+    vip.vram[0x10010..0x10012].copy_from_slice(&0i16.to_le_bytes());
+    vip.vram[0x10012..0x10014].copy_from_slice(&(-4i16).to_le_bytes());
+    vip.vram[0x10014..0x10016].copy_from_slice(&0i16.to_le_bytes());
+    vip.vram[0x10016..0x10018].copy_from_slice(&512i16.to_le_bytes());
+    vip.vram[0x10018..0x1001A].copy_from_slice(&0i16.to_le_bytes());
+
+    vip.render_block(0, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+
+    // Row 0 (`mp = +4`): Left at 16..24 (unshifted!), Right at 12..20!
+    assert_eq!(vip.get_fb_pixel(0, 0, 15, 0), 0);
+    assert_eq!(vip.get_fb_pixel(0, 0, 16, 0), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 23, 0), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 24, 0), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 11, 0), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 12, 0), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 19, 0), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 20, 0), 0);
+
+    // Row 1 (`mp = -4`): Left at 12..20, Right at 16..24 (unshifted!)!
+    assert_eq!(vip.get_fb_pixel(0, 0, 11, 1), 0);
+    assert_eq!(vip.get_fb_pixel(0, 0, 12, 1), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 19, 1), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 20, 1), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 15, 1), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 16, 1), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 23, 1), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 24, 1), 0);
+}
+
+#[test]
+fn p0_vsu_ch5_s5ev1_bits_and_oneshot_mod_active() {
+    let mut vsu = VbVsu::new();
+    for i in 0..32u32 {
+        vsu.write8(i * 4, 48);
+        // Mod table: entries 0..31 = +1..+32
+        vsu.write8(0x280 + i * 4, (i + 1) as u8);
+    }
+
+    // 1. S5EV1 = 0x10 (bit 6 Enb = 0, bit 4 Func = 1): DISABLED, must NOT sweep or modulate!
+    vsu.write8(0x504, 0xFF);
+    vsu.write8(0x508, 0x00);
+    vsu.write8(0x50C, 0x04); // freq = 1024
+    vsu.write8(0x510, 0xF0);
+    vsu.write8(0x514, 0x10);
+    vsu.write8(0x51C, 0x1A); // interval=1, up, shift=2
+    vsu.write8(0x500, 0x80);
+    vsu.advance_cycles(25_000);
+    assert_eq!(vsu.channels[4].current_freq, 1024);
+
+    // 2. S5EV1 = 0x40 (bit 6 Enb = 1, bit 4 Func = 0): Frequency Sweep ENABLED!
+    vsu.write8(0x514, 0x40);
+    vsu.write8(0x500, 0x80);
+    vsu.advance_cycles(25_000);
+    assert_eq!(vsu.channels[4].current_freq, 1024 + 256);
+
+    // 3. S5EV1 = 0x50 (bit 6 Enb = 1, bit 5 Rep = 0, bit 4 Func = 1): One-shot Modulation!
+    vsu.write8(0x514, 0x50);
+    vsu.write8(0x51C, 0x10); // fast clock, interval=1 (19,200 cycles/step)
+    vsu.write8(0x500, 0x80);
+    assert!(vsu.channels[4].mod_active);
+    // Run 35 steps (> 32): finishes one-shot at mod_ram[31] = +32, clears `mod_active`, keeps `ev1 == 0x50`!
+    vsu.advance_cycles(19_200 * 35);
+    assert_eq!(vsu.channels[4].current_freq, 1024 + 32);
+    assert!(!vsu.channels[4].mod_active);
+    assert_eq!(vsu.channels[4].ev1, 0x50); // NOT clobbered!
+
+    // Re-trigger via S5INT without rewriting S5EV1 -> replays modulation cleanly!
+    vsu.write8(0x500, 0x80);
+    assert!(vsu.channels[4].mod_active);
+    vsu.advance_cycles(19_200 + 480);
+    assert_eq!(vsu.channels[4].current_freq, 1024 + 1);
+}
+
+#[test]
+fn p0_vsu_ch6_noise_15bit_lfsr_exact_periods_and_s6ev1_reset() {
+    // Hardware Sacred Tech Scroll cycle periods for all 8 noise taps `[14, 10, 13, 4, 8, 6, 9, 11]`.
+    let expected_periods: [usize; 8] = [32_767, 1_953, 254, 217, 73, 63, 42, 28];
+
+    for (tap_idx, &expected) in expected_periods.iter().enumerate() {
+        let mut vsu = VbVsu::new();
+        // Set noise freq = 0x7F4 (2036 -> period = 40 * (2048 - 2036) = 480 cycles = 1 LFSR shift per sample!).
+        vsu.write8(0x544, 0xFF);
+        vsu.write8(0x548, 0xF4);
+        vsu.write8(0x54C, 0x07);
+        vsu.write8(0x550, 0xF0);
+        vsu.write8(0x554, (tap_idx as u8) << 4);
+        vsu.write8(0x540, 0x80);
+        assert_eq!(vsu.channels[5].lfsr, 0);
+
+        // Advance past the <=15-step initial zero-fill transient (for taps < 14 where
+        // upper bits trail the active feedback loop) to enter the exact periodic cycle.
+        for _ in 0..16 {
+            vsu.advance_cycles(VSU_CYCLES_PER_SAMPLE);
+        }
+        let first_state = vsu.channels[5].lfsr;
+        assert_ne!(first_state, 0);
+
+        let mut period = 0usize;
+        for step in 1..=32_768usize {
+            vsu.advance_cycles(VSU_CYCLES_PER_SAMPLE);
+            if vsu.channels[5].lfsr == first_state {
+                period = step;
+                break;
+            }
+        }
+        assert_eq!(
+            period, expected,
+            "tap {tap_idx} (bit {}) LFSR period mismatch",
+            VSU_NOISE_TAP_BITS[tap_idx]
+        );
+    }
+
+    // Writing S6EV1 (`$0554`) resets `lfsr = 0` immediately even while channel is running!
+    let mut vsu = VbVsu::new();
+    vsu.write8(0x544, 0xFF);
+    vsu.write8(0x548, 0xF4);
+    vsu.write8(0x54C, 0x07);
+    vsu.write8(0x550, 0xF0);
+    vsu.write8(0x554, 0x00);
+    vsu.write8(0x540, 0x80);
+    vsu.advance_cycles(VSU_CYCLES_PER_SAMPLE * 10);
+    assert_ne!(vsu.channels[5].lfsr, 0);
+    vsu.write8(0x554, 0x20); // select tap 2 -> MUST reset lfsr = 0
+    assert_eq!(vsu.channels[5].lfsr, 0);
+}
+
+#[test]
+fn p1_vip_obj_10bit_jp_signed_world_wh_hbias_mp_and_obj_jlon_jron() {
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+    vip.gplt[0] = 0xE4;
+    vip.jplt[0] = 0xE4;
+    vip.draw_fb = 0;
+
+    // Solid tiles: Tile 1 (shade 1), Tile 2 (shade 2), Tile 3 (shade 3).
+    for row in 0..8usize {
+        vip.dram[0x6000 + 16 + row * 2..0x6000 + 18 + row * 2]
+            .copy_from_slice(&0x5555u16.to_le_bytes());
+        vip.dram[0x6000 + 32 + row * 2..0x6000 + 34 + row * 2]
+            .copy_from_slice(&0xAAAAu16.to_le_bytes());
+        vip.dram[0x6000 + 48 + row * 2..0x6000 + 50 + row * 2]
+            .copy_from_slice(&0xFFFFu16.to_le_bytes());
+    }
+    // Fill BGMap 0 with Tile 1; BGMap 1 tile (4,0) (`x=32..40`) with Tile 2.
+    for i in 0..64usize {
+        vip.vram[i * 2..i * 2 + 2].copy_from_slice(&0x0001u16.to_le_bytes());
+    }
+    vip.vram[0x2000 + 4 * 2..0x2000 + 4 * 2 + 2].copy_from_slice(&0x0002u16.to_le_bytes());
+
+    // World 31: Collapsed signed Normal BG (`W = -1` = 0xFFFF) -> MUST draw nothing!
+    let w31 = VRAM_WORLDS_OFFSET + 31 * 32;
+    vip.vram[w31..w31 + 2].copy_from_slice(&0xC000u16.to_le_bytes());
+    vip.vram[w31 + 14..w31 + 16].copy_from_slice(&0xFFFFu16.to_le_bytes()); // W = -1 -> w_span = 0
+    vip.vram[w31 + 16..w31 + 18].copy_from_slice(&7u16.to_le_bytes());
+
+    // World 30: Collapsed signed H (`H = -1` = 0xFFFF) -> MUST draw nothing!
+    let w30 = VRAM_WORLDS_OFFSET + 30 * 32;
+    vip.vram[w30..w30 + 2].copy_from_slice(&0xC000u16.to_le_bytes());
+    vip.vram[w30 + 14..w30 + 16].copy_from_slice(&383u16.to_le_bytes());
+    vip.vram[w30 + 16..w30 + 18].copy_from_slice(&0xFFFFu16.to_le_bytes()); // H = -1 -> h_span = 0
+
+    // World 29: Wide Normal BG (`GX = -500`, `W = 1200` > 1023!) -> spans `-500..701`, visible at `y = 16..24`!
+    let w29 = VRAM_WORLDS_OFFSET + 29 * 32;
+    vip.vram[w29..w29 + 2].copy_from_slice(&0xC000u16.to_le_bytes());
+    vip.vram[w29 + 2..w29 + 4].copy_from_slice(&((-500i16) as u16).to_le_bytes()); // GX = -500
+    vip.vram[w29 + 6..w29 + 8].copy_from_slice(&16u16.to_le_bytes()); // GY = 16
+    vip.vram[w29 + 14..w29 + 16].copy_from_slice(&1200u16.to_le_bytes()); // 13-bit signed W = 1200!
+    vip.vram[w29 + 16..w29 + 18].copy_from_slice(&7u16.to_le_bytes());
+
+    // World 28: H-Bias BG (`BGM=1`, BGMap 1) with World `MP = +3` AND odd-halfword `PARAM_BASE = 0x8001`!
+    //   `p_off = 0x10002` (`bit 1 == 1`), so `p_off | 2 == 0x10002` (both HOFSTL & HOFSTR read `+1`!).
+    //   With `MX = 0, MP = +3, HOFSTL = HOFSTR = +1`:
+    //   Left samples `src_x = x + (0 - 3 + 1) = x - 2` -> tile at `src_x=32..40` appears at `x = 34..42`!
+    //   Right samples `src_x = x + (0 + 3 + 1) = x + 4` -> tile at `src_x=32..40` appears at `x = 28..36`!
+    let w28 = VRAM_WORLDS_OFFSET + 28 * 32;
+    vip.vram[w28..w28 + 2].copy_from_slice(&0xD001u16.to_le_bytes());
+    vip.vram[w28 + 6..w28 + 8].copy_from_slice(&8u16.to_le_bytes()); // GY = 8
+    vip.vram[w28 + 10..w28 + 12].copy_from_slice(&3i16.to_le_bytes()); // MP = +3
+    vip.vram[w28 + 14..w28 + 16].copy_from_slice(&127u16.to_le_bytes());
+    vip.vram[w28 + 16..w28 + 18].copy_from_slice(&7u16.to_le_bytes());
+    vip.vram[w28 + 18..w28 + 20].copy_from_slice(&0x8001u16.to_le_bytes()); // odd halfword -> byte 0x10002
+    vip.vram[0x10002..0x10004].copy_from_slice(&1i16.to_le_bytes()); // odd halfword = +1
+    vip.vram[0x10004..0x10006].copy_from_slice(&50i16.to_le_bytes()); // next word (must NOT be read by `p_off | 2`!)
+
+    // World 27: OBJ World with ONLY `LON = 1, RON = 0` (`0xB000`)!
+    //   OBJ 1: `JX = 100, JP = 0xC3FC` (`JLON|JRON`, 10-bit `-4` with bits 13..10 = 0!) -> L at 104..112, R at 96..104!
+    //   OBJ 0: `JX = 200, JP = 0x4000` (`JLON=0, JRON=1`, `JP=0`) -> MUST render to Right eye despite world `RON=0`!
+    let w27 = VRAM_WORLDS_OFFSET + 27 * 32;
+    vip.vram[w27..w27 + 2].copy_from_slice(&0xB000u16.to_le_bytes()); // LON=1, RON=0, BGM=3 (OBJ)
+    let w26 = VRAM_WORLDS_OFFSET + 26 * 32;
+    vip.vram[w26..w26 + 2].copy_from_slice(&0x0040u16.to_le_bytes());
+
+    vip.spt[3] = 1;
+    vip.spt[2] = 0x03FF;
+    // OBJ 1
+    let o1 = VRAM_OAM_OFFSET + 8;
+    vip.vram[o1..o1 + 2].copy_from_slice(&100u16.to_le_bytes());
+    vip.vram[o1 + 2..o1 + 4].copy_from_slice(&0xC3FCu16.to_le_bytes()); // JLON|JRON, 10-bit JP = -4
+    vip.vram[o1 + 4..o1 + 6].copy_from_slice(&0u16.to_le_bytes());
+    vip.vram[o1 + 6..o1 + 8].copy_from_slice(&0x0003u16.to_le_bytes());
+    // OBJ 0 (Right-eye-only object inside a `LON=1, RON=0` OBJ world!)
+    let o0 = VRAM_OAM_OFFSET;
+    vip.vram[o0..o0 + 2].copy_from_slice(&200u16.to_le_bytes());
+    vip.vram[o0 + 2..o0 + 4].copy_from_slice(&0x4000u16.to_le_bytes()); // JLON=0, JRON=1, JP=0
+    vip.vram[o0 + 4..o0 + 6].copy_from_slice(&0u16.to_le_bytes());
+    vip.vram[o0 + 6..o0 + 8].copy_from_slice(&0x0003u16.to_le_bytes());
+
+    for sb in 0..3 {
+        vip.render_block(sb, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    }
+
+    // Collapsed Worlds 31 & 30 drew nothing at y=0, x=0..80.
+    assert_eq!(vip.get_fb_pixel(0, 0, 10, 0), 0);
+    // Wide World 29 (`GX=-500, W=1200`) covers x=0..384 at y=16!
+    assert_eq!(vip.get_fb_pixel(0, 0, 10, 16), 1);
+    assert_eq!(vip.get_fb_pixel(0, 0, 350, 16), 1);
+    // H-Bias World 28 (`MP=+3`, `p_off|2` -> `+1`): Left at 34..42, Right at 28..36!
+    assert_eq!(vip.get_fb_pixel(0, 0, 33, 8), 0);
+    assert_eq!(vip.get_fb_pixel(0, 0, 34, 8), 2);
+    assert_eq!(vip.get_fb_pixel(0, 0, 41, 8), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 27, 8), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 28, 8), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 35, 8), 2);
+    assert_eq!(vip.get_fb_pixel(1, 0, 36, 8), 0);
+    // OBJ 1 (`0xC3FC` -> `JP = -4`): Left at `100 - (-4) = 104..112`, Right at `100 + (-4) = 96..104`!
+    assert_eq!(vip.get_fb_pixel(0, 0, 104, 0), 3);
+    assert_eq!(vip.get_fb_pixel(0, 0, 96, 0), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 96, 0), 3);
+    assert_eq!(vip.get_fb_pixel(1, 0, 104, 0), 0);
+    // OBJ 0 (`JRON=1` inside `LON=1, RON=0` world): Left=0, Right=3!
+    assert_eq!(vip.get_fb_pixel(0, 0, 200, 0), 0);
+    assert_eq!(vip.get_fb_pixel(1, 0, 200, 0), 3);
+
+    // Also verify `DebugInspector` OAM summary formats 10-bit `JP = -4` cleanly!
+    let mut m = VbMachine::new();
+    m.bus_mut().vip.vram[VRAM_OAM_OFFSET..VRAM_OAM_OFFSET + 8]
+        .copy_from_slice(&vip.vram[o1..o1 + 8]);
+    let snap = m.inspector().unwrap().inspect_video_state();
+    assert!(
+        snap.oam_summary.iter().any(|s| s.contains("JP=-4")),
+        "DebugInspector must sign-extend OBJ JP as 10-bit (got {:?})",
+        snap.oam_summary
+    );
+}
+
+#[test]
+fn p1_vip_xprst_xpen_halt_dprst_timeerr_and_synce_blanking() {
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+
+    // 1. Writing XPCTRL = XPRST | XPEN (`0x0003`) MUST clear XPEN!
+    vip.write_reg16(
+        0x42,
+        xp_bits::XPRST | xp_bits::XPEN | (7 << xp_bits::SBCMP_SHIFT),
+    );
+    assert_eq!(vip.xpctrl & xp_bits::XPEN, 0);
+    assert_eq!(
+        (vip.xpctrl & xp_bits::SBCMP_MASK) >> xp_bits::SBCMP_SHIFT,
+        7
+    );
+
+    // 2. Clearing XPEN = 0 mid-frame halts active drawing and prevents XPEND!
+    vip.write_reg16(0x22, dp_bits::DISP | dp_bits::SYNCE);
+    vip.write_reg16(0x42, xp_bits::XPEN);
+    vip.begin_frame();
+    assert!(vip.xp_busy);
+    // Advance through first 2 blocks (`12_000 + 2 * 3_500 = 19_000`).
+    vip.sync_to_frame_cycle(19_000, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    assert_eq!(vip.xp_sb, 2);
+    assert!(vip.xp_busy);
+    // Disable XPEN mid-frame -> halts drawing immediately!
+    vip.write_reg16(0x42, 0);
+    assert!(!vip.xp_busy);
+    vip.sync_to_frame_cycle(200_000, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    assert_eq!(vip.xp_sb, 2); // did NOT render blocks 2..27
+    assert_eq!(vip.intpnd & vip_irq::XPEND, 0);
+
+    // 3. DPCTRL.DPRST clears TIMEERR!
+    vip.intpnd |= vip_irq::TIMEERR | vip_irq::GAMESTART;
+    vip.write_reg16(0x22, dp_bits::DPRST | dp_bits::DISP | dp_bits::SYNCE);
+    assert_eq!(vip.intpnd & vip_irq::TIMEERR, 0);
+    assert_eq!(vip.intpnd & vip_irq::GAMESTART, 0);
+
+    // 4. present_to_sink() blanks unless BOTH DISP and SYNCE are set!
+    vip.brt1 = 32;
+    vip.brt2 = 64;
+    vip.brt3 = 32;
+    vip.disp_fb = 0;
+    vip.set_fb_pixel(0, 0, 5, 5, 3);
+    let mut fb = OwnedFramebuffer::new_single(VB_DISPLAY_MAX_WIDTH, VB_DISPLAY_MAX_HEIGHT);
+    let px55 = |fb: &OwnedFramebuffer| {
+        let b = fb.buffer(0).unwrap();
+        let o = (5 * 384 + 5) * 4;
+        [b[o], b[o + 1], b[o + 2], b[o + 3]]
+    };
+
+    vip.dpctrl = dp_bits::DISP; // SYNCE = 0 -> blank!
+    vip.present_to_sink(&mut fb, VbConfig::default());
+    assert_eq!(px55(&fb), [0, 0, 0, 255]);
+
+    vip.dpctrl = dp_bits::SYNCE; // DISP = 0 -> blank!
+    vip.present_to_sink(&mut fb, VbConfig::default());
+    assert_eq!(px55(&fb), [0, 0, 0, 255]);
+
+    vip.dpctrl = dp_bits::DISP | dp_bits::SYNCE; // Both set -> visible!
+    vip.present_to_sink(&mut fb, VbConfig::default());
+    assert_eq!(px55(&fb), [255, 0, 0, 255]);
+}
+
+#[test]
+fn p1_vsu_sxint_reloads_envelope_from_sxev0() {
+    let mut vsu = VbVsu::new();
+    for i in 0..32u32 {
+        vsu.write8(i * 4, 63);
+    }
+
+    // Configure Ch1: initial env = 4, decay, step = 1 (`SxEV0 = 0x40`), env enable (`SxEV1 = 0x01`).
+    vsu.write8(0x404, 0xFF);
+    vsu.write8(0x410, 0x40);
+    vsu.write8(0x414, 0x01);
+    vsu.write8(0x400, 0x80);
+    assert_eq!(vsu.channels[0].env_level, 4);
+
+    // Decay all the way to 0.
+    vsu.advance_cycles(307_200 * 5);
+    assert_eq!(vsu.channels[0].env_level, 0);
+
+    // Re-trigger via SxINT = 0x80 WITHOUT rewriting SxEV0 -> must reload env_level = 4!
+    vsu.write8(0x400, 0x80);
+    assert_eq!(vsu.channels[0].env_level, 4);
+    assert_eq!(vsu.channels[0].env_step_counter, 1);
+    assert_eq!(vsu.channels[0].env_cycles, 0);
+}
+
+#[test]
+fn p1_gamepad_soft_serial_para_si_polarity_and_level0_key_irq_halt_wake() {
+    // 1. Software serial mode: PARA_SI = 1 latches & resets bit counter, PARA_SI = 0 + SOFT_CK shifts!
+    let mut m = VbMachine::new();
+    let mut inp = InputFrame::neutral();
+    inp.set_button(
+        0,
+        vb_button_bits::A | vb_button_bits::L_UP | vb_button_bits::R_DOWN | vb_button_bits::SELECT,
+        true,
+    );
+    let expected_hw = encode_vb_gamepad_serial(&inp);
+    m.bus_mut().gamepad.latch_input(&inp);
+    m.bus_mut().gamepad.latched_data = 0x0000; // clear old latch
+
+    // While PARA_SI == 1, toggling SOFT_CK must NOT shift (only latches & resets soft_shift_bit = 0).
+    m.bus_mut().write8(
+        0x0200_0028,
+        scr_bits::K_INT_INH | scr_bits::PARA_SI | scr_bits::SOFT_CK,
+    );
+    m.bus_mut()
+        .write8(0x0200_0028, scr_bits::K_INT_INH | scr_bits::PARA_SI);
+    assert_eq!(m.bus().gamepad.soft_shift_bit, 0);
+    assert_eq!(m.bus().gamepad.latched_data, 0x0000);
+
+    // Now drop PARA_SI = 0 and toggle SOFT_CK (1 -> 0) 16 times -> shifts all 16 bits!
+    for _ in 0..16 {
+        m.bus_mut()
+            .write8(0x0200_0028, scr_bits::K_INT_INH | scr_bits::SOFT_CK);
+        m.bus_mut().write8(0x0200_0028, scr_bits::K_INT_INH);
+    }
+    let shifted = u16::from(m.bus_mut().read8(0x0200_0010))
+        | (u16::from(m.bus_mut().read8(0x0200_0014)) << 8);
+    assert_eq!(shifted, expected_hw);
+
+    // 2. Level 0 Key Input IRQ wakes a HALTed V810 CPU on button press and is ONLY cleared by K_INT_INH = 1.
+    let mut rom = vec![0u8; SMOKE_ROM_BYTES];
+    let put16 = |buf: &mut [u8], off: usize, hw: u16| {
+        buf[off..off + 2].copy_from_slice(&hw.to_le_bytes());
+    };
+    let put32 = |buf: &mut [u8], off: usize, hw0: u16, hw1: u16| {
+        put16(buf, off, hw0);
+        put16(buf, off + 2, hw1);
+    };
+    // Reset vector at end-0x10 -> jr 0x0000 (disp = -0x3FF0)
+    let jr = |from: usize, to: usize| -> (u16, u16) {
+        let d = ((to as isize - from as isize) as i32 as u32) & 0x03FF_FFFE;
+        (
+            (0x2Au16 << 10) | ((d >> 16) as u16 & 0x03FF),
+            (d & 0xFFFF) as u16,
+        )
+    };
+    let (h0, h1) = jr(SMOKE_ROM_BYTES - 0x10, 0x0000);
+    put32(&mut rom, SMOKE_ROM_BYTES - 0x10, h0, h1);
+    // Level 0 IRQ vector at end-0x200 -> jr 0x0100
+    let (h0, h1) = jr(SMOKE_ROM_BYTES - 0x200, 0x0100);
+    put32(&mut rom, SMOKE_ROM_BYTES - 0x200, h0, h1);
+
+    // Main code at 0x0000:
+    //   ldsr r0, PSW (clear NP/ID/I3..0)
+    //   movhi 0x0200, r0, r8
+    //   st.b r0, 0x28[r8]   ; SCR = 0 (K_INT_INH = 0 -> enable Key IRQ)
+    //   halt
+    //   mov 0x55, r10       ; executed ONLY after Key IRQ wakes HALT and RETI returns!
+    //   halt
+    let mut p = 0x0000usize;
+    put16(&mut rom, p, (0x1Cu16 << 10) | 5); // ldsr r0, PSW
+    p += 2;
+    put32(&mut rom, p, (0x2Fu16 << 10) | (8 << 5), 0x0200); // movhi 0x0200, r0, r8
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | 8, 0x0028); // st.b r0, 0x28[r8]
+    p += 4;
+    put16(&mut rom, p, 0x1Au16 << 10); // halt
+    p += 2;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), 0x0055); // ori 0x55, r0, r10
+    p += 4;
+    put16(&mut rom, p, 0x1Au16 << 10); // halt
+
+    // Key IRQ ISR at 0x0100:
+    //   add 1, r11          ; count Key IRQ invocations
+    //   ori 0x80, r0, r9
+    //   st.b r9, 0x28[r8]   ; SCR = K_INT_INH -> clears Level 0 Key IRQ!
+    //   reti
+    let mut isr = 0x0100usize;
+    put16(&mut rom, isr, (0x11u16 << 10) | (11 << 5) | 1); // add 1, r11
+    isr += 2;
+    put32(&mut rom, isr, (0x2Cu16 << 10) | (9 << 5), 0x0080); // ori 0x80, r0, r9
+    isr += 4;
+    put32(&mut rom, isr, (0x34u16 << 10) | (9 << 5) | 8, 0x0028); // st.b r9, 0x28[r8]
+    isr += 4;
+    put16(&mut rom, isr, 0x19u16 << 10); // reti
+
+    m.load_rom_bytes(&rom).unwrap();
+    // Frame 1 with neutral input: CPU enters HALT and stays halted (r10 == 0, r11 == 0).
+    let _ = run_frames(&mut m, 1, &InputFrame::neutral());
+    assert!(m.cpu().halted());
+    assert_eq!(m.cpu().gpr(10), 0);
+    assert_eq!(m.cpu().gpr(11), 0);
+
+    // Frame 2 with B button pressed: wakes HALT via Level 0 Key IRQ, runs ISR once, executes `r10 = 0x55`!
+    let mut press = InputFrame::neutral();
+    press.set_button(0, vb_button_bits::B, true);
+    let _ = run_frames(&mut m, 1, &press);
+    assert_eq!(m.cpu().gpr(11), 1);
+    assert_eq!(m.cpu().gpr(10), 0x55);
+}
+
+#[test]
+fn p1_timer_tlr_thr_full_16bit_reload_and_prescaler_reset() {
+    let mut m = VbMachine::new();
+    m.bus_mut().write8(0x0200_0018, 0x05); // TLR = 0x05
+    m.bus_mut().write8(0x0200_001C, 0x02); // THR = 0x02 -> reload = 0x0205, counter = 0x0205
+    m.bus_mut()
+        .write8(0x0200_0020, tcr_bits::T_ENB | tcr_bits::T_CLK_SEL); // 20 us = 400 cyc/tick
+
+    // Advance 10.5 ticks (`4200` cycles): counter drops from 0x0205 to 0x01FB, prescaler = 200.
+    m.bus_mut().timer.tick(4_200);
+    assert_eq!(m.bus().timer.counter, 0x01FB);
+    assert_eq!(m.bus().timer.prescaler, 200);
+
+    // Writing ONLY TLR = 0x0A MUST reload the FULL 16-bit latch (`0x020A`, NOT `0x010A`!) and reset prescaler!
+    m.bus_mut().write8(0x0200_0018, 0x0A);
+    assert_eq!(m.bus().timer.reload, 0x020A);
+    assert_eq!(m.bus().timer.counter, 0x020A);
+    assert_eq!(m.bus().timer.prescaler, VB_TIMER_PERIOD_20US);
+
+    // Advance partway again and write ONLY THR = 0x04 -> reloads FULL `0x040A` and resets prescaler!
+    m.bus_mut().timer.tick(1_300);
+    assert_eq!(m.bus().timer.counter, 0x0207);
+    assert_eq!(m.bus().timer.prescaler, 300);
+    m.bus_mut().write8(0x0200_001C, 0x04);
+    assert_eq!(m.bus().timer.reload, 0x040A);
+    assert_eq!(m.bus().timer.counter, 0x040A);
+    assert_eq!(m.bus().timer.prescaler, VB_TIMER_PERIOD_20US);
+}
+
+#[test]
+fn p2_wram_mirror_smc_obj_group0_vsu_midslice_link_port_and_wait_cycles() {
+    // 1. OBJ Group 0 `SPT0 == 0x03FF` draws all 1024 objects (including OBJ 1023 and OBJ 0)!
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+    vip.jplt[0] = 0xE4;
+    vip.draw_fb = 0;
+    for row in 0..8usize {
+        vip.dram[0x6000 + 16 + row * 2..0x6000 + 18 + row * 2]
+            .copy_from_slice(&0x5555u16.to_le_bytes()); // Tile 1 = shade 1
+        vip.dram[0x6000 + 48 + row * 2..0x6000 + 50 + row * 2]
+            .copy_from_slice(&0xFFFFu16.to_le_bytes()); // Tile 3 = shade 3
+    }
+    // 4 OBJ Worlds (Worlds 31, 30, 29, 28 -> groups 3, 2, 1, 0), World 27 = END.
+    for w in 28..=31usize {
+        let wb = VRAM_WORLDS_OFFSET + w * 32;
+        vip.vram[wb..wb + 2].copy_from_slice(&0xF000u16.to_le_bytes());
+    }
+    let w27 = VRAM_WORLDS_OFFSET + 27 * 32;
+    vip.vram[w27..w27 + 2].copy_from_slice(&0x0040u16.to_le_bytes());
+    // Empty groups 3..1, Group 0 has SPT0 = 0x03FF -> MUST draw 1023 down to 0!
+    vip.spt = [0x03FF, 0x03FF, 0x03FF, 0x03FF];
+    // OBJ 1023 at x=10, y=0 (Tile 1); OBJ 0 at x=30, y=0 (Tile 3).
+    let o1023 = VRAM_OAM_OFFSET + 1023 * 8;
+    vip.vram[o1023..o1023 + 2].copy_from_slice(&10u16.to_le_bytes());
+    vip.vram[o1023 + 2..o1023 + 4].copy_from_slice(&0xC000u16.to_le_bytes());
+    vip.vram[o1023 + 4..o1023 + 6].copy_from_slice(&0u16.to_le_bytes());
+    vip.vram[o1023 + 6..o1023 + 8].copy_from_slice(&0x0001u16.to_le_bytes());
+    let o0 = VRAM_OAM_OFFSET;
+    vip.vram[o0..o0 + 2].copy_from_slice(&30u16.to_le_bytes());
+    vip.vram[o0 + 2..o0 + 4].copy_from_slice(&0xC000u16.to_le_bytes());
+    vip.vram[o0 + 4..o0 + 6].copy_from_slice(&0u16.to_le_bytes());
+    vip.vram[o0 + 6..o0 + 8].copy_from_slice(&0x0003u16.to_le_bytes());
+
+    vip.render_block(0, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    assert_eq!(vip.get_fb_pixel(0, 0, 10, 0), 1); // OBJ 1023 drawn!
+    assert_eq!(vip.get_fb_pixel(0, 0, 30, 0), 3); // OBJ 0 drawn!
+
+    // 2. Link Port `CCR` clears `C_STAT` after transfer window and raises Level 3 Link IRQ (`$FFFF_FE30`)!
+    let mut m = VbMachine::new();
+    m.bus_mut().write8(0x0200_0008, 0x5A); // CDTR
+    m.bus_mut().write8(0x0200_0000, ccr_bits::C_START); // C_INT_INH = 0, C_START = 1
+    assert_ne!(m.bus_mut().read8(0x0200_0000) & ccr_bits::C_STAT, 0);
+    assert!(!m.bus().misc_hw.link_irq_active());
+    m.bus_mut().misc_hw.tick(VB_LINK_TRANSFER_CYCLES - 1);
+    assert_ne!(m.bus_mut().read8(0x0200_0000) & ccr_bits::C_STAT, 0);
+    m.bus_mut().misc_hw.tick(1);
+    assert_eq!(m.bus_mut().read8(0x0200_0000) & ccr_bits::C_STAT, 0);
+    assert_eq!(m.bus_mut().read8(0x0200_000C), 0xFF);
+    assert!(m.bus().misc_hw.link_irq_active());
+    assert_eq!(m.bus().pending_irq(), Some((3, 0xFFFF_FE30)));
+    // Priority check: Link (3) beats Timer (1), VIP (4) beats Link (3).
+    m.bus_mut().timer.z_stat = true;
+    m.bus_mut().timer.control = tcr_bits::T_INT;
+    assert_eq!(m.bus().pending_irq(), Some((3, 0xFFFF_FE30)));
+    m.bus_mut().vip.intenb = vip_irq::XPEND;
+    m.bus_mut().vip.intpnd = vip_irq::XPEND;
+    assert_eq!(m.bus().pending_irq(), Some((4, 0xFFFF_FE40)));
+    m.bus_mut().write8(0x0200_0000, ccr_bits::C_INT_INH); // clears Link IRQ
+    assert!(!m.bus().misc_hw.link_irq_active());
+
+    // 3. `VbBus::wait_cycles` returns hardware-representative waits for Region 0 (VIP) & Region 6 (SRAM).
+    use wasmulator_cpu_v810::AccessWidth;
+    assert_eq!(
+        m.bus()
+            .wait_cycles(0x0002_0000, AccessWidth::Halfword, true),
+        4
+    );
+    assert_eq!(
+        m.bus().wait_cycles(0x0002_0000, AccessWidth::Word, false),
+        5
+    );
+    assert_eq!(
+        m.bus().wait_cycles(0x0600_0000, AccessWidth::Byte, false),
+        1
+    );
+    assert_eq!(m.bus().wait_cycles(0x0600_0000, AccessWidth::Word, true), 2);
+    assert_eq!(m.bus().wait_cycles(0x0500_0000, AccessWidth::Word, true), 0);
+
+    // 4. VbBus WRAM 27-bit mirror SMC invalidation + VSU mid-slice lazy catch-up!
+    let mut m_blk = VbMachine::new();
+    let mut m_stp = VbMachine::new();
+    let mut rom = vec![0u8; SMOKE_ROM_BYTES];
+    let put16 = |buf: &mut [u8], off: usize, hw: u16| {
+        buf[off..off + 2].copy_from_slice(&hw.to_le_bytes());
+    };
+    let put32 = |buf: &mut [u8], off: usize, hw0: u16, hw1: u16| {
+        put16(buf, off, hw0);
+        put16(buf, off + 2, hw1);
+    };
+    let jr = |from: usize, to: usize| -> (u16, u16) {
+        let d = ((to as isize - from as isize) as i32 as u32) & 0x03FF_FFFE;
+        (
+            (0x2Au16 << 10) | ((d >> 16) as u16 & 0x03FF),
+            (d & 0xFFFF) as u16,
+        )
+    };
+    let (h0, h1) = jr(SMOKE_ROM_BYTES - 0x10, 0x0000);
+    put32(&mut rom, SMOKE_ROM_BYTES - 0x10, h0, h1);
+
+    // Program:
+    //   1) Load Wave RAM 0 sample 0..31 = 63, Ch1 LRV = 0xFF, EV0 = 0xF0, freq = 0x700 (but NOT enabled yet!).
+    //   2) Burn ~960 cycles in a loop (2 native VSU samples of silence).
+    //   3) Mid-slice write `S1INT = 0x80` -> lazy catch-up MUST advance those ~960 cycles BEFORE enabling Ch1!
+    //   4) Test WRAM mirror SMC: write `add 1, r12; jmp [r31]` to `$0500_1000`, call `$0500_1000`,
+    //      patch via mirror `$0501_1000` to `add 6, r12`, call `$0500_1000` again -> `r12 == 7`!
+    //   5) HALT.
+    let mut p = 0usize;
+    put32(&mut rom, p, (0x2Fu16 << 10) | (9 << 5), 0x0100); // movhi 0x0100, r0, r9 (VSU)
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), 0x003F); // ori 63, r0, r10
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | (10 << 5) | 9, 0x0000); // Wave0[0] = 63
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), 0x00FF); // ori 0xFF, r0, r10
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | (10 << 5) | 9, 0x0404); // S1LRV = 0xFF
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | (10 << 5) | 9, 0x0410); // S1EV0 = 0xFF (env=15)
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), 0x0007);
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | (10 << 5) | 9, 0x040C); // S1FQH = 7
+    p += 4;
+    // Burn loop: r11 = 200; while r11 > 0 { r11 -= 1; } (~1000+ cycles mid-slice before S1INT!)
+    put32(&mut rom, p, (0x2Cu16 << 10) | (11 << 5), 200);
+    p += 4;
+    let burn_loop = p;
+    put16(&mut rom, p, (0x11u16 << 10) | (11 << 5) | 0x1F); // add -1, r11
+    p += 2;
+    let disp = ((burn_loop as isize - p as isize) as i16 as u16) & 0x01FE;
+    put16(&mut rom, p, 0x8000 | (0xAu16 << 9) | disp); // bne burn_loop
+    p += 2;
+    // Mid-slice VSU trigger (`S1INT = 0x80`)!
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), 0x0080);
+    p += 4;
+    put32(&mut rom, p, (0x34u16 << 10) | (10 << 5) | 9, 0x0400); // S1INT = 0x80
+    p += 4;
+    // WRAM mirror SMC test (`$0500_1000` vs `$0501_1000`)!
+    put32(&mut rom, p, (0x2Fu16 << 10) | (5 << 5), 0x0500);
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (5 << 5) | 5, 0x1000); // r5 = $0500_1000
+    p += 4;
+    put32(&mut rom, p, (0x2Fu16 << 10) | (6 << 5), 0x0501);
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (6 << 5) | 6, 0x1000); // r6 = $0501_1000 (mirror!)
+    p += 4;
+    let add1_r12 = (0x11u16 << 10) | (12 << 5) | 1;
+    let add6_r12 = (0x11u16 << 10) | (12 << 5) | 6;
+    let jmp_r31 = (0x06u16 << 10) | 31;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), add1_r12);
+    p += 4;
+    put32(&mut rom, p, (0x35u16 << 10) | (10 << 5) | 5, 0); // *$0500_1000 = `add 1, r12`
+    p += 4;
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), jmp_r31);
+    p += 4;
+    put32(&mut rom, p, (0x35u16 << 10) | (10 << 5) | 5, 2); // *$0500_1002 = `jmp [r31]`
+    p += 4;
+    // First call to $0500_1000 (r31 = return PC, jmp [r5])
+    let ret1_pc = 0x07FF_C000u32 + (p as u32) + 10;
+    put32(
+        &mut rom,
+        p,
+        (0x2Fu16 << 10) | (31 << 5),
+        (ret1_pc >> 16) as u16,
+    );
+    p += 4;
+    put32(
+        &mut rom,
+        p,
+        (0x2Cu16 << 10) | (31 << 5) | 31,
+        ret1_pc as u16,
+    );
+    p += 4;
+    put16(&mut rom, p, (0x06u16 << 10) | 5); // jmp [r5]
+    p += 2;
+    // Patch via mirror $0501_1000!
+    put32(&mut rom, p, (0x2Cu16 << 10) | (10 << 5), add6_r12);
+    p += 4;
+    put32(&mut rom, p, (0x35u16 << 10) | (10 << 5) | 6, 0); // *$0501_1000 = `add 6, r12`
+    p += 4;
+    // Second call to $0500_1000
+    let ret2_pc = 0x07FF_C000u32 + (p as u32) + 10;
+    put32(
+        &mut rom,
+        p,
+        (0x2Fu16 << 10) | (31 << 5),
+        (ret2_pc >> 16) as u16,
+    );
+    p += 4;
+    put32(
+        &mut rom,
+        p,
+        (0x2Cu16 << 10) | (31 << 5) | 31,
+        ret2_pc as u16,
+    );
+    p += 4;
+    put16(&mut rom, p, (0x06u16 << 10) | 5); // jmp [r5]
+    p += 2;
+    put16(&mut rom, p, 0x1Au16 << 10); // halt
+
+    m_blk.load_rom_bytes(&rom).unwrap();
+    m_stp.load_rom_bytes(&rom).unwrap();
+
+    // Run 1 full frame via block-cached `run_frame` vs single-instruction `step_cycles(400_000)`.
+    let (_, aud_blk) = run_frames(&mut m_blk, 1, &InputFrame::neutral());
+    assert!(m_blk.cpu().halted());
+    assert_eq!(m_blk.cpu().gpr(12), 7); // 1 + 6 via WRAM mirror SMC invalidation!
+
+    let mut fb = OwnedFramebuffer::new_single(VB_DISPLAY_MAX_WIDTH, VB_DISPLAY_MAX_HEIGHT);
+    let mut aud_stp = VecAudioSink::with_capacity_frames(2048);
+    let inp = InputFrame::neutral();
+    let mut executed = 0u32;
+    while executed < VB_CYCLES_PER_FRAME {
+        let mut ctx = FrameContext::new(&inp, &mut fb, &mut aud_stp);
+        let st = m_stp.step_instruction(&mut ctx, None).unwrap();
+        executed = executed.saturating_add(st.cycles_executed);
+        if st.frame_completed {
+            break;
+        }
+    }
+    assert_eq!(m_stp.cpu().gpr(12), 7);
+    // Mid-slice lazy VSU catch-up ensures block-sliced audio matches single-step audio cleanly!
+    let cmp_len = aud_blk.samples().len().min(aud_stp.samples().len()).min(64);
+    assert!(cmp_len >= 32);
+    for i in 0..cmp_len {
+        assert_eq!(
+            aud_blk.samples()[i].to_bits(),
+            aud_stp.samples()[i].to_bits(),
+            "mid-slice VSU audio drift at sample {i}"
+        );
+    }
+}
+
+#[test]
+fn p3_vip_reg_mirror_rmw_vsu_writeonly_and_live_cta_lock() {
+    let mut m = VbMachine::new();
+
+    // 1. VIP register mirror across `$5E000..$5FFFF` (`& 0x7E`).
+    m.bus_mut().write16(0x0005_E024, 0x002A); // BRT1 via $5E024 mirror
+    assert_eq!(m.bus_mut().read16(0x0005_F824), 0x002A);
+    assert_eq!(m.bus_mut().read16(0x0005_FFA4), 0x002A);
+
+    // 2. 8-bit `write8` RMW on write-only `DPCTRL` (`$5F822`/`$5F823`) & `XPCTRL` (`$5F842`/`$5F843`)
+    //    MUST preserve the opposite byte!
+    m.bus_mut()
+        .write16(0x0005_F822, dp_bits::DISP | dp_bits::SYNCE | dp_bits::RE); // 0x0302
+    m.bus_mut().write8(0x0005_F822, dp_bits::DISP as u8); // rewrite low byte only
+    assert_eq!(
+        m.bus().vip.dpctrl,
+        dp_bits::DISP | dp_bits::SYNCE | dp_bits::RE
+    );
+    m.bus_mut().write8(0x0005_F823, 0x07); // add LOCK in high byte -> must keep DISP in low byte!
+    assert_eq!(
+        m.bus().vip.dpctrl,
+        dp_bits::DISP | dp_bits::SYNCE | dp_bits::RE | dp_bits::LOCK
+    );
+
+    m.bus_mut()
+        .write16(0x0005_F842, xp_bits::XPEN | (5 << xp_bits::SBCMP_SHIFT)); // 0x0502
+    m.bus_mut().write8(0x0005_F843, 0x0C); // change SBCMP=12 in high byte -> must keep XPEN!
+    assert_eq!(
+        m.bus().vip.xpctrl,
+        xp_bits::XPEN | (12 << xp_bits::SBCMP_SHIFT)
+    );
+
+    // 3. VSU Region 1 is write-only on CPU bus (`read8/16/32` return `0`), while `peek8` inspects state.
+    m.bus_mut().write8(0x0100_0000, 0x2A);
+    m.bus_mut().write8(0x0100_0404, 0xCC);
+    assert_eq!(m.bus_mut().read8(0x0100_0000), 0);
+    assert_eq!(m.bus_mut().read16(0x0100_0404), 0);
+    assert_eq!(m.bus_mut().read32(0x0100_0404), 0);
+    assert_eq!(m.bus().peek8(0x0100_0000), 0x2A);
+    assert_eq!(m.bus().peek8(0x0100_0404), 0xCC);
+
+    // 4. VIP `CTA` (`$5F830`) tracks live scan position during LFB/RFB and freezes on `DPCTRL.LOCK`!
+    let mut vip = VbVip::new();
+    let mut dirty = wasmulator_runtime::DirtyPageBitset::new(VB_MAIN_RAM_PAGES);
+    vip.write_reg16(0x22, dp_bits::DISP | dp_bits::SYNCE);
+    assert_eq!(vip.read_reg16(0x30), 0xFFFF); // idle before scan
+
+    vip.begin_frame();
+    // Start of Left scan (`VIP_LFB_START_CYCLE`): `cta_l = 95 (0x5F)`, `cta_r = 0xFF`.
+    vip.sync_to_frame_cycle(
+        VIP_LFB_START_CYCLE,
+        100,
+        &mut dirty,
+        DIRTY_PAGE_VIP_DRAM_BASE,
+    );
+    assert_eq!(vip.read_reg16(0x30), 0xFF5F);
+    // Mid Left scan: `cta_l` descends toward 0.
+    let mid_l = VIP_LFB_START_CYCLE + (VIP_LFB_END_CYCLE - VIP_LFB_START_CYCLE) / 2;
+    vip.sync_to_frame_cycle(mid_l, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    let locked_cta = vip.read_reg16(0x30);
+    assert!(
+        (locked_cta & 0xFF) < 0x5F && (locked_cta >> 8) == 0xFF,
+        "expected descending Left CTA during LFB scan, got 0x{locked_cta:04X}"
+    );
+
+    // Set `DPCTRL.LOCK` -> freezes `CTA` even after LFB ends and RFB starts!
+    vip.write_reg16(0x22, dp_bits::DISP | dp_bits::SYNCE | dp_bits::LOCK);
+    let mid_r = VIP_RFB_START_CYCLE + (VIP_RFB_END_CYCLE - VIP_RFB_START_CYCLE) / 2;
+    vip.sync_to_frame_cycle(mid_r, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    assert_eq!(vip.read_reg16(0x30), locked_cta);
+
+    // Clear `DPCTRL.LOCK` during Right scan -> `cta_l` returns to `0xFF`, `cta_r` tracks Right scan!
+    vip.write_reg16(0x22, dp_bits::DISP | dp_bits::SYNCE);
+    vip.sync_to_frame_cycle(mid_r + 1_000, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    let right_cta = vip.read_reg16(0x30);
+    assert_eq!(right_cta & 0xFF, 0xFF);
+    assert!((right_cta >> 8) < 0x5F);
+
+    // Past Right scan end -> back to `0xFFFF`.
+    vip.sync_to_frame_cycle(VIP_RFB_END_CYCLE, 100, &mut dirty, DIRTY_PAGE_VIP_DRAM_BASE);
+    assert_eq!(vip.read_reg16(0x30), 0xFFFF);
 }

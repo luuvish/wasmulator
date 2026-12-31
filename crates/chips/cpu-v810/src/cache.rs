@@ -324,20 +324,22 @@ impl V810BlockCache {
         page_gens[b] = page_gens[b].wrapping_add(1);
     }
 
-    /// Invalidate all 4 KiB pages touched by `span`, returning `true` if `current_page`
-    /// was touched or if a full global epoch invalidation occurred.
+    /// Invalidate all canonical 4 KiB pages touched by `span`, returning `true` if
+    /// `current_smc_page` was touched or if a full global epoch invalidation occurred.
     #[inline]
-    fn invalidate_store_span(
+    fn invalidate_store_span<B: V810Bus>(
+        bus: &B,
         page_gens: &mut [u32],
         global_epoch: &mut u32,
         span: StoreSpan,
-        current_page: u32,
+        current_smc_page: u32,
     ) -> bool {
         let p0 = span.first_addr & PAGE_MASK;
         let p1 = span.last_addr & PAGE_MASK;
         if p0 == p1 {
-            Self::bump_page_gen(page_gens, p0);
-            return p0 == current_page;
+            let cp = bus.canonical_smc_page(p0);
+            Self::bump_page_gen(page_gens, cp);
+            return cp == current_smc_page;
         }
         if p1 > p0 {
             let pages = ((p1 - p0) >> PAGE_SHIFT) + 1;
@@ -345,8 +347,9 @@ impl V810BlockCache {
                 let mut touched_self = false;
                 let mut p = p0;
                 for _ in 0..pages {
-                    Self::bump_page_gen(page_gens, p);
-                    if p == current_page {
+                    let cp = bus.canonical_smc_page(p);
+                    Self::bump_page_gen(page_gens, cp);
+                    if cp == current_smc_page {
                         touched_self = true;
                     }
                     p = p.wrapping_add(1u32 << PAGE_SHIFT);
@@ -402,6 +405,7 @@ impl BlockExecutor for V810BlockCache {
 
             let start_pc = state.pc & !1;
             let page_addr = start_pc & PAGE_MASK;
+            let smc_page = bus.canonical_smc_page(start_pc);
 
             // 3. Cross-page 32-bit instruction fallback at offset 0xFFE.
             if (start_pc & 0xFFF) == 0xFFE && is_32bit_opcode(state.peek_code16(bus, start_pc)) {
@@ -409,10 +413,11 @@ impl BlockExecutor for V810BlockCache {
                 elapsed = elapsed.saturating_add(res.cycles);
                 if let Some(span) = res.store {
                     Self::invalidate_store_span(
+                        bus,
                         &mut self.page_gens,
                         &mut self.global_epoch,
                         span,
-                        page_addr,
+                        smc_page,
                     );
                 }
                 if res.chcw_changed {
@@ -427,7 +432,7 @@ impl BlockExecutor for V810BlockCache {
             // 4. Direct-mapped Stage 1 block lookup / decode.
             let ice = state.icache_enabled();
             let icache_epoch_start = state.icache.epoch();
-            let page_gen = self.page_gens[page_bucket(page_addr)];
+            let page_gen = self.page_gens[page_bucket(smc_page)];
             let idx = slot_index(start_pc);
             let slot = &mut self.entries[idx];
 
@@ -516,10 +521,11 @@ impl BlockExecutor for V810BlockCache {
                 let mut smc_self = false;
                 if let Some(span) = res.store {
                     smc_self = Self::invalidate_store_span(
+                        bus,
                         &mut self.page_gens,
                         &mut self.global_epoch,
                         span,
-                        page_addr,
+                        smc_page,
                     );
                 }
                 if res.chcw_changed {

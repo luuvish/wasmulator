@@ -13,6 +13,23 @@ pub const VB_TIMER_PERIOD_100US: u32 = 2_000;
 /// Hardware Timer `20 µs` clock period in 20 MHz CPU cycles (`T-Clk-Sel == 1`).
 pub const VB_TIMER_PERIOD_20US: u32 = 400;
 
+/// Hardware duration of an 8-bit Link Port serial transfer (`~160 µs = 3_200` cycles @ 20 MHz).
+pub const VB_LINK_TRANSFER_CYCLES: u32 = 3_200;
+
+/// Link Port Communication Control Register (`CCR`, `$0200_0000`) bit definitions.
+pub mod ccr_bits {
+    /// Communication in progress status (`bit 1`, read-only: `1` = busy, `0` = idle).
+    pub const C_STAT: u8 = 1 << 1;
+    /// Start 8-bit serial transfer (`bit 2`, write-only strobe; reads as `1`).
+    pub const C_START: u8 = 1 << 2;
+    /// Remote / External clock select (`bit 4`: `0` = internal clock, `1` = external clock).
+    pub const C_REMOTE: u8 = 1 << 4;
+    /// Link Communication Interrupt Inhibit (`bit 7`: `1` masks/clears Level 3 IRQ, `0` enables).
+    pub const C_INT_INH: u8 = 1 << 7;
+    /// Bits that always read back as `1` on hardware (`bits 6, 5, 3, 2, 0` = `0x6D`).
+    pub const READ_ONE_MASK: u8 = 0x6D;
+}
+
 /// Timer Control Register (`TCR`, `$0200_0020`) bit definitions.
 pub mod tcr_bits {
     /// Timer Enable (`bit 0`: `1` = counting down).
@@ -99,18 +116,22 @@ impl VbTimer {
         (self.counter >> 8) as u8
     }
 
-    /// Writes `TLR` (`$0200_0018`): updates reload low byte and loads counter low byte immediately.
+    /// Writes `TLR` (`$0200_0018`): updates reload low byte, reloads full 16-bit counter,
+    /// and resets the prescaler wait interval per hardware spec.
     #[inline]
     pub fn write_tlr(&mut self, val: u8) {
         self.reload = (self.reload & 0xFF00) | u16::from(val);
-        self.counter = (self.counter & 0xFF00) | u16::from(val);
+        self.counter = self.reload;
+        self.prescaler = self.tick_period_cycles();
     }
 
-    /// Writes `THR` (`$0200_001C`): updates reload high byte and loads counter high byte immediately.
+    /// Writes `THR` (`$0200_001C`): updates reload high byte, reloads full 16-bit counter,
+    /// and resets the prescaler wait interval per hardware spec.
     #[inline]
     pub fn write_thr(&mut self, val: u8) {
         self.reload = (self.reload & 0x00FF) | (u16::from(val) << 8);
-        self.counter = (self.counter & 0x00FF) | (u16::from(val) << 8);
+        self.counter = self.reload;
+        self.prescaler = self.tick_period_cycles();
     }
 
     /// Reads `TCR` (`$0200_0020`): bits `7..=5` read as `1` (`0xE0`).
@@ -189,7 +210,7 @@ impl VbTimer {
     }
 }
 
-/// Link port communication stub (`$00..$0C`) and Wait Control Register (`WCR` `$24`).
+/// Link port communication registers (`$00..$0C`) and Wait Control Register (`WCR` `$24`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VbMiscHwRegs {
     /// Link Communication Control Register (`CCR` `$0200_0000`).
@@ -202,6 +223,10 @@ pub struct VbMiscHwRegs {
     pub cdrr: u8,
     /// Wait Control Register (`WCR` `$0200_0024`: bit 0 = ROM wait, bit 1 = Expansion wait).
     pub wcr: u8,
+    /// Remaining CPU cycles for an active Link Port transfer (`0` = idle).
+    pub link_transfer_cycles: u32,
+    /// Pending Level 3 Link IRQ (`$FFFF_FE30`) latch (cleared by `C_INT_INH = 1` or new transfer).
+    pub link_irq_pending: bool,
 }
 
 impl Default for VbMiscHwRegs {
@@ -213,16 +238,86 @@ impl Default for VbMiscHwRegs {
 impl VbMiscHwRegs {
     pub const fn new() -> Self {
         Self {
-            ccr: 0x6D,
+            ccr: ccr_bits::READ_ONE_MASK,
             ccsr: 0xFF,
             cdtr: 0x00,
             cdrr: 0xFF,
             wcr: 0x00,
+            link_transfer_cycles: 0,
+            link_irq_pending: false,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Reads `CCR` (`$0200_0000`): reports live `C_STAT` busy flag (`bit 1`) and hardware `1` bits.
+    #[inline]
+    pub const fn read_ccr(&self) -> u8 {
+        let busy = if self.link_transfer_cycles > 0 {
+            ccr_bits::C_STAT
+        } else {
+            0
+        };
+        (self.ccr & (ccr_bits::C_INT_INH | ccr_bits::C_REMOTE)) | ccr_bits::READ_ONE_MASK | busy
+    }
+
+    /// Writes `CCR` (`$0200_0000`). Starts a transfer when `C_START` (`bit 2`) is set,
+    /// clears Level 3 Link IRQ when `C_INT_INH` (`bit 7`) is set. Returns `true` if
+    /// transfer timing or Link IRQ state changed.
+    #[inline]
+    pub fn write_ccr(&mut self, val: u8) -> bool {
+        let prev_irq = self.link_irq_active();
+        let prev_busy = self.link_transfer_cycles > 0;
+
+        self.ccr = (val & (ccr_bits::C_INT_INH | ccr_bits::C_REMOTE)) | ccr_bits::READ_ONE_MASK;
+
+        if (val & ccr_bits::C_INT_INH) != 0 {
+            self.link_irq_pending = false;
+        }
+
+        if (val & ccr_bits::C_START) != 0 && self.link_transfer_cycles == 0 {
+            self.link_transfer_cycles = VB_LINK_TRANSFER_CYCLES;
+            self.link_irq_pending = false;
+        }
+
+        prev_irq != self.link_irq_active() || prev_busy != (self.link_transfer_cycles > 0)
+    }
+
+    /// Advances an active Link Port transfer by `cycles` CPU cycles, clearing `C_STAT`
+    /// and asserting Level 3 Link IRQ (`$FFFF_FE30`) if unmasked on completion.
+    #[inline]
+    pub fn tick(&mut self, cycles: u32) {
+        if self.link_transfer_cycles == 0 || cycles == 0 {
+            return;
+        }
+        if cycles >= self.link_transfer_cycles {
+            self.link_transfer_cycles = 0;
+            // Disconnected link line reads back pulled-high idle byte `0xFF`.
+            self.cdrr = 0xFF;
+            if (self.ccr & ccr_bits::C_INT_INH) == 0 {
+                self.link_irq_pending = true;
+            }
+        } else {
+            self.link_transfer_cycles -= cycles;
+        }
+    }
+
+    /// CPU cycles until active Link Port transfer completes (`u32::MAX` if idle).
+    #[inline]
+    pub const fn cycles_to_next_link_event(&self) -> u32 {
+        if self.link_transfer_cycles > 0 {
+            self.link_transfer_cycles
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// True if V810 Level 3 Link IRQ (`$FFFF_FE30`) is currently pending and unmasked.
+    #[inline]
+    pub const fn link_irq_active(&self) -> bool {
+        self.link_irq_pending && (self.ccr & ccr_bits::C_INT_INH) == 0
     }
 
     #[inline]

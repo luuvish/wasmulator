@@ -54,9 +54,9 @@ pub mod scr_bits {
     pub const HW_SI: u8 = 1 << 2;
     /// Software serial clock (`bit 4`).
     pub const SOFT_CK: u8 = 1 << 4;
-    /// Software (`1`) vs Hardware (`0`) serial transfer mode (`bit 5`).
+    /// Parallel/Serial select (`bit 5`: `1` = parallel latch/reset, `0` = serial shift / HW read).
     pub const PARA_SI: u8 = 1 << 5;
-    /// Gamepad interrupt inhibit (`bit 7`: `1` masks Level 0 IRQ, `0` enables it).
+    /// Gamepad interrupt inhibit (`bit 7`: `1` masks/clears Level 0 Key IRQ, `0` enables it).
     pub const K_INT_INH: u8 = 1 << 7;
 }
 
@@ -164,7 +164,9 @@ pub struct VbGamepad {
     pub hw_read_cycles: u32,
     /// Software serial shift register bit index (`0..=16`).
     pub soft_shift_bit: u8,
-    /// Pending Level 0 Gamepad IRQ latch.
+    /// Latched 16-bit controller snapshot captured while `PARA_SI == 1`.
+    pub soft_latch: u16,
+    /// Pending Level 0 Key Input IRQ (`$FFFF_FE00`) latch (cleared only by `K_INT_INH = 1`).
     pub irq_pending: bool,
 }
 
@@ -183,6 +185,7 @@ impl VbGamepad {
             scr: scr_bits::K_INT_INH,
             hw_read_cycles: 0,
             soft_shift_bit: 0,
+            soft_latch: vb_hw_pad_bits::SIGNATURE,
             irq_pending: false,
         }
     }
@@ -193,12 +196,21 @@ impl VbGamepad {
         *self = Self::new();
         self.live_state = live;
         self.latched_data = live;
+        self.soft_latch = live;
     }
 
     /// Updates live host button state for the current frame.
+    /// Asserts Level 0 Key Input IRQ (`$FFFF_FE00`) when any button (`bits 15..2`, excluding
+    /// Battery Low bit 0 and Signature bit 1) is pressed while `K_INT_INH == 0`.
     #[inline]
     pub fn latch_input(&mut self, input: &InputFrame) {
         self.live_state = encode_vb_gamepad_serial(input);
+        if (self.scr & scr_bits::PARA_SI) != 0 {
+            self.soft_latch = self.live_state;
+        }
+        if (self.scr & scr_bits::K_INT_INH) == 0 && (self.live_state & 0xFFFC) != 0 {
+            self.irq_pending = true;
+        }
     }
 
     /// Reads `SDLR` (`$0200_0010`): low 8 bits of latched 16-bit gamepad serial register.
@@ -213,7 +225,7 @@ impl VbGamepad {
         (self.latched_data >> 8) as u8
     }
 
-    /// Reads `SCR` (`$0200_0028`): status + control bits (`bits 6,3` read as `1` on hardware).
+    /// Reads `SCR` (`$0200_0028`): status + control bits (`bits 6, 3, 2` read as `1` = `0x4C`).
     #[inline]
     pub const fn read_scr(&self) -> u8 {
         let busy = if self.hw_read_cycles > 0 {
@@ -224,52 +236,57 @@ impl VbGamepad {
         (self.scr
             & (scr_bits::K_INT_INH | scr_bits::PARA_SI | scr_bits::SOFT_CK | scr_bits::S_ABT_DIS))
             | busy
-            | 0x48
+            | 0x4C
     }
 
     /// Writes `SCR` (`$0200_0028`). Returns `true` if timing or IRQ state changed.
     pub fn write_scr(&mut self, val: u8) -> bool {
         let prev_soft_ck = (self.scr & scr_bits::SOFT_CK) != 0;
+        let prev_irq = self.irq_active();
         self.scr = val
             & (scr_bits::K_INT_INH | scr_bits::PARA_SI | scr_bits::SOFT_CK | scr_bits::S_ABT_DIS);
 
-        // Inhibiting gamepad interrupts clears any latched Level 0 IRQ.
+        // Inhibiting gamepad interrupts clears any latched Level 0 Key IRQ; enabling while
+        // any button (`bits 15..2`) is held asserts Level 0 Key IRQ immediately.
         if (val & scr_bits::K_INT_INH) != 0 {
             self.irq_pending = false;
+        } else if (self.live_state & 0xFFFC) != 0 {
+            self.irq_pending = true;
         }
 
         // Abort bit cancels an ongoing hardware serial read immediately.
         if (val & scr_bits::S_ABT_DIS) != 0 {
             self.hw_read_cycles = 0;
-            self.irq_pending = false;
             return true;
         }
 
-        // Software serial mode (`PARA_SI == 1`): shift bits on falling/rising SOFT_CK edges.
+        // Parallel load mode (`PARA_SI == 1`): latch controller state & reset bit counter.
         if (val & scr_bits::PARA_SI) != 0 {
-            let new_soft_ck = (val & scr_bits::SOFT_CK) != 0;
-            if prev_soft_ck && !new_soft_ck {
-                // Capture next serial bit into latched_data on clock falling edge.
-                if self.soft_shift_bit < 16 {
-                    let bit = (self.live_state >> self.soft_shift_bit) & 1;
-                    let mask = 1u16 << self.soft_shift_bit;
-                    self.latched_data = (self.latched_data & !mask) | (bit << self.soft_shift_bit);
-                    self.soft_shift_bit += 1;
-                }
-            }
-            return false;
+            self.soft_latch = self.live_state;
+            self.soft_shift_bit = 0;
+            return prev_irq != self.irq_active();
         }
 
-        // Hardware serial mode (`PARA_SI == 0`): `HW_SI` bit 2 starts 16-bit read.
+        // Serial mode (`PARA_SI == 0`): `HW_SI` bit 2 starts 16-bit hardware read.
         if (val & scr_bits::HW_SI) != 0 {
             self.soft_shift_bit = 0;
             self.latched_data = self.live_state;
             self.hw_read_cycles = VB_GAMEPAD_READ_CYCLES;
-            self.irq_pending = false;
             return true;
         }
 
-        false
+        // Software serial shifting (`PARA_SI == 0 && HW_SI == 0`): shift on `SOFT_CK` falling edge.
+        if self.hw_read_cycles == 0 {
+            let new_soft_ck = (val & scr_bits::SOFT_CK) != 0;
+            if prev_soft_ck && !new_soft_ck && self.soft_shift_bit < 16 {
+                let bit = (self.soft_latch >> self.soft_shift_bit) & 1;
+                let mask = 1u16 << self.soft_shift_bit;
+                self.latched_data = (self.latched_data & !mask) | (bit << self.soft_shift_bit);
+                self.soft_shift_bit += 1;
+            }
+        }
+
+        prev_irq != self.irq_active()
     }
 
     /// Advances active hardware serial transfer by `cycles`.
@@ -281,9 +298,6 @@ impl VbGamepad {
         if cycles >= self.hw_read_cycles {
             self.hw_read_cycles = 0;
             self.latched_data = self.live_state;
-            if (self.scr & scr_bits::K_INT_INH) == 0 {
-                self.irq_pending = true;
-            }
         } else {
             self.hw_read_cycles -= cycles;
         }
@@ -299,15 +313,9 @@ impl VbGamepad {
         }
     }
 
-    /// True if Level 0 Gamepad IRQ is currently pending and unmasked.
+    /// True if Level 0 Key Input IRQ (`$FFFF_FE00`) is currently pending and unmasked.
     #[inline]
     pub const fn irq_active(&self) -> bool {
         self.irq_pending && (self.scr & scr_bits::K_INT_INH) == 0
-    }
-
-    /// Acknowledges Level 0 Gamepad IRQ upon CPU dispatch.
-    #[inline]
-    pub fn acknowledge_irq(&mut self) {
-        self.irq_pending = false;
     }
 }

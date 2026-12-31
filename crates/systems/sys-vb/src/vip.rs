@@ -138,6 +138,8 @@ pub struct VbVipSaveState {
     pub frame_started: bool,
     pub coltable_l_written: bool,
     pub coltable_r_written: bool,
+    pub cta_l: u8,
+    pub cta_r: u8,
 }
 
 /// Nintendo Virtual Boy VIP (Virtual Image Processor).
@@ -193,6 +195,10 @@ pub struct VbVip {
     /// Tracks whether guest software wrote to Left/Right Column Tables (`$3DC00`/`$3DE00`).
     pub coltable_l_written: bool,
     pub coltable_r_written: bool,
+    /// Live Left-eye Column Table Address (`CTA` low byte, `0x5F..=0x00` during scan, `0xFF` idle).
+    pub cta_l: u8,
+    /// Live Right-eye Column Table Address (`CTA` high byte, `0x5F..=0x00` during scan, `0xFF` idle).
+    pub cta_r: u8,
 }
 
 impl Default for VbVip {
@@ -240,6 +246,8 @@ impl VbVip {
             frame_started: false,
             coltable_l_written: false,
             coltable_r_written: false,
+            cta_l: 0xFF,
+            cta_r: 0xFF,
         }
     }
 
@@ -274,6 +282,8 @@ impl VbVip {
         self.frame_started = false;
         self.coltable_l_written = false;
         self.coltable_r_written = false;
+        self.cta_l = 0xFF;
+        self.cta_r = 0xFF;
     }
 
     /// True if V810 Level 4 VIP IRQ is currently asserted (`(INTPND & INTENB) != 0`).
@@ -391,8 +401,8 @@ impl VbVip {
             0x2A => u16::from(self.rest),
             0x2E => u16::from(self.frmcyc),
             0x30 => {
-                // CTA: current column table index (both eyes high/low)
-                0xFFFF
+                // CTA: live Column Table Address (high byte = Right eye, low byte = Left eye)
+                u16::from(self.cta_l) | (u16::from(self.cta_r) << 8)
             }
             0x40 => self.read_xpstts(),
             0x42 => 0, // XPCTRL write-only
@@ -414,7 +424,18 @@ impl VbVip {
         }
     }
 
-    /// Writes 16-bit VIP Control Register at `$5F800..$5F87E`.
+    /// Reads current 16-bit latched value for 8-bit RMW writes (`write8`), preserving the
+    /// unwritten byte on write-only registers (`DPCTRL`, `XPCTRL`) while keeping `INTCLR` = `0`.
+    #[inline]
+    fn read_reg16_for_rmw(&self, reg_off: usize) -> u16 {
+        match reg_off & 0x7E {
+            0x22 => self.dpctrl,
+            0x42 => self.xpctrl,
+            _ => self.read_reg16(reg_off),
+        }
+    }
+
+    /// Writes 16-bit VIP Control Register at `$5E000..$5FFFF` (mirrored `& 0x7E`).
     /// Returns `true` if IRQ or timing control changed (signaling CPU yield check).
     pub fn write_reg16(&mut self, reg_off: usize, val: u16) -> bool {
         let prev_irq = self.irq_active();
@@ -430,11 +451,14 @@ impl VbVip {
                 if (val & dp_bits::DPRST) != 0 {
                     self.lfb_busy = false;
                     self.rfb_busy = false;
+                    self.cta_l = 0xFF;
+                    self.cta_r = 0xFF;
                     self.intpnd &= !(vip_irq::SCANERR
                         | vip_irq::LFBEND
                         | vip_irq::RFBEND
                         | vip_irq::GAMESTART
-                        | vip_irq::FRAMESTART);
+                        | vip_irq::FRAMESTART
+                        | vip_irq::TIMEERR);
                 }
                 self.dpctrl = val & dp_bits::CTRL_LATCH_MASK;
                 return true;
@@ -445,14 +469,19 @@ impl VbVip {
             0x2A => self.rest = (val & 0xFF) as u8,
             0x2E => self.frmcyc = (val & 0x0F) as u8,
             0x42 => {
-                // XPCTRL
+                // XPCTRL: hardware `XPRST` resets drawing engine & clears `XPEN`.
                 if (val & xp_bits::XPRST) != 0 {
                     self.xp_busy = false;
                     self.xp_overtime = false;
                     self.xp_sb = 0;
                     self.intpnd &= !(vip_irq::SBHIT | vip_irq::XPEND | vip_irq::TIMEERR);
+                    self.xpctrl = val & xp_bits::SBCMP_MASK;
+                } else {
+                    self.xpctrl = val & (xp_bits::XPEN | xp_bits::SBCMP_MASK);
+                    if (self.xpctrl & xp_bits::XPEN) == 0 {
+                        self.xp_busy = false;
+                    }
                 }
-                self.xpctrl = val & (xp_bits::XPEN | xp_bits::SBCMP_MASK);
                 return true;
             }
             0x48 => self.spt[0] = val & 0x03FF,
@@ -481,7 +510,7 @@ impl VbVip {
             self.dram[off]
         } else if off < VIP_DRAM_BYTES + VIP_VRAM_BYTES {
             self.vram[off - VIP_DRAM_BYTES]
-        } else if (0x5F800..0x5F880).contains(&off) {
+        } else if (0x5E000..0x60000).contains(&off) {
             let reg = self.read_reg16(off & 0x7E);
             if (off & 1) != 0 {
                 (reg >> 8) as u8
@@ -504,7 +533,7 @@ impl VbVip {
         } else if off < VIP_DRAM_BYTES + VIP_VRAM_BYTES {
             let vo = off - VIP_DRAM_BYTES;
             u16::from_le_bytes([self.vram[vo], self.vram[vo + 1]])
-        } else if (0x5F800..0x5F880).contains(&off) {
+        } else if (0x5E000..0x60000).contains(&off) {
             self.read_reg16(off & 0x7E)
         } else if off >= 0x78000 {
             let doff = Self::char_mirror_to_dram_offset(off);
@@ -549,8 +578,8 @@ impl VbVip {
                 self.coltable_r_written = true;
             }
             false
-        } else if (0x5F800..0x5F880).contains(&off) {
-            let cur = self.read_reg16(off & 0x7E);
+        } else if (0x5E000..0x60000).contains(&off) {
+            let cur = self.read_reg16_for_rmw(off & 0x7E);
             let next = if (off & 1) != 0 {
                 (cur & 0x00FF) | (u16::from(val) << 8)
             } else {
@@ -596,7 +625,7 @@ impl VbVip {
                 self.coltable_r_written = true;
             }
             false
-        } else if (0x5F800..0x5F880).contains(&off) {
+        } else if (0x5E000..0x60000).contains(&off) {
             self.write_reg16(off & 0x7E, val)
         } else if off >= 0x78000 {
             let doff = Self::char_mirror_to_dram_offset(off);
@@ -647,6 +676,10 @@ impl VbVip {
         self.rfb_busy = false;
         self.lfb_done = false;
         self.rfb_done = false;
+        if (self.dpctrl & dp_bits::LOCK) == 0 {
+            self.cta_l = 0xFF;
+            self.cta_r = 0xFF;
+        }
 
         if (self.dpctrl & dp_bits::SYNCE) != 0 {
             self.fclk = !self.fclk;
@@ -686,7 +719,7 @@ impl VbVip {
             self.begin_frame();
         }
 
-        // 1. Display eye scanning (`LFBEND` / `RFBEND` when `SYNCE` enabled).
+        // 1. Display eye scanning (`LFBEND` / `RFBEND` when `SYNCE` enabled) & live `CTA`.
         if (self.dpctrl & dp_bits::SYNCE) != 0 {
             if !self.lfb_done {
                 if frame_cycle >= VIP_LFB_END_CYCLE {
@@ -708,8 +741,27 @@ impl VbVip {
             }
         }
 
-        // 2. VIP 32-World drawing processor (`28` blocks × 8 lines).
-        if self.xp_busy {
+        if (self.dpctrl & dp_bits::LOCK) == 0 {
+            self.cta_l = if self.lfb_busy {
+                let elapsed = frame_cycle.saturating_sub(VIP_LFB_START_CYCLE);
+                let span = VIP_LFB_END_CYCLE - VIP_LFB_START_CYCLE;
+                let step = (elapsed.saturating_mul(96) / span).min(95) as u8;
+                95 - step
+            } else {
+                0xFF
+            };
+            self.cta_r = if self.rfb_busy {
+                let elapsed = frame_cycle.saturating_sub(VIP_RFB_START_CYCLE);
+                let span = VIP_RFB_END_CYCLE - VIP_RFB_START_CYCLE;
+                let step = (elapsed.saturating_mul(96) / span).min(95) as u8;
+                95 - step
+            } else {
+                0xFF
+            };
+        }
+
+        // 2. VIP 32-World drawing processor (`28` blocks × 8 lines), halted if `XPEN == 0`.
+        if self.xp_busy && (self.xpctrl & xp_bits::XPEN) != 0 {
             let sbcmp = ((self.xpctrl & xp_bits::SBCMP_MASK) >> xp_bits::SBCMP_SHIFT) as u8;
             while self.xp_sb < VIP_BLOCK_COUNT {
                 let finish_cyc =
@@ -752,7 +804,7 @@ impl VbVip {
                 }
             }
         }
-        if self.xp_busy && self.xp_sb < VIP_BLOCK_COUNT {
+        if self.xp_busy && (self.xpctrl & xp_bits::XPEN) != 0 && self.xp_sb < VIP_BLOCK_COUNT {
             let block_cyc = VIP_XP_START_CYCLE + (u32::from(self.xp_sb) + 1) * VIP_XP_BLOCK_CYCLES;
             if block_cyc > frame_cycle && block_cyc < next {
                 next = block_cyc;
@@ -780,13 +832,13 @@ impl VbVip {
     }
 
     #[inline(always)]
-    const fn sign_ext13(v: u16) -> i32 {
-        (((v << 3) as i16) >> 3) as i32
+    const fn sign_ext12(v: u16) -> i32 {
+        (((v << 4) as i16) >> 4) as i32
     }
 
     #[inline(always)]
-    const fn sign_ext14(v: u16) -> i32 {
-        (((v << 2) as i16) >> 2) as i32
+    const fn sign_ext13(v: u16) -> i32 {
+        (((v << 3) as i16) >> 3) as i32
     }
 
     #[inline(always)]
@@ -835,11 +887,9 @@ impl VbVip {
 
             let bgm = (header >> 12) & 3;
             if bgm == 3 {
-                // OBJ World (`SPT[obj_group]`).
+                // OBJ World (`SPT[obj_group]`): once non-DUMMY, eye enables come strictly from each OBJ's JLON/JRON.
                 self.render_obj_world_block(
                     obj_group,
-                    lon,
-                    ron,
                     y_start,
                     y_end,
                     parallax_scale,
@@ -859,10 +909,20 @@ impl VbVip {
             let mx = Self::sign_ext13(self.vram_u16(wbase + 0x08));
             let mp = Self::scale_parallax(i32::from(self.vram_i16(wbase + 0x0A)), parallax_scale);
             let my = Self::sign_ext13(self.vram_u16(wbase + 0x0C));
-            let w_span = i32::from(self.vram_u16(wbase + 0x0E) & 0x03FF) + 1;
-            let h_span = i32::from(self.vram_u16(wbase + 0x10) & 0x03FF) + 1;
+            let raw_w = self.vram_u16(wbase + 0x0E);
+            let raw_h = self.vram_u16(wbase + 0x10);
+            let w_span = if bgm == 2 {
+                i32::from(raw_w & 0x03FF) + 1
+            } else {
+                Self::sign_ext13(raw_w) + 1
+            };
+            let h_span = Self::sign_ext12(raw_h) + 1;
+            if w_span <= 0 || h_span <= 0 {
+                continue;
+            }
             let param_base = usize::from(self.vram_u16(wbase + 0x12)) << 1;
-            let overplane_cell = self.vram_u16(wbase + 0x14);
+            // Hardware `OVER` (`wbase + 0x14`) is a 16-bit halfword index into BGMap VRAM (`$20000 + over * 2`).
+            let overplane_cell = self.vram_u16(usize::from(self.vram_u16(wbase + 0x14)) << 1);
 
             // Reject worlds that do not intersect this 8-line block.
             let wy0 = gy.max(y_start);
@@ -917,7 +977,7 @@ impl VbVip {
                     }
                 }
                 1 => {
-                    // H-Bias BG (per-scanline L/R X offsets from Param RAM)
+                    // H-Bias BG (per-scanline L/R X offsets from Param RAM + World MP parallax)
                     self.render_hbias_bg_block(
                         wy0,
                         wy1,
@@ -927,6 +987,7 @@ impl VbVip {
                         gp,
                         w_span,
                         mx,
+                        mp,
                         my,
                         param_base,
                         bg_map_base,
@@ -1102,6 +1163,7 @@ impl VbVip {
         gp: i32,
         w_span: i32,
         mx: i32,
+        mp: i32,
         my: i32,
         param_base: usize,
         bg_map_base: usize,
@@ -1127,7 +1189,7 @@ impl VbVip {
             let world_row = (screen_y - gy) as usize;
             let p_off = param_base.wrapping_add(world_row << 2);
             let hofst_l = i32::from(self.vram_i16(p_off));
-            let hofst_r = i32::from(self.vram_i16(p_off.wrapping_add(2)));
+            let hofst_r = i32::from(self.vram_i16(p_off | 2));
 
             let (eff_l, eff_r) = if parallax_scale == 100 {
                 (hofst_l, hofst_r)
@@ -1142,7 +1204,7 @@ impl VbVip {
             let src_y = my + (screen_y - gy);
 
             if lon && l_sx0 < l_sx1 {
-                for (src_x, px_out) in (mx + eff_l + (l_sx0 - l_dest_x0)..)
+                for (src_x, px_out) in (mx - mp + eff_l + (l_sx0 - l_dest_x0)..)
                     .zip(strip_l[row][(l_sx0 as usize)..(l_sx1 as usize)].iter_mut())
                 {
                     if let Some(shade) = self.sample_bg_pixel(
@@ -1159,7 +1221,7 @@ impl VbVip {
                 }
             }
             if ron && r_sx0 < r_sx1 {
-                for (src_x, px_out) in (mx + eff_r + (r_sx0 - r_dest_x0)..)
+                for (src_x, px_out) in (mx + mp + eff_r + (r_sx0 - r_dest_x0)..)
                     .zip(strip_r[row][(r_sx0 as usize)..(r_sx1 as usize)].iter_mut())
                 {
                     if let Some(shade) = self.sample_bg_pixel(
@@ -1220,16 +1282,17 @@ impl VbVip {
             let adx = i32::from(self.vram_i16(p_off.wrapping_add(6)));
             let ady = i32::from(self.vram_i16(p_off.wrapping_add(8)));
 
+            // Hardware asymmetric Affine MP: `mp < 0` shifts Left by `-mp` (Right unshifted),
+            // `mp >= 0` leaves Left unshifted and shifts Right by `+mp`.
+            let (mp_l, mp_r) = if amp < 0 { (-amp, 0) } else { (0, amp) };
+
             let row = (screen_y - y_start) as usize;
 
             if lon && l_sx0 < l_sx1 {
                 let first_local = l_sx0 - l_dest_x0;
-                let mut u = amx
-                    .wrapping_sub(amp.wrapping_mul(adx))
-                    .wrapping_add(first_local.wrapping_mul(adx));
-                let mut v = amy
-                    .wrapping_sub(amp.wrapping_mul(ady))
-                    .wrapping_add(first_local.wrapping_mul(ady));
+                let init_x = first_local.wrapping_add(mp_l);
+                let mut u = amx.wrapping_add(init_x.wrapping_mul(adx));
+                let mut v = amy.wrapping_add(init_x.wrapping_mul(ady));
                 for px_out in &mut strip_l[row][(l_sx0 as usize)..(l_sx1 as usize)] {
                     if let Some(shade) = self.sample_bg_pixel(
                         u >> 9,
@@ -1249,12 +1312,9 @@ impl VbVip {
 
             if ron && r_sx0 < r_sx1 {
                 let first_local = r_sx0 - r_dest_x0;
-                let mut u = amx
-                    .wrapping_add(amp.wrapping_mul(adx))
-                    .wrapping_add(first_local.wrapping_mul(adx));
-                let mut v = amy
-                    .wrapping_add(amp.wrapping_mul(ady))
-                    .wrapping_add(first_local.wrapping_mul(ady));
+                let init_x = first_local.wrapping_add(mp_r);
+                let mut u = amx.wrapping_add(init_x.wrapping_mul(adx));
+                let mut v = amy.wrapping_add(init_x.wrapping_mul(ady));
                 for px_out in &mut strip_r[row][(r_sx0 as usize)..(r_sx1 as usize)] {
                     if let Some(shade) = self.sample_bg_pixel(
                         u >> 9,
@@ -1274,79 +1334,94 @@ impl VbVip {
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn render_obj_world_block(
+    fn render_single_obj(
         &self,
-        obj_group: usize,
-        world_lon: bool,
-        world_ron: bool,
+        idx: usize,
         y_start: i32,
         y_end: i32,
         parallax_scale: u16,
         strip_l: &mut [[u8; 384]; 8],
         strip_r: &mut [[u8; 384]; 8],
     ) {
-        let mut idx = usize::from(self.spt[obj_group] & 0x03FF);
-        let stop = if obj_group == 0 {
-            0x03FFusize
-        } else {
-            usize::from(self.spt[obj_group - 1] & 0x03FF)
-        };
+        let obase = VRAM_OAM_OFFSET + (idx << 3);
+        let raw_jy = i32::from(self.vram_u16(obase + 4) & 0x00FF);
+        let jy = if raw_jy >= 248 { raw_jy - 256 } else { raw_jy };
 
+        if jy + 8 > y_start && jy < y_end {
+            let jp_word = self.vram_u16(obase + 2);
+            let eff_lon = (jp_word & 0x8000) != 0;
+            let eff_ron = (jp_word & 0x4000) != 0;
+            if eff_lon || eff_ron {
+                let jx = Self::sign_ext10(self.vram_u16(obase));
+                let jp = Self::scale_parallax(Self::sign_ext10(jp_word), parallax_scale);
+                let jca = self.vram_u16(obase + 6);
+                let char_id = jca & 0x07FF;
+                let plt = self.jplt[usize::from((jca >> 14) & 3)];
+                let hflip = (jca & 0x2000) != 0;
+                let vflip = (jca & 0x1000) != 0;
+
+                let oy0 = jy.max(y_start);
+                let oy1 = (jy + 8).min(y_end);
+
+                if eff_lon {
+                    self.draw_obj_eye(
+                        jx - jp,
+                        jy,
+                        oy0,
+                        oy1,
+                        y_start,
+                        char_id,
+                        plt,
+                        hflip,
+                        vflip,
+                        strip_l,
+                    );
+                }
+                if eff_ron {
+                    self.draw_obj_eye(
+                        jx + jp,
+                        jy,
+                        oy0,
+                        oy1,
+                        y_start,
+                        char_id,
+                        plt,
+                        hflip,
+                        vflip,
+                        strip_r,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_obj_world_block(
+        &self,
+        obj_group: usize,
+        y_start: i32,
+        y_end: i32,
+        parallax_scale: u16,
+        strip_l: &mut [[u8; 384]; 8],
+        strip_r: &mut [[u8; 384]; 8],
+    ) {
+        if obj_group == 0 {
+            // Group 0 always iterates from `SPT0` down through `0` inclusive (`SPT0=0x3FF` -> 1024 objects).
+            for idx in (0..=usize::from(self.spt[0] & 0x03FF)).rev() {
+                self.render_single_obj(idx, y_start, y_end, parallax_scale, strip_l, strip_r);
+            }
+            return;
+        }
+
+        let mut idx = usize::from(self.spt[obj_group] & 0x03FF);
+        let stop = usize::from(self.spt[obj_group - 1] & 0x03FF);
         for _ in 0..1024 {
             if idx == stop {
                 break;
             }
-            let obase = VRAM_OAM_OFFSET + (idx << 3);
-            let raw_jy = i32::from(self.vram_u16(obase + 4) & 0x00FF);
-            let jy = if raw_jy >= 248 { raw_jy - 256 } else { raw_jy };
-
-            if jy + 8 > y_start && jy < y_end {
-                let jp_word = self.vram_u16(obase + 2);
-                let eff_lon = world_lon && (jp_word & 0x8000) != 0;
-                let eff_ron = world_ron && (jp_word & 0x4000) != 0;
-                if eff_lon || eff_ron {
-                    let jx = Self::sign_ext10(self.vram_u16(obase));
-                    let jp = Self::scale_parallax(Self::sign_ext14(jp_word), parallax_scale);
-                    let jca = self.vram_u16(obase + 6);
-                    let char_id = jca & 0x07FF;
-                    let plt = self.jplt[usize::from((jca >> 14) & 3)];
-                    let hflip = (jca & 0x2000) != 0;
-                    let vflip = (jca & 0x1000) != 0;
-
-                    let oy0 = jy.max(y_start);
-                    let oy1 = (jy + 8).min(y_end);
-
-                    if eff_lon {
-                        self.draw_obj_eye(
-                            jx - jp,
-                            jy,
-                            oy0,
-                            oy1,
-                            y_start,
-                            char_id,
-                            plt,
-                            hflip,
-                            vflip,
-                            strip_l,
-                        );
-                    }
-                    if eff_ron {
-                        self.draw_obj_eye(
-                            jx + jp,
-                            jy,
-                            oy0,
-                            oy1,
-                            y_start,
-                            char_id,
-                            plt,
-                            hflip,
-                            vflip,
-                            strip_r,
-                        );
-                    }
-                }
-            }
+            self.render_single_obj(idx, y_start, y_end, parallax_scale, strip_l, strip_r);
             idx = idx.wrapping_sub(1) & 0x03FF;
         }
     }
@@ -1402,53 +1477,15 @@ impl VbVip {
         ]
     }
 
-    /// Reads effective Column-Table gain (`0..=255`) for `eye` (`0 = Left`, `1 = Right`) and column `x`.
+    /// Effective flat-panel Column-Table gain (`255`).
+    ///
+    /// On real VIP hardware, Column Table low bytes encode mirror-velocity Column Length
+    /// (in 200 ns units, ~`0xFE` at slow edges down to ~`0x4E` across the fast center) to
+    /// produce uniform physical pixel width and brightness across the oscillating mirror sweep —
+    /// they must NOT attenuate flat-panel luminance.
     #[inline]
-    pub fn column_table_gain(&self, eye: u8, x: usize) -> u8 {
-        let group = (x >> 2).min(127);
-        let (use_table, base) = if eye == 0 {
-            (self.coltable_l_written, VRAM_COLTABLE_L_OFFSET)
-        } else if self.coltable_r_written {
-            (true, VRAM_COLTABLE_R_OFFSET)
-        } else if self.coltable_l_written {
-            (true, VRAM_COLTABLE_L_OFFSET)
-        } else {
-            (false, VRAM_COLTABLE_R_OFFSET)
-        };
-        if !use_table {
-            return 255;
-        }
-        let ct = self.vram[base + (group << 1)];
-        if ct == 0 {
-            0
-        } else {
-            ct.saturating_add(1)
-        }
-    }
-
-    /// Builds per-column 4-shade luminance lookup tables combining `BRT1..3` & Column Table.
-    fn build_column_luts(&self) -> ([[u8; 4]; 384], [[u8; 4]; 384]) {
-        let base = self.base_brightness_levels();
-        let mut lut_l = [[0u8; 4]; 384];
-        let mut lut_r = [[0u8; 4]; 384];
-
-        for x in 0..384usize {
-            let gl = u32::from(self.column_table_gain(0, x));
-            let gr = u32::from(self.column_table_gain(1, x));
-            lut_l[x] = [
-                0,
-                ((u32::from(base[1]) * gl + 127) / 255) as u8,
-                ((u32::from(base[2]) * gl + 127) / 255) as u8,
-                ((u32::from(base[3]) * gl + 127) / 255) as u8,
-            ];
-            lut_r[x] = [
-                0,
-                ((u32::from(base[1]) * gr + 127) / 255) as u8,
-                ((u32::from(base[2]) * gr + 127) / 255) as u8,
-                ((u32::from(base[3]) * gr + 127) / 255) as u8,
-            ];
-        }
-        (lut_l, lut_r)
+    pub const fn column_table_gain(&self, _eye: u8, _x: usize) -> u8 {
+        255
     }
 
     /// Composites a `(left, right)` luminance pair into RGBA8888 matching
@@ -1510,10 +1547,11 @@ impl VbVip {
         let (width, height) = cfg.stereo_mode.output_dimensions();
 
         if let Some(mut surface) = sink.surface_mut(0, width, height, PixelFormat::Rgba8888) {
-            if (self.dpctrl & dp_bits::DISP) == 0 {
+            if (self.dpctrl & (dp_bits::DISP | dp_bits::SYNCE)) != (dp_bits::DISP | dp_bits::SYNCE)
+            {
                 surface.clear_rgba8888([0, 0, 0, 255]);
             } else {
-                let (lut_l, lut_r) = self.build_column_luts();
+                let brt = self.base_brightness_levels();
                 let fb = self.disp_fb & 1;
                 let l_base = Self::fb_base_offset(0, fb);
                 let r_base = Self::fb_base_offset(1, fb);
@@ -1532,20 +1570,18 @@ impl VbVip {
                             let col_off = (x << 6) | y_group;
                             let bl = self.dram[l_base + col_off];
                             let br = self.dram[r_base + col_off];
-                            let ll = &lut_l[x];
-                            let lr = &lut_r[x];
                             let lx_off = x * 4;
                             let rx_off = (eye_w + x) * 4;
 
-                            let l0 = ll[(bl & 3) as usize];
-                            let l1 = ll[((bl >> 2) & 3) as usize];
-                            let l2 = ll[((bl >> 4) & 3) as usize];
-                            let l3 = ll[((bl >> 6) & 3) as usize];
+                            let l0 = brt[(bl & 3) as usize];
+                            let l1 = brt[((bl >> 2) & 3) as usize];
+                            let l2 = brt[((bl >> 4) & 3) as usize];
+                            let l3 = brt[((bl >> 6) & 3) as usize];
 
-                            let c0 = lr[(br & 3) as usize];
-                            let c1 = lr[((br >> 2) & 3) as usize];
-                            let c2 = lr[((br >> 4) & 3) as usize];
-                            let c3 = lr[((br >> 6) & 3) as usize];
+                            let c0 = brt[(br & 3) as usize];
+                            let c1 = brt[((br >> 2) & 3) as usize];
+                            let c2 = brt[((br >> 4) & 3) as usize];
+                            let c3 = brt[((br >> 6) & 3) as usize];
 
                             pixels[r0 + lx_off..r0 + lx_off + 4].copy_from_slice(&[l0, 0, 0, 255]);
                             pixels[r1 + lx_off..r1 + lx_off + 4].copy_from_slice(&[l1, 0, 0, 255]);
@@ -1575,34 +1611,32 @@ impl VbVip {
                             let col_off = (x << 6) | y_group;
                             let bl = self.dram[l_base + col_off];
                             let br = self.dram[r_base + col_off];
-                            let ll = &lut_l[x];
-                            let lr = &lut_r[x];
                             let x_off = x * 4;
 
                             let p0 = Self::composite_stereo_pixel(
-                                ll[(bl & 3) as usize],
-                                lr[(br & 3) as usize],
+                                brt[(bl & 3) as usize],
+                                brt[(br & 3) as usize],
                                 mode,
                                 eye_sel,
                                 ghost,
                             );
                             let p1 = Self::composite_stereo_pixel(
-                                ll[((bl >> 2) & 3) as usize],
-                                lr[((br >> 2) & 3) as usize],
+                                brt[((bl >> 2) & 3) as usize],
+                                brt[((br >> 2) & 3) as usize],
                                 mode,
                                 eye_sel,
                                 ghost,
                             );
                             let p2 = Self::composite_stereo_pixel(
-                                ll[((bl >> 4) & 3) as usize],
-                                lr[((br >> 4) & 3) as usize],
+                                brt[((bl >> 4) & 3) as usize],
+                                brt[((br >> 4) & 3) as usize],
                                 mode,
                                 eye_sel,
                                 ghost,
                             );
                             let p3 = Self::composite_stereo_pixel(
-                                ll[((bl >> 6) & 3) as usize],
-                                lr[((br >> 6) & 3) as usize],
+                                brt[((bl >> 6) & 3) as usize],
+                                brt[((br >> 6) & 3) as usize],
                                 mode,
                                 eye_sel,
                                 ghost,
@@ -1658,6 +1692,8 @@ impl VbVip {
             frame_started: self.frame_started,
             coltable_l_written: self.coltable_l_written,
             coltable_r_written: self.coltable_r_written,
+            cta_l: self.cta_l,
+            cta_r: self.cta_r,
         }
     }
 
@@ -1690,5 +1726,7 @@ impl VbVip {
         self.frame_started = st.frame_started;
         self.coltable_l_written = st.coltable_l_written;
         self.coltable_r_written = st.coltable_r_written;
+        self.cta_l = st.cta_l;
+        self.cta_r = st.cta_r;
     }
 }

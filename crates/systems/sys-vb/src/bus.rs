@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use wasmulator_core_api::{CheatEntry, CheatKind, CheatWidth};
-use wasmulator_cpu_v810::{irq_vector, AccessWidth, V810Bus};
+use wasmulator_cpu_v810::{irq_vector, AccessWidth, V810Bus, PAGE_MASK};
 use wasmulator_runtime::{
     DirtyPageBitset, VB_CHEAT_REGION_SRAM, VB_CHEAT_REGION_WRAM, VB_SRAM_MASK, VB_WRAM_MASK,
 };
@@ -69,6 +69,10 @@ pub struct VbBus {
     pub dirty_pages: DirtyPageBitset,
     /// Requests early yield out of `V810BlockCache::execute_block` when IRQ/timer state changes.
     pub yield_requested: bool,
+    /// Last CPU cycle timestamp synced into the VSU (enables exact cycle-accurate mid-slice writes).
+    pub vsu_last_sync_cycles: u64,
+    /// Latest CPU cycle timestamp observed before a bus store instruction.
+    pub cpu_cycle_cursor: u64,
     /// Optional memory breakpoint / debug probe trace flag (off during normal `run_frame`).
     pub track_mem_access: bool,
     /// Recorded memory accesses `(cpu_id, addr, value, is_write)` for debug stepping.
@@ -92,6 +96,8 @@ impl VbBus {
             cart,
             dirty_pages: DirtyPageBitset::new(VB_MAIN_RAM_PAGES),
             yield_requested: false,
+            vsu_last_sync_cycles: 0,
+            cpu_cycle_cursor: 0,
             track_mem_access: false,
             step_mem_accesses: Vec::new(),
         }
@@ -108,15 +114,28 @@ impl VbBus {
         self.timer.reset();
         self.misc_hw.reset();
         self.yield_requested = false;
+        self.vsu_last_sync_cycles = 0;
+        self.cpu_cycle_cursor = 0;
         self.step_mem_accesses.clear();
         self.dirty_pages.mark_all_dirty();
+    }
+
+    /// Lazily advances the VSU up to `target_cycles` before mutating VSU registers or at slice end.
+    #[inline]
+    pub fn catch_up_vsu(&mut self, target_cycles: u64) {
+        let delta = target_cycles.saturating_sub(self.vsu_last_sync_cycles);
+        if delta > 0 {
+            self.vsu_last_sync_cycles = target_cycles;
+            self.vsu
+                .advance_cycles(delta.min(u64::from(u32::MAX)) as u32);
+        }
     }
 
     /// Reads 1 byte from Region 2 Hardware Control Registers (`$0200_0000..$02FF_FFFF`).
     #[inline]
     fn read_hw_reg8(&self, addr: u32) -> u8 {
         match addr & 0x3F {
-            0x00 => self.misc_hw.ccr,
+            0x00 => self.misc_hw.read_ccr(),
             0x04 => self.misc_hw.ccsr,
             0x08 => self.misc_hw.cdtr,
             0x0C => self.misc_hw.cdrr,
@@ -135,11 +154,23 @@ impl VbBus {
     #[inline]
     fn write_hw_reg8(&mut self, addr: u32, val: u8) {
         match addr & 0x3F {
-            0x00 => self.misc_hw.ccr = val,
+            0x00 => {
+                self.yield_requested |= self.misc_hw.write_ccr(val);
+            }
             0x04 => self.misc_hw.ccsr = val,
             0x08 => self.misc_hw.cdtr = val,
-            0x18 => self.timer.write_tlr(val),
-            0x1C => self.timer.write_thr(val),
+            0x18 => {
+                self.timer.write_tlr(val);
+                if self.timer.enabled() {
+                    self.yield_requested = true;
+                }
+            }
+            0x1C => {
+                self.timer.write_thr(val);
+                if self.timer.enabled() {
+                    self.yield_requested = true;
+                }
+            }
             0x20 => {
                 self.yield_requested |= self.timer.write_tcr(val);
             }
@@ -345,7 +376,8 @@ impl V810Bus for VbBus {
         let masked = addr & VB_BUS_ADDR_MASK;
         let val = match masked >> 24 {
             0 => self.vip.read8(masked),
-            1 => self.vsu.read8(masked),
+            // Real VSU hardware (Region 1) is write-only; CPU reads return 0 (`peek8` retains inspection).
+            1 => 0,
             2 => self.read_hw_reg8(masked),
             5 => self.wram[(masked as usize) & (VB_WRAM_BYTES - 1)],
             6 => self.sram.read8(masked as usize),
@@ -361,7 +393,7 @@ impl V810Bus for VbBus {
         let masked = (addr & !1) & VB_BUS_ADDR_MASK;
         let val = match masked >> 24 {
             0 => self.vip.read16(masked),
-            1 => u16::from(self.vsu.read8(masked)),
+            1 => 0,
             2 => u16::from(self.read_hw_reg8(masked)),
             5 => {
                 let off = (masked as usize) & (VB_WRAM_BYTES - 2);
@@ -380,7 +412,7 @@ impl V810Bus for VbBus {
         let masked = (addr & !3) & VB_BUS_ADDR_MASK;
         let val = match masked >> 24 {
             0 => self.vip.read32(masked),
-            1 => u32::from(self.vsu.read8(masked)),
+            1 => 0,
             2 => u32::from(self.read_hw_reg8(masked)),
             5 => {
                 let off = (masked as usize) & (VB_WRAM_BYTES - 4);
@@ -415,7 +447,10 @@ impl V810Bus for VbBus {
                     self.yield_requested = true;
                 }
             }
-            1 => self.vsu.write8(masked, val),
+            1 => {
+                self.catch_up_vsu(self.cpu_cycle_cursor);
+                self.vsu.write8(masked, val);
+            }
             2 => self.write_hw_reg8(masked, val),
             5 => {
                 let off = (masked as usize) & (VB_WRAM_BYTES - 1);
@@ -444,7 +479,10 @@ impl V810Bus for VbBus {
                     self.yield_requested = true;
                 }
             }
-            1 => self.vsu.write8(masked, (val & 0xFF) as u8),
+            1 => {
+                self.catch_up_vsu(self.cpu_cycle_cursor);
+                self.vsu.write8(masked, (val & 0xFF) as u8);
+            }
             2 => self.write_hw_reg8(masked, (val & 0xFF) as u8),
             5 => {
                 let off = (masked as usize) & (VB_WRAM_BYTES - 2);
@@ -475,7 +513,10 @@ impl V810Bus for VbBus {
                     self.yield_requested = true;
                 }
             }
-            1 => self.vsu.write8(masked, (val & 0xFF) as u8),
+            1 => {
+                self.catch_up_vsu(self.cpu_cycle_cursor);
+                self.vsu.write8(masked, (val & 0xFF) as u8);
+            }
             2 => self.write_hw_reg8(masked, (val & 0xFF) as u8),
             5 => {
                 let off = (masked as usize) & (VB_WRAM_BYTES - 4);
@@ -499,10 +540,20 @@ impl V810Bus for VbBus {
     }
 
     #[inline]
-    fn wait_cycles(&self, addr: u32, _width: AccessWidth, _is_write: bool) -> u32 {
+    fn wait_cycles(&self, addr: u32, width: AccessWidth, _is_write: bool) -> u32 {
         let region = (addr & VB_BUS_ADDR_MASK) >> 24;
         match region {
+            // Region 0 (VIP 16-bit bus): ~4 wait cycles (byte/halfword), ~5 (word).
+            0 => match width {
+                AccessWidth::Word => 5,
+                AccessWidth::Byte | AccessWidth::Halfword => 4,
+            },
             4 => self.misc_hw.exp_wait_cycles(),
+            // Region 6 (Cartridge Battery SRAM): 1 wait cycle (byte/halfword), 2 (word).
+            6 => match width {
+                AccessWidth::Word => 2,
+                AccessWidth::Byte | AccessWidth::Halfword => 1,
+            },
             7 => self.misc_hw.rom_wait_cycles(),
             _ => 0,
         }
@@ -511,19 +562,23 @@ impl V810Bus for VbBus {
     #[inline]
     fn fetch_wait_cycles(&self, addr: u32) -> u32 {
         let region = (addr & VB_BUS_ADDR_MASK) >> 24;
-        if region == 7 {
-            self.misc_hw.rom_wait_cycles()
-        } else {
-            0
+        match region {
+            0 => 4,
+            4 => self.misc_hw.exp_wait_cycles(),
+            6 => 1,
+            7 => self.misc_hw.rom_wait_cycles(),
+            _ => 0,
         }
     }
 
     /// Hardware Virtual Boy Interrupt Priority:
-    /// VIP (Level 4) > Link (3) > Exp (2) > Timer (Level 1) > Gamepad (Level 0).
+    /// VIP (Level 4) > Link (Level 3) > Exp (Level 2) > Timer (Level 1) > Gamepad (Level 0).
     #[inline]
     fn pending_irq(&self) -> Option<(u8, u32)> {
         if self.vip.irq_active() {
             Some((4, irq_vector(4)))
+        } else if self.misc_hw.link_irq_active() {
+            Some((3, irq_vector(3)))
         } else if self.timer.irq_active() {
             Some((1, irq_vector(1)))
         } else if self.gamepad.irq_active() {
@@ -533,15 +588,27 @@ impl V810Bus for VbBus {
         }
     }
 
-    #[inline]
-    fn acknowledge_irq(&mut self, level: u8, _vector: u32) {
-        if level == 0 {
-            self.gamepad.acknowledge_irq();
+    #[inline(always)]
+    fn should_yield(&self) -> bool {
+        self.yield_requested
+    }
+
+    #[inline(always)]
+    fn canonical_smc_page(&self, addr: u32) -> u32 {
+        let masked = addr & VB_BUS_ADDR_MASK;
+        match masked >> 24 {
+            // 64 KiB WRAM mirrored across `$0500_0000..$05FF_FFFF`.
+            5 => 0x0500_0000 | (masked & 0x0000_F000),
+            // Up to 64 KiB SRAM mirrored across `$0600_0000..$06FF_FFFF`.
+            6 => 0x0600_0000 | (masked & 0x0000_F000),
+            // 512 KiB VIP address space mirrored across `$0000_0000..$00FF_FFFF`.
+            0 => masked & 0x0007_F000,
+            _ => masked & PAGE_MASK,
         }
     }
 
     #[inline(always)]
-    fn should_yield(&self) -> bool {
-        self.yield_requested
+    fn on_store_cycles(&mut self, cycles: u64) {
+        self.cpu_cycle_cursor = cycles;
     }
 }

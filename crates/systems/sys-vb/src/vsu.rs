@@ -100,6 +100,8 @@ pub struct VsuChannel {
     pub wave_pos: u8,
     /// Channel 4 modulation table index (`0..=31`).
     pub mod_pos: u8,
+    /// True while Channel 4 one-shot modulation is actively stepping (cleared without mutating `ev1`).
+    pub mod_active: bool,
     /// CPU cycle accumulator for Channel 4 sweep/modulation step.
     pub sweep_cycles: u32,
     /// Channel 5 15-bit LFSR shift register (`0..=0x7FFF`).
@@ -134,6 +136,7 @@ impl VsuChannel {
             phase_cycles: 0,
             wave_pos: 0,
             mod_pos: 0,
+            mod_active: false,
             sweep_cycles: 0,
             lfsr: 0,
             last_sample: 0,
@@ -176,8 +179,12 @@ impl VsuChannel {
                 if enable {
                     self.interval_counter = (val & 0x1F) + 1;
                     self.interval_cycles = 0;
+                    self.env_level = (self.ev0 >> 4) & 0x0F;
+                    self.env_step_counter = (self.ev0 & 0x07) + 1;
+                    self.env_cycles = 0;
                     self.wave_pos = 0;
                     self.mod_pos = 0;
+                    self.mod_active = true;
                     self.sweep_cycles = 0;
                     self.current_freq = self.freq;
                     self.phase_cycles = self.step_period_cycles(is_noise);
@@ -209,9 +216,17 @@ impl VsuChannel {
             }
             0x14 => {
                 // SxEV1
+                let prev_ev1 = self.ev1;
                 self.ev1 = val & 0x73;
                 if (val & 0x01) != 0 {
                     self.env_step_counter = (self.ev0 & 0x07) + 1;
+                }
+                if ch_idx == 4 && (prev_ev1 & 0x40) == 0 && (val & 0x40) != 0 {
+                    self.mod_active = true;
+                    self.mod_pos = 0;
+                }
+                if is_noise {
+                    self.lfsr = 0;
                 }
             }
             0x18 if ch_idx < 5 => {
@@ -300,9 +315,11 @@ impl VsuChannel {
         }
 
         // 3. Channel 4 (hardware Channel 5) Frequency Sweep & 32-byte Modulation Table.
-        if ch_idx == 4 && (self.ev1 & 0x10) != 0 {
+        // Hardware S5EV1 bits: bit 6 (`0x40`) = Enable, bit 5 (`0x20`) = Repeat, bit 4 (`0x10`) = Function (`0`=Sweep, `1`=Mod).
+        if ch_idx == 4 && (self.ev1 & 0x40) != 0 {
+            let is_mod = (self.ev1 & 0x10) != 0;
             let swp_int = (self.sweep_reg >> 4) & 0x07;
-            if swp_int > 0 {
+            if swp_int > 0 && (!is_mod || self.mod_active) {
                 let base_cyc = if (self.sweep_reg & 0x80) != 0 {
                     SWEEP_BASE_SLOW_CYCLES
                 } else {
@@ -312,7 +329,6 @@ impl VsuChannel {
                 self.sweep_cycles = self.sweep_cycles.saturating_add(cycles);
                 while self.sweep_cycles >= step_cyc {
                     self.sweep_cycles -= step_cyc;
-                    let is_mod = (self.ev1 & 0x40) != 0;
                     if is_mod {
                         // 32-byte signed Modulation Table mode.
                         let offset = i32::from(mod_ram[(self.mod_pos & 31) as usize]);
@@ -323,8 +339,8 @@ impl VsuChannel {
                         } else if (self.ev1 & 0x20) != 0 {
                             self.mod_pos = 0;
                         } else {
-                            // One-shot modulation complete: leave current_freq latched.
-                            self.ev1 &= !0x10;
+                            // One-shot modulation complete: latch `current_freq` without mutating `ev1`.
+                            self.mod_active = false;
                             break;
                         }
                     } else {
@@ -341,13 +357,7 @@ impl VsuChannel {
                             }
                             self.current_freq = next_f as u16;
                         } else {
-                            let next_f = i32::from(self.current_freq) - i32::from(delta);
-                            if next_f < 0 {
-                                self.enabled = false;
-                                self.last_sample = 0;
-                                return (0, 0);
-                            }
-                            self.current_freq = next_f as u16;
+                            self.current_freq = self.current_freq.saturating_sub(delta);
                         }
                     }
                 }
@@ -366,7 +376,7 @@ impl VsuChannel {
                 // Cap single-tick iterations cleanly while preserving exact deterministic LFSR advance.
                 for _ in 0..steps.min(64) {
                     let fb = (!(((self.lfsr >> 7) ^ (self.lfsr >> tap)) & 1)) & 1;
-                    self.lfsr = ((self.lfsr >> 1) | (fb << 14)) & 0x7FFF;
+                    self.lfsr = ((self.lfsr << 1) | fb) & 0x7FFF;
                 }
             } else {
                 self.wave_pos = ((u32::from(self.wave_pos) + steps) & 31) as u8;

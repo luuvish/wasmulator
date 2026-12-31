@@ -459,6 +459,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm);
             let val = state.read_gpr(op.b) as u8;
             let wait = bus.wait_cycles(ea, AccessWidth::Byte, true);
+            bus.on_store_cycles(state.cycles);
             bus.write8(ea, val);
             store = Some(StoreSpan::single(ea));
             state.pc = next_pc;
@@ -468,6 +469,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm) & !1;
             let val = state.read_gpr(op.b) as u16;
             let wait = bus.wait_cycles(ea, AccessWidth::Halfword, true);
+            bus.on_store_cycles(state.cycles);
             bus.write16(ea, val);
             store = Some(StoreSpan::range(ea, ea.wrapping_add(1)));
             state.pc = next_pc;
@@ -477,6 +479,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm) & !3;
             let val = state.read_gpr(op.b);
             let wait = bus.wait_cycles(ea, AccessWidth::Word, true);
+            bus.on_store_cycles(state.cycles);
             bus.write32(ea, val);
             store = Some(StoreSpan::range(ea, ea.wrapping_add(3)));
             state.pc = next_pc;
@@ -510,6 +513,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm);
             let val = state.read_gpr(op.b) as u8;
             let wait = bus.wait_cycles(ea, AccessWidth::Byte, true);
+            bus.on_store_cycles(state.cycles);
             bus.out8(ea, val);
             store = Some(StoreSpan::single(ea));
             state.pc = next_pc;
@@ -519,6 +523,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm) & !1;
             let val = state.read_gpr(op.b) as u16;
             let wait = bus.wait_cycles(ea, AccessWidth::Halfword, true);
+            bus.on_store_cycles(state.cycles);
             bus.out16(ea, val);
             store = Some(StoreSpan::range(ea, ea.wrapping_add(1)));
             state.pc = next_pc;
@@ -528,6 +533,7 @@ pub fn execute_op<B: V810Bus>(state: &mut V810State, bus: &mut B, op: DecodedOp)
             let ea = state.read_gpr(op.a).wrapping_add(op.imm) & !3;
             let val = state.read_gpr(op.b);
             let wait = bus.wait_cycles(ea, AccessWidth::Word, true);
+            bus.on_store_cycles(state.cycles);
             bus.out32(ea, val);
             store = Some(StoreSpan::range(ea, ea.wrapping_add(3)));
             state.pc = next_pc;
