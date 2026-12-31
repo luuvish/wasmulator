@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 mod dc_pvr2;
 mod n64_rdp;
 mod renderer;
+mod saturn_vdp1;
 
 /// Host GPU backend identifier shared between server handshake JSON and `FrameMeta.gpu_backend`.
 #[repr(u8)]
