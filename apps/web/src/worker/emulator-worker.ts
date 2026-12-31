@@ -119,6 +119,16 @@ import {
   getSega32xRuntimeConfig,
   recommendedSega32xRewindStride,
 } from "./sega32x-control.js";
+import {
+  dispatchNeoGeoControlMessage,
+  getNeoGeoRuntimeConfig,
+  recommendedNeoGeoRewindStride,
+} from "./neogeo-control.js";
+import {
+  dispatchCpsControlMessage,
+  getCpsRuntimeConfig,
+  recommendedCpsRewindStride,
+} from "./cps-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -294,6 +304,10 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     rewindBuffer.setStride(recommendedSaturnRewindStride(curCfg?.cartSlot));
   } else if (core.descriptor.slug === "32x") {
     rewindBuffer.setStride(recommendedSega32xRewindStride());
+  } else if (core.descriptor.slug === "neogeo") {
+    rewindBuffer.setStride(recommendedNeoGeoRewindStride());
+  } else if (core.descriptor.slug === "cps") {
+    rewindBuffer.setStride(recommendedCpsRewindStride());
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -329,6 +343,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     dcConfig: getDcRuntimeConfig(core),
     saturnConfig: getSaturnRuntimeConfig(core),
     sega32xConfig: getSega32xRuntimeConfig(core),
+    neogeoConfig: getNeoGeoRuntimeConfig(core),
+    cpsConfig: getCpsRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -1387,6 +1403,69 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "set-32x-wasm-jit": {
       if (!core) return;
       const result = dispatchSega32xControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-neogeo-config":
+    case "set-neogeo-machine-mode":
+    case "set-neogeo-region":
+    case "set-neogeo-video-options":
+    case "set-neogeo-bios-mode":
+    case "set-neogeo-dip-switches": {
+      if (!core) return;
+      const result = dispatchNeoGeoControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "set-cps-config":
+    case "set-cps-board":
+    case "set-cps-rotation":
+    case "set-cps-players":
+    case "set-cps-region":
+    case "set-cps-qsound-echo":
+    case "set-cps-dips": {
+      if (!core) return;
+      const result = dispatchCpsControlMessage(core, msg);
       if (result.clearRewind) {
         rewindBuffer.clear();
       }

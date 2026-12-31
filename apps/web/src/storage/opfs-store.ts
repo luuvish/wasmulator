@@ -4,11 +4,15 @@
 // with quota inspection and one-click eviction.
 
 import {
+  CPS_EEPROM_SIZE_BYTES,
   DC_BIOS_SIZE_BYTES,
   DC_FLASH_SIZE_BYTES,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
+  NEOGEO_BIOS_SIZE_BYTES,
+  NEOGEO_MEMCARD_SIZE_BYTES,
+  NEOGEO_MVS_NVRAM_SIZE_BYTES,
   PC98_FIRMWARE_SIZES,
   PCE_BRAM_SIZE_BYTES,
   PSX_BIOS_SIZE_BYTES,
@@ -2046,4 +2050,186 @@ export function inspectSega32xMediaHeader(
     hasMarsSecurityBlock,
     regionHint,
   };
+}
+
+/** Returns a concise clean-room size hint for SNK Neo Geo optional BYO BIOS slot. */
+export function getNeoGeoFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "neogeo-bios") {
+    return "128 KiB (System BIOS ROM, optional BYO override for Clean-Room HLE)";
+  }
+  return undefined;
+}
+
+/**
+ * Validates optional local BYO SNK Neo Geo BIOS image size (`neogeo-bios`: exact 128 KiB).
+ */
+export function validateNeoGeoFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "neogeo-bios" && bytes.byteLength !== NEOGEO_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Neo Geo BIOS ROM size (${bytes.byteLength} B). Expected exactly ${NEOGEO_BIOS_SIZE_BYTES} B (128 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Creates a clean-room blank 2 KiB SNK Neo Geo AES Memory Card buffer. */
+export function createFormattedNeoGeoMemcard(
+  sizeBytes = NEOGEO_MEMCARD_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(NEOGEO_MEMCARD_SIZE_BYTES, sizeBytes | 0);
+  return new Uint8Array(len);
+}
+
+/** Creates a clean-room blank 64 KiB SNK Neo Geo MVS Backup NVRAM buffer. */
+export function createFormattedNeoGeoNvram(
+  sizeBytes = NEOGEO_MVS_NVRAM_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(NEOGEO_MVS_NVRAM_SIZE_BYTES, sizeBytes | 0);
+  return new Uint8Array(len);
+}
+
+/** Creates a clean-room blank 128 B Capcom CPS 93C46 Serial EEPROM / NVRAM buffer. */
+export function createFormattedCpsEeprom(
+  sizeBytes = CPS_EEPROM_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(CPS_EEPROM_SIZE_BYTES, sizeBytes | 0);
+  const out = new Uint8Array(len);
+  out.fill(0xff);
+  return out;
+}
+
+export interface NeoGeoMediaHeaderInspection {
+  readonly format: "neo" | "zip" | "rom" | "unknown";
+  readonly hasNeoContainerMagic: boolean;
+  readonly hasNeoGeoPromMagic: boolean;
+  readonly pSizeBytes: number;
+  readonly sSizeBytes: number;
+  readonly mSizeBytes: number;
+  readonly v1SizeBytes: number;
+  readonly v2SizeBytes: number;
+  readonly cSizeBytes: number;
+}
+
+/**
+ * Clean-room header inspector for unencrypted SNK Neo Geo `.neo` containers (`NEO\x01`),
+ * `.zip` ROM archives, and raw unencrypted 68k P-ROM images (`"NEO-GEO"` at `$100`).
+ * Strictly zero proprietary decryption keys or commercial ROM hashes.
+ */
+export function inspectNeoGeoMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): NeoGeoMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasNeoContainerMagic =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x4e &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4f &&
+    bytes[3] === 0x01;
+
+  let hasNeoGeoPromMagic = false;
+  if (bytes.byteLength >= 0x107) {
+    const magic = "NEO-GEO";
+    hasNeoGeoPromMagic = true;
+    for (let i = 0; i < magic.length; i++) {
+      if (bytes[0x100 + i] !== magic.charCodeAt(i)) {
+        hasNeoGeoPromMagic = false;
+        break;
+      }
+    }
+  }
+
+  let pSizeBytes = 0;
+  let sSizeBytes = 0;
+  let mSizeBytes = 0;
+  let v1SizeBytes = 0;
+  let v2SizeBytes = 0;
+  let cSizeBytes = 0;
+  if (hasNeoContainerMagic && bytes.byteLength >= 28) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    pSizeBytes = view.getUint32(4, true);
+    sSizeBytes = view.getUint32(8, true);
+    mSizeBytes = view.getUint32(12, true);
+    v1SizeBytes = view.getUint32(16, true);
+    v2SizeBytes = view.getUint32(20, true);
+    cSizeBytes = view.getUint32(24, true);
+  }
+
+  const isZip =
+    lower.endsWith(".zip") ||
+    (bytes.byteLength >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      bytes[2] === 0x03 &&
+      bytes[3] === 0x04);
+
+  const format: NeoGeoMediaHeaderInspection["format"] = hasNeoContainerMagic || lower.endsWith(".neo")
+    ? "neo"
+    : isZip
+      ? "zip"
+      : hasNeoGeoPromMagic || lower.endsWith(".bin") || lower.endsWith(".rom")
+        ? "rom"
+        : "unknown";
+
+  return {
+    format,
+    hasNeoContainerMagic,
+    hasNeoGeoPromMagic,
+    pSizeBytes,
+    sSizeBytes,
+    mSizeBytes,
+    v1SizeBytes,
+    v2SizeBytes,
+    cSizeBytes,
+  };
+}
+
+export interface CpsMediaHeaderInspection {
+  readonly format: "cps1" | "cps2" | "cps" | "zip" | "rom" | "unknown";
+  readonly suggestedBoard: "auto" | "cps1" | "cps1-qsound" | "cps2";
+}
+
+/**
+ * Clean-room header inspector for unencrypted Capcom CPS-1 / CPS-2 ROM sets (`.cps`, `.cps1`,
+ * `.cps2`, `.zip`, `.bin`, `.rom`). Strictly zero Kabuki/CPS-2 XOR keys or QSound DSP ROMs.
+ */
+export function inspectCpsMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): CpsMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (offset: number, ascii: string): boolean => {
+    if (offset + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  if (lower.endsWith(".cps2") || matchAscii(0, "CPS2")) {
+    return { format: "cps2", suggestedBoard: "cps2" };
+  }
+  if (lower.endsWith(".cps1") || matchAscii(0, "CPS1")) {
+    return { format: "cps1", suggestedBoard: "cps1" };
+  }
+  if (lower.endsWith(".cps")) {
+    return { format: "cps", suggestedBoard: "auto" };
+  }
+  if (
+    lower.endsWith(".zip") ||
+    (bytes.byteLength >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      bytes[2] === 0x03 &&
+      bytes[3] === 0x04)
+  ) {
+    return { format: "zip", suggestedBoard: "auto" };
+  }
+  if (lower.endsWith(".bin") || lower.endsWith(".rom")) {
+    return { format: "rom", suggestedBoard: "auto" };
+  }
+  return { format: "unknown", suggestedBoard: "auto" };
 }

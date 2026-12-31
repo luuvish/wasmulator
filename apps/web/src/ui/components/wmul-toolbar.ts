@@ -108,7 +108,11 @@ export class WmulToolbarElement extends HTMLElement {
                           ? "Saturn"
                           : slug === "32x"
                             ? "Sega 32X"
-                            : slug.toUpperCase();
+                            : slug === "neogeo"
+                              ? "Neo Geo"
+                              : slug === "cps"
+                                ? "CPS-1 / CPS-2"
+                                : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 

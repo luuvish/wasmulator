@@ -465,6 +465,68 @@ const SATURN_ANALOG_KEYS: AnalogKeyBindings = {
   right: "KeyD",
 };
 
+const NEOGEO_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  C: "KeyC",
+  D: "KeyV",
+  START: "Enter",
+  SELECT: "ShiftRight",
+  COIN: "Digit5",
+  SERVICE: "Digit0",
+  TEST: "F2",
+};
+
+const NEOGEO_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+  C: "KeyP",
+  D: "BracketLeft",
+  START: "KeyM",
+  SELECT: "KeyN",
+  COIN: "Digit6",
+};
+
+const CPS_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  LP: "KeyA",
+  MP: "KeyS",
+  HP: "KeyD",
+  LK: "KeyZ",
+  MK: "KeyX",
+  HK: "KeyC",
+  START: "Enter",
+  COIN: "Digit5",
+  SERVICE: "Digit0",
+  TEST: "F2",
+};
+
+const CPS_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  LP: "Digit7",
+  MP: "Digit8",
+  HP: "Digit9",
+  LK: "KeyU",
+  MK: "KeyO",
+  HK: "KeyP",
+  START: "KeyM",
+  COIN: "Digit6",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -561,7 +623,19 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
             : gamepadIndex === 1
               ? SATURN_P2_KEYS
               : {}
-          : descriptor.slug === "n64"
+          : descriptor.slug === "neogeo"
+            ? gamepadIndex === 0
+              ? NEOGEO_P1_KEYS
+              : gamepadIndex === 1
+                ? NEOGEO_P2_KEYS
+                : {}
+            : descriptor.slug === "cps"
+              ? gamepadIndex === 0
+                ? CPS_P1_KEYS
+                : gamepadIndex === 1
+                  ? CPS_P2_KEYS
+                  : {}
+              : descriptor.slug === "n64"
             ? gamepadIndex === 0
               ? N64_P1_KEYS
               : gamepadIndex === 1
@@ -1743,6 +1817,8 @@ export class InputManager {
     // Extended 6-button USB controllers exposing buttons[18] (Z) and buttons[22] (C_RIGHT) also
     // continue to work directly via GAMEPAD_STANDARD_BUTTONS.
     const isSaturnGamepad = this.descriptor.slug === "saturn";
+    const isNeoGeoGamepad = this.descriptor.slug === "neogeo";
+    const isCpsGamepad = this.descriptor.slug === "cps";
 
     let mask = 0;
     for (const [idx, defaultBtnName] of GAMEPAD_STANDARD_BUTTONS) {
@@ -1760,8 +1836,33 @@ export class InputManager {
           else if (idx === 5) btnName = "C";
           else if (idx === 6) btnName = "L";
           else if (idx === 7) btnName = "R";
+        } else if (isNeoGeoGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 2) btnName = "C";
+          else if (idx === 3) btnName = "D";
+          else if (idx === 4) btnName = "COIN";
+          else if (idx === 8) btnName = "SELECT";
+          else if (idx === 9) btnName = "START";
+          else if (idx === 10 && portId === 0) btnName = "SERVICE";
+          else if (idx === 11 && portId === 0) btnName = "TEST";
+          else if (idx < 12 || idx > 15) btnName = "";
+        } else if (isCpsGamepad) {
+          if (idx === 2) btnName = "LP";
+          else if (idx === 3) btnName = "MP";
+          else if (idx === 5) btnName = "HP";
+          else if (idx === 0) btnName = "LK";
+          else if (idx === 1) btnName = "MK";
+          else if (idx === 7) btnName = "HK";
+          else if (idx === 8) btnName = "COIN";
+          else if (idx === 9) btnName = "START";
+          else if (idx === 10 && portId === 0) btnName = "SERVICE";
+          else if (idx === 11 && portId === 0) btnName = "TEST";
+          else if (idx < 12 || idx > 15) btnName = "";
         }
-        mask |= padButtonBit(btnName, this.descriptor.slug);
+        if (btnName) {
+          mask |= padButtonBit(btnName, this.descriptor.slug);
+        }
       }
     }
 

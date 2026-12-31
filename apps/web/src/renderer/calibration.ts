@@ -4,17 +4,29 @@
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
 import {
+  CPS_DISPLAY_HEIGHT,
+  CPS_DISPLAY_WIDTH,
+  CPS_FPS,
+  CPS_TATE_DISPLAY_HEIGHT,
+  CPS_TATE_DISPLAY_WIDTH,
   DC_NTSC_FPS,
   DC_PAL_FPS,
   DC_VGA_FPS,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
+  NEOGEO_AES_FPS,
+  NEOGEO_DISPLAY_CROPPED_WIDTH,
+  NEOGEO_DISPLAY_HEIGHT,
+  NEOGEO_DISPLAY_WIDTH,
+  NEOGEO_MVS_FPS,
   SATURN_NTSC_FPS,
   SATURN_PAL_FPS,
   SEGA32X_NTSC_FPS,
   SEGA32X_PAL_FPS,
   X68K_FPS_15KHZ,
   X68K_FPS_31KHZ,
+  type CpsBoardProfile,
+  type CpsRotation,
   type DcCableKind,
   type DcRegion,
   type DisplayDescriptor,
@@ -23,6 +35,8 @@ import {
   type GbRgbTriple,
   type InterlaceField,
   type NdsDualScreenLayout,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
   type SaturnDeinterlaceMode,
   type SaturnRegion,
   type SecondaryDisplayMeta,
@@ -32,7 +46,7 @@ import {
   type VideoSurfaceView,
 } from "../abi/types.js";
 
-export type ParMode = "8:7" | "1:1" | "4:3" | "16:9";
+export type ParMode = "8:7" | "1:1" | "4:3" | "3:4" | "16:9";
 
 export interface CalibrationConfig {
   parMode: ParMode;
@@ -47,6 +61,7 @@ export interface CalibrationConfig {
   widescreen16x9?: boolean; // Optional 16:9 widescreen DAR (N64 off by default)
   viAaDivot?: boolean; // N64 VI AA / Divot filter
   viGamma?: boolean; // N64 VI hardware gamma curve
+  tateRotation?: CpsRotation; // Optional CPS vertical TATE display rotation (0° / 90° CW / 270° CCW)
 }
 
 export interface HingeGapRect {
@@ -265,6 +280,23 @@ export function createCalibrationForSystem(
         lcdColorCorrection: false,
         ...overrides,
       };
+    case "neogeo":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "cps":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        tateRotation: "normal",
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -355,6 +387,10 @@ export function computeDisplayViewport(
   const { logicalWidth, logicalHeight } = resolveLogicalDisplaySize(sw, visibleHeight);
 
   const effectivePar: ParMode = config.widescreen16x9 ? "16:9" : config.parMode;
+  const isVerticalTate =
+    logicalHeight > logicalWidth ||
+    config.tateRotation === "tate-cw" ||
+    config.tateRotation === "tate-ccw";
   let targetAspect: number;
   switch (effectivePar) {
     case "8:7":
@@ -366,9 +402,12 @@ export function computeDisplayViewport(
     case "16:9":
       targetAspect = 16 / 9;
       break;
+    case "3:4":
+      targetAspect = 3 / 4;
+      break;
     case "4:3":
     default:
-      targetAspect = 4 / 3;
+      targetAspect = isVerticalTate ? 3 / 4 : 4 / 3;
       break;
   }
 
@@ -380,11 +419,13 @@ export function computeDisplayViewport(
     const parScaleX =
       effectivePar === "8:7"
         ? 8 / 7
-        : effectivePar === "4:3"
-          ? (4 / 3) * (logicalHeight / logicalWidth)
-          : effectivePar === "16:9"
-            ? (16 / 9) * (logicalHeight / logicalWidth)
-            : 1;
+        : effectivePar === "3:4"
+          ? (3 / 4) * (logicalHeight / logicalWidth)
+          : effectivePar === "4:3"
+            ? (isVerticalTate ? 3 / 4 : 4 / 3) * (logicalHeight / logicalWidth)
+            : effectivePar === "16:9"
+              ? (16 / 9) * (logicalHeight / logicalWidth)
+              : 1;
     const rawW = Math.round(logicalWidth * scaleY * parScaleX);
     if (rawW <= cw) {
       width = rawW;
@@ -1100,4 +1141,135 @@ export function resolveSega32xNativeFps(
   region: Sega32xRegion,
 ): { readonly num: number; readonly den: number } {
   return region === "pal" ? SEGA32X_PAL_FPS : SEGA32X_NTSC_FPS;
+}
+
+export interface NeoGeoDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly machineMode: NeoGeoMachineMode;
+  readonly region: NeoGeoRegion;
+  readonly cropOverscan: boolean;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves native SNK Neo Geo refresh rate: MVS `59.1856 Hz`, AES `59.5995 Hz`. */
+export function resolveNeoGeoNativeFps(
+  machineMode: NeoGeoMachineMode,
+): { readonly num: number; readonly den: number } {
+  return machineMode === "mvs" ? NEOGEO_MVS_FPS : NEOGEO_AES_FPS;
+}
+
+export function describeNeoGeoDisplayMode(options?: {
+  readonly machineMode?: NeoGeoMachineMode;
+  readonly region?: NeoGeoRegion;
+  readonly cropOverscan?: boolean;
+  readonly spriteLimit?: boolean;
+}): NeoGeoDisplayModeInfo {
+  const machineMode: NeoGeoMachineMode = options?.machineMode === "mvs" ? "mvs" : "aes";
+  const region: NeoGeoRegion =
+    options?.region === "jp" || options?.region === "eu" ? options.region : "us";
+  const cropOverscan = Boolean(options?.cropOverscan);
+  const width = cropOverscan ? NEOGEO_DISPLAY_CROPPED_WIDTH : NEOGEO_DISPLAY_WIDTH;
+  const height = NEOGEO_DISPLAY_HEIGHT;
+  const fps = resolveNeoGeoNativeFps(machineMode);
+  const hzText = (fps.num / fps.den).toFixed(4);
+  const flags: string[] = [
+    machineMode.toUpperCase(),
+    region.toUpperCase(),
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (cropOverscan) flags.push("304px Crop");
+  if (options?.spriteLimit === false) flags.push("Unlimited Sprites");
+  return {
+    width,
+    height,
+    machineMode,
+    region,
+    cropOverscan,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${width}×${height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface CpsDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly board: CpsBoardProfile;
+  readonly rotation: CpsRotation;
+  readonly isTate: boolean;
+  readonly aspectLabel: "4:3" | "3:4";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves Capcom CPS-1 / CPS-2 active pixel dimensions (`384×224` normal, `224×384` TATE). */
+export function resolveCpsDisplayDimensions(
+  rotation: CpsRotation,
+): { readonly width: number; readonly height: number; readonly aspectLabel: "4:3" | "3:4"; readonly isTate: boolean } {
+  if (rotation === "tate-cw" || rotation === "tate-ccw") {
+    return {
+      width: CPS_TATE_DISPLAY_WIDTH,
+      height: CPS_TATE_DISPLAY_HEIGHT,
+      aspectLabel: "3:4",
+      isTate: true,
+    };
+  }
+  return {
+    width: CPS_DISPLAY_WIDTH,
+    height: CPS_DISPLAY_HEIGHT,
+    aspectLabel: "4:3",
+    isTate: false,
+  };
+}
+
+export function describeCpsDisplayMode(options?: {
+  readonly board?: CpsBoardProfile;
+  readonly rotation?: CpsRotation;
+  readonly tateRotateControls?: boolean;
+}): CpsDisplayModeInfo {
+  const board: CpsBoardProfile =
+    options?.board === "cps1" ||
+    options?.board === "cps1-qsound" ||
+    options?.board === "cps2"
+      ? options.board
+      : "auto";
+  const rotation: CpsRotation =
+    options?.rotation === "tate-cw" || options?.rotation === "tate-ccw"
+      ? options.rotation
+      : "normal";
+  const dims = resolveCpsDisplayDimensions(rotation);
+  const hzText = (CPS_FPS.num / CPS_FPS.den).toFixed(4);
+  const rotLabel =
+    rotation === "tate-cw"
+      ? "TATE 90° CW"
+      : rotation === "tate-ccw"
+        ? "TATE 270° CCW"
+        : "Normal 0°";
+  const flags: string[] = [
+    board === "auto" ? "Auto" : board.toUpperCase(),
+    rotLabel,
+    `${hzText} Hz`,
+    dims.aspectLabel,
+  ];
+  if (dims.isTate && options?.tateRotateControls !== false) {
+    flags.push("Rotated Controls");
+  }
+  return {
+    width: dims.width,
+    height: dims.height,
+    board,
+    rotation,
+    isTate: dims.isTate,
+    aspectLabel: dims.aspectLabel,
+    nativeFpsNum: CPS_FPS.num,
+    nativeFpsDen: CPS_FPS.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
 }

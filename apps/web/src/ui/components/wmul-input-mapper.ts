@@ -8,12 +8,15 @@ import {
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
+  type CpsPlayers,
+  type CpsRotation,
   type DcMaplePorts,
   type DcMapleSlotKind,
   type KeyboardLayoutId,
   type MdPadMode,
   type N64ControllerPaks,
   type N64PakKind,
+  type NeoGeoMachineMode,
   type PcePadConfig,
   type PcePadMode,
   type PsxControllerMode,
@@ -53,6 +56,10 @@ export interface InputMapperExtraState {
   readonly dcMaplePorts?: DcMaplePorts;
   readonly saturnPadMode?: SaturnPadMode;
   readonly sega32xPadMode?: Sega32xPadMode;
+  readonly neogeoMachineMode?: NeoGeoMachineMode;
+  readonly cpsPlayers?: CpsPlayers;
+  readonly cpsRotation?: CpsRotation;
+  readonly cpsTateRotateControls?: boolean;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -79,6 +86,10 @@ export class WmulInputMapperElement extends HTMLElement {
   ] as DcMaplePorts;
   private saturnPadMode: SaturnPadMode = "standard-6btn";
   private sega32xPadMode: Sega32xPadMode = "6button";
+  private neogeoMachineMode: NeoGeoMachineMode = "aes";
+  private cpsPlayers: CpsPlayers = 2;
+  private cpsRotation: CpsRotation = "normal";
+  private cpsTateRotateControls = true;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -116,6 +127,18 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.sega32xPadMode !== undefined) {
         this.sega32xPadMode = extra.sega32xPadMode;
+      }
+      if (extra.neogeoMachineMode !== undefined) {
+        this.neogeoMachineMode = extra.neogeoMachineMode;
+      }
+      if (extra.cpsPlayers !== undefined) {
+        this.cpsPlayers = extra.cpsPlayers;
+      }
+      if (extra.cpsRotation !== undefined) {
+        this.cpsRotation = extra.cpsRotation;
+      }
+      if (extra.cpsTateRotateControls !== undefined) {
+        this.cpsTateRotateControls = extra.cpsTateRotateControls;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -527,6 +550,37 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isNeoGeo = this.descriptor?.slug === "neogeo";
+    const neogeoControlsHtml = isNeoGeo
+      ? `
+          <div class="wmul-port-card" data-el="neogeo-controls-card">
+            <h4>SNK Neo Geo 2P Arcade Stick (${this.neogeoMachineMode.toUpperCase()})</h4>
+            <p class="wmul-hint">2P 8-way arcade stick + 4 action buttons (A/B/C/D) + Start + Select/Coin + P1 MVS Service &amp; Test/Soft-DIP switches mapped over the 128B InputFrame with neutral MIT SVG touch overlay.</p>
+          </div>
+        `
+      : "";
+
+    const isCps = this.descriptor?.slug === "cps";
+    const cpsControlsHtml = isCps
+      ? `
+          <div class="wmul-port-card" data-el="cps-controls-card">
+            <h4>Capcom CPS-1 / CPS-2 Arcade Controls (2P 6-Btn / 4P)</h4>
+            <div class="wmul-field">
+              <label for="wmul-cps-input-players">Player Layout</label>
+              <select id="wmul-cps-input-players" class="wmul-select" data-el="cps-input-players">
+                <option value="2" ${this.cpsPlayers === 2 ? "selected" : ""}>2P 6-Button Fighting (LP/MP/HP + LK/MK/HK)</option>
+                <option value="4" ${this.cpsPlayers === 4 ? "selected" : ""}>4P Arcade Co-Op (Ports 1–4)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="cps-input-tate-rotate-controls" ${this.cpsTateRotateControls ? "checked" : ""} />
+              <span>Rotate D-Pad Axes in TATE Vertical Mode (${this.cpsRotation})</span>
+            </label>
+            <p class="wmul-hint">Supports 2P 6-button fighting and 4P beat-'em-up layouts (Coin, Start, P1 Service &amp; Test) over 128B InputFrame with neutral MIT SVG 6-button touch overlay.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -592,6 +646,8 @@ export class WmulInputMapperElement extends HTMLElement {
         ${dcControlsHtml}
         ${saturnControlsHtml}
         ${sega32xControlsHtml}
+        ${neogeoControlsHtml}
+        ${cpsControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -703,6 +759,21 @@ export class WmulInputMapperElement extends HTMLElement {
       const mode = (ev.target as HTMLSelectElement).value as Sega32xPadMode;
       this.sega32xPadMode = mode;
       this.emit("wmul:32x-pad-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-input-players"]')?.addEventListener("change", (ev) => {
+      const players: CpsPlayers = Number((ev.target as HTMLSelectElement).value) === 4 ? 4 : 2;
+      this.cpsPlayers = players;
+      this.emit("wmul:cps-players-change", { players });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="cps-input-tate-rotate-controls"]')?.addEventListener("change", (ev) => {
+      const tateRotateControls = (ev.target as HTMLInputElement).checked;
+      this.cpsTateRotateControls = tateRotateControls;
+      this.emit("wmul:cps-rotation-change", {
+        rotation: this.cpsRotation,
+        tateRotateControls,
+      });
     });
 
     this.querySelector<HTMLButtonElement>('[data-el="reset-keys"]')?.addEventListener("click", () => {

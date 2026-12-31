@@ -4,6 +4,7 @@
 // NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
 import {
+  DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GB_RUNTIME_CONFIG,
@@ -12,6 +13,7 @@ import {
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
+  DEFAULT_NEOGEO_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -28,6 +30,11 @@ import {
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
   X68K_RAM_SIZES_MB,
+  type CpsBoardProfile,
+  type CpsPlayers,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type Dc3dScale,
   type DcCableKind,
   type DcMaplePorts,
@@ -49,6 +56,10 @@ import {
   type N64RuntimeConfig,
   type Nds3dScale,
   type NdsDualScreenLayout,
+  type NeoGeoBiosMode,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -117,6 +128,8 @@ export interface DisplayPanelState {
   dcConfig: DcRuntimeConfig;
   saturnConfig: SaturnRuntimeConfig;
   sega32xConfig: Sega32xRuntimeConfig;
+  neogeoConfig: NeoGeoRuntimeConfig;
+  cpsConfig: CpsRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -183,6 +196,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
       videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
     },
+    neogeoConfig: { ...DEFAULT_NEOGEO_RUNTIME_CONFIG },
+    cpsConfig: { ...DEFAULT_CPS_RUNTIME_CONFIG },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -274,6 +289,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.sega32xConfig.videoOptions },
           }
         : this.state.sega32xConfig,
+      neogeoConfig: patch.neogeoConfig
+        ? { ...patch.neogeoConfig }
+        : this.state.neogeoConfig,
+      cpsConfig: patch.cpsConfig
+        ? { ...patch.cpsConfig }
+        : this.state.cpsConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -321,6 +342,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <option value="8:7">8:7 (NTSC NES / SNES)</option>
             <option value="1:1">1:1 (Square Pixels)</option>
             <option value="4:3">4:3 (Classic CRT)</option>
+            <option value="3:4">3:4 (TATE Vertical CRT)</option>
             <option value="16:9">16:9 (Widescreen)</option>
           </select>
         </div>
@@ -850,6 +872,105 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>Dual-SH-2 WASM JIT (disable for pure interpreter)</span>
           </label>
           <p class="wmul-hint">Composites 32X SuperVDP (RGB555 Direct / Packed / RLE) with Mega Drive VDP &amp; PWM stereo audio at 4:3 DAR.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="neogeo-video-card" hidden>
+          <h4>SNK Neo Geo LSPC2 Video &amp; Hardware (320×224 · 4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-neogeo-machine-mode">Machine Mode</label>
+            <select id="wmul-neogeo-machine-mode" class="wmul-select" data-el="neogeo-machine-mode">
+              <option value="aes">AES Home Console (59.5995 Hz · Memory Card)</option>
+              <option value="mvs">MVS Arcade System (59.1856 Hz · NVRAM &amp; DIPs)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-neogeo-region">Region</label>
+            <select id="wmul-neogeo-region" class="wmul-select" data-el="neogeo-region">
+              <option value="us">USA / Export</option>
+              <option value="jp">Japan</option>
+              <option value="eu">Europe</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-neogeo-bios-mode">BIOS Mode</label>
+            <select id="wmul-neogeo-bios-mode" class="wmul-select" data-el="neogeo-bios-mode">
+              <option value="auto">Auto (BYO if loaded, else Clean-Room HLE)</option>
+              <option value="hle">Clean-Room HLE BIOS</option>
+              <option value="bios">Local BYO 128 KiB BIOS</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="neogeo-crop-overscan" />
+            <span>Crop Horizontal Overscan (320×224 → 304×224)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="neogeo-sprite-limit" />
+            <span>Hardware 96 Sprites / Scanline Limit</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-neogeo-dip-switches">MVS Hardware DIP Switches (0–255 / 0x00–0xFF)</label>
+            <input id="wmul-neogeo-dip-switches" type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="neogeo-dip-switches" />
+          </div>
+          <p class="wmul-hint">LSPC2 380-sprite vertical-strip renderer with shrink tables, Fix layer, YM2610 OPNB audio &amp; zero proprietary decryption keys.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="cps-video-card" hidden>
+          <h4>Capcom CPS-1 / CPS-2 PPU, TATE Rotation &amp; Board (59.6374 Hz)</h4>
+          <div class="wmul-field">
+            <label for="wmul-cps-board">Hardware Board Profile</label>
+            <select id="wmul-cps-board" class="wmul-select" data-el="cps-board">
+              <option value="auto">Auto (ROM-Detected)</option>
+              <option value="cps1">CPS-1 (10 MHz · YM2151 + OKI6295)</option>
+              <option value="cps1-qsound">CPS-1 QSound (12 MHz · Clean-Room HLE QSound)</option>
+              <option value="cps2">CPS-2 (16 MHz · HLE QSound · Extended Objects)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-cps-rotation">Screen Orientation (TATE Support)</label>
+            <select id="wmul-cps-rotation" class="wmul-select" data-el="cps-rotation">
+              <option value="normal">Normal 0° (384×224 · 4:3 DAR Landscape)</option>
+              <option value="tate-cw">TATE 90° CW (224×384 · 3:4 DAR Vertical)</option>
+              <option value="tate-ccw">TATE 270° CCW (224×384 · 3:4 DAR Vertical)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="cps-tate-rotate-controls" />
+            <span>Auto-Rotate D-Pad Axes in TATE Mode</span>
+          </label>
+          <div class="wmul-field wmul-mt">
+            <label for="wmul-cps-players">Player Ports</label>
+            <select id="wmul-cps-players" class="wmul-select" data-el="cps-players">
+              <option value="2">2P (6-Button Fighting Layout)</option>
+              <option value="4">4P (Arcade Co-Op Layout)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-cps-region">Region</label>
+            <select id="wmul-cps-region" class="wmul-select" data-el="cps-region">
+              <option value="us">USA / World</option>
+              <option value="jp">Japan</option>
+              <option value="eu">Europe</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="cps-qsound-echo" />
+            <span>Clean-Room HLE QSound Spatial Echo</span>
+          </label>
+          <div class="wmul-row wmul-mt">
+            <label class="wmul-field">
+              <span>DIP A</span>
+              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-a" />
+            </label>
+            <label class="wmul-field">
+              <span>DIP B</span>
+              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-b" />
+            </label>
+            <label class="wmul-field">
+              <span>DIP C</span>
+              <input type="number" min="0" max="255" class="wmul-input wmul-input--sm" data-el="cps-dip-c" />
+            </label>
+          </div>
+          <p class="wmul-hint">Scroll 1/2/3 + Rowscroll + Objects + Starfield with crisp 224×384 (3:4 DAR) TATE vertical mode. Zero Kabuki/CPS-2 XOR keys or QSound DSP ROMs.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -1519,6 +1640,119 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:32x-wasm-jit-change", { enabled });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="neogeo-machine-mode"]')?.addEventListener("change", (ev) => {
+      const machineMode = (ev.target as HTMLSelectElement).value as NeoGeoMachineMode;
+      this.state.neogeoConfig = { ...this.state.neogeoConfig, machineMode };
+      this.emit("wmul:neogeo-machine-mode-change", { machineMode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="neogeo-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as NeoGeoRegion;
+      this.state.neogeoConfig = { ...this.state.neogeoConfig, region };
+      this.emit("wmul:neogeo-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="neogeo-bios-mode"]')?.addEventListener("change", (ev) => {
+      const biosMode = (ev.target as HTMLSelectElement).value as NeoGeoBiosMode;
+      this.state.neogeoConfig = { ...this.state.neogeoConfig, biosMode };
+      this.emit("wmul:neogeo-bios-mode-change", { biosMode });
+    });
+
+    const emitNeoGeoVideo = (): void => {
+      this.emit("wmul:neogeo-video-options-change", {
+        cropOverscan: this.state.neogeoConfig.cropOverscan,
+        spriteLimit: this.state.neogeoConfig.spriteLimit,
+      });
+    };
+
+    this.querySelector<HTMLInputElement>('[data-el="neogeo-crop-overscan"]')?.addEventListener("change", (ev) => {
+      this.state.neogeoConfig = {
+        ...this.state.neogeoConfig,
+        cropOverscan: (ev.target as HTMLInputElement).checked,
+      };
+      emitNeoGeoVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="neogeo-sprite-limit"]')?.addEventListener("change", (ev) => {
+      this.state.neogeoConfig = {
+        ...this.state.neogeoConfig,
+        spriteLimit: (ev.target as HTMLInputElement).checked,
+      };
+      emitNeoGeoVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="neogeo-dip-switches"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLInputElement).value);
+      const dipSwitches = Number.isFinite(raw) ? Math.max(0, Math.min(255, Math.trunc(raw))) : 0;
+      this.state.neogeoConfig = { ...this.state.neogeoConfig, dipSwitches };
+      this.emit("wmul:neogeo-dip-switches-change", { dipSwitches });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-board"]')?.addEventListener("change", (ev) => {
+      const board = (ev.target as HTMLSelectElement).value as CpsBoardProfile;
+      this.state.cpsConfig = { ...this.state.cpsConfig, board };
+      this.emit("wmul:cps-board-change", { board });
+    });
+
+    const emitCpsRotation = (): void => {
+      const isTate = this.state.cpsConfig.rotation !== "normal";
+      this.state.calibration.tateRotation = this.state.cpsConfig.rotation;
+      this.state.calibration.parMode = isTate ? "3:4" : "4:3";
+      this.emit("wmul:cps-rotation-change", {
+        rotation: this.state.cpsConfig.rotation,
+        tateRotateControls: this.state.cpsConfig.tateRotateControls,
+      });
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-rotation"]')?.addEventListener("change", (ev) => {
+      const rotation = (ev.target as HTMLSelectElement).value as CpsRotation;
+      this.state.cpsConfig = { ...this.state.cpsConfig, rotation };
+      emitCpsRotation();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="cps-tate-rotate-controls"]')?.addEventListener("change", (ev) => {
+      const tateRotateControls = (ev.target as HTMLInputElement).checked;
+      this.state.cpsConfig = { ...this.state.cpsConfig, tateRotateControls };
+      this.emit("wmul:cps-rotation-change", {
+        rotation: this.state.cpsConfig.rotation,
+        tateRotateControls,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-players"]')?.addEventListener("change", (ev) => {
+      const players: CpsPlayers = Number((ev.target as HTMLSelectElement).value) === 4 ? 4 : 2;
+      this.state.cpsConfig = { ...this.state.cpsConfig, players };
+      this.emit("wmul:cps-players-change", { players });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as CpsRegion;
+      this.state.cpsConfig = { ...this.state.cpsConfig, region };
+      this.emit("wmul:cps-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="cps-qsound-echo"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.state.cpsConfig = { ...this.state.cpsConfig, qsoundEcho: enabled };
+      this.emit("wmul:cps-qsound-echo-change", { enabled });
+    });
+
+    const emitCpsDips = (): void => {
+      const parseDip = (sel: string, fb: number): number => {
+        const raw = Number(this.querySelector<HTMLInputElement>(sel)?.value);
+        return Number.isFinite(raw) ? Math.max(0, Math.min(255, Math.trunc(raw))) : fb;
+      };
+      const dipA = parseDip('[data-el="cps-dip-a"]', this.state.cpsConfig.dipA);
+      const dipB = parseDip('[data-el="cps-dip-b"]', this.state.cpsConfig.dipB);
+      const dipC = parseDip('[data-el="cps-dip-c"]', this.state.cpsConfig.dipC);
+      this.state.cpsConfig = { ...this.state.cpsConfig, dipA, dipB, dipC };
+      this.emit("wmul:cps-dips-change", { dipA, dipB, dipC });
+    };
+    this.querySelector<HTMLInputElement>('[data-el="cps-dip-a"]')?.addEventListener("change", emitCpsDips);
+    this.querySelector<HTMLInputElement>('[data-el="cps-dip-b"]')?.addEventListener("change", emitCpsDips);
+    this.querySelector<HTMLInputElement>('[data-el="cps-dip-c"]')?.addEventListener("change", emitCpsDips);
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -1586,6 +1820,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isDc = this.state.systemSlug === "dc";
     const isSaturn = this.state.systemSlug === "saturn";
     const is32x = this.state.systemSlug === "32x";
+    const isNeoGeo = this.state.systemSlug === "neogeo";
+    const isCps = this.state.systemSlug === "cps";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -1874,6 +2110,61 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (jit32x) jit32x.checked = this.state.sega32xConfig.useWasmJit;
     }
 
+    const neogeoCard = this.querySelector<HTMLElement>('[data-el="neogeo-video-card"]');
+    if (neogeoCard) neogeoCard.hidden = !isNeoGeo;
+
+    if (isNeoGeo) {
+      const ngMode = this.querySelector<HTMLSelectElement>('[data-el="neogeo-machine-mode"]');
+      if (ngMode) ngMode.value = this.state.neogeoConfig.machineMode;
+
+      const ngReg = this.querySelector<HTMLSelectElement>('[data-el="neogeo-region"]');
+      if (ngReg) ngReg.value = this.state.neogeoConfig.region;
+
+      const ngBios = this.querySelector<HTMLSelectElement>('[data-el="neogeo-bios-mode"]');
+      if (ngBios) ngBios.value = this.state.neogeoConfig.biosMode;
+
+      const ngCrop = this.querySelector<HTMLInputElement>('[data-el="neogeo-crop-overscan"]');
+      if (ngCrop) ngCrop.checked = this.state.neogeoConfig.cropOverscan;
+
+      const ngSpr = this.querySelector<HTMLInputElement>('[data-el="neogeo-sprite-limit"]');
+      if (ngSpr) ngSpr.checked = this.state.neogeoConfig.spriteLimit;
+
+      const ngDip = this.querySelector<HTMLInputElement>('[data-el="neogeo-dip-switches"]');
+      if (ngDip) ngDip.value = String(this.state.neogeoConfig.dipSwitches);
+    }
+
+    const cpsCard = this.querySelector<HTMLElement>('[data-el="cps-video-card"]');
+    if (cpsCard) cpsCard.hidden = !isCps;
+
+    if (isCps) {
+      const cpsBoard = this.querySelector<HTMLSelectElement>('[data-el="cps-board"]');
+      if (cpsBoard) cpsBoard.value = this.state.cpsConfig.board;
+
+      const cpsRot = this.querySelector<HTMLSelectElement>('[data-el="cps-rotation"]');
+      if (cpsRot) cpsRot.value = this.state.cpsConfig.rotation;
+
+      const cpsRotCtrl = this.querySelector<HTMLInputElement>('[data-el="cps-tate-rotate-controls"]');
+      if (cpsRotCtrl) cpsRotCtrl.checked = this.state.cpsConfig.tateRotateControls;
+
+      const cpsPl = this.querySelector<HTMLSelectElement>('[data-el="cps-players"]');
+      if (cpsPl) cpsPl.value = String(this.state.cpsConfig.players);
+
+      const cpsReg = this.querySelector<HTMLSelectElement>('[data-el="cps-region"]');
+      if (cpsReg) cpsReg.value = this.state.cpsConfig.region;
+
+      const cpsEcho = this.querySelector<HTMLInputElement>('[data-el="cps-qsound-echo"]');
+      if (cpsEcho) cpsEcho.checked = this.state.cpsConfig.qsoundEcho;
+
+      const dipA = this.querySelector<HTMLInputElement>('[data-el="cps-dip-a"]');
+      if (dipA) dipA.value = String(this.state.cpsConfig.dipA);
+
+      const dipB = this.querySelector<HTMLInputElement>('[data-el="cps-dip-b"]');
+      if (dipB) dipB.value = String(this.state.cpsConfig.dipB);
+
+      const dipC = this.querySelector<HTMLInputElement>('[data-el="cps-dip-c"]');
+      if (dipC) dipC.value = String(this.state.cpsConfig.dipC);
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
     if (lcdGammaWrap) {
       lcdGammaWrap.hidden =
@@ -1888,7 +2179,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
         isN64 ||
         isDc ||
         isSaturn ||
-        is32x;
+        is32x ||
+        isNeoGeo ||
+        isCps;
     }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');

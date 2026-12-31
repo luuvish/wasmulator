@@ -19,6 +19,8 @@ export const enum SystemId {
   N64 = 15,
   Dc = 16,
   Saturn = 17,
+  NeoGeo = 18,
+  Cps = 19,
   Sega32x = 30,
 }
 
@@ -40,7 +42,9 @@ export type SystemSlug =
   | "n64"
   | "dc"
   | "saturn"
-  | "32x";
+  | "32x"
+  | "neogeo"
+  | "cps";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1131,6 +1135,104 @@ export const DEFAULT_SEGA32X_RUNTIME_CONFIG: Sega32xRuntimeConfig = {
   useWasmJit: false,
   videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
 };
+
+export const NEOGEO_DISPLAY_WIDTH = 320;
+export const NEOGEO_DISPLAY_CROPPED_WIDTH = 304;
+export const NEOGEO_DISPLAY_HEIGHT = 224;
+
+/** SNK Neo Geo AES native refresh rate (`59.5995 Hz`). */
+export const NEOGEO_AES_FPS = {
+  num: 595995,
+  den: 10000,
+} as const;
+
+/** SNK Neo Geo MVS native refresh rate (`59.1856 Hz`). */
+export const NEOGEO_MVS_FPS = {
+  num: 591856,
+  den: 10000,
+} as const;
+
+export const NEOGEO_MEDIA_SLOT = {
+  CART: 0,
+  MEMCARD: 1,
+  NVRAM: 2,
+} as const;
+
+export const NEOGEO_FIRMWARE_KEYS = ["neogeo-bios"] as const;
+export const NEOGEO_BIOS_SIZE_BYTES = 128 * 1024; // 128 KiB
+export const NEOGEO_MEMCARD_SIZE_BYTES = 2 * 1024; // 2 KiB AES Memory Card
+export const NEOGEO_MVS_NVRAM_SIZE_BYTES = 64 * 1024; // 64 KiB MVS Backup NVRAM
+
+export type NeoGeoMachineMode = "aes" | "mvs";
+export type NeoGeoRegion = "us" | "jp" | "eu";
+export type NeoGeoBiosMode = "auto" | "hle" | "bios";
+
+export interface NeoGeoRuntimeConfig {
+  readonly machineMode: NeoGeoMachineMode;
+  readonly region: NeoGeoRegion;
+  readonly cropOverscan: boolean;
+  readonly spriteLimit: boolean;
+  readonly biosMode: NeoGeoBiosMode;
+  readonly dipSwitches: number; // 0..=255
+}
+
+export const DEFAULT_NEOGEO_RUNTIME_CONFIG: NeoGeoRuntimeConfig = {
+  machineMode: "aes",
+  region: "us",
+  cropOverscan: false,
+  spriteLimit: true,
+  biosMode: "auto",
+  dipSwitches: 0,
+};
+
+export const CPS_DISPLAY_WIDTH = 384;
+export const CPS_DISPLAY_HEIGHT = 224;
+export const CPS_TATE_DISPLAY_WIDTH = 224;
+export const CPS_TATE_DISPLAY_HEIGHT = 384;
+export const CPS_DISPLAY_MAX_WIDTH = 384;
+export const CPS_DISPLAY_MAX_HEIGHT = 384;
+
+/** Capcom CPS-1 / CPS-2 native arcade raster refresh rate (`59.6374 Hz`). */
+export const CPS_FPS = {
+  num: 596374,
+  den: 10000,
+} as const;
+
+export const CPS_MEDIA_SLOT = {
+  ROMSET: 0,
+  EEPROM: 1,
+} as const;
+
+export const CPS_EEPROM_SIZE_BYTES = 128; // 93C46 Serial EEPROM (64 x 16-bit words)
+
+export type CpsBoardProfile = "auto" | "cps1" | "cps1-qsound" | "cps2";
+export type CpsRotation = "normal" | "tate-cw" | "tate-ccw";
+export type CpsPlayers = 2 | 4;
+export type CpsRegion = "us" | "jp" | "eu";
+
+export interface CpsRuntimeConfig {
+  readonly board: CpsBoardProfile;
+  readonly rotation: CpsRotation;
+  readonly tateRotateControls: boolean;
+  readonly players: CpsPlayers;
+  readonly region: CpsRegion;
+  readonly qsoundEcho: boolean;
+  readonly dipA: number; // 0..=255
+  readonly dipB: number; // 0..=255
+  readonly dipC: number; // 0..=255
+}
+
+export const DEFAULT_CPS_RUNTIME_CONFIG: CpsRuntimeConfig = {
+  board: "auto",
+  rotation: "normal",
+  tateRotateControls: true,
+  players: 2,
+  region: "us",
+  qsoundEcho: true,
+  dipA: 0xff,
+  dipB: 0xff,
+  dipC: 0xff,
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1539,6 +1641,21 @@ export interface CoreInstance {
   getSega32xVideoOptions?(): Sega32xVideoOptions;
   setSega32xConfig?(config: Sega32xRuntimeConfig): void;
   getSega32xConfig?(): Sega32xRuntimeConfig;
+  setNeoGeoConfig?(config: NeoGeoRuntimeConfig): void;
+  getNeoGeoConfig?(): NeoGeoRuntimeConfig;
+  setNeoGeoMachineMode?(machineMode: NeoGeoMachineMode): void;
+  setNeoGeoRegion?(region: NeoGeoRegion): void;
+  setNeoGeoVideoOptions?(cropOverscan: boolean, spriteLimit: boolean): void;
+  setNeoGeoBiosMode?(biosMode: NeoGeoBiosMode): void;
+  setNeoGeoDipSwitches?(dipSwitches: number): void;
+  setCpsConfig?(config: CpsRuntimeConfig): void;
+  getCpsConfig?(): CpsRuntimeConfig;
+  setCpsBoard?(board: CpsBoardProfile): void;
+  setCpsRotation?(rotation: CpsRotation, tateRotateControls?: boolean): void;
+  setCpsPlayers?(players: CpsPlayers): void;
+  setCpsRegion?(region: CpsRegion): void;
+  setCpsQsoundEcho?(enabled: boolean): void;
+  setCpsDips?(dipA: number, dipB: number, dipC: number): void;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1592,6 +1709,8 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "dc",
   "saturn",
   "32x",
+  "neogeo",
+  "cps",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1630,6 +1749,10 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "dc";
     case SystemId.Saturn:
       return "saturn";
+    case SystemId.NeoGeo:
+      return "neogeo";
+    case SystemId.Cps:
+      return "cps";
     case SystemId.Sega32x:
       return "32x";
   }
@@ -1671,6 +1794,10 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Dc;
     case "saturn":
       return SystemId.Saturn;
+    case "neogeo":
+      return SystemId.NeoGeo;
+    case "cps":
+      return SystemId.Cps;
     case "32x":
       return SystemId.Sega32x;
   }
@@ -1840,6 +1967,20 @@ export function detectSystemFromMedia(
         return "sms";
       }
     }
+    // SNK Neo Geo unencrypted .neo container magic ("NEO\x01") or 68k P-ROM header ("NEO-GEO" at $100)
+    if (
+      (headerBytes[0] === 0x4e &&
+        headerBytes[1] === 0x45 &&
+        headerBytes[2] === 0x4f &&
+        headerBytes[3] === 0x01) ||
+      asciiMatchAt(headerBytes, 0x100, "NEO-GEO")
+    ) {
+      return "neogeo";
+    }
+    // Capcom CPS-1 / CPS-2 unencrypted container magic ("CPS1" / "CPS2")
+    if (asciiMatchAt(headerBytes, 0, "CPS1") || asciiMatchAt(headerBytes, 0, "CPS2")) {
+      return "cps";
+    }
   }
 
   if (lower.endsWith(".cso")) return "psp";
@@ -1930,6 +2071,12 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   }
   if (lower.endsWith(".32x")) {
     return "32x";
+  }
+  if (lower.endsWith(".neo")) {
+    return "neogeo";
+  }
+  if (lower.endsWith(".cps") || lower.endsWith(".cps1") || lower.endsWith(".cps2")) {
+    return "cps";
   }
   return null;
 }
@@ -2168,6 +2315,27 @@ export function detectMediaSlotForFilename(
       return SEGA32X_MEDIA_SLOT.SAVE;
     }
     return SEGA32X_MEDIA_SLOT.CARTRIDGE;
+  }
+  if (slug === "neogeo") {
+    if (lower.endsWith(".nv") || lower.endsWith(".nvram") || lower.includes("nvram")) {
+      return NEOGEO_MEDIA_SLOT.NVRAM;
+    }
+    if (lower.endsWith(".mem") || lower.endsWith(".mcr") || lower.endsWith(".sav") || lower.endsWith(".srm")) {
+      return NEOGEO_MEDIA_SLOT.MEMCARD;
+    }
+    return NEOGEO_MEDIA_SLOT.CART;
+  }
+  if (slug === "cps") {
+    if (
+      lower.endsWith(".eep") ||
+      lower.endsWith(".nv") ||
+      lower.endsWith(".nvram") ||
+      lower.endsWith(".sav") ||
+      lower.endsWith(".srm")
+    ) {
+      return CPS_MEDIA_SLOT.EEPROM;
+    }
+    return CPS_MEDIA_SLOT.ROMSET;
   }
   return 0;
 }

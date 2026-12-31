@@ -6,6 +6,11 @@ import {
   createZeroRumbleState,
   type CassetteStatus,
   type CheatEntry,
+  type CpsBoardProfile,
+  type CpsPlayers,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type Dc3dScale,
   type DcCableKind,
   type DcMaplePorts,
@@ -40,6 +45,10 @@ import {
   type N64VideoOptions,
   type Nds3dScale,
   type NdsRuntimeConfig,
+  type NeoGeoBiosMode,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -164,6 +173,8 @@ export interface WorkerReadyEvent {
   readonly dcConfig?: DcRuntimeConfig;
   readonly saturnConfig?: SaturnRuntimeConfig;
   readonly sega32xConfig?: Sega32xRuntimeConfig;
+  readonly neogeoConfig?: NeoGeoRuntimeConfig;
+  readonly cpsConfig?: CpsRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -312,6 +323,26 @@ export interface Sega32xRegionUpdatedEvent {
   readonly nativeFpsDen: number;
 }
 
+export interface NeoGeoConfigUpdatedEvent {
+  readonly config: NeoGeoRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface NeoGeoMachineModeUpdatedEvent {
+  readonly machineMode: NeoGeoMachineMode;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface CpsConfigUpdatedEvent {
+  readonly config: CpsRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -391,6 +422,19 @@ export interface WorkerClientCallbacks {
   onSega32xPadModeUpdated?(mode: Sega32xPadMode): void;
   onSega32xVideoOptionsUpdated?(options: Sega32xVideoOptions): void;
   onSega32xWasmJitUpdated?(enabled: boolean): void;
+  onNeoGeoConfigUpdated?(ev: NeoGeoConfigUpdatedEvent): void;
+  onNeoGeoMachineModeUpdated?(ev: NeoGeoMachineModeUpdatedEvent): void;
+  onNeoGeoRegionUpdated?(region: NeoGeoRegion): void;
+  onNeoGeoVideoOptionsUpdated?(ev: { readonly cropOverscan: boolean; readonly spriteLimit: boolean }): void;
+  onNeoGeoBiosModeUpdated?(biosMode: NeoGeoBiosMode): void;
+  onNeoGeoDipSwitchesUpdated?(dipSwitches: number): void;
+  onCpsConfigUpdated?(ev: CpsConfigUpdatedEvent): void;
+  onCpsBoardUpdated?(board: CpsBoardProfile): void;
+  onCpsRotationUpdated?(ev: { readonly rotation: CpsRotation; readonly tateRotateControls: boolean }): void;
+  onCpsPlayersUpdated?(players: CpsPlayers): void;
+  onCpsRegionUpdated?(region: CpsRegion): void;
+  onCpsQsoundEchoUpdated?(enabled: boolean): void;
+  onCpsDipsUpdated?(ev: { readonly dipA: number; readonly dipB: number; readonly dipC: number }): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -1016,6 +1060,58 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-32x-wasm-jit", enabled });
   }
 
+  setNeoGeoConfig(config: NeoGeoRuntimeConfig): void {
+    this.post({ type: "set-neogeo-config", config });
+  }
+
+  setNeoGeoMachineMode(machineMode: NeoGeoMachineMode): void {
+    this.post({ type: "set-neogeo-machine-mode", machineMode });
+  }
+
+  setNeoGeoRegion(region: NeoGeoRegion): void {
+    this.post({ type: "set-neogeo-region", region });
+  }
+
+  setNeoGeoVideoOptions(cropOverscan: boolean, spriteLimit: boolean): void {
+    this.post({ type: "set-neogeo-video-options", cropOverscan, spriteLimit });
+  }
+
+  setNeoGeoBiosMode(biosMode: NeoGeoBiosMode): void {
+    this.post({ type: "set-neogeo-bios-mode", biosMode });
+  }
+
+  setNeoGeoDipSwitches(dipSwitches: number): void {
+    this.post({ type: "set-neogeo-dip-switches", dipSwitches });
+  }
+
+  setCpsConfig(config: CpsRuntimeConfig): void {
+    this.post({ type: "set-cps-config", config });
+  }
+
+  setCpsBoard(board: CpsBoardProfile): void {
+    this.post({ type: "set-cps-board", board });
+  }
+
+  setCpsRotation(rotation: CpsRotation, tateRotateControls?: boolean): void {
+    this.post({ type: "set-cps-rotation", rotation, tateRotateControls });
+  }
+
+  setCpsPlayers(players: CpsPlayers): void {
+    this.post({ type: "set-cps-players", players });
+  }
+
+  setCpsRegion(region: CpsRegion): void {
+    this.post({ type: "set-cps-region", region });
+  }
+
+  setCpsQsoundEcho(enabled: boolean): void {
+    this.post({ type: "set-cps-qsound-echo", enabled });
+  }
+
+  setCpsDips(dipA: number, dipB: number, dipC: number): void {
+    this.post({ type: "set-cps-dips", dipA, dipB, dipC });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1296,6 +1392,8 @@ export class EmulatorWorkerClient {
           dcConfig: msg.dcConfig,
           saturnConfig: msg.saturnConfig,
           sega32xConfig: msg.sega32xConfig,
+          neogeoConfig: msg.neogeoConfig,
+          cpsConfig: msg.cpsConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1835,6 +1933,95 @@ export class EmulatorWorkerClient {
 
       case "32x-wasm-jit-updated": {
         this.callbacks.onSega32xWasmJitUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "neogeo-config-updated": {
+        this.callbacks.onNeoGeoConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "neogeo-machine-mode-updated": {
+        this.callbacks.onNeoGeoMachineModeUpdated?.({
+          machineMode: msg.machineMode,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "neogeo-region-updated": {
+        this.callbacks.onNeoGeoRegionUpdated?.(msg.region);
+        break;
+      }
+
+      case "neogeo-video-options-updated": {
+        this.callbacks.onNeoGeoVideoOptionsUpdated?.({
+          cropOverscan: msg.cropOverscan,
+          spriteLimit: msg.spriteLimit,
+        });
+        break;
+      }
+
+      case "neogeo-bios-mode-updated": {
+        this.callbacks.onNeoGeoBiosModeUpdated?.(msg.biosMode);
+        break;
+      }
+
+      case "neogeo-dip-switches-updated": {
+        this.callbacks.onNeoGeoDipSwitchesUpdated?.(msg.dipSwitches);
+        break;
+      }
+
+      case "cps-config-updated": {
+        this.callbacks.onCpsConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "cps-board-updated": {
+        this.callbacks.onCpsBoardUpdated?.(msg.board);
+        break;
+      }
+
+      case "cps-rotation-updated": {
+        this.callbacks.onCpsRotationUpdated?.({
+          rotation: msg.rotation,
+          tateRotateControls: msg.tateRotateControls,
+        });
+        break;
+      }
+
+      case "cps-players-updated": {
+        this.callbacks.onCpsPlayersUpdated?.(msg.players);
+        break;
+      }
+
+      case "cps-region-updated": {
+        this.callbacks.onCpsRegionUpdated?.(msg.region);
+        break;
+      }
+
+      case "cps-qsound-echo-updated": {
+        this.callbacks.onCpsQsoundEchoUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "cps-dips-updated": {
+        this.callbacks.onCpsDipsUpdated?.({
+          dipA: msg.dipA,
+          dipB: msg.dipB,
+          dipC: msg.dipC,
+        });
         break;
       }
 

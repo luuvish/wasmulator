@@ -5,6 +5,7 @@
 // Pin to OPFS Library / eviction, and local BYO Firmware / BIOS / DSP / OPL4 wavebank management.
 
 import {
+  CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DEFAULT_MSX_EXPANSION_AUDIO,
   GB_MEDIA_SLOT,
@@ -13,6 +14,7 @@ import {
   MSX_MEDIA_SLOT,
   N64_MEDIA_SLOT,
   NDS_MEDIA_SLOT,
+  NEOGEO_MEDIA_SLOT,
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
@@ -24,6 +26,10 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_SIZES_MB,
   type CassetteStatus,
+  type CpsBoardProfile,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type DcCableKind,
   type DcRegion,
   type DcRuntimeConfig,
@@ -37,6 +43,9 @@ import {
   type MsxRegion,
   type N64Region,
   type N64RuntimeConfig,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -74,6 +83,7 @@ import {
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
   formatNdsFirmwareStatus,
+  formatNeoGeoFirmwareStatus,
   formatPc88FirmwareStatus,
   formatPc88SubDiskOptionLabel,
   formatPc98CowStatsSummary,
@@ -87,6 +97,7 @@ import {
   formatSmsFirmwareStatus,
   formatSnesDspFirmwareStatus,
   formatX68kFirmwareStatus,
+  CPS_DIRECT_BOOT_BADGE,
   MD_DIRECT_BOOT_BADGE,
   N64_HLE_PIF_BOOT_BADGE,
 } from "../shell-policy.js";
@@ -136,6 +147,8 @@ export interface StoragePanelState {
   dcConfig?: DcRuntimeConfig | null;
   saturnConfig?: SaturnRuntimeConfig | null;
   sega32xConfig?: Sega32xRuntimeConfig | null;
+  neogeoConfig?: NeoGeoRuntimeConfig | null;
+  cpsConfig?: CpsRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -192,6 +205,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     dcConfig: null,
     saturnConfig: null,
     sega32xConfig: null,
+    neogeoConfig: null,
+    cpsConfig: null,
     stateSlots: [1, 2, 3, 4].map((slot) => ({ slot, present: false })),
     pinnedFiles: [],
     firmwareSlots: [],
@@ -230,6 +245,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isDc = this.state.systemSlug === "dc";
     const isSaturn = this.state.systemSlug === "saturn";
     const is32x = this.state.systemSlug === "32x";
+    const isNeoGeo = this.state.systemSlug === "neogeo";
+    const isCps = this.state.systemSlug === "cps";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -271,6 +288,9 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const sega32xFwStatus = is32x
       ? formatSega32xFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const neogeoFwStatus = isNeoGeo
+      ? formatNeoGeoFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const x68kFwStatus = isX68k
       ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
@@ -835,6 +855,77 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const ngModeVal = this.state.neogeoConfig?.machineMode ?? "aes";
+    const ngRegionVal = this.state.neogeoConfig?.region ?? "us";
+    const neogeoConfigHtml =
+      isNeoGeo && neogeoFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="neogeo-config-card">
+            <h4>SNK Neo Geo Mode, BIOS &amp; Memory Card / MVS NVRAM</h4>
+            <div class="wmul-field">
+              <label for="wmul-neogeo-storage-mode">Machine Mode</label>
+              <select id="wmul-neogeo-storage-mode" class="wmul-select" data-el="neogeo-storage-mode">
+                <option value="aes" ${ngModeVal === "aes" ? "selected" : ""}>AES Home Console (59.60 Hz)</option>
+                <option value="mvs" ${ngModeVal === "mvs" ? "selected" : ""}>MVS Arcade System (59.19 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-neogeo-storage-region">Region</label>
+              <select id="wmul-neogeo-storage-region" class="wmul-select" data-el="neogeo-storage-region">
+                <option value="us" ${ngRegionVal === "us" ? "selected" : ""}>USA / Export</option>
+                <option value="jp" ${ngRegionVal === "jp" ? "selected" : ""}>Japan</option>
+                <option value="eu" ${ngRegionVal === "eu" ? "selected" : ""}>Europe</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${neogeoFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="neogeo-hle-badge" role="status">
+              ${escapeHtml(neogeoFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(neogeoFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Drop unencrypted <code>.neo</code>, <code>.zip</code>, or multi-file P/C/S/M/V sets (&gt;64 MiB sets stream via <code>FileReaderSync</code>; strictly zero decryption keys). AES 2 KiB Memory Card &amp; MVS 64 KiB NVRAM persist automatically to OPFS.</p>
+          </div>
+        `
+        : "";
+
+    const cpsBoardVal = this.state.cpsConfig?.board ?? "auto";
+    const cpsRotVal = this.state.cpsConfig?.rotation ?? "normal";
+    const cpsRegionVal = this.state.cpsConfig?.region ?? "us";
+    const cpsConfigHtml = isCps
+      ? `
+          <div class="wmul-port-card" data-el="cps-config-card">
+            <h4>Capcom CPS-1 / CPS-2 Board, TATE &amp; 93C46 EEPROM</h4>
+            <div class="wmul-field">
+              <label for="wmul-cps-storage-board">Board Profile</label>
+              <select id="wmul-cps-storage-board" class="wmul-select" data-el="cps-storage-board">
+                <option value="auto" ${cpsBoardVal === "auto" ? "selected" : ""}>Auto</option>
+                <option value="cps1" ${cpsBoardVal === "cps1" ? "selected" : ""}>CPS-1 (10 MHz · YM2151 + OKI6295)</option>
+                <option value="cps1-qsound" ${cpsBoardVal === "cps1-qsound" ? "selected" : ""}>CPS-1 QSound (12 MHz · HLE QSound)</option>
+                <option value="cps2" ${cpsBoardVal === "cps2" ? "selected" : ""}>CPS-2 (16 MHz · HLE QSound)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-cps-storage-rotation">Display Orientation</label>
+              <select id="wmul-cps-storage-rotation" class="wmul-select" data-el="cps-storage-rotation">
+                <option value="normal" ${cpsRotVal === "normal" ? "selected" : ""}>Normal 0° (384×224 · 4:3)</option>
+                <option value="tate-cw" ${cpsRotVal === "tate-cw" ? "selected" : ""}>TATE 90° CW (224×384 · 3:4)</option>
+                <option value="tate-ccw" ${cpsRotVal === "tate-ccw" ? "selected" : ""}>TATE 270° CCW (224×384 · 3:4)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-cps-storage-region">Region</label>
+              <select id="wmul-cps-storage-region" class="wmul-select" data-el="cps-storage-region">
+                <option value="us" ${cpsRegionVal === "us" ? "selected" : ""}>USA / World</option>
+                <option value="jp" ${cpsRegionVal === "jp" ? "selected" : ""}>Japan</option>
+                <option value="eu" ${cpsRegionVal === "eu" ? "selected" : ""}>Europe</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--hle" data-el="cps-direct-badge" role="status">
+              ${escapeHtml(CPS_DIRECT_BOOT_BADGE)}
+            </div>
+            <p class="wmul-hint">Drop unencrypted/decrypted <code>.cps</code>, <code>.cps1</code>, <code>.cps2</code>, <code>.zip</code>, or multi-file ROM sets (zero Kabuki/CPS-2 XOR keys; zero QSound DSP ROMs). 93C46 Serial EEPROM / Board NVRAM persists automatically to OPFS.</p>
+          </div>
+        `
+      : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -870,7 +961,11 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isSaturn &&
                     (slot.slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL ||
                       slot.slotId === SATURN_MEDIA_SLOT.BUP_CART)) ||
-                  (is32x && slot.slotId === SEGA32X_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)));
+                  (is32x && slot.slotId === SEGA32X_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
+                  (isNeoGeo &&
+                    (slot.slotId === NEOGEO_MEDIA_SLOT.MEMCARD ||
+                      slot.slotId === NEOGEO_MEDIA_SLOT.NVRAM)) ||
+                  (isCps && slot.slotId === CPS_MEDIA_SLOT.EEPROM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -917,6 +1012,14 @@ export class WmulStoragePanelElement extends HTMLElement {
                                                 slot.slotId === SEGA32X_MEDIA_SLOT.SAVE &&
                                                 this.state.mediaName
                                               ? `Auto OPFS 32X Battery SRAM / EEPROM (${slot.extensions.join(", ")})`
+                                              : isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.MEMCARD
+                                                ? `Auto OPFS 2 KiB AES Memory Card (neogeo-memcard.mem)`
+                                                : isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.NVRAM
+                                                  ? `Auto OPFS 64 KiB MVS Backup NVRAM (neogeo-mvs-nvram.sav)`
+                                                  : isCps &&
+                                                      slot.slotId === CPS_MEDIA_SLOT.EEPROM &&
+                                                      this.state.mediaName
+                                                    ? `Auto OPFS 93C46 Serial EEPROM / Board NVRAM (${slot.extensions.join(", ")})`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1028,7 +1131,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                     <div class="wmul-row">
                       <label class="wmul-btn">
                         ${loadLabel}
-                        <input type="file" ${(isDc && slot.slotId === DC_MEDIA_SLOT.DISC) || (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) ? "multiple " : ""}hidden accept="${isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC ? `${accept},.wav,.raw` : accept}" data-slot-upload="${slot.slotId}" />
+                        <input type="file" ${(isDc && slot.slotId === DC_MEDIA_SLOT.DISC) || (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) || (isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.CART) || (isCps && slot.slotId === CPS_MEDIA_SLOT.ROMSET) ? "multiple " : ""}hidden accept="${isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC ? `${accept},.wav,.raw` : accept}" data-slot-upload="${slot.slotId}" />
                       </label>
                       ${
                         canExportSlot
@@ -1227,6 +1330,16 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const neogeoFwNoticeHtml =
+      isNeoGeo && neogeoFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${neogeoFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="neogeo-fw-hle-notice" role="status">
+            ${escapeHtml(neogeoFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(neogeoFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1283,6 +1396,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${dcConfigHtml}
         ${saturnConfigHtml}
         ${sega32xConfigHtml}
+        ${neogeoConfigHtml}
+        ${cpsConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1327,6 +1442,7 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${dcFwNoticeHtml}
         ${saturnFwNoticeHtml}
         ${sega32xFwNoticeHtml}
+        ${neogeoFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -1504,6 +1620,31 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLSelectElement>('[data-el="32x-storage-region"]')?.addEventListener("change", (ev) => {
       const region = (ev.target as HTMLSelectElement).value as Sega32xRegion;
       this.emit("wmul:32x-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="neogeo-storage-mode"]')?.addEventListener("change", (ev) => {
+      const machineMode = (ev.target as HTMLSelectElement).value as NeoGeoMachineMode;
+      this.emit("wmul:neogeo-machine-mode-change", { machineMode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="neogeo-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as NeoGeoRegion;
+      this.emit("wmul:neogeo-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-storage-board"]')?.addEventListener("change", (ev) => {
+      const board = (ev.target as HTMLSelectElement).value as CpsBoardProfile;
+      this.emit("wmul:cps-board-change", { board });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-storage-rotation"]')?.addEventListener("change", (ev) => {
+      const rotation = (ev.target as HTMLSelectElement).value as CpsRotation;
+      this.emit("wmul:cps-rotation-change", { rotation });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="cps-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as CpsRegion;
+      this.emit("wmul:cps-region-change", { region });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

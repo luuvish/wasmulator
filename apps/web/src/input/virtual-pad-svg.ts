@@ -7,6 +7,7 @@
 
 import type {
   MdPadMode,
+  NeoGeoMachineMode,
   PcePadMode,
   SaturnPadMode,
   Sega32xPadMode,
@@ -22,6 +23,7 @@ export interface VirtualPadOptions {
   readonly saturnPadMode?: SaturnPadMode;
   readonly smsProfile?: SmsProfile;
   readonly x68kJoypadMode?: X68kJoypadMode;
+  readonly neogeoMachineMode?: NeoGeoMachineMode;
 }
 
 export interface VirtualPadHitRect {
@@ -101,6 +103,50 @@ export function deriveVirtualPadLayout(
       hasRightAnalogStick: false,
       actionButtons,
       centerButtons,
+    };
+  }
+
+  if (descriptor.slug === "neogeo") {
+    const centerButtons =
+      options?.neogeoMachineMode === "mvs"
+        ? ["SELECT", "COIN", "START", "SERVICE", "TEST"]
+        : ["SELECT", "COIN", "START"];
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "A", label: "A", cx: 24, cy: 114, r: 18 },
+        { id: "B", label: "B", cx: 60, cy: 86, r: 18 },
+        { id: "C", label: "C", cx: 98, cy: 64, r: 18 },
+        { id: "D", label: "D", cx: 138, cy: 52, r: 18 },
+      ],
+      centerButtons,
+    };
+  }
+
+  if (descriptor.slug === "cps") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "LP", label: "LP", cx: 30, cy: 52, r: 20 },
+        { id: "MP", label: "MP", cx: 80, cy: 52, r: 20 },
+        { id: "HP", label: "HP", cx: 130, cy: 52, r: 20 },
+        { id: "LK", label: "LK", cx: 30, cy: 108, r: 20 },
+        { id: "MK", label: "MK", cx: 80, cy: 108, r: 20 },
+        { id: "HK", label: "HK", cx: 130, cy: 108, r: 20 },
+      ],
+      centerButtons: ["COIN", "START"],
     };
   }
 

@@ -3,10 +3,14 @@
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
 import {
+  CPS_EEPROM_SIZE_BYTES,
+  CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DC_VMU_SIZE_BYTES,
+  DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_NEOGEO_RUNTIME_CONFIG,
   DEFAULT_SATURN_RUNTIME_CONFIG,
   DEFAULT_SATURN_VIDEO_OPTIONS,
   DEFAULT_SEGA32X_RUNTIME_CONFIG,
@@ -35,6 +39,9 @@ import {
   GBA_FIRMWARE_KEYS,
   MSX_MEDIA_SLOT,
   NDS_FIRMWARE_KEYS,
+  NEOGEO_MEDIA_SLOT,
+  NEOGEO_MEMCARD_SIZE_BYTES,
+  NEOGEO_MVS_NVRAM_SIZE_BYTES,
   PC88_FIRMWARE_KEYS,
   PC88_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
@@ -51,6 +58,11 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
+  type CpsBoardProfile,
+  type CpsPlayers,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type Dc3dScale,
   type DcCableKind,
   type DcMaplePorts,
@@ -79,6 +91,10 @@ import {
   type Nds3dScale,
   type NdsDualScreenLayout,
   type NdsRuntimeConfig,
+  type NeoGeoBiosMode,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88MachineProfile,
   type Pc88RuntimeConfig,
@@ -121,13 +137,16 @@ import { cloneGbDmgPalette, describeSecondaryDisplay } from "../renderer/calibra
 import {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
+  formatNeoGeoFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
+  NEOGEO_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
   type DcFirmwareStatusSummary,
+  type NeoGeoFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
   type Sega32xFirmwareStatusSummary,
@@ -136,13 +155,16 @@ import {
 export {
   DC_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
+  formatNeoGeoFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
+  NEOGEO_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
   type DcFirmwareStatusSummary,
+  type NeoGeoFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
   type SaturnFirmwareStatusSummary,
   type Sega32xFirmwareStatusSummary,
@@ -604,16 +626,19 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "dc") return dcVmuFilename(0);
   if (systemSlug === "saturn") return saturnInternalBupFilename();
   if (systemSlug === "32x") return sega32xBatterySaveFilename(mediaKey);
+  if (systemSlug === "neogeo") return neogeoMemcardFilename();
+  if (systemSlug === "cps") return cpsEepromFilename(mediaKey);
   return `${mediaKey}.sav`;
 }
 
 /**
  * Returns whether mounting a primary ROM/disc should load a per-game `${mediaKey}.sav` via
- * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`) and Saturn uses
- * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`) loaded at boot.
+ * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`), Saturn uses
+ * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`), and Neo Geo uses
+ * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.sav`) loaded at boot.
  */
 export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
-  return systemSlug !== "dc" && systemSlug !== "saturn";
+  return systemSlug !== "dc" && systemSlug !== "saturn" && systemSlug !== "neogeo";
 }
 
 export const SATURN_CONFIG_STORAGE_KEY = "wasmulator.saturn.config.v1";
@@ -874,6 +899,197 @@ export function buildSega32xServerConfigPayload(
     sega32xPadMode: config.padMode,
     sega32xCompositeBlend: Boolean(config.videoOptions.compositeBlend),
     useWasmJit: Boolean(config.useWasmJit),
+  };
+}
+
+export const NEOGEO_CONFIG_STORAGE_KEY = "wasmulator.neogeo.config.v1";
+export const CPS_CONFIG_STORAGE_KEY = "wasmulator.cps.config.v1";
+export const CPS_DIRECT_BOOT_BADGE =
+  "Direct Arcade ROM Execution Active (Zero BIOS, Zero XOR Keys, Clean-Room HLE QSound)";
+
+export function neogeoMemcardFilename(): string {
+  return "neogeo-memcard.mem";
+}
+
+export function neogeoNvramFilename(): string {
+  return "neogeo-mvs-nvram.sav";
+}
+
+export function cpsEepromFilename(mediaKey: string): string {
+  return `${mediaKey}.eep`;
+}
+
+export interface InitialNeoGeoSaveSlotEntry {
+  readonly slotId: number;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly writable: true;
+  readonly dirty: false;
+  readonly opfsKey: string;
+}
+
+export function createInitialNeoGeoSaveSlotEntries(
+  persistedSizes?: ReadonlyMap<number, number>,
+): InitialNeoGeoSaveSlotEntry[] {
+  return [
+    {
+      slotId: NEOGEO_MEDIA_SLOT.MEMCARD,
+      name: neogeoMemcardFilename(),
+      sizeBytes: persistedSizes?.get(NEOGEO_MEDIA_SLOT.MEMCARD) ?? NEOGEO_MEMCARD_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: neogeoMemcardFilename(),
+    },
+    {
+      slotId: NEOGEO_MEDIA_SLOT.NVRAM,
+      name: neogeoNvramFilename(),
+      sizeBytes: persistedSizes?.get(NEOGEO_MEDIA_SLOT.NVRAM) ?? NEOGEO_MVS_NVRAM_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: neogeoNvramFilename(),
+    },
+  ];
+}
+
+export function createInitialCpsEepromSlotEntry(
+  mediaKey: string,
+  persistedSize?: number,
+): InitialNeoGeoSaveSlotEntry {
+  const filename = cpsEepromFilename(mediaKey);
+  return {
+    slotId: CPS_MEDIA_SLOT.EEPROM,
+    name: filename,
+    sizeBytes: persistedSize ?? CPS_EEPROM_SIZE_BYTES,
+    writable: true,
+    dirty: false,
+    opfsKey: filename,
+  };
+}
+
+export function resolveNeoGeoRuntimeConfig(
+  persisted: Partial<NeoGeoRuntimeConfig> | null | undefined,
+): NeoGeoRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_NEOGEO_RUNTIME_CONFIG };
+  }
+  const machineMode: NeoGeoMachineMode = persisted.machineMode === "mvs" ? "mvs" : "aes";
+  const region: NeoGeoRegion =
+    persisted.region === "jp" || persisted.region === "eu" ? persisted.region : "us";
+  const cropOverscan =
+    typeof persisted.cropOverscan === "boolean"
+      ? persisted.cropOverscan
+      : DEFAULT_NEOGEO_RUNTIME_CONFIG.cropOverscan;
+  const spriteLimit =
+    typeof persisted.spriteLimit === "boolean"
+      ? persisted.spriteLimit
+      : DEFAULT_NEOGEO_RUNTIME_CONFIG.spriteLimit;
+  const biosMode: NeoGeoBiosMode =
+    persisted.biosMode === "hle" || persisted.biosMode === "bios" ? persisted.biosMode : "auto";
+  const rawDip = Number(persisted.dipSwitches);
+  const dipSwitches = Number.isFinite(rawDip)
+    ? Math.max(0, Math.min(255, Math.trunc(rawDip)))
+    : DEFAULT_NEOGEO_RUNTIME_CONFIG.dipSwitches;
+  return {
+    machineMode,
+    region,
+    cropOverscan,
+    spriteLimit,
+    biosMode,
+    dipSwitches,
+  };
+}
+
+export interface NeoGeoServerConfigPatch {
+  neogeoMachineMode?: NeoGeoMachineMode;
+  neogeoRegion?: NeoGeoRegion;
+  neogeoCropOverscan?: boolean;
+  neogeoSpriteLimit?: boolean;
+  neogeoBiosMode?: NeoGeoBiosMode;
+  neogeoDipSwitches?: number;
+}
+
+export function buildNeoGeoServerConfigPayload(
+  config: NeoGeoRuntimeConfig,
+): NeoGeoServerConfigPatch & Record<string, unknown> {
+  return {
+    neogeoMachineMode: config.machineMode,
+    neogeoRegion: config.region,
+    neogeoCropOverscan: Boolean(config.cropOverscan),
+    neogeoSpriteLimit: Boolean(config.spriteLimit),
+    neogeoBiosMode: config.biosMode,
+    neogeoDipSwitches: config.dipSwitches & 0xff,
+  };
+}
+
+export function resolveCpsRuntimeConfig(
+  persisted: Partial<CpsRuntimeConfig> | null | undefined,
+): CpsRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_CPS_RUNTIME_CONFIG };
+  }
+  const board: CpsBoardProfile =
+    persisted.board === "cps1" ||
+    persisted.board === "cps1-qsound" ||
+    persisted.board === "cps2"
+      ? persisted.board
+      : "auto";
+  const rotation: CpsRotation =
+    persisted.rotation === "tate-cw" || persisted.rotation === "tate-ccw"
+      ? persisted.rotation
+      : "normal";
+  const tateRotateControls =
+    typeof persisted.tateRotateControls === "boolean"
+      ? persisted.tateRotateControls
+      : DEFAULT_CPS_RUNTIME_CONFIG.tateRotateControls;
+  const players: CpsPlayers = persisted.players === 4 ? 4 : 2;
+  const region: CpsRegion =
+    persisted.region === "jp" || persisted.region === "eu" ? persisted.region : "us";
+  const qsoundEcho =
+    typeof persisted.qsoundEcho === "boolean"
+      ? persisted.qsoundEcho
+      : DEFAULT_CPS_RUNTIME_CONFIG.qsoundEcho;
+  const normDip = (raw: unknown, fallback: number): number => {
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(0, Math.min(255, Math.trunc(n))) : fallback;
+  };
+  return {
+    board,
+    rotation,
+    tateRotateControls,
+    players,
+    region,
+    qsoundEcho,
+    dipA: normDip(persisted.dipA, DEFAULT_CPS_RUNTIME_CONFIG.dipA),
+    dipB: normDip(persisted.dipB, DEFAULT_CPS_RUNTIME_CONFIG.dipB),
+    dipC: normDip(persisted.dipC, DEFAULT_CPS_RUNTIME_CONFIG.dipC),
+  };
+}
+
+export interface CpsServerConfigPatch {
+  cpsBoard?: CpsBoardProfile;
+  cpsRotation?: CpsRotation;
+  cpsTateRotateControls?: boolean;
+  cpsPlayers?: CpsPlayers;
+  cpsRegion?: CpsRegion;
+  cpsQsoundEcho?: boolean;
+  cpsDipA?: number;
+  cpsDipB?: number;
+  cpsDipC?: number;
+}
+
+export function buildCpsServerConfigPayload(
+  config: CpsRuntimeConfig,
+): CpsServerConfigPatch & Record<string, unknown> {
+  return {
+    cpsBoard: config.board,
+    cpsRotation: config.rotation,
+    cpsTateRotateControls: Boolean(config.tateRotateControls),
+    cpsPlayers: config.players,
+    cpsRegion: config.region,
+    cpsQsoundEcho: Boolean(config.qsoundEcho),
+    cpsDipA: config.dipA & 0xff,
+    cpsDipB: config.dipB & 0xff,
+    cpsDipC: config.dipC & 0xff,
   };
 }
 
@@ -2029,6 +2245,20 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
         ) {
           return false;
         }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "neogeo" || activeSlug === "cps") {
+    // Keep shared unencrypted .rom / .bin arcade ROM drops on the active Neo Geo / CPS system
+    // rather than auto-switching away to MSX (.rom) or PSX (.bin without PSX header).
+    if (detectedSlug === "msx" && lower.endsWith(".rom")) {
+      return true;
+    }
+    if (detectedSlug === "psx" && lower.endsWith(".bin")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+        return false;
       }
       return true;
     }

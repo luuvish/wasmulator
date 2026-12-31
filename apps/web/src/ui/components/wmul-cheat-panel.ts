@@ -74,7 +74,11 @@ export class WmulCheatPanelElement extends HTMLElement {
                       ? "Run a search to inspect live Sega Saturn 2 MiB SH-2 Work RAM (0x06000000–0x060FFFFF High + 0x00200000–0x002FFFFF Low; mock core stores P1 X/Y at $000000/$000001)."
                       : this.systemSlug === "32x"
                         ? "Run a search to inspect live Sega 32X 68k Work RAM ($FF0000–$FFFFFF) & SH-2 SDRAM (mock core stores P1 X/Y at $0000/$0001)."
-                        : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                        : this.systemSlug === "neogeo"
+                          ? "Run a search to inspect live Neo Geo 64 KiB 68k Work RAM ($100000–$10FFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
+                          : this.systemSlug === "cps"
+                            ? "Run a search to inspect live CPS-1 / CPS-2 64 KiB 68k Work RAM ($FF0000–$FFFFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
+                            : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
       this.systemSlug === "x68k" ||

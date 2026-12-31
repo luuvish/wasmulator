@@ -26,6 +26,7 @@ import {
   type WorkerBlockStorageBridge,
 } from "../storage/block-storage.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
+import { classifyNeoGeoBundleFiles } from "./neogeo-control.js";
 
 export type DcControlMessage = Extract<
   MainToWorkerMessage,
@@ -331,6 +332,8 @@ export interface DcGdiMatchResult<T extends { readonly name: string }> {
 export type DroppedMediaSelection<T extends { readonly name: string }> =
   | { readonly kind: "dc-gdi-bundle"; readonly gdiFile: T; readonly companionFiles: T[] }
   | { readonly kind: "saturn-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "neogeo-rom-bundle"; readonly files: T[] }
+  | { readonly kind: "cps-rom-bundle"; readonly files: T[] }
   | { readonly kind: "single"; readonly file: T };
 
 export interface DcGdiTrackSource {
@@ -447,6 +450,21 @@ export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
         kind: "saturn-cue-bundle",
         cueFile,
         companionFiles: files.filter((f) => f !== cueFile),
+      };
+    }
+  }
+  if (files.length > 1) {
+    const ngClass = classifyNeoGeoBundleFiles(files);
+    if (activeSystem === "neogeo" || ngClass.looksLikeNeoGeoBundle) {
+      return {
+        kind: "neogeo-rom-bundle",
+        files: [...files],
+      };
+    }
+    if (activeSystem === "cps") {
+      return {
+        kind: "cps-rom-bundle",
+        files: [...files],
       };
     }
   }

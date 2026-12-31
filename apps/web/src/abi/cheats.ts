@@ -1239,6 +1239,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports Saturn Action Replay (160XXXXX VVVV 16-bit, 360XXXXX 00VV 8-bit, D0/D1 conditionals) and Raw 2 MiB Work RAM (ADDR:VAL / ADDR:SIZE:VAL).";
     case "32x":
       return "Supports Sega 32X / Mega Drive Pro Action Replay (AAAAAA:VVVV / AAAAAA:VV), Game Genie (XXXX-XXXX), and Raw 68k/SH-2 RAM (ADDR:VAL / ADDR:SIZE:VAL).";
+    case "neogeo":
+      return "Supports Neo Geo Raw 68k Work RAM cheats (ADDR:VAL / ADDR:SIZE:VAL, e.g. 100100:99, 0100:2:03E7) over 64 KiB Work RAM ($100000–$10FFFF).";
+    case "cps":
+      return "Supports CPS-1 / CPS-2 Raw 68k Work RAM cheats (ADDR:VAL / ADDR:SIZE:VAL, e.g. FF0100:99, 0100:2:03E7) over 64 KiB Work RAM ($FF0000–$FFFFFF).";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1279,6 +1283,10 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 16012340 03E7, 36012345 0063, 06012340:2:03E7, 001000:FF)";
     case "32x":
       return "Code (e.g. FF1234:0099, REBT-A6XJ, 0010:99)";
+    case "neogeo":
+      return "Code (e.g. 100100:99, 100100:2:03E7, 0010:FF)";
+    case "cps":
+      return "Code (e.g. FF0100:99, FF0100:2:03E7, 0010:FF)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }

@@ -4,6 +4,11 @@
 import type {
   CassetteStatus,
   CheatEntry,
+  CpsBoardProfile,
+  CpsPlayers,
+  CpsRegion,
+  CpsRotation,
+  CpsRuntimeConfig,
   Dc3dScale,
   DcCableKind,
   DcMaplePorts,
@@ -38,6 +43,10 @@ import type {
   N64VideoOptions,
   Nds3dScale,
   NdsRuntimeConfig,
+  NeoGeoBiosMode,
+  NeoGeoMachineMode,
+  NeoGeoRegion,
+  NeoGeoRuntimeConfig,
   Pc88BootMode,
   Pc88DiskSlotInfo,
   Pc88MachineProfile,
@@ -241,6 +250,19 @@ export type MainToWorkerMessage =
   | { type: "set-32x-pad-mode"; mode: Sega32xPadMode }
   | { type: "set-32x-video-options"; options: Sega32xVideoOptions }
   | { type: "set-32x-wasm-jit"; enabled: boolean }
+  | { type: "set-neogeo-config"; config: NeoGeoRuntimeConfig }
+  | { type: "set-neogeo-machine-mode"; machineMode: NeoGeoMachineMode }
+  | { type: "set-neogeo-region"; region: NeoGeoRegion }
+  | { type: "set-neogeo-video-options"; cropOverscan: boolean; spriteLimit: boolean }
+  | { type: "set-neogeo-bios-mode"; biosMode: NeoGeoBiosMode }
+  | { type: "set-neogeo-dip-switches"; dipSwitches: number }
+  | { type: "set-cps-config"; config: CpsRuntimeConfig }
+  | { type: "set-cps-board"; board: CpsBoardProfile }
+  | { type: "set-cps-rotation"; rotation: CpsRotation; tateRotateControls?: boolean }
+  | { type: "set-cps-players"; players: CpsPlayers }
+  | { type: "set-cps-region"; region: CpsRegion }
+  | { type: "set-cps-qsound-echo"; enabled: boolean }
+  | { type: "set-cps-dips"; dipA: number; dipB: number; dipC: number }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -319,6 +341,8 @@ export type WorkerToMainMessage =
       dcConfig?: DcRuntimeConfig;
       saturnConfig?: SaturnRuntimeConfig;
       sega32xConfig?: Sega32xRuntimeConfig;
+      neogeoConfig?: NeoGeoRuntimeConfig;
+      cpsConfig?: CpsRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -664,6 +688,70 @@ export type WorkerToMainMessage =
   | {
       type: "32x-wasm-jit-updated";
       enabled: boolean;
+    }
+  | {
+      type: "neogeo-config-updated";
+      config: NeoGeoRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "neogeo-machine-mode-updated";
+      machineMode: NeoGeoMachineMode;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "neogeo-region-updated";
+      region: NeoGeoRegion;
+    }
+  | {
+      type: "neogeo-video-options-updated";
+      cropOverscan: boolean;
+      spriteLimit: boolean;
+    }
+  | {
+      type: "neogeo-bios-mode-updated";
+      biosMode: NeoGeoBiosMode;
+    }
+  | {
+      type: "neogeo-dip-switches-updated";
+      dipSwitches: number;
+    }
+  | {
+      type: "cps-config-updated";
+      config: CpsRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "cps-board-updated";
+      board: CpsBoardProfile;
+    }
+  | {
+      type: "cps-rotation-updated";
+      rotation: CpsRotation;
+      tateRotateControls: boolean;
+    }
+  | {
+      type: "cps-players-updated";
+      players: CpsPlayers;
+    }
+  | {
+      type: "cps-region-updated";
+      region: CpsRegion;
+    }
+  | {
+      type: "cps-qsound-echo-updated";
+      enabled: boolean;
+    }
+  | {
+      type: "cps-dips-updated";
+      dipA: number;
+      dipB: number;
+      dipC: number;
     }
   | {
       type: "psp-utility-dialog";

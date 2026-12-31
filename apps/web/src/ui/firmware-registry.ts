@@ -6,6 +6,8 @@ import {
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
+  NEOGEO_BIOS_SIZE_BYTES,
+  NEOGEO_FIRMWARE_KEYS,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
   SATURN_BIOS_SIZE_BYTES,
@@ -20,11 +22,13 @@ import {
 import {
   classifyFirmwareSlotStatus,
   getDcFirmwareSlotHint,
+  getNeoGeoFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
   validateDcFirmwareBytes,
+  validateNeoGeoFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validateSaturnFirmwareBytes,
@@ -37,10 +41,13 @@ export {
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
   getDcFirmwareSlotHint,
+  getNeoGeoFirmwareSlotHint,
   getPc88FirmwareSlotHint,
   getPc98FirmwareSlotHint,
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
+  NEOGEO_BIOS_SIZE_BYTES,
+  NEOGEO_FIRMWARE_KEYS,
   PC98_FIRMWARE_KEYS,
   PC98_FIRMWARE_SIZES,
   SATURN_BIOS_SIZE_BYTES,
@@ -50,6 +57,7 @@ export {
   SEGA32X_BOOT_S_SIZE_BYTES,
   SEGA32X_FIRMWARE_KEYS,
   validateDcFirmwareBytes,
+  validateNeoGeoFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validateSaturnFirmwareBytes,
@@ -132,6 +140,9 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "32x") {
     return getSega32xFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "neogeo") {
+    return getNeoGeoFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -354,6 +365,52 @@ export function formatSega32xFirmwareStatus(
     badgeText: `BYO 32X Boot ROMs Loaded (${loadedKeys.length}/${SEGA32X_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
     noticeText:
       "Optional local BYO 32x-g / 32x-m / 32x-s override HLE per slot while unpopulated slots continue running Clean-Room HLE MARS boot.",
+    loadedKeys,
+  };
+}
+
+export const NEOGEO_HLE_BIOS_BADGE =
+  "Clean-Room HLE Neo Geo BIOS Active (AES / MVS · Zero Proprietary BIOS)";
+
+export interface NeoGeoFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getNeoGeoFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "neogeo-bios",
+      label: "Neo Geo System BIOS ROM (128 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: NEOGEO_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatNeoGeoFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): NeoGeoFirmwareStatusSummary {
+  const loadedKeys = NEOGEO_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Neo Geo BIOS Loaded (128 KiB)",
+      noticeText:
+        "Local BYO Neo Geo System BIOS (128 KiB) is active in OPFS (strictly local, never uploaded; zero proprietary decryption keys). Clear neogeo-bios below to return to Clean-Room HLE BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: NEOGEO_HLE_BIOS_BADGE,
+    noticeText:
+      "Clean-Room HLE Neo Geo BIOS boots unencrypted .neo cartridges and P/C/S/M/V ROM sets out of the box with AES Memory Card & MVS Soft-DIP/NVRAM support (zero proprietary BIOS bytes or encryption keys). Optional local 128 KiB neogeo-bios stays strictly in OPFS.",
     loadedKeys,
   };
 }

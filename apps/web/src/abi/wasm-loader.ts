@@ -10,12 +10,14 @@ import {
   packGbDmgPaletteRgb12,
   resolveDcNativeFps,
   resolveGbDmgPalette,
+  resolveNeoGeoNativeFps,
   resolveSaturnNativeFps,
   resolveSega32xNativeFps,
 } from "../renderer/calibration.js";
 import {
   validateDcFirmwareBytes,
   validateGbBootRomBytes,
+  validateNeoGeoFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
@@ -37,7 +39,9 @@ import {
 } from "./mock-core.js";
 import {
   createZeroRumbleState,
+  CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
+  DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GBA_VIDEO_OPTIONS,
@@ -45,6 +49,7 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
+  DEFAULT_NEOGEO_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -69,6 +74,7 @@ import {
   N64_NTSC_FPS,
   N64_PAL_FPS,
   NDS_MEDIA_SLOT,
+  NEOGEO_MEDIA_SLOT,
   normalizeRumbleState,
   PC88_FPS_15KHZ,
   PC88_FPS_24KHZ,
@@ -99,6 +105,11 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
+  type CpsBoardProfile,
+  type CpsPlayers,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type Dc3dScale,
   type DcCableKind,
   type DcMaplePorts,
@@ -132,6 +143,10 @@ import {
   type N64RuntimeConfig,
   type N64VideoOptions,
   type Nds3dScale,
+  type NeoGeoBiosMode,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -342,6 +357,36 @@ export interface WasmBridgeMachineInstance {
     compositeBlend: boolean,
     useWasmJit: boolean,
   ): void;
+  set_neogeo_config?(
+    machineMode: string,
+    region: string,
+    cropOverscan: boolean,
+    spriteLimit: boolean,
+    biosMode: string,
+    dipSwitches: number,
+  ): void;
+  set_neogeo_machine_mode?(machineMode: string): void;
+  set_neogeo_region?(region: string): void;
+  set_neogeo_video_options?(cropOverscan: boolean, spriteLimit: boolean): void;
+  set_neogeo_bios_mode?(biosMode: string): void;
+  set_neogeo_dip_switches?(dipSwitches: number): void;
+  set_cps_config?(
+    board: string,
+    rotation: string,
+    tateRotateControls: boolean,
+    players: number,
+    region: string,
+    qsoundEcho: boolean,
+    dipA: number,
+    dipB: number,
+    dipC: number,
+  ): void;
+  set_cps_board?(board: string): void;
+  set_cps_rotation?(rotation: string, tateRotateControls: boolean): void;
+  set_cps_players?(players: number): void;
+  set_cps_region?(region: string): void;
+  set_cps_qsound_echo?(enabled: boolean): void;
+  set_cps_dips?(dipA: number, dipB: number, dipC: number): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -476,6 +521,7 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "dc-bios" ||
     key === "dc-flash" ||
     key === "saturn-bios" ||
+    key === "neogeo-bios" ||
     key === "32x-g" ||
     key === "32x-m" ||
     key === "32x-s"
@@ -710,6 +756,8 @@ export class WasmHybridCore implements CoreInstance {
     ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
     videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
   };
+  private neogeoConfig: NeoGeoRuntimeConfig = { ...DEFAULT_NEOGEO_RUNTIME_CONFIG };
+  private cpsConfig: CpsRuntimeConfig = { ...DEFAULT_CPS_RUNTIME_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -738,6 +786,15 @@ export class WasmHybridCore implements CoreInstance {
       // Backup RAM writes are reported by consumeDirtyMediaSlots() and flushed to OPFS.
       this.activeWritableSlotIds.add(SATURN_MEDIA_SLOT.BUP_INTERNAL);
       this.activeWritableSlotIds.add(SATURN_MEDIA_SLOT.BUP_CART);
+    } else if (slug === "neogeo") {
+      // Register AES Memory Card + MVS NVRAM writable slots at boot so first-boot saves flush to OPFS.
+      this.activeWritableSlotIds.add(NEOGEO_MEDIA_SLOT.MEMCARD);
+      if (this.descriptor.mediaSlots.some((s) => s.slotId === NEOGEO_MEDIA_SLOT.NVRAM)) {
+        this.activeWritableSlotIds.add(NEOGEO_MEDIA_SLOT.NVRAM);
+      }
+    } else if (slug === "cps") {
+      // Register 93C46 Serial EEPROM / Board NVRAM writable slot at boot.
+      this.activeWritableSlotIds.add(CPS_MEDIA_SLOT.EEPROM);
     }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
@@ -861,6 +918,51 @@ export class WasmHybridCore implements CoreInstance {
         };
       } catch {
         // Keep default SMS video options
+      }
+    } else if (slug === "neogeo" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          crop_overscan?: boolean;
+          cropOverscan?: boolean;
+          sprite_limit?: boolean;
+          spriteLimit?: boolean;
+        };
+        const cropOverscan =
+          typeof (parsed.crop_overscan ?? parsed.cropOverscan) === "boolean"
+            ? Boolean(parsed.crop_overscan ?? parsed.cropOverscan)
+            : DEFAULT_NEOGEO_RUNTIME_CONFIG.cropOverscan;
+        const spriteLimit =
+          typeof (parsed.sprite_limit ?? parsed.spriteLimit) === "boolean"
+            ? Boolean(parsed.sprite_limit ?? parsed.spriteLimit)
+            : DEFAULT_NEOGEO_RUNTIME_CONFIG.spriteLimit;
+        this.neogeoConfig = { ...this.neogeoConfig, cropOverscan, spriteLimit };
+      } catch {
+        // Keep default Neo Geo video options
+      }
+    } else if (slug === "cps" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          rotation?: string;
+          tate_rotate_controls?: boolean;
+          tateRotateControls?: boolean;
+          qsound_echo?: boolean;
+          qsoundEcho?: boolean;
+        };
+        const rotation: CpsRotation =
+          parsed.rotation === "tate-cw" || parsed.rotation === "tate-ccw"
+            ? parsed.rotation
+            : DEFAULT_CPS_RUNTIME_CONFIG.rotation;
+        const tateRotateControls =
+          typeof (parsed.tate_rotate_controls ?? parsed.tateRotateControls) === "boolean"
+            ? Boolean(parsed.tate_rotate_controls ?? parsed.tateRotateControls)
+            : DEFAULT_CPS_RUNTIME_CONFIG.tateRotateControls;
+        const qsoundEcho =
+          typeof (parsed.qsound_echo ?? parsed.qsoundEcho) === "boolean"
+            ? Boolean(parsed.qsound_echo ?? parsed.qsoundEcho)
+            : DEFAULT_CPS_RUNTIME_CONFIG.qsoundEcho;
+        this.cpsConfig = { ...this.cpsConfig, rotation, tateRotateControls, qsoundEcho };
+      } catch {
+        // Keep default CPS video options
       }
     }
     this.detectRamRegionSize();
@@ -1005,6 +1107,11 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateSega32xFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Sega 32X firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "neogeo") {
+      const check = validateNeoGeoFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Neo Geo firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -2334,6 +2441,163 @@ export class WasmHybridCore implements CoreInstance {
     };
   }
 
+  setNeoGeoMachineMode(machineMode: NeoGeoMachineMode): void {
+    const norm: NeoGeoMachineMode = machineMode === "mvs" ? "mvs" : "aes";
+    this.neogeoConfig = { ...this.neogeoConfig, machineMode: norm };
+    this.bridge.set_neogeo_machine_mode?.(norm);
+    if (this.descriptor.slug === "neogeo") {
+      const fps = resolveNeoGeoNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNeoGeoRegion(region: NeoGeoRegion): void {
+    const norm: NeoGeoRegion = region === "jp" || region === "eu" ? region : "us";
+    this.neogeoConfig = { ...this.neogeoConfig, region: norm };
+    if (typeof this.bridge.set_neogeo_region === "function") {
+      this.bridge.set_neogeo_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNeoGeoVideoOptions(cropOverscan: boolean, spriteLimit: boolean): void {
+    const crop = Boolean(cropOverscan);
+    const limit = Boolean(spriteLimit);
+    this.neogeoConfig = { ...this.neogeoConfig, cropOverscan: crop, spriteLimit: limit };
+    if (typeof this.bridge.set_neogeo_video_options === "function") {
+      this.bridge.set_neogeo_video_options(crop, limit);
+    } else {
+      this.bridge.set_video_options?.(crop, limit);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNeoGeoBiosMode(biosMode: NeoGeoBiosMode): void {
+    const norm: NeoGeoBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.neogeoConfig = { ...this.neogeoConfig, biosMode: norm };
+    this.bridge.set_neogeo_bios_mode?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNeoGeoDipSwitches(dipSwitches: number): void {
+    const norm = Math.max(0, Math.min(255, Math.trunc(Number(dipSwitches) || 0)));
+    this.neogeoConfig = { ...this.neogeoConfig, dipSwitches: norm };
+    this.bridge.set_neogeo_dip_switches?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setNeoGeoConfig(config: NeoGeoRuntimeConfig): void {
+    this.setNeoGeoMachineMode(config.machineMode);
+    this.setNeoGeoRegion(config.region);
+    this.setNeoGeoVideoOptions(config.cropOverscan, config.spriteLimit);
+    this.setNeoGeoBiosMode(config.biosMode);
+    this.setNeoGeoDipSwitches(config.dipSwitches);
+    this.bridge.set_neogeo_config?.(
+      this.neogeoConfig.machineMode,
+      this.neogeoConfig.region,
+      this.neogeoConfig.cropOverscan,
+      this.neogeoConfig.spriteLimit,
+      this.neogeoConfig.biosMode,
+      this.neogeoConfig.dipSwitches,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getNeoGeoConfig(): NeoGeoRuntimeConfig {
+    return { ...this.neogeoConfig };
+  }
+
+  setCpsBoard(board: CpsBoardProfile): void {
+    const norm: CpsBoardProfile =
+      board === "cps1" || board === "cps1-qsound" || board === "cps2" ? board : "auto";
+    this.cpsConfig = { ...this.cpsConfig, board: norm };
+    this.bridge.set_cps_board?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsRotation(rotation: CpsRotation, tateRotateControls?: boolean): void {
+    const normRot: CpsRotation =
+      rotation === "tate-cw" || rotation === "tate-ccw" ? rotation : "normal";
+    const normCtrl =
+      typeof tateRotateControls === "boolean"
+        ? tateRotateControls
+        : this.cpsConfig.tateRotateControls;
+    this.cpsConfig = {
+      ...this.cpsConfig,
+      rotation: normRot,
+      tateRotateControls: normCtrl,
+    };
+    this.bridge.set_cps_rotation?.(normRot, normCtrl);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsPlayers(players: CpsPlayers): void {
+    const norm: CpsPlayers = Number(players) === 4 ? 4 : 2;
+    this.cpsConfig = { ...this.cpsConfig, players: norm };
+    this.bridge.set_cps_players?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsRegion(region: CpsRegion): void {
+    const norm: CpsRegion = region === "jp" || region === "eu" ? region : "us";
+    this.cpsConfig = { ...this.cpsConfig, region: norm };
+    if (typeof this.bridge.set_cps_region === "function") {
+      this.bridge.set_cps_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsQsoundEcho(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.cpsConfig = { ...this.cpsConfig, qsoundEcho: norm };
+    this.bridge.set_cps_qsound_echo?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsDips(dipA: number, dipB: number, dipC: number): void {
+    const a = Math.max(0, Math.min(255, Math.trunc(Number(dipA) || 0)));
+    const b = Math.max(0, Math.min(255, Math.trunc(Number(dipB) || 0)));
+    const c = Math.max(0, Math.min(255, Math.trunc(Number(dipC) || 0)));
+    this.cpsConfig = { ...this.cpsConfig, dipA: a, dipB: b, dipC: c };
+    this.bridge.set_cps_dips?.(a, b, c);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setCpsConfig(config: CpsRuntimeConfig): void {
+    this.setCpsBoard(config.board);
+    this.setCpsRotation(config.rotation, config.tateRotateControls);
+    this.setCpsPlayers(config.players);
+    this.setCpsRegion(config.region);
+    this.setCpsQsoundEcho(config.qsoundEcho);
+    this.setCpsDips(config.dipA, config.dipB, config.dipC);
+    this.bridge.set_cps_config?.(
+      this.cpsConfig.board,
+      this.cpsConfig.rotation,
+      this.cpsConfig.tateRotateControls,
+      this.cpsConfig.players,
+      this.cpsConfig.region,
+      this.cpsConfig.qsoundEcho,
+      this.cpsConfig.dipA,
+      this.cpsConfig.dipB,
+      this.cpsConfig.dipC,
+    );
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getCpsConfig(): CpsRuntimeConfig {
+    return { ...this.cpsConfig };
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -2726,6 +2990,12 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "32x") {
       return this.getMediaBytes(SEGA32X_MEDIA_SLOT.SAVE);
     }
+    if (this.descriptor.slug === "neogeo") {
+      return this.getMediaBytes(NEOGEO_MEDIA_SLOT.MEMCARD);
+    }
+    if (this.descriptor.slug === "cps") {
+      return this.getMediaBytes(CPS_MEDIA_SLOT.EEPROM);
+    }
     return null;
   }
 
@@ -2791,6 +3061,16 @@ export class WasmHybridCore implements CoreInstance {
     } else if (this.descriptor.slug === "32x" && bytes.byteLength > 0) {
       this.bridge.mount_media(SEGA32X_MEDIA_SLOT.SAVE, bytes, true);
       this.mountedWritableSlots.set(SEGA32X_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "neogeo" && bytes.byteLength > 0) {
+      this.bridge.mount_media(NEOGEO_MEDIA_SLOT.MEMCARD, bytes, true);
+      this.activeWritableSlotIds.add(NEOGEO_MEDIA_SLOT.MEMCARD);
+      this.mountedWritableSlots.set(NEOGEO_MEDIA_SLOT.MEMCARD, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "cps" && bytes.byteLength > 0) {
+      this.bridge.mount_media(CPS_MEDIA_SLOT.EEPROM, bytes, true);
+      this.activeWritableSlotIds.add(CPS_MEDIA_SLOT.EEPROM);
+      this.mountedWritableSlots.set(CPS_MEDIA_SLOT.EEPROM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -2876,6 +3156,8 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   dc: "WasmulatorDc",
   saturn: "WasmulatorSaturn",
   "32x": "Wasmulator32x",
+  neogeo: "WasmulatorNeoGeo",
+  cps: "WasmulatorCps",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

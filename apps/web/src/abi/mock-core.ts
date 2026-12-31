@@ -10,7 +10,9 @@ import {
   ggCram12ToRgb888,
   mdCram9ToRgb888,
   pceVceGrb333ToRgb888,
+  resolveCpsDisplayDimensions,
   resolveGbDmgPalette,
+  resolveNeoGeoNativeFps,
   resolveSaturnNativeFps,
   resolveSega32xNativeFps,
   smsCram6ToRgb888,
@@ -18,10 +20,15 @@ import {
 import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
+  createFormattedCpsEeprom,
+  createFormattedNeoGeoMemcard,
+  createFormattedNeoGeoNvram,
   createFormattedPceBram,
   createFormattedSaturnBackupRam,
+  inspectCpsMediaHeader,
   inspectGbCartridgeHeader,
   inspectMdMediaHeader,
+  inspectNeoGeoMediaHeader,
   inspectSega32xMediaHeader,
   inspectSmsMediaHeader,
   normalizePceBramBytes,
@@ -30,6 +37,7 @@ import {
   unpackGbBatteryAndRtc,
   validateDcFirmwareBytes,
   validateGbBootRomBytes,
+  validateNeoGeoFirmwareBytes,
   validatePc88FirmwareBytes,
   validatePc98FirmwareBytes,
   validatePceSysCardBytes,
@@ -127,14 +135,24 @@ import {
 } from "./cheats.js";
 import {
   AXIS_INDEX,
+  CPS_BUTTON_BITS,
   createEmptyInputFrame,
   MIC_FLAG,
+  NEOGEO_BUTTON_BITS,
   PAD_BIT,
   POINTER_FLAG,
   unpackInputFrame,
 } from "./input-frame.js";
+import { rotateCpsDpadBits } from "../worker/cps-control.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
+  CPS_DISPLAY_HEIGHT,
+  CPS_DISPLAY_MAX_HEIGHT,
+  CPS_DISPLAY_MAX_WIDTH,
+  CPS_DISPLAY_WIDTH,
+  CPS_EEPROM_SIZE_BYTES,
+  CPS_FPS,
+  CPS_MEDIA_SLOT,
   createZeroRumbleState,
   DC_BIOS_SIZE_BYTES,
   DC_DISPLAY_HEIGHT,
@@ -147,6 +165,7 @@ import {
   DC_VMU_LCD_HEIGHT,
   DC_VMU_LCD_WIDTH,
   DC_VMU_SIZE_BYTES,
+  DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_GBA_VIDEO_OPTIONS,
@@ -154,6 +173,7 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_N64_VIDEO_OPTIONS,
+  DEFAULT_NEOGEO_RUNTIME_CONFIG,
   DEFAULT_PC88_RUNTIME_CONFIG,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
@@ -232,6 +252,14 @@ import {
   SATURN_DISPLAY_WIDTH,
   SATURN_MEDIA_SLOT,
   SATURN_NTSC_FPS,
+  NEOGEO_AES_FPS,
+  NEOGEO_BIOS_SIZE_BYTES,
+  NEOGEO_DISPLAY_CROPPED_WIDTH,
+  NEOGEO_DISPLAY_HEIGHT,
+  NEOGEO_DISPLAY_WIDTH,
+  NEOGEO_MEDIA_SLOT,
+  NEOGEO_MEMCARD_SIZE_BYTES,
+  NEOGEO_MVS_NVRAM_SIZE_BYTES,
   SEGA32X_BOOT_G_SIZE_BYTES,
   SEGA32X_BOOT_M_SIZE_BYTES,
   SEGA32X_BOOT_S_SIZE_BYTES,
@@ -265,6 +293,11 @@ import {
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
+  type CpsBoardProfile,
+  type CpsPlayers,
+  type CpsRegion,
+  type CpsRotation,
+  type CpsRuntimeConfig,
   type DcCableKind,
   type DcMaplePorts,
   type DcMapleSlotKind,
@@ -304,6 +337,10 @@ import {
   type N64RuntimeConfig,
   type N64VideoOptions,
   type Nds3dScale,
+  type NeoGeoBiosMode,
+  type NeoGeoMachineMode,
+  type NeoGeoRegion,
+  type NeoGeoRuntimeConfig,
   type Pc88BootMode,
   type Pc88DiskSlotInfo,
   type Pc88MachineProfile,
@@ -2268,6 +2305,204 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         defaultRewindStride: 2,
       };
     }
+    case "neogeo": {
+      const neoP1Buttons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "D",
+        "START",
+        "SELECT",
+        "COIN",
+        "SERVICE",
+        "TEST",
+      ];
+      const neoP2Buttons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "D",
+        "START",
+        "SELECT",
+        "COIN",
+      ];
+      return {
+        id: SystemId.NeoGeo,
+        slug: "neogeo",
+        displayName: "SNK Neo Geo (AES / MVS)",
+        nativeFpsNum: NEOGEO_AES_FPS.num,
+        nativeFpsDen: NEOGEO_AES_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "LSPC2 Display",
+            maxWidth: NEOGEO_DISPLAY_WIDTH,
+            maxHeight: NEOGEO_DISPLAY_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Arcade Stick",
+            device: { kind: "gamepad", buttons: neoP1Buttons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Arcade Stick",
+            device: { kind: "gamepad", buttons: neoP2Buttons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: NEOGEO_MEDIA_SLOT.CART,
+            label: "Neo Geo Cartridge (.neo / .zip / P-C-S-M-V)",
+            extensions: [".neo", ".zip", ".bin", ".rom"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: NEOGEO_MEDIA_SLOT.MEMCARD,
+            label: "AES Memory Card (2 KiB)",
+            extensions: [".mem", ".mcr", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: NEOGEO_MEDIA_SLOT.NVRAM,
+            label: "MVS Backup NVRAM (64 KiB)",
+            extensions: [".nv", ".nvram", ".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "neogeo-bios",
+            label: "Neo Geo System BIOS ROM (128 KiB, optional BYO)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: NEOGEO_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "cps": {
+      const cpsP1Buttons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "LP",
+        "MP",
+        "HP",
+        "LK",
+        "MK",
+        "HK",
+        "START",
+        "COIN",
+        "SERVICE",
+        "TEST",
+      ];
+      const cpsOtherButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "LP",
+        "MP",
+        "HP",
+        "LK",
+        "MK",
+        "HK",
+        "START",
+        "COIN",
+      ];
+      return {
+        id: SystemId.Cps,
+        slug: "cps",
+        displayName: "Capcom CPS-1 / CPS-2",
+        nativeFpsNum: CPS_FPS.num,
+        nativeFpsDen: CPS_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "CPS PPU Display",
+            maxWidth: CPS_DISPLAY_MAX_WIDTH,
+            maxHeight: CPS_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Arcade Stick (6-Btn)",
+            device: { kind: "gamepad", buttons: cpsP1Buttons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Arcade Stick (6-Btn)",
+            device: { kind: "gamepad", buttons: cpsOtherButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Player 3 Arcade Stick (4P)",
+            device: { kind: "gamepad", buttons: cpsOtherButtons, axes: [] },
+          },
+          {
+            portId: 3,
+            label: "Player 4 Arcade Stick (4P)",
+            device: { kind: "gamepad", buttons: cpsOtherButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: CPS_MEDIA_SLOT.ROMSET,
+            label: "CPS-1 / CPS-2 ROM Set (.cps / .zip)",
+            extensions: [".cps", ".cps1", ".cps2", ".zip", ".bin", ".rom"],
+            writable: false,
+            required: true,
+            hotSwappable: false,
+          },
+          {
+            slotId: CPS_MEDIA_SLOT.EEPROM,
+            label: "93C46 EEPROM / Board NVRAM",
+            extensions: [".eep", ".nv", ".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
     case "x68k":
       return {
         id: SystemId.X68k,
@@ -2539,6 +2774,10 @@ export class MockCore implements CoreInstance {
     videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
   };
   private sega32xLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
+  private neogeoConfig: NeoGeoRuntimeConfig = { ...DEFAULT_NEOGEO_RUNTIME_CONFIG };
+  private neogeoLastButtons: [number, number] = [0, 0];
+  private cpsConfig: CpsRuntimeConfig = { ...DEFAULT_CPS_RUNTIME_CONFIG };
+  private cpsLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -2668,6 +2907,30 @@ export class MockCore implements CoreInstance {
     } else if (slug === "32x") {
       this.width = SEGA32X_DISPLAY_WIDTH;
       this.height = SEGA32X_DISPLAY_HEIGHT;
+    } else if (slug === "neogeo") {
+      this.width = NEOGEO_DISPLAY_WIDTH;
+      this.height = NEOGEO_DISPLAY_HEIGHT;
+      this.mediaSlots.set(NEOGEO_MEDIA_SLOT.MEMCARD, {
+        name: "neogeo-memcard.mem",
+        bytes: createFormattedNeoGeoMemcard(NEOGEO_MEMCARD_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+      this.mediaSlots.set(NEOGEO_MEDIA_SLOT.NVRAM, {
+        name: "neogeo-mvs-nvram.sav",
+        bytes: createFormattedNeoGeoNvram(NEOGEO_MVS_NVRAM_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "cps") {
+      this.width = CPS_DISPLAY_WIDTH;
+      this.height = CPS_DISPLAY_HEIGHT;
+      this.mediaSlots.set(CPS_MEDIA_SLOT.EEPROM, {
+        name: "cps-eeprom.eep",
+        bytes: createFormattedCpsEeprom(CPS_EEPROM_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -2781,12 +3044,50 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
+      if (this.descriptor.slug === "cps") {
+        this.mediaSlots.set(CPS_MEDIA_SLOT.EEPROM, {
+          name,
+          bytes: copy.byteLength > 0 ? copy : createFormattedCpsEeprom(CPS_EEPROM_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      }
       this.batteryDirty = false;
       return;
+    }
+
+    if (
+      this.descriptor.slug === "neogeo" &&
+      (slotId === NEOGEO_MEDIA_SLOT.MEMCARD || slotId === NEOGEO_MEDIA_SLOT.NVRAM)
+    ) {
+      const defaultBuf =
+        slotId === NEOGEO_MEDIA_SLOT.MEMCARD
+          ? createFormattedNeoGeoMemcard(NEOGEO_MEMCARD_SIZE_BYTES)
+          : createFormattedNeoGeoNvram(NEOGEO_MVS_NVRAM_SIZE_BYTES);
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: copy.byteLength > 0 ? copy : defaultBuf,
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    }
+
+    if (this.descriptor.slug === "neogeo" && slotId === NEOGEO_MEDIA_SLOT.CART) {
+      void inspectNeoGeoMediaHeader(name, copy);
+    }
+
+    if (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) {
+      const info = inspectCpsMediaHeader(name, copy);
+      if (this.cpsConfig.board === "auto" && info.suggestedBoard !== "auto") {
+        this.cpsConfig = { ...this.cpsConfig, board: info.suggestedBoard };
+      }
     }
 
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
@@ -2965,7 +3266,8 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.SAVE_RAM) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
     ) {
       this.batteryRam.fill(0);
       if (this.descriptor.slug === "gb") {
@@ -3046,6 +3348,11 @@ export class MockCore implements CoreInstance {
       const check = validateSega32xFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Sega 32X firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "neogeo") {
+      const check = validateNeoGeoFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Neo Geo firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -3722,6 +4029,136 @@ export class MockCore implements CoreInstance {
     return this.sega32xLastEffectiveButtons[port & 3] ?? 0;
   }
 
+  setNeoGeoMachineMode(machineMode: NeoGeoMachineMode): void {
+    const norm: NeoGeoMachineMode = machineMode === "mvs" ? "mvs" : "aes";
+    this.neogeoConfig = { ...this.neogeoConfig, machineMode: norm };
+    if (this.descriptor.slug === "neogeo") {
+      const fps = resolveNeoGeoNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  setNeoGeoRegion(region: NeoGeoRegion): void {
+    const norm: NeoGeoRegion = region === "jp" || region === "eu" ? region : "us";
+    this.neogeoConfig = { ...this.neogeoConfig, region: norm };
+  }
+
+  setNeoGeoVideoOptions(cropOverscan: boolean, spriteLimit: boolean): void {
+    const crop = Boolean(cropOverscan);
+    const limit = Boolean(spriteLimit);
+    this.neogeoConfig = { ...this.neogeoConfig, cropOverscan: crop, spriteLimit: limit };
+    if (this.descriptor.slug === "neogeo") {
+      this.width = crop ? NEOGEO_DISPLAY_CROPPED_WIDTH : NEOGEO_DISPLAY_WIDTH;
+      this.height = NEOGEO_DISPLAY_HEIGHT;
+      this.p1X = this.p1X % this.width;
+      this.p2X = this.p2X % this.width;
+      this.renderCurrentSurface(this.neogeoLastButtons[0], this.neogeoLastButtons[1]);
+    }
+  }
+
+  setNeoGeoBiosMode(biosMode: NeoGeoBiosMode): void {
+    const norm: NeoGeoBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.neogeoConfig = { ...this.neogeoConfig, biosMode: norm };
+  }
+
+  setNeoGeoDipSwitches(dipSwitches: number): void {
+    const norm = Math.max(0, Math.min(255, Math.trunc(Number(dipSwitches) || 0)));
+    this.neogeoConfig = { ...this.neogeoConfig, dipSwitches: norm };
+  }
+
+  setNeoGeoConfig(config: NeoGeoRuntimeConfig): void {
+    this.setNeoGeoMachineMode(config.machineMode);
+    this.setNeoGeoRegion(config.region);
+    this.setNeoGeoVideoOptions(config.cropOverscan, config.spriteLimit);
+    this.setNeoGeoBiosMode(config.biosMode);
+    this.setNeoGeoDipSwitches(config.dipSwitches);
+  }
+
+  getNeoGeoConfig(): NeoGeoRuntimeConfig {
+    return { ...this.neogeoConfig };
+  }
+
+  getNeoGeoLastButtons(port = 0): number {
+    return this.neogeoLastButtons[port & 1] ?? 0;
+  }
+
+  setCpsBoard(board: CpsBoardProfile): void {
+    const norm: CpsBoardProfile =
+      board === "cps1" || board === "cps1-qsound" || board === "cps2" ? board : "auto";
+    this.cpsConfig = { ...this.cpsConfig, board: norm };
+  }
+
+  setCpsRotation(rotation: CpsRotation, tateRotateControls?: boolean): void {
+    const normRot: CpsRotation =
+      rotation === "tate-cw" || rotation === "tate-ccw" ? rotation : "normal";
+    const normCtrl =
+      typeof tateRotateControls === "boolean"
+        ? tateRotateControls
+        : this.cpsConfig.tateRotateControls;
+    this.cpsConfig = {
+      ...this.cpsConfig,
+      rotation: normRot,
+      tateRotateControls: normCtrl,
+    };
+    if (this.descriptor.slug === "cps") {
+      const dims = resolveCpsDisplayDimensions(normRot);
+      this.width = dims.width;
+      this.height = dims.height;
+      this.p1X = this.p1X % this.width;
+      this.p1Y = this.p1Y % this.height;
+      this.p2X = this.p2X % this.width;
+      this.p2Y = this.p2Y % this.height;
+      this.p3X = this.p3X % this.width;
+      this.p3Y = this.p3Y % this.height;
+      this.p4X = this.p4X % this.width;
+      this.p4Y = this.p4Y % this.height;
+      this.renderCurrentSurface(this.cpsLastEffectiveButtons[0], this.cpsLastEffectiveButtons[1]);
+    }
+  }
+
+  setCpsPlayers(players: CpsPlayers): void {
+    const norm: CpsPlayers = Number(players) === 4 ? 4 : 2;
+    this.cpsConfig = { ...this.cpsConfig, players: norm };
+  }
+
+  setCpsRegion(region: CpsRegion): void {
+    const norm: CpsRegion = region === "jp" || region === "eu" ? region : "us";
+    this.cpsConfig = { ...this.cpsConfig, region: norm };
+  }
+
+  setCpsQsoundEcho(enabled: boolean): void {
+    this.cpsConfig = { ...this.cpsConfig, qsoundEcho: Boolean(enabled) };
+  }
+
+  setCpsDips(dipA: number, dipB: number, dipC: number): void {
+    const a = Math.max(0, Math.min(255, Math.trunc(Number(dipA) || 0)));
+    const b = Math.max(0, Math.min(255, Math.trunc(Number(dipB) || 0)));
+    const c = Math.max(0, Math.min(255, Math.trunc(Number(dipC) || 0)));
+    this.cpsConfig = { ...this.cpsConfig, dipA: a, dipB: b, dipC: c };
+  }
+
+  setCpsConfig(config: CpsRuntimeConfig): void {
+    this.setCpsBoard(config.board);
+    this.setCpsRotation(config.rotation, config.tateRotateControls);
+    this.setCpsPlayers(config.players);
+    this.setCpsRegion(config.region);
+    this.setCpsQsoundEcho(config.qsoundEcho);
+    this.setCpsDips(config.dipA, config.dipB, config.dipC);
+  }
+
+  getCpsConfig(): CpsRuntimeConfig {
+    return { ...this.cpsConfig };
+  }
+
+  getCpsLastEffectiveButtons(port = 0): number {
+    return this.cpsLastEffectiveButtons[port & 3] ?? 0;
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -4338,7 +4775,8 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "gba" && slotId === GBA_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "md" && slotId === MD_MEDIA_SLOT.SAVE) ||
       (this.descriptor.slug === "32x" && slotId === SEGA32X_MEDIA_SLOT.SAVE) ||
-      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE)
+      (this.descriptor.slug === "sms" && slotId === SMS_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM)
     ) {
       return new Uint8Array(this.batteryRam);
     }
@@ -4531,6 +4969,16 @@ export class MockCore implements CoreInstance {
       if (saveSlot) {
         return new Uint8Array(saveSlot.bytes);
       }
+    } else if (this.descriptor.slug === "neogeo") {
+      const memcard = this.mediaSlots.get(NEOGEO_MEDIA_SLOT.MEMCARD);
+      if (memcard) {
+        return new Uint8Array(memcard.bytes);
+      }
+    } else if (this.descriptor.slug === "cps") {
+      const eeprom = this.mediaSlots.get(CPS_MEDIA_SLOT.EEPROM);
+      if (eeprom) {
+        return new Uint8Array(eeprom.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -4625,6 +5073,24 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "neogeo") {
+      const padded = createFormattedNeoGeoMemcard(NEOGEO_MEMCARD_SIZE_BYTES);
+      padded.set(bytes.subarray(0, NEOGEO_MEMCARD_SIZE_BYTES));
+      this.mediaSlots.set(NEOGEO_MEDIA_SLOT.MEMCARD, {
+        name: "neogeo-memcard.mem",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "cps") {
+      const padded = createFormattedCpsEeprom(Math.max(CPS_EEPROM_SIZE_BYTES, bytes.byteLength));
+      padded.set(bytes);
+      this.mediaSlots.set(CPS_MEDIA_SLOT.EEPROM, {
+        name: "cps-eeprom.eep",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -4675,9 +5141,17 @@ export class MockCore implements CoreInstance {
         } else if (this.descriptor.slug === "pce" && base >= 0x2000 && base <= 0x9fff) {
           base = (base - 0x2000) % this.wram.length;
         } else if (
-          (this.descriptor.slug === "md" || this.descriptor.slug === "32x") &&
+          (this.descriptor.slug === "md" ||
+            this.descriptor.slug === "32x" ||
+            this.descriptor.slug === "cps") &&
           base >= 0xff0000 &&
           base <= 0xffffff
+        ) {
+          base = (base & 0xffff) % this.wram.length;
+        } else if (
+          this.descriptor.slug === "neogeo" &&
+          base >= 0x100000 &&
+          base <= 0x10ffff
         ) {
           base = (base & 0xffff) % this.wram.length;
         } else if (this.descriptor.slug === "saturn" && base >= 0x06000000 && base <= 0x060fffff) {
@@ -4748,11 +5222,19 @@ export class MockCore implements CoreInstance {
     this.pspHoldActive = this.descriptor.slug === "psp" && (p1Raw & PAD_BIT.HOLD) !== 0;
     const p1 = this.pspHoldActive ? PAD_BIT.HOLD : p1Raw;
     const p2 = this.decodedInput.padButtons[1];
-    const speed = (p1 & PAD_BIT.B) !== 0 ? 3 : 2;
-    if ((p1 & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
-    if ((p1 & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
-    if ((p1 & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
-    if ((p1 & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
+    const p1Move =
+      this.descriptor.slug === "cps"
+        ? rotateCpsDpadBits(p1, this.cpsConfig.rotation, this.cpsConfig.tateRotateControls)
+        : p1;
+    const p2Move =
+      this.descriptor.slug === "cps"
+        ? rotateCpsDpadBits(p2, this.cpsConfig.rotation, this.cpsConfig.tateRotateControls)
+        : p2;
+    const speed = (p1Move & PAD_BIT.B) !== 0 ? 3 : 2;
+    if ((p1Move & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
+    if ((p1Move & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
+    if ((p1Move & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
+    if ((p1Move & PAD_BIT.DOWN) !== 0) this.p1Y = (this.p1Y + speed) % this.height;
 
     if (this.descriptor.slug === "psp") {
       this.pspAnalogX = this.pspHoldActive ? 0 : (this.decodedInput.padAxes[0][0] ?? 0);
@@ -4861,10 +5343,10 @@ export class MockCore implements CoreInstance {
       if (sy !== 0) this.p1Y = (this.p1Y + sy + this.height) % this.height;
     }
 
-    if ((p2 & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
-    if ((p2 & PAD_BIT.RIGHT) !== 0) this.p2X = (this.p2X + 2) % this.width;
-    if ((p2 & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
-    if ((p2 & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
+    if ((p2Move & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
+    if ((p2Move & PAD_BIT.RIGHT) !== 0) this.p2X = (this.p2X + 2) % this.width;
+    if ((p2Move & PAD_BIT.UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
+    if ((p2Move & PAD_BIT.DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
 
     const p3 = this.decodedInput.padButtons[2];
     const p4 = this.decodedInput.padButtons[3];
@@ -4945,6 +5427,28 @@ export class MockCore implements CoreInstance {
         mask32xPad(p3),
         mask32xPad(p4),
       ];
+    } else if (this.descriptor.slug === "neogeo") {
+      this.neogeoLastButtons = [p1 >>> 0, p2 >>> 0];
+    } else if (this.descriptor.slug === "cps") {
+      const rot = this.cpsConfig.rotation;
+      const rotCtrl = this.cpsConfig.tateRotateControls;
+      const eff1 = rotateCpsDpadBits(p1, rot, rotCtrl);
+      const eff2 = rotateCpsDpadBits(p2, rot, rotCtrl);
+      const eff3 = this.cpsConfig.players === 4 ? rotateCpsDpadBits(p3, rot, rotCtrl) : 0;
+      const eff4 = this.cpsConfig.players === 4 ? rotateCpsDpadBits(p4, rot, rotCtrl) : 0;
+      this.cpsLastEffectiveButtons = [eff1, eff2, eff3, eff4];
+
+      if (this.cpsConfig.players === 4) {
+        if ((eff3 & CPS_BUTTON_BITS.LEFT) !== 0) this.p3X = (this.p3X - 2 + this.width) % this.width;
+        if ((eff3 & CPS_BUTTON_BITS.RIGHT) !== 0) this.p3X = (this.p3X + 2) % this.width;
+        if ((eff3 & CPS_BUTTON_BITS.UP) !== 0) this.p3Y = (this.p3Y - 2 + this.height) % this.height;
+        if ((eff3 & CPS_BUTTON_BITS.DOWN) !== 0) this.p3Y = (this.p3Y + 2) % this.height;
+
+        if ((eff4 & CPS_BUTTON_BITS.LEFT) !== 0) this.p4X = (this.p4X - 2 + this.width) % this.width;
+        if ((eff4 & CPS_BUTTON_BITS.RIGHT) !== 0) this.p4X = (this.p4X + 2) % this.width;
+        if ((eff4 & CPS_BUTTON_BITS.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
+        if ((eff4 & CPS_BUTTON_BITS.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
+      }
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
@@ -4976,7 +5480,13 @@ export class MockCore implements CoreInstance {
     this.lidClosed = (p1 & PAD_BIT.LID) !== 0;
 
     // Persist score-like counter to battery RAM when Start is pressed so OPFS debounced flush can be observed
-    if ((p1 & PAD_BIT.START) !== 0) {
+    const startBit =
+      this.descriptor.slug === "neogeo"
+        ? NEOGEO_BUTTON_BITS.START
+        : this.descriptor.slug === "cps"
+          ? CPS_BUTTON_BITS.START
+          : PAD_BIT.START;
+    if ((p1 & startBit) !== 0) {
       this.batteryRam[0] = ((this.batteryRam[0] ?? 0) + 1) & 0xff;
       this.batteryDirty = true;
       if (this.descriptor.slug === "snes") {
@@ -5091,6 +5601,25 @@ export class MockCore implements CoreInstance {
           saveSlot.bytes[0] = this.batteryRam[0]!;
           saveSlot.dirty = true;
         }
+      } else if (this.descriptor.slug === "neogeo") {
+        const memcard = this.mediaSlots.get(NEOGEO_MEDIA_SLOT.MEMCARD);
+        if (memcard && memcard.writable && memcard.bytes.byteLength > 0) {
+          memcard.bytes[0] = this.batteryRam[0]!;
+          memcard.dirty = true;
+        }
+        if (this.neogeoConfig.machineMode === "mvs" || (p1 & NEOGEO_BUTTON_BITS.COIN) !== 0) {
+          const nvram = this.mediaSlots.get(NEOGEO_MEDIA_SLOT.NVRAM);
+          if (nvram && nvram.writable && nvram.bytes.byteLength > 0) {
+            nvram.bytes[0] = this.batteryRam[0]!;
+            nvram.dirty = true;
+          }
+        }
+      } else if (this.descriptor.slug === "cps") {
+        const eeprom = this.mediaSlots.get(CPS_MEDIA_SLOT.EEPROM);
+        if (eeprom && eeprom.writable && eeprom.bytes.byteLength > 0) {
+          eeprom.bytes[0] = this.batteryRam[0]!;
+          eeprom.dirty = true;
+        }
       }
     }
 
@@ -5141,6 +5670,15 @@ export class MockCore implements CoreInstance {
           this.sega32xLastEffectiveButtons[2],
           this.sega32xLastEffectiveButtons[3],
         );
+      } else if (this.descriptor.slug === "neogeo") {
+        this.renderNeoGeoScreen(this.neogeoLastButtons[0], this.neogeoLastButtons[1]);
+      } else if (this.descriptor.slug === "cps") {
+        this.renderCpsScreen(
+          this.cpsLastEffectiveButtons[0],
+          this.cpsLastEffectiveButtons[1],
+          this.cpsLastEffectiveButtons[2],
+          this.cpsLastEffectiveButtons[3],
+        );
       } else if (this.descriptor.slug === "sms") {
         this.renderSmsScreen(p1, p2);
       } else if (this.descriptor.slug === "x68k") {
@@ -5177,7 +5715,14 @@ export class MockCore implements CoreInstance {
     );
     this.lastAudioFrames = framesToGen;
 
-    const toneActive = (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
+    const toneActive =
+      this.descriptor.slug === "neogeo"
+        ? (p1 & (NEOGEO_BUTTON_BITS.A | NEOGEO_BUTTON_BITS.B | NEOGEO_BUTTON_BITS.C | NEOGEO_BUTTON_BITS.D)) !== 0 ||
+          (p2 & (NEOGEO_BUTTON_BITS.A | NEOGEO_BUTTON_BITS.B | NEOGEO_BUTTON_BITS.C | NEOGEO_BUTTON_BITS.D)) !== 0
+        : this.descriptor.slug === "cps"
+          ? (p1 & (CPS_BUTTON_BITS.LP | CPS_BUTTON_BITS.MP | CPS_BUTTON_BITS.HP | CPS_BUTTON_BITS.LK | CPS_BUTTON_BITS.MK | CPS_BUTTON_BITS.HK)) !== 0 ||
+            (p2 & (CPS_BUTTON_BITS.LP | CPS_BUTTON_BITS.MP | CPS_BUTTON_BITS.HP | CPS_BUTTON_BITS.LK | CPS_BUTTON_BITS.MK | CPS_BUTTON_BITS.HK)) !== 0
+          : (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
     const freqHz = (p1 & PAD_BIT.A) !== 0 ? 440 : (p1 & PAD_BIT.B) !== 0 ? 330 : 523.25;
     const phaseStep = (2 * Math.PI * freqHz) / this.sampleRate;
 
@@ -5310,6 +5855,15 @@ export class MockCore implements CoreInstance {
         this.sega32xLastEffectiveButtons[1],
         this.sega32xLastEffectiveButtons[2],
         this.sega32xLastEffectiveButtons[3],
+      );
+    } else if (this.descriptor.slug === "neogeo") {
+      this.renderNeoGeoScreen(this.neogeoLastButtons[0], this.neogeoLastButtons[1]);
+    } else if (this.descriptor.slug === "cps") {
+      this.renderCpsScreen(
+        this.cpsLastEffectiveButtons[0],
+        this.cpsLastEffectiveButtons[1],
+        this.cpsLastEffectiveButtons[2],
+        this.cpsLastEffectiveButtons[3],
       );
     } else if (this.descriptor.slug === "sms") {
       this.renderSmsScreen(p1, p2);
@@ -7757,6 +8311,172 @@ export class MockCore implements CoreInstance {
         12,
         8,
         pressed ? [80, 240, 144] : [48, 36, 44],
+      );
+    }
+  }
+
+  /**
+   * Renders a clean-room SNK Neo Geo LSPC2 2D test pattern (`320×224` or `304×224` cropped):
+   * - Top band: RGB555 + dark-bit palette ramp & AES/MVS mode accent bar
+   * - Middle: scrolling vertical sprite strips + Fix-layer HUD bar
+   * - 2P controllable markers + live 13-bit Neo Geo button telemetry strip.
+   */
+  private renderNeoGeoScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+    const isMvs = this.neogeoConfig.machineMode === "mvs";
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 38) {
+          const r5 = Math.min(31, Math.floor((x * 32) / w));
+          const g5 = isMvs ? Math.min(31, Math.floor(((y - 8) * 32) / 30)) : (31 - r5);
+          const b5 = ((this.mediaColorSeed + (x >> 4)) ^ (y >> 2)) & 31;
+          this.setPixelRgb(
+            x,
+            y,
+            (r5 << 3) | (r5 >> 2),
+            (g5 << 3) | (g5 >> 2),
+            (b5 << 3) | (b5 >> 2),
+          );
+        } else if (y === 42 || y === h - 18) {
+          this.setPixelRgb(x, y, isMvs ? 255 : 220, isMvs ? 210 : 185, 80);
+        } else {
+          const strip = ((x + scroll) & 15) === 0;
+          const scan = (y & 15) === 0;
+          this.setPixelRgb(
+            x,
+            y,
+            strip || scan ? 44 : 18,
+            strip || scan ? 38 : 14,
+            strip || scan ? 72 : 30,
+          );
+        }
+      }
+    }
+
+    this.drawRectRgb(
+      this.p1X - 6,
+      this.p1Y - 6,
+      12,
+      12,
+      (p1 & NEOGEO_BUTTON_BITS.A) !== 0 ? [255, 224, 64] : [240, 88, 72],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 6,
+      this.p2Y - 6,
+      12,
+      12,
+      (p2 & NEOGEO_BUTTON_BITS.A) !== 0 ? [120, 255, 220] : [72, 180, 255],
+      [255, 255, 255],
+    );
+
+    const neoButtons = [
+      NEOGEO_BUTTON_BITS.UP,
+      NEOGEO_BUTTON_BITS.DOWN,
+      NEOGEO_BUTTON_BITS.LEFT,
+      NEOGEO_BUTTON_BITS.RIGHT,
+      NEOGEO_BUTTON_BITS.A,
+      NEOGEO_BUTTON_BITS.B,
+      NEOGEO_BUTTON_BITS.C,
+      NEOGEO_BUTTON_BITS.D,
+      NEOGEO_BUTTON_BITS.START,
+      NEOGEO_BUTTON_BITS.SELECT,
+      NEOGEO_BUTTON_BITS.COIN,
+      NEOGEO_BUTTON_BITS.SERVICE,
+      NEOGEO_BUTTON_BITS.TEST,
+    ];
+    for (let i = 0; i < neoButtons.length; i++) {
+      const pressed = (p1 & neoButtons[i]!) !== 0;
+      this.drawRectRgb(
+        10 + i * 20,
+        h - 14,
+        14,
+        8,
+        pressed ? [255, 212, 64] : [48, 36, 54],
+      );
+    }
+  }
+
+  /**
+   * Renders a clean-room Capcom CPS-1 / CPS-2 2D test pattern (`384×224` normal or `224×384` TATE):
+   * - Distinct orientation accent bands for `normal`, `tate-cw` (90° CW), and `tate-ccw` (270° CCW)
+   * - Scroll 1/2/3 parallax grid + 2P/4P markers + live 14-bit CPS button telemetry strip.
+   */
+  private renderCpsScreen(p1: number, p2: number, p3: number, p4: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+    const rot = this.cpsConfig.rotation;
+    const isCps2 = this.cpsConfig.board === "cps2";
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 34) {
+          const t = Math.floor((x * 255) / Math.max(1, w - 1));
+          const r = rot === "tate-cw" ? 255 - t : rot === "tate-ccw" ? 64 : t;
+          const g = isCps2 ? 180 : 128 + ((y * 3) & 127);
+          const b = rot === "tate-ccw" ? t : 255 - (t >> 1);
+          this.setPixelRgb(x, y, r & 0xff, g & 0xff, b & 0xff);
+        } else if (y === 38 || y === h - 18) {
+          this.setPixelRgb(
+            x,
+            y,
+            rot === "tate-cw" ? 80 : rot === "tate-ccw" ? 255 : 100,
+            rot === "tate-cw" ? 240 : rot === "tate-ccw" ? 160 : 210,
+            255,
+          );
+        } else {
+          const rowShift = ((y >> 3) * 3 + scroll) & 15;
+          const isGrid = ((x + rowShift) & 15) === 0 || (y & 15) === 0;
+          this.setPixelRgb(
+            x,
+            y,
+            isGrid ? 32 : 12,
+            isGrid ? 68 : 24,
+            isGrid ? 108 : 42,
+          );
+        }
+      }
+    }
+
+    const drawPlayer = (cx: number, cy: number, rgb: readonly [number, number, number]): void => {
+      this.drawRectRgb(cx - 5, cy - 5, 10, 10, rgb, [255, 255, 255]);
+    };
+    drawPlayer(this.p1X, this.p1Y, (p1 & CPS_BUTTON_BITS.LP) !== 0 ? [255, 240, 80] : [255, 96, 80]);
+    drawPlayer(this.p2X, this.p2Y, (p2 & CPS_BUTTON_BITS.LP) !== 0 ? [120, 255, 232] : [64, 210, 128]);
+    if (this.cpsConfig.players === 4) {
+      drawPlayer(this.p3X, this.p3Y, (p3 & CPS_BUTTON_BITS.LP) !== 0 ? [255, 210, 120] : [232, 112, 224]);
+      drawPlayer(this.p4X, this.p4Y, (p4 & CPS_BUTTON_BITS.LP) !== 0 ? [180, 240, 255] : [140, 140, 255]);
+    }
+
+    const cpsButtons = [
+      CPS_BUTTON_BITS.UP,
+      CPS_BUTTON_BITS.DOWN,
+      CPS_BUTTON_BITS.LEFT,
+      CPS_BUTTON_BITS.RIGHT,
+      CPS_BUTTON_BITS.LP,
+      CPS_BUTTON_BITS.MP,
+      CPS_BUTTON_BITS.HP,
+      CPS_BUTTON_BITS.LK,
+      CPS_BUTTON_BITS.MK,
+      CPS_BUTTON_BITS.HK,
+      CPS_BUTTON_BITS.START,
+      CPS_BUTTON_BITS.COIN,
+      CPS_BUTTON_BITS.SERVICE,
+      CPS_BUTTON_BITS.TEST,
+    ];
+    const step = Math.max(12, Math.floor((w - 16) / cpsButtons.length));
+    for (let i = 0; i < cpsButtons.length; i++) {
+      const pressed = (p1 & cpsButtons[i]!) !== 0;
+      this.drawRectRgb(
+        8 + i * step,
+        h - 14,
+        Math.max(8, step - 4),
+        8,
+        pressed ? [80, 248, 176] : [36, 48, 60],
       );
     }
   }

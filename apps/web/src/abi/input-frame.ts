@@ -58,6 +58,51 @@ export const BUTTON_BITS = {
 /** Alias preserved for existing apps/web call sites. */
 export const PAD_BIT = BUTTON_BITS;
 
+/**
+ * Locked Phase 17 SNK Neo Geo button bit definitions (`InputFrame.pad_buttons[0..2]`, 2P).
+ * Bits `0..12`: UP, DOWN, LEFT, RIGHT, A, B, C, D, START, SELECT, COIN, SERVICE (P1), TEST (P1).
+ */
+export const NEOGEO_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  A: 1 << 4,
+  B: 1 << 5,
+  C: 1 << 6,
+  D: 1 << 7,
+  START: 1 << 8,
+  SELECT: 1 << 9,
+  COIN: 1 << 10,
+  SERVICE: 1 << 11,
+  TEST: 1 << 12,
+} as const;
+
+export type NeoGeoButtonName = keyof typeof NEOGEO_BUTTON_BITS;
+
+/**
+ * Locked Phase 17 Capcom CPS-1 / CPS-2 button bit definitions (`InputFrame.pad_buttons[0..4]`, 2P/4P).
+ * Bits `0..13`: UP, DOWN, LEFT, RIGHT, LP, MP, HP, LK, MK, HK, START, COIN, SERVICE (P1), TEST (P1).
+ */
+export const CPS_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  LP: 1 << 4,
+  MP: 1 << 5,
+  HP: 1 << 6,
+  LK: 1 << 7,
+  MK: 1 << 8,
+  HK: 1 << 9,
+  START: 1 << 10,
+  COIN: 1 << 11,
+  SERVICE: 1 << 12,
+  TEST: 1 << 13,
+} as const;
+
+export type CpsButtonName = keyof typeof CPS_BUTTON_BITS;
+
 export const POINTER_FLAG = {
   ACTIVE: 1 << 0,
   RELATIVE: 1 << 1,
@@ -385,6 +430,18 @@ export function upgradeInputFrameV1Bytes(
 
 export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
   const upper = name.toUpperCase();
+  if (systemSlug === "neogeo") {
+    if (upper in NEOGEO_BUTTON_BITS) {
+      return NEOGEO_BUTTON_BITS[upper as NeoGeoButtonName];
+    }
+    return 0;
+  }
+  if (systemSlug === "cps") {
+    if (upper in CPS_BUTTON_BITS) {
+      return CPS_BUTTON_BITS[upper as CpsButtonName];
+    }
+    return 0;
+  }
   if (upper === "C" && systemSlug === "saturn") {
     // Sega Saturn has 13 distinct digital buttons (A/B/C/X/Y/Z + L/R shoulders):
     // route Saturn face button C to C_RIGHT (bit 22) so it never collides with R shoulder (bit 9).
@@ -394,6 +451,26 @@ export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
     return BUTTON_BITS[upper as PadButtonName];
   }
   switch (upper) {
+    case "D":
+      return NEOGEO_BUTTON_BITS.D;
+    case "LP":
+      return CPS_BUTTON_BITS.LP;
+    case "MP":
+      return CPS_BUTTON_BITS.MP;
+    case "HP":
+      return CPS_BUTTON_BITS.HP;
+    case "LK":
+      return CPS_BUTTON_BITS.LK;
+    case "MK":
+      return CPS_BUTTON_BITS.MK;
+    case "HK":
+      return CPS_BUTTON_BITS.HK;
+    case "COIN":
+      return NEOGEO_BUTTON_BITS.COIN;
+    case "SERVICE":
+      return NEOGEO_BUTTON_BITS.SERVICE;
+    case "TEST":
+      return NEOGEO_BUTTON_BITS.TEST;
     case "N":
       return BUTTON_BITS.Y;
     case "S":
