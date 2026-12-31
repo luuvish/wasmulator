@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-cpu-tlcs900h"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Toshiba TLCS-900/H (TMP95C061 / SNK Neo Geo Pocket & Color) 16/32-bit CPU core with 4-bank register file, 4-ch MicroDMA, 8/16-bit timers, watchdog, prioritized INTC, clock gear, and disassembler for wasmulator"
+
+[features]
+default = ["alloc", "serde"]
+alloc = ["serde?/alloc"]
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }
