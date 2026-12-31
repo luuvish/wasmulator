@@ -261,6 +261,31 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         cps_players: args.cps_players,
         cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
         cps_dips: args.cps_dips.clone(),
+        ws_orientation: args.ws_orientation.clone(),
+        ws_auto_rotate_controls: resolve_bool_override(
+            args.ws_auto_rotate_controls,
+            args.no_ws_auto_rotate_controls,
+        ),
+        ws_lcd_color_correction: resolve_bool_override(
+            args.ws_lcd_color_correction,
+            args.no_ws_lcd_color_correction,
+        ),
+        ws_lcd_persistence: resolve_bool_override(
+            args.ws_lcd_persistence,
+            args.no_ws_lcd_persistence,
+        ),
+        ws_mono_palette: args.ws_mono_palette.clone(),
+        ngp_language: args.ngp_language.clone(),
+        ngp_lcd_color_correction: resolve_bool_override(
+            args.ngp_lcd_color_correction,
+            args.no_ngp_lcd_color_correction,
+        ),
+        ngp_mono_palette: args.ngp_mono_palette.clone(),
+        ngp_bios_mode: args.ngp_bios_mode.clone(),
+        vb_stereo_mode: args.vb_stereo_mode.clone(),
+        vb_eye_select: args.vb_eye_select.clone(),
+        vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
+        vb_parallax_scale: args.vb_parallax_scale,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -303,6 +328,12 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("neogeo-synthetic-smoke.neo")
             } else if system == wasmulator_core_api::SystemId::Cps {
                 String::from("cps-synthetic-smoke.cps")
+            } else if system == wasmulator_core_api::SystemId::Ws {
+                String::from("ws-synthetic-smoke.wsc")
+            } else if system == wasmulator_core_api::SystemId::Ngp {
+                String::from("ngp-synthetic-smoke.ngc")
+            } else if system == wasmulator_core_api::SystemId::Vb {
+                String::from("vb-synthetic-smoke.vb")
             } else {
                 system.as_str().to_string()
             }

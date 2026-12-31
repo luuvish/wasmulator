@@ -218,6 +218,32 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub cps_dips: Option<String>,
     #[serde(default)]
+    pub ws_orientation: Option<String>,
+    #[serde(default)]
+    pub ws_auto_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub ws_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub ws_lcd_persistence: Option<bool>,
+    #[serde(default)]
+    pub ws_mono_palette: Option<String>,
+    #[serde(default)]
+    pub ngp_language: Option<String>,
+    #[serde(default)]
+    pub ngp_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub ngp_mono_palette: Option<String>,
+    #[serde(default)]
+    pub ngp_bios_mode: Option<String>,
+    #[serde(default)]
+    pub vb_stereo_mode: Option<String>,
+    #[serde(default)]
+    pub vb_eye_select: Option<String>,
+    #[serde(default)]
+    pub vb_anaglyph_ghosting: Option<u8>,
+    #[serde(default)]
+    pub vb_parallax_scale: Option<u16>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -421,6 +447,32 @@ pub struct TestCaseSpec {
     #[serde(default)]
     pub cps_dips: Option<String>,
     #[serde(default)]
+    pub ws_orientation: Option<String>,
+    #[serde(default)]
+    pub ws_auto_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub ws_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub ws_lcd_persistence: Option<bool>,
+    #[serde(default)]
+    pub ws_mono_palette: Option<String>,
+    #[serde(default)]
+    pub ngp_language: Option<String>,
+    #[serde(default)]
+    pub ngp_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub ngp_mono_palette: Option<String>,
+    #[serde(default)]
+    pub ngp_bios_mode: Option<String>,
+    #[serde(default)]
+    pub vb_stereo_mode: Option<String>,
+    #[serde(default)]
+    pub vb_eye_select: Option<String>,
+    #[serde(default)]
+    pub vb_anaglyph_ghosting: Option<u8>,
+    #[serde(default)]
+    pub vb_parallax_scale: Option<u16>,
+    #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
     pub firmware: BTreeMap<String, String>,
@@ -584,11 +636,12 @@ pub fn resolve_repo_path(manifest_path: &Path, relative: &str) -> PathBuf {
 pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]) -> usize {
     let regions = inspector.memory_regions();
 
-    // 0. Full virtual MIPS32 buses (`PSP_BUS`, `PSX_BUS`) accept all 32-bit cached/uncached/kseg mirrors directly.
-    if let Some(r) = regions
-        .iter()
-        .find(|r| r.name.eq_ignore_ascii_case("psp_bus") || r.name.eq_ignore_ascii_case("psx_bus"))
-    {
+    // 0. Full virtual buses (`PSP_BUS`, `PSX_BUS`, `BUS_V810`) accept full 32-bit addresses directly.
+    if let Some(r) = regions.iter().find(|r| {
+        r.name.eq_ignore_ascii_case("psp_bus")
+            || r.name.eq_ignore_ascii_case("psx_bus")
+            || r.name.eq_ignore_ascii_case("bus_v810")
+    }) {
         return inspector.read_memory(r.id, addr, out);
     }
 
@@ -763,6 +816,7 @@ pub fn read_cpu_memory(inspector: &dyn DebugInspector, addr: u32, out: &mut [u8]
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "bus_24bit"
             || n == "bus_main"
             || n == "bus_68k"
             || n == "phys_bus"
@@ -2060,6 +2114,19 @@ pub fn execute_test_suite(
                     cps_players: det.cps_players,
                     cps_qsound_echo: det.cps_qsound_echo,
                     cps_dips: det.cps_dips.clone(),
+                    ws_orientation: det.ws_orientation.clone(),
+                    ws_auto_rotate_controls: det.ws_auto_rotate_controls,
+                    ws_lcd_color_correction: det.ws_lcd_color_correction,
+                    ws_lcd_persistence: det.ws_lcd_persistence,
+                    ws_mono_palette: det.ws_mono_palette.clone(),
+                    ngp_language: det.ngp_language.clone(),
+                    ngp_lcd_color_correction: det.ngp_lcd_color_correction,
+                    ngp_mono_palette: det.ngp_mono_palette.clone(),
+                    ngp_bios_mode: det.ngp_bios_mode.clone(),
+                    vb_stereo_mode: det.vb_stereo_mode.clone(),
+                    vb_eye_select: det.vb_eye_select.clone(),
+                    vb_anaglyph_ghosting: det.vb_anaglyph_ghosting,
+                    vb_parallax_scale: det.vb_parallax_scale,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -2254,6 +2321,19 @@ pub fn execute_test_suite(
             cps_players: case.cps_players,
             cps_qsound_echo: case.cps_qsound_echo,
             cps_dips: case.cps_dips.clone(),
+            ws_orientation: case.ws_orientation.clone(),
+            ws_auto_rotate_controls: case.ws_auto_rotate_controls,
+            ws_lcd_color_correction: case.ws_lcd_color_correction,
+            ws_lcd_persistence: case.ws_lcd_persistence,
+            ws_mono_palette: case.ws_mono_palette.clone(),
+            ngp_language: case.ngp_language.clone(),
+            ngp_lcd_color_correction: case.ngp_lcd_color_correction,
+            ngp_mono_palette: case.ngp_mono_palette.clone(),
+            ngp_bios_mode: case.ngp_bios_mode.clone(),
+            vb_stereo_mode: case.vb_stereo_mode.clone(),
+            vb_eye_select: case.vb_eye_select.clone(),
+            vb_anaglyph_ghosting: case.vb_anaglyph_ghosting,
+            vb_parallax_scale: case.vb_parallax_scale,
             writable_file_backing: false,
         };
 
@@ -3135,6 +3215,87 @@ mod tests {
         assert_eq!(det.region.as_deref(), Some("us"));
         assert_eq!(det.cps_rotation.as_deref(), Some("normal"));
         assert_eq!(det.cps_players, Some(2));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_ws_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/ws.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "ws");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room WS cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/ws-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("color"));
+        assert_eq!(det.ws_orientation.as_deref(), Some("horizontal"));
+        assert_eq!(det.ws_auto_rotate_controls, Some(true));
+        assert_eq!(det.ws_lcd_color_correction, Some(true));
+        assert_eq!(det.ws_lcd_persistence, Some(false));
+        assert_eq!(det.ws_mono_palette.as_deref(), Some("classic"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_ngp_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/ngp.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "ngp");
+        assert!(manifest.cases.len() >= 10);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            4,
+            "expected 4 required clean-room NGP cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/ngp-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("color"));
+        assert_eq!(det.ngp_language.as_deref(), Some("en"));
+        assert_eq!(det.ngp_lcd_color_correction, Some(true));
+        assert_eq!(det.ngp_mono_palette.as_deref(), Some("grayscale"));
+        assert_eq!(det.ngp_bios_mode.as_deref(), Some("hle"));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_vb_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/vb.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "vb");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room VB cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/vb-smoke.wmov.jsonl");
+        assert_eq!(det.vb_stereo_mode.as_deref(), Some("anaglyph-red-cyan"));
+        assert_eq!(det.vb_eye_select.as_deref(), Some("left"));
+        assert_eq!(det.vb_anaglyph_ghosting, Some(0));
+        assert_eq!(det.vb_parallax_scale, Some(100));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
         assert_eq!(det.rewind_frames, 30);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Shared OS native execution engine for wasmulator (`crates/host/engine`).
 //!
-//! Provides the canonical 20-system native machine factory, Stage 2B Cranelift native
+//! Provides the canonical 23-system native machine factory, Stage 2B Cranelift native
 //! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
 //! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
 //!
@@ -30,18 +30,21 @@ pub use factory::build_synthetic_nds_rom;
 pub use factory::open_cue_track_files;
 pub use factory::{
     allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
-    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_saturn_runtime_config,
-    apply_sega32x_runtime_config, available_system_slugs, available_systems,
-    build_synthetic_nes_rom, clear_neogeo_firmware, create_native_machine,
+    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
+    apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
+    apply_ws_runtime_config, available_system_slugs, available_systems, build_synthetic_nes_rom,
+    clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware, create_native_machine,
     create_native_machine_with_jit, inspect_cps_runtime_config, inspect_dc_runtime_config,
     inspect_n64_runtime_config, inspect_native_jit_stats, inspect_neogeo_runtime_config,
-    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, mount_cue_disc, mount_gdi_disc,
+    inspect_ngp_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
+    inspect_vb_runtime_config, inspect_ws_runtime_config, mount_cue_disc, mount_gdi_disc,
     mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, CpsRuntimeConfigSnapshot,
     CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate, JitBackendKind,
     LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeJitRuntimeStats,
     NativeMachine, NeoGeoRuntimeConfigSnapshot, NeoGeoRuntimeConfigUpdate,
-    SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot,
-    Sega32xRuntimeConfigUpdate,
+    NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate, SaturnRuntimeConfigSnapshot,
+    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot, Sega32xRuntimeConfigUpdate,
+    VbRuntimeConfigSnapshot, VbRuntimeConfigUpdate, WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate,
 };
 pub use storage::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,

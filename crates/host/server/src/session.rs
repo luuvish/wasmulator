@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (20-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (23-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -18,14 +18,17 @@ use wasmulator_core_api::{
 };
 use wasmulator_native_engine::{
     allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
-    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_saturn_runtime_config,
-    apply_sega32x_runtime_config, clear_neogeo_firmware, create_native_machine_with_jit,
-    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_n64_runtime_config,
-    inspect_neogeo_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
-    mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke, native_jit_supported,
-    resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigUpdate,
+    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
+    apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
+    apply_ws_runtime_config, clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware,
+    create_native_machine_with_jit, inspect_cps_runtime_config, inspect_dc_runtime_config,
+    inspect_n64_runtime_config, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
+    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
+    inspect_ws_runtime_config, mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke,
+    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigUpdate,
     DcRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine,
-    NeoGeoRuntimeConfigUpdate, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate,
+    NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate, SaturnRuntimeConfigUpdate,
+    Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate, WsRuntimeConfigUpdate,
     DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
@@ -815,6 +818,27 @@ impl ServerSession {
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
 
+        let ws_video_obj = params
+            .get("wsVideoOptions")
+            .or_else(|| params.get("ws_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let ngp_video_obj = params
+            .get("ngpVideoOptions")
+            .or_else(|| params.get("ngp_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let vb_video_obj = params
+            .get("vbVideoOptions")
+            .or_else(|| params.get("vb_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
         let mut scale_updated: Option<u8> = None;
         if let Some(scale) = params
             .get("internalScale")
@@ -1393,6 +1417,265 @@ impl ServerSession {
                 .map(|v| (v & 0xFF) as u8),
         };
 
+        // Parse Bandai WonderSwan / Color runtime config RPC fields (all 6 locked camelCase keys + snake_case aliases).
+        let ws_update = WsRuntimeConfigUpdate {
+            model: params
+                .get("wsModel")
+                .or_else(|| params.get("ws_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params.get("model").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            orientation: params
+                .get("wsOrientation")
+                .or_else(|| params.get("ws_orientation"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params.get("orientation")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| ws_video_obj.and_then(|obj| obj.get("orientation")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            auto_rotate_controls: params
+                .get("wsAutoRotateControls")
+                .or_else(|| params.get("ws_auto_rotate_controls"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params
+                            .get("autoRotateControls")
+                            .or_else(|| params.get("auto_rotate_controls"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ws_video_obj.and_then(|obj| {
+                        obj.get("autoRotateControls")
+                            .or_else(|| obj.get("auto_rotate_controls"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            lcd_color_correction: params
+                .get("wsLcdColorCorrection")
+                .or_else(|| params.get("ws_lcd_color_correction"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params
+                            .get("lcdColorCorrection")
+                            .or_else(|| params.get("lcd_color_correction"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ws_video_obj.and_then(|obj| {
+                        obj.get("lcdColorCorrection")
+                            .or_else(|| obj.get("lcd_color_correction"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            lcd_persistence: params
+                .get("wsLcdPersistence")
+                .or_else(|| params.get("ws_lcd_persistence"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params
+                            .get("lcdPersistence")
+                            .or_else(|| params.get("lcd_persistence"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ws_video_obj.and_then(|obj| {
+                        obj.get("lcdPersistence")
+                            .or_else(|| obj.get("lcd_persistence"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            mono_palette: params
+                .get("wsMonoPalette")
+                .or_else(|| params.get("ws_mono_palette"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ws) {
+                        params
+                            .get("monoPalette")
+                            .or_else(|| params.get("mono_palette"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ws_video_obj
+                        .and_then(|obj| obj.get("monoPalette").or_else(|| obj.get("mono_palette")))
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+
+        // Parse SNK Neo Geo Pocket / Color runtime config RPC fields (all 5 locked camelCase keys + snake_case aliases).
+        let ngp_update = NgpRuntimeConfigUpdate {
+            model: params
+                .get("ngpModel")
+                .or_else(|| params.get("ngp_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ngp) {
+                        params.get("model").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            language: params
+                .get("ngpLanguage")
+                .or_else(|| params.get("ngp_language"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ngp) {
+                        params.get("language")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            lcd_color_correction: params
+                .get("ngpLcdColorCorrection")
+                .or_else(|| params.get("ngp_lcd_color_correction"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ngp) {
+                        params
+                            .get("lcdColorCorrection")
+                            .or_else(|| params.get("lcd_color_correction"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ngp_video_obj.and_then(|obj| {
+                        obj.get("lcdColorCorrection")
+                            .or_else(|| obj.get("lcd_color_correction"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            mono_palette: params
+                .get("ngpMonoPalette")
+                .or_else(|| params.get("ngp_mono_palette"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ngp) {
+                        params
+                            .get("monoPalette")
+                            .or_else(|| params.get("mono_palette"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ngp_video_obj
+                        .and_then(|obj| obj.get("monoPalette").or_else(|| obj.get("mono_palette")))
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            bios_mode: params
+                .get("ngpBiosMode")
+                .or_else(|| params.get("ngp_bios_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Ngp) {
+                        params.get("biosMode").or_else(|| params.get("bios_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+
+        // Parse Nintendo Virtual Boy runtime config RPC fields (all 4 locked camelCase keys + snake_case aliases).
+        let vb_update = VbRuntimeConfigUpdate {
+            stereo_mode: params
+                .get("vbStereoMode")
+                .or_else(|| params.get("vb_stereo_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Vb) {
+                        params
+                            .get("stereoMode")
+                            .or_else(|| params.get("stereo_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    vb_video_obj
+                        .and_then(|obj| obj.get("stereoMode").or_else(|| obj.get("stereo_mode")))
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            eye_select: params
+                .get("vbEyeSelect")
+                .or_else(|| params.get("vb_eye_select"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Vb) {
+                        params.get("eyeSelect").or_else(|| params.get("eye_select"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    vb_video_obj
+                        .and_then(|obj| obj.get("eyeSelect").or_else(|| obj.get("eye_select")))
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            anaglyph_ghosting: params
+                .get("vbAnaglyphGhosting")
+                .or_else(|| params.get("vb_anaglyph_ghosting"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Vb) {
+                        params
+                            .get("anaglyphGhosting")
+                            .or_else(|| params.get("anaglyph_ghosting"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    vb_video_obj.and_then(|obj| {
+                        obj.get("anaglyphGhosting")
+                            .or_else(|| obj.get("anaglyph_ghosting"))
+                    })
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8),
+            parallax_scale: params
+                .get("vbParallaxScale")
+                .or_else(|| params.get("vb_parallax_scale"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Vb) {
+                        params
+                            .get("parallaxScale")
+                            .or_else(|| params.get("parallax_scale"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    vb_video_obj.and_then(|obj| {
+                        obj.get("parallaxScale")
+                            .or_else(|| obj.get("parallax_scale"))
+                    })
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u16::MAX)) as u16),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -1598,6 +1881,58 @@ impl ServerSession {
             }
         }
 
+        let mut ws_snapshot = None;
+        if self.active_system == Some(SystemId::Ws) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !ws_update.is_empty() {
+                    if let Some(snap) = apply_ws_runtime_config(machine.as_mut(), &ws_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        ws_snapshot = Some(snap);
+                    }
+                } else {
+                    ws_snapshot = inspect_ws_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut ngp_snapshot = None;
+        if self.active_system == Some(SystemId::Ngp) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !ngp_update.is_empty() {
+                    if let Some(snap) = apply_ngp_runtime_config(machine.as_mut(), &ngp_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            self.encoder.reset_all_displays();
+                        }
+                        ngp_snapshot = Some(snap);
+                    }
+                } else {
+                    ngp_snapshot = inspect_ngp_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut vb_snapshot = None;
+        if self.active_system == Some(SystemId::Vb) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !vb_update.is_empty() {
+                    if let Some(snap) = apply_vb_runtime_config(machine.as_mut(), &vb_update)? {
+                        if snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        vb_snapshot = Some(snap);
+                    }
+                } else {
+                    vb_snapshot = inspect_vb_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -1626,6 +1961,15 @@ impl ServerSession {
         }
         if let Some(snap) = cps_snapshot {
             out["cpsConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = ws_snapshot {
+            out["wsConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = ngp_snapshot {
+            out["ngpConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = vb_snapshot {
+            out["vbConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -2113,8 +2457,13 @@ impl ServerSession {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            if self.active_system == Some(SystemId::NeoGeo) {
-                clear_neogeo_firmware(machine.as_mut(), slot_id)?;
+            let cleared = match self.active_system {
+                Some(SystemId::NeoGeo) => clear_neogeo_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Ws) => clear_ws_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Ngp) => clear_ngp_firmware(machine.as_mut(), slot_id)?,
+                _ => false,
+            };
+            if cleared {
                 self.rewind.clear();
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
@@ -2377,12 +2726,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_20_systems() {
+    fn native_factory_instantiates_all_23_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            20,
-            "all-systems default feature must compile all 20 systems"
+            23,
+            "all-systems default feature must compile all 23 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -4328,6 +4677,492 @@ mod tests {
             serde_json::json!({ "action": "step", "frames": 2 }),
         ));
         assert!(rw_resp.ok, "CPS rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+    }
+
+    #[cfg(feature = "sys-ws")]
+    #[test]
+    fn ws_session_runs_dynamic_tate_boot_firmware_all_6_config_keys_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. Load WonderSwan Color horizontal (224×144) + syntheticSmoke.
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "ws",
+                "syntheticSmoke": true,
+                "wsModel": "color",
+                "wsOrientation": "horizontal"
+            }),
+        ));
+        assert!(load_resp.ok, "WS load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 224x144 WS VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (224, 144));
+        }
+
+        // 2. Forward ALL 6 locked camelCase WS config keys -> Vertical TATE 144×224!
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "wsModel": "swancrystal",
+                "wsOrientation": "vertical",
+                "wsAutoRotateControls": true,
+                "wsLcdColorCorrection": false,
+                "wsLcdPersistence": true,
+                "wsMonoPalette": "amber",
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "WS set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["wsConfig"]["model"], "swancrystal");
+        assert_eq!(cfg_res["wsConfig"]["effectiveModel"], "swancrystal");
+        assert_eq!(cfg_res["wsConfig"]["orientation"], "vertical");
+        assert_eq!(cfg_res["wsConfig"]["effectiveVertical"], true);
+        assert_eq!(cfg_res["wsConfig"]["autoRotateControls"], true);
+        assert_eq!(cfg_res["wsConfig"]["lcdColorCorrection"], false);
+        assert_eq!(cfg_res["wsConfig"]["lcdPersistence"], true);
+        assert_eq!(cfg_res["wsConfig"]["monoPalette"], "amber");
+        assert_eq!(cfg_res["wsConfig"]["outputWidth"], 144);
+        assert_eq!(cfg_res["wsConfig"]["outputHeight"], 224);
+
+        for seq in 4..=7u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 144x224 WS TATE VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (144, 224));
+            if seq == 4 {
+                assert!(vp.is_keyframe, "WS TATE resize must emit keyframe");
+            }
+        }
+
+        // 3. Reject invalid WS palette atomically.
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "wsMonoPalette": "neon" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // 4. Mount optional BYO ws-boot (8 KiB Color) & clear back to Direct Boot (clearing rewind & encoder).
+        let mut dummy_boot = vec![0x90u8; 8192];
+        dummy_boot[8192 - 16] = 0xEB;
+        dummy_boot[8192 - 15] = 0xFE;
+        let (fw_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotKey": "ws-boot",
+                "dataBase64": BASE64_STD.encode(&dummy_boot)
+            }),
+        ));
+        assert!(
+            fw_mount.ok,
+            "WS mount_firmware failed: {:?}",
+            fw_mount.error
+        );
+        let (rw_after_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            41,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(rw_after_mount.result.unwrap()["framesRewindable"], 0);
+
+        let (fw_clear, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountFirmware,
+            serde_json::json!({ "slotKey": "ws-boot", "clear": true }),
+        ));
+        assert!(
+            fw_clear.ok,
+            "WS clear_firmware failed: {:?}",
+            fw_clear.error
+        );
+        assert_eq!(fw_clear.result.unwrap()["cleared"], true);
+
+        // 5. DebugRPC, SaveState, LoadState, and Rewind round-trip.
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 1);
+
+        for seq in 8..=11u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 13_250,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "ws");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "ws");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            9,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "WS rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+    }
+
+    #[cfg(feature = "sys-ngp")]
+    #[test]
+    fn ngp_session_runs_byo_bios_mount_clear_all_5_config_keys_dual_cpu_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "ngp",
+                "syntheticSmoke": true,
+                "ngpModel": "color",
+                "ngpLanguage": "en",
+                "ngpBiosMode": "hle"
+            }),
+        ));
+        assert!(load_resp.ok, "NGP load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_680,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 160x152 NGP VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (160, 152));
+        }
+
+        // Forward ALL 5 locked camelCase NGP config keys.
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "ngpModel": "mono",
+                "ngpLanguage": "jp",
+                "ngpLcdColorCorrection": false,
+                "ngpMonoPalette": "k1ge-green",
+                "ngpBiosMode": "auto",
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "NGP set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["ngpConfig"]["model"], "mono");
+        assert_eq!(cfg_res["ngpConfig"]["effectiveModel"], "mono");
+        assert_eq!(cfg_res["ngpConfig"]["language"], "jp");
+        assert_eq!(cfg_res["ngpConfig"]["lcdColorCorrection"], false);
+        assert_eq!(cfg_res["ngpConfig"]["monoPalette"], "k1ge-green");
+        assert_eq!(cfg_res["ngpConfig"]["biosMode"], "auto");
+        assert_eq!(cfg_res["ngpConfig"]["outputWidth"], 160);
+        assert_eq!(cfg_res["ngpConfig"]["outputHeight"], 152);
+
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "ngpBiosMode": "bogus" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // Step frames to populate rewind, then mount 64 KiB BYO ngp-bios -> verify rewind & encoder reset.
+        for seq in 4..=6u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_680,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let mut byo_bios = vec![0xFFu8; 64 * 1024];
+        byo_bios[0x00F0] = 0x07; // RETI
+        byo_bios[0x0100..0x0103].copy_from_slice(&[0x05, 0x68, 0xFD]); // HALT; JR T, -3
+        byo_bios[0xFF00..0xFF04].copy_from_slice(&0x00FF_0100u32.to_le_bytes());
+        for vec_idx in 1..40usize {
+            let off = 0xFF00 + vec_idx * 4;
+            byo_bios[off..off + 4].copy_from_slice(&0x00FF_00F0u32.to_le_bytes());
+        }
+        let (fw_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotKey": "ngp-bios",
+                "dataBase64": BASE64_STD.encode(&byo_bios)
+            }),
+        ));
+        assert!(
+            fw_mount.ok,
+            "NGP mount_firmware failed: {:?}",
+            fw_mount.error
+        );
+        let (rw_after_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            41,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(rw_after_mount.result.unwrap()["framesRewindable"], 0);
+
+        let post_mount = session
+            .step_input_packet(InputPacket {
+                input_seq: 7,
+                client_ts_us: 7 * 16_680,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let vp_mount = post_mount
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                _ => None,
+            })
+            .expect("expected VideoPacket after ngp-bios mount");
+        assert!(vp_mount.is_keyframe);
+
+        let (fw_clear, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountFirmware,
+            serde_json::json!({ "slotKey": "ngp-bios", "clear": true }),
+        ));
+        assert!(
+            fw_clear.ok,
+            "NGP clear_firmware failed: {:?}",
+            fw_clear.error
+        );
+        assert_eq!(fw_clear.result.unwrap()["cleared"], true);
+        let (rw_after_clear, _) = session.handle_control_req(&ControlReqPayload::new(
+            51,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(rw_after_clear.result.unwrap()["framesRewindable"], 0);
+
+        // Dual-CPU DebugRPC (TLCS-900/H + Z80A), SaveState, LoadState, and Rewind.
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 2);
+
+        for seq in 8..=11u32 {
+            let _ = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_680,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "ngp");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "ngp");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            9,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "NGP rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+    }
+
+    #[cfg(feature = "sys-vb")]
+    #[test]
+    fn vb_session_runs_dynamic_sbs_768x224_all_4_config_keys_savestate_and_rewind() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "vb",
+                "syntheticSmoke": true,
+                "vbStereoMode": "anaglyph-red-cyan",
+                "vbEyeSelect": "left"
+            }),
+        ));
+        assert!(load_resp.ok, "VB load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 19_892,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 384x224 VB VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (384, 224));
+        }
+
+        // Forward ALL 4 locked camelCase VB config keys -> 768×224 Side-by-Side 3D!
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "vbStereoMode": "sbs-3d",
+                "vbEyeSelect": "right",
+                "vbAnaglyphGhosting": 15,
+                "vbParallaxScale": 125,
+                "rewindStride": 1
+            }),
+        ));
+        assert!(cfg_resp.ok, "VB set_config failed: {:?}", cfg_resp.error);
+        let cfg_res = cfg_resp.result.unwrap();
+        assert_eq!(cfg_res["vbConfig"]["stereoMode"], "sbs-3d");
+        assert_eq!(cfg_res["vbConfig"]["eyeSelect"], "right");
+        assert_eq!(cfg_res["vbConfig"]["anaglyphGhosting"], 15);
+        assert_eq!(cfg_res["vbConfig"]["parallaxScale"], 125);
+        assert_eq!(cfg_res["vbConfig"]["outputWidth"], 768);
+        assert_eq!(cfg_res["vbConfig"]["outputHeight"], 224);
+        assert_eq!(cfg_res["vbConfig"]["dimensionsChanged"], true);
+
+        for seq in 4..=7u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 19_892,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            let vp = msgs
+                .iter()
+                .find_map(|m| match m {
+                    ServerMessage::VideoPacket(v) if v.header.display_id == 0 => Some(v),
+                    _ => None,
+                })
+                .expect("expected 768x224 VB SBS 3D VideoPacket");
+            assert_eq!((vp.header.width, vp.header.height), (768, 224));
+            if seq == 4 {
+                assert!(vp.is_keyframe, "VB SBS 3D resize must emit keyframe");
+            }
+        }
+
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "vbStereoMode": "vr-hmd" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 1);
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let save_res = save_resp.result.unwrap();
+        assert_eq!(save_res["system"], "vb");
+        let wmlt_b64 = save_res["wmltBase64"].as_str().unwrap().to_string();
+
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "vb");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "VB rewind failed: {:?}", rw_resp.error);
         assert!(!extra.is_empty());
     }
 }

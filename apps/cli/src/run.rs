@@ -300,6 +300,79 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags,
         ),
+        SystemId::Ws => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:05X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"ax\":\"0x{:04X}\",\"cx\":\"0x{:04X}\",\"dx\":\"0x{:04X}\",\"bx\":\"0x{:04X}\",\"sp\":\"0x{:04X}\",\"bp\":\"0x{:04X}\",\"si\":\"0x{:04X}\",\"di\":\"0x{:04X}\",\"cs\":\"0x{:04X}\",\"ds\":\"0x{:04X}\",\"es\":\"0x{:04X}\",\"ss\":\"0x{:04X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0x000F_FFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.regs[5] & 0xFFFF,
+            rec.regs[6] & 0xFFFF,
+            rec.regs[7] & 0xFFFF,
+            rec.regs[8] & 0xFFFF,
+            rec.regs[9] & 0xFFFF,
+            rec.regs[10] & 0xFFFF,
+            rec.regs[11] & 0xFFFF,
+            rec.flags & 0xFFFF,
+        ),
+        SystemId::Ngp if rec.cpu_id == 1 => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"sp\":\"0x{:04X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.flags & 0xFF,
+        ),
+        SystemId::Ngp => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"xwa\":\"0x{:08X}\",\"xbc\":\"0x{:08X}\",\"xde\":\"0x{:08X}\",\"xhl\":\"0x{:08X}\",\"xix\":\"0x{:08X}\",\"xiy\":\"0x{:08X}\",\"xiz\":\"0x{:08X}\",\"xsp\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0x00FF_FFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.flags & 0xFFFF,
+        ),
+        SystemId::Vb => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:08X}\",\"regs\":{{\"r0\":\"0x{:08X}\",\"r1\":\"0x{:08X}\",\"r2\":\"0x{:08X}\",\"r3\":\"0x{:08X}\",\"r4\":\"0x{:08X}\",\"r5\":\"0x{:08X}\",\"r6\":\"0x{:08X}\",\"r7\":\"0x{:08X}\",\"r8\":\"0x{:08X}\",\"r9\":\"0x{:08X}\",\"r10\":\"0x{:08X}\",\"r11\":\"0x{:08X}\",\"r12\":\"0x{:08X}\",\"r13\":\"0x{:08X}\",\"r14\":\"0x{:08X}\",\"r15\":\"0x{:08X}\"}},\"flags\":\"0x{:08X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc,
+            rec.opcode,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
+            rec.flags,
+        ),
         _ => {
             let mut regs_json = String::from("{");
             for (i, &v) in rec.regs.iter().enumerate() {
@@ -541,6 +614,31 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         cps_players: args.cps_players,
         cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
         cps_dips: args.cps_dips.clone(),
+        ws_orientation: args.ws_orientation.clone(),
+        ws_auto_rotate_controls: resolve_bool_override(
+            args.ws_auto_rotate_controls,
+            args.no_ws_auto_rotate_controls,
+        ),
+        ws_lcd_color_correction: resolve_bool_override(
+            args.ws_lcd_color_correction,
+            args.no_ws_lcd_color_correction,
+        ),
+        ws_lcd_persistence: resolve_bool_override(
+            args.ws_lcd_persistence,
+            args.no_ws_lcd_persistence,
+        ),
+        ws_mono_palette: args.ws_mono_palette.clone(),
+        ngp_language: args.ngp_language.clone(),
+        ngp_lcd_color_correction: resolve_bool_override(
+            args.ngp_lcd_color_correction,
+            args.no_ngp_lcd_color_correction,
+        ),
+        ngp_mono_palette: args.ngp_mono_palette.clone(),
+        ngp_bios_mode: args.ngp_bios_mode.clone(),
+        vb_stereo_mode: args.vb_stereo_mode.clone(),
+        vb_eye_select: args.vb_eye_select.clone(),
+        vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
+        vb_parallax_scale: args.vb_parallax_scale,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -704,6 +802,9 @@ fn run_machine_inner(
             const MAX_SEGA32X_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_NEOGEO_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_CPS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_WS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_NGP_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_VB_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -717,6 +818,9 @@ fn run_machine_inner(
                 SystemId::Sega32x => MAX_SEGA32X_TRACE_STEPS_PER_FRAME,
                 SystemId::NeoGeo => MAX_NEOGEO_TRACE_STEPS_PER_FRAME,
                 SystemId::Cps => MAX_CPS_TRACE_STEPS_PER_FRAME,
+                SystemId::Ws => MAX_WS_TRACE_STEPS_PER_FRAME,
+                SystemId::Ngp => MAX_NGP_TRACE_STEPS_PER_FRAME,
+                SystemId::Vb => MAX_VB_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -783,6 +887,9 @@ fn run_machine_inner(
                     | SystemId::Sega32x
                     | SystemId::NeoGeo
                     | SystemId::Cps
+                    | SystemId::Ws
+                    | SystemId::Ngp
+                    | SystemId::Vb
             ) && !completed
             {
                 let stats = if capture_audio {

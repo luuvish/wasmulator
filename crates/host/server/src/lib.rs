@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Local Native Server transport & session orchestration for wasmulator.
 //!
-//! Composes [`wasmulator_native_engine`] (20-system native execution + 0-copy OS file storage)
+//! Composes [`wasmulator_native_engine`] (23-system native execution + 0-copy OS file storage)
 //! and [`wasmulator_renderer_wgpu`] (standalone pure-`wgpu` 2D/3D renderer) with clean-room
 //! `LocalServerProtocol v1` wire framing, loopback WebSocket/HTTP serving (`--serve-web`),
 //! defense-in-depth pairing/Origin/Host/jail security, and adaptive Raw/LZ4 + WebCodecs encoding.
@@ -58,19 +58,23 @@ pub use video_encoder::{
 };
 pub use wasmulator_native_engine::{
     apply_cps_runtime_config, apply_dc_runtime_config, apply_n64_runtime_config,
-    apply_neogeo_runtime_config, apply_saturn_runtime_config, apply_sega32x_runtime_config,
+    apply_neogeo_runtime_config, apply_ngp_runtime_config, apply_saturn_runtime_config,
+    apply_sega32x_runtime_config, apply_vb_runtime_config, apply_ws_runtime_config,
     available_system_slugs, available_systems, build_synthetic_nes_rom, clear_neogeo_firmware,
-    create_native_machine, create_native_machine_with_jit, infer_system_from_extension,
-    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_n64_runtime_config,
-    inspect_neogeo_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
-    mount_gdi_disc, native_jit_supported, open_host_file_lru, resolve_jit_backend,
-    resolve_media_slot_for_path, CpsRuntimeConfigSnapshot, CpsRuntimeConfigUpdate,
-    DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate, GrowableHostSaveStorage, HostFileBlockStorage,
-    JitBackendKind, LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate,
-    NativeEngineError, NativeMachine, NeoGeoRuntimeConfigSnapshot, NeoGeoRuntimeConfigUpdate,
-    SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot,
-    Sega32xRuntimeConfigUpdate, DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB,
-    MIN_REWIND_CAP_MB,
+    clear_ngp_firmware, clear_ws_firmware, create_native_machine, create_native_machine_with_jit,
+    infer_system_from_extension, inspect_cps_runtime_config, inspect_dc_runtime_config,
+    inspect_n64_runtime_config, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
+    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
+    inspect_ws_runtime_config, mount_gdi_disc, native_jit_supported, open_host_file_lru,
+    resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigSnapshot,
+    CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate,
+    GrowableHostSaveStorage, HostFileBlockStorage, JitBackendKind, LoadSystemParams,
+    N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeEngineError, NativeMachine,
+    NeoGeoRuntimeConfigSnapshot, NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigSnapshot,
+    NgpRuntimeConfigUpdate, SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate,
+    Sega32xRuntimeConfigSnapshot, Sega32xRuntimeConfigUpdate, VbRuntimeConfigSnapshot,
+    VbRuntimeConfigUpdate, WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate, DEFAULT_HOST_LRU_BLOCKS,
+    DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 pub use wasmulator_renderer_wgpu::{
     build_custom_wgsl_source, parse_custom_shader_json, BuiltInPostShader, CustomShaderPreset,

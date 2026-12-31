@@ -322,6 +322,9 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "32x" => Some(SystemId::Sega32x),
         "neo" => Some(SystemId::NeoGeo),
         "cps" | "cps1" | "cps2" => Some(SystemId::Cps),
+        "ws" | "wsc" => Some(SystemId::Ws),
+        "ngp" | "ngc" | "npc" | "ngf" => Some(SystemId::Ngp),
+        "vb" | "vboy" => Some(SystemId::Vb),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -390,6 +393,9 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         (SystemId::Saturn, "bup2" | "cart" | "bupcart") => 2,
         (SystemId::Sega32x, "srm" | "sav" | "eep" | "ram") => 1,
         (SystemId::Cps, "eep" | "nv" | "nvram" | "sav" | "srm") => 1,
+        (SystemId::Ws, "sav" | "srm" | "eep" | "rtc") => 1,
+        (SystemId::Ngp, "ngf" | "sav" | "fla" | "srm") => 1,
+        (SystemId::Vb, "sav" | "srm") => 1,
         _ => 0,
     }
 }
@@ -725,5 +731,62 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn infers_ws_ngp_vb_extensions_and_media_slots() {
+        for ext in ["ws", "wsc", "WS", "WSC"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Ws));
+        }
+        for ext in ["ngp", "ngc", "npc", "ngf", "NGP", "NGC", "NPC", "NGF"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Ngp));
+        }
+        for ext in ["vb", "vboy", "VB", "VBOY"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Vb));
+        }
+
+        for cart in ["game.ws", "game.wsc", "game.bin", "game.rom"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Ws, Path::new(cart)),
+                0
+            );
+        }
+        for save in ["game.sav", "game.srm", "game.eep", "game.rtc"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Ws, Path::new(save)),
+                1
+            );
+        }
+
+        for cart in ["game.ngp", "game.ngc", "game.npc", "game.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Ngp, Path::new(cart)),
+                0
+            );
+        }
+        for save in ["game.ngf", "game.sav", "game.fla", "game.srm"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Ngp, Path::new(save)),
+                1
+            );
+        }
+
+        for cart in ["game.vb", "game.vboy", "game.bin"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Vb, Path::new(cart)),
+                0
+            );
+        }
+        for save in ["game.sav", "game.srm"] {
+            assert_eq!(
+                resolve_media_slot_for_path(SystemId::Vb, Path::new(save)),
+                1
+            );
+        }
+
+        // WS, NGP, and VB auto-grow on write (default capacity is None so blank files start empty).
+        assert_eq!(default_save_capacity_for_slot(SystemId::Ws, 1), None);
+        assert_eq!(default_save_capacity_for_slot(SystemId::Ngp, 1), None);
+        assert_eq!(default_save_capacity_for_slot(SystemId::Vb, 1), None);
     }
 }

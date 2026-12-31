@@ -495,6 +495,37 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Ws {
+        let ori = if app.ws_is_vertical { "TATE" } else { "YOKO" };
+        let cc = if app.ws_lcd_cc { "|CC" } else { "|RAW" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{ori}{cc}|{}] ",
+                app.inspector_cache.cpu_label, app.ws_model_label, app.ws_mono_palette_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Ngp {
+        let cc = if app.ngp_lcd_cc { "|CC" } else { "|RAW" };
+        let bios = if app.ngp_byo_bios { "BYO" } else { "HLE" };
+        Span::styled(
+            format!(
+                " CPU:{} [{} {}|{bios}{cc}] ",
+                app.inspector_cache.cpu_label, app.ngp_model_label, app.ngp_lang_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Vb {
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}|Par:{}%] ",
+                app.inspector_cache.cpu_label,
+                app.vb_stereo_mode_label,
+                app.vb_eye_label,
+                app.vb_parallax_scale
+            ),
+            Style::default().fg(Color::LightRed),
+        )
     } else {
         Span::raw("")
     };
@@ -622,6 +653,37 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             " {w}x{h} {dar} {} {}",
             app.cps_board_label, app.cps_rotation_label
         )
+    } else if sys == SystemId::Ws {
+        let (default_w, default_h) = if app.ws_is_vertical {
+            (144, 224)
+        } else {
+            (224, 144)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((default_w, default_h));
+        let ori = if w < h { "TATE" } else { "YOKO" };
+        format!(" {w}x{h} {ori} {}", app.ws_model_label)
+    } else if sys == SystemId::Ngp {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((160, 152));
+        format!(" {w}x{h} {} {}", app.ngp_model_label, app.ngp_lang_label)
+    } else if sys == SystemId::Vb {
+        let default_w = if app.vb_is_sbs { 768 } else { 384 };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((default_w, 224));
+        format!(" {w}x{h} {}", app.vb_stereo_mode_label)
     } else {
         app.framebuffer
             .meta(0)
@@ -685,6 +747,9 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sega32x = sys == SystemId::Sega32x;
     let is_neogeo = sys == SystemId::NeoGeo;
     let is_cps = sys == SystemId::Cps;
+    let is_ws = sys == SystemId::Ws;
+    let is_ngp = sys == SystemId::Ngp;
+    let is_vb = sys == SystemId::Vb;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -726,6 +791,13 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_neogeo || is_cps {
         format!(
             " [2] CPU: {} ({}/{}) [F3=68k/Z80] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
+        )
+    } else if is_ngp {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=TLCS-900H/Z80A] & Breakpoints ",
             cache.cpu_label,
             cache.selected_cpu_id + 1,
             cache.cpu_count
@@ -1557,6 +1629,53 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_ws {
+        if let Some(cpu_sum) = &cache.ws_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    if is_ngp {
+        if let Some(cpu_sum) = &cache.ngp_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Dual-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.ngp_z80_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Z80A: PC:{:04X} AF:{:04X} BC:{:04X} DE:{:04X} HL:{:04X} SP:{:04X}",
+                    find_r(&cache.ngp_z80_registers, "PC") & 0xFFFF,
+                    find_r(&cache.ngp_z80_registers, "AF") & 0xFFFF,
+                    find_r(&cache.ngp_z80_registers, "BC") & 0xFFFF,
+                    find_r(&cache.ngp_z80_registers, "DE") & 0xFFFF,
+                    find_r(&cache.ngp_z80_registers, "HL") & 0xFFFF,
+                    find_r(&cache.ngp_z80_registers, "SP") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    if is_vb {
+        if let Some(cpu_sum) = &cache.vb_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightRed),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
@@ -1564,12 +1683,13 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         || is_pc98
         || is_dc
         || is_saturn
+        || is_vb
         || (is_sega32x && matches!(cache.selected_cpu_id, 2 | 3))
         || (is_n64 && cache.selected_cpu_id == 0)
         || (is_x68k && app.x68k_is_030)
     {
         8
-    } else if ((is_snes || is_md || is_sega32x || is_neogeo || is_cps)
+    } else if ((is_snes || is_md || is_sega32x || is_neogeo || is_cps || is_ngp)
         && cache.selected_cpu_id != 1)
         || is_x68k
     {
@@ -1758,6 +1878,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sega32x = sys == SystemId::Sega32x;
     let is_neogeo = sys == SystemId::NeoGeo;
     let is_cps = sys == SystemId::Cps;
+    let is_ws = sys == SystemId::Ws;
+    let is_ngp = sys == SystemId::Ngp;
+    let is_vb = sys == SystemId::Vb;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1814,6 +1937,21 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(
             " [4] {} PPU / Scroll1-3 / Obj / Audio / EEPROM (SL:{:03}) ",
             app.cps_board_label, v.scanline
+        )
+    } else if is_ws {
+        format!(
+            " [4] WS PPU / Scr1-2 / Spr / 4Ch+HyperVoice / TATE (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_ngp {
+        format!(
+            " [4] {} K1GE/K2GE / Plane1-2 / Spr / T6W28+DAC (SL:{:03}) ",
+            app.ngp_model_label, v.scanline
+        )
+    } else if is_vb {
+        format!(
+            " [4] VB VIP 32-Worlds / Stereo / VSU 6-Ch (SL:{:03}) ",
+            v.scanline
         )
     } else if is_snes {
         format!(
@@ -2201,6 +2339,60 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // Bandai WonderSwan / Color PPU, TATE & APU telemetry
+    if is_ws {
+        if let Some(ppu) = &app.inspector_cache.ws_ppu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {ppu}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.ws_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // SNK Neo Geo Pocket / Color K1GE/K2GE & T6W28/DAC telemetry
+    if is_ngp {
+        if let Some(ppu) = &app.inspector_cache.ngp_ppu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {ppu}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.ngp_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    // Nintendo Virtual Boy VIP Stereoscopic & VSU telemetry
+    if is_vb {
+        if let Some(vip) = &app.inspector_cache.vb_vip_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VIP : {vip}"),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(vsu) = &app.inspector_cache.vb_vsu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VSU : {vsu}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -2498,6 +2690,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             || is_sega32x
             || is_neogeo
             || is_cps
+            || is_ws
+            || is_ngp
+            || is_vb
         {
             4
         } else {
@@ -2628,6 +2823,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_sega32x = app.machine.descriptor().id == SystemId::Sega32x;
     let is_neogeo = app.machine.descriptor().id == SystemId::NeoGeo;
     let is_cps = app.machine.descriptor().id == SystemId::Cps;
+    let is_ws = app.machine.descriptor().id == SystemId::Ws;
+    let is_ngp = app.machine.descriptor().id == SystemId::Ngp;
+    let is_vb = app.machine.descriptor().id == SystemId::Vb;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -2676,6 +2874,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [z=A x=B a=C d=D Ret=Start s=Sel w=Coin e=Svc 5=Test] [F3]68k/Z80 [F6]Crop304 [F11]96Spr [F5/F9]State [r/R]Rewind [?]Help"
     } else if is_cps {
         " [z=LP x=MP e=HP a=LK s=MK d=HK Ret=Start w=Coin 5=Svc 6=Test] [F3]68k/Z80 [F6]TATE [F11]Echo [F5/F9]State [r/R]Rewind [?]Help"
+    } else if is_ws {
+        " [Arr=X1-4 w/d/s/a=Y1-4 z=A x=B Ret=Start] [F6]TATE/Ori [F11]MonoPal [F12]LCD-CC [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
+    } else if is_ngp {
+        " [Arr=D-Pad z=A x=B Ret=Option] [F3]TLCS/Z80 [F6]LCD-CC [F11]MonoPal [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
+    } else if is_vb {
+        " [Arr=L-Pad i/k/j/l=R-Pad z=A x=B w/e=L/R Ret=Start s=Sel] [F6]StereoMode [F11]Eye [F12]Parallax [F5/F9]State [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2752,6 +2956,12 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F3/C=68k/Z80  F6=Crop(320/304)  F11=96-Sprite Limit\n\
   CPS-1/2   : Z=LP X=MP E=HP A=LK S=MK D=HK Enter=Start W=Coin 5=Svc 6=Test\n\
               F3/C=68k/Z80  F6=TATE Rotation(0/CW/CCW)  F11=QSound Echo\n\
+  WonderSwan: Arrows=X1-4  W/D/S/A=Y1-4  Z=A  X=B  Enter=Start\n\
+              F6=Orientation(Auto/TATE/Yoko)  F11=MonoPal  F12=LCD-CC\n\
+  NGP / NGPC: Arrows=D-Pad  Z=A  X=B  Enter=Option\n\
+              F3/C=TLCS-900H/Z80A  F6=LCD-CC  F11=K1GE MonoPal\n\
+  VirtualBoy: Arrows=L-Pad  I/K/J/L=R-Pad  Z=A  X=B  W/E=L/R  Ret=St  S=Sel\n\
+              F6=StereoMode(Anaglyph/2D/SBS-3D)  F11=Left/Right Eye  F12=Parallax\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\

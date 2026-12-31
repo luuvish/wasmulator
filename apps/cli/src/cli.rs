@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -112,11 +112,11 @@ pub struct RunArgs {
     /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`,
     /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`,
     /// `32x-g=32x_g_bios.bin`, `32x-m=32x_m_bios.bin`, `32x-s=32x_s_bios.bin`,
-    /// `neogeo-bios=neogeo_bios.bin`).
+    /// `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PCE: `auto`, `pce`, `supergrafx`, `cdrom2`, `super-cdrom2`, `arcade-card`; PC-88: `pc8801mk2sr`/`mk2sr`, `pc8801ma`/`ma`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PCE: `auto`, `pce`, `supergrafx`, `cdrom2`, `super-cdrom2`, `arcade-card`; PC-88: `pc8801mk2sr`/`mk2sr`, `pc8801ma`/`ma`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -608,6 +608,86 @@ pub struct RunArgs {
     /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
     #[arg(long)]
     pub cps_dips: Option<String>,
+
+    /// WonderSwan screen orientation (`auto` [default], `horizontal` [`224×144`], `vertical` [TATE `144×224`]).
+    #[arg(long)]
+    pub ws_orientation: Option<String>,
+
+    /// Enable or disable WonderSwan automatic X/Y directional rotation in vertical TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_auto_rotate_controls: Option<bool>,
+
+    /// Disable WonderSwan automatic X/Y directional rotation in vertical TATE mode.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_auto_rotate_controls"
+    )]
+    pub no_ws_auto_rotate_controls: bool,
+
+    /// Enable or disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_color_correction: Option<bool>,
+
+    /// Disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_lcd_color_correction"
+    )]
+    pub no_ws_lcd_color_correction: bool,
+
+    /// Enable or disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting (`true` or `false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_persistence: Option<bool>,
+
+    /// Disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting.
+    #[arg(long, default_value_t = false, conflicts_with = "ws_lcd_persistence")]
+    pub no_ws_lcd_persistence: bool,
+
+    /// WonderSwan Mono 8-shade LCD palette preset (`classic` [default], `grayscale`, `amber`).
+    #[arg(long)]
+    pub ws_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS / HLE system language (`en` [default] or `jp`).
+    #[arg(long)]
+    pub ngp_language: Option<String>,
+
+    /// Enable or disable Neo Geo Pocket Color reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ngp_lcd_color_correction: Option<bool>,
+
+    /// Disable Neo Geo Pocket Color reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ngp_lcd_color_correction"
+    )]
+    pub no_ngp_lcd_color_correction: bool,
+
+    /// Neo Geo Pocket Monochrome K1GE 8-shade palette (`grayscale` [default], `k1ge-green`, `k1ge-amber`, `k1ge-red`).
+    #[arg(long)]
+    pub ngp_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, `bios`).
+    #[arg(long)]
+    pub ngp_bios_mode: Option<String>,
+
+    /// Virtual Boy stereoscopic presentation mode (`anaglyph-red-cyan` [default, `384×224`], `2d-red`, `2d-grayscale`, `sbs-3d` [`768×224`], `anaglyph-red-blue`).
+    #[arg(long)]
+    pub vb_stereo_mode: Option<String>,
+
+    /// Virtual Boy 2D single-eye selection (`left` [default] or `right`).
+    #[arg(long)]
+    pub vb_eye_select: Option<String>,
+
+    /// Virtual Boy anaglyph red/cyan crosstalk suppression percentage (`0..=100`, default `0`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub vb_anaglyph_ghosting: Option<u8>,
+
+    /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
+    pub vb_parallax_scale: Option<u16>,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -667,8 +747,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -713,11 +793,11 @@ pub struct BenchArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -1209,6 +1289,86 @@ pub struct BenchArgs {
     /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
     #[arg(long)]
     pub cps_dips: Option<String>,
+
+    /// WonderSwan screen orientation (`auto` [default], `horizontal` [`224×144`], `vertical` [TATE `144×224`]).
+    #[arg(long)]
+    pub ws_orientation: Option<String>,
+
+    /// Enable or disable WonderSwan automatic X/Y directional rotation in vertical TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_auto_rotate_controls: Option<bool>,
+
+    /// Disable WonderSwan automatic X/Y directional rotation in vertical TATE mode.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_auto_rotate_controls"
+    )]
+    pub no_ws_auto_rotate_controls: bool,
+
+    /// Enable or disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_color_correction: Option<bool>,
+
+    /// Disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_lcd_color_correction"
+    )]
+    pub no_ws_lcd_color_correction: bool,
+
+    /// Enable or disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting (`true` or `false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_persistence: Option<bool>,
+
+    /// Disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting.
+    #[arg(long, default_value_t = false, conflicts_with = "ws_lcd_persistence")]
+    pub no_ws_lcd_persistence: bool,
+
+    /// WonderSwan Mono 8-shade LCD palette preset (`classic` [default], `grayscale`, `amber`).
+    #[arg(long)]
+    pub ws_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS / HLE system language (`en` [default] or `jp`).
+    #[arg(long)]
+    pub ngp_language: Option<String>,
+
+    /// Enable or disable Neo Geo Pocket Color reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ngp_lcd_color_correction: Option<bool>,
+
+    /// Disable Neo Geo Pocket Color reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ngp_lcd_color_correction"
+    )]
+    pub no_ngp_lcd_color_correction: bool,
+
+    /// Neo Geo Pocket Monochrome K1GE 8-shade palette (`grayscale` [default], `k1ge-green`, `k1ge-amber`, `k1ge-red`).
+    #[arg(long)]
+    pub ngp_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, `bios`).
+    #[arg(long)]
+    pub ngp_bios_mode: Option<String>,
+
+    /// Virtual Boy stereoscopic presentation mode (`anaglyph-red-cyan` [default, `384×224`], `2d-red`, `2d-grayscale`, `sbs-3d` [`768×224`], `anaglyph-red-blue`).
+    #[arg(long)]
+    pub vb_stereo_mode: Option<String>,
+
+    /// Virtual Boy 2D single-eye selection (`left` [default] or `right`).
+    #[arg(long)]
+    pub vb_eye_select: Option<String>,
+
+    /// Virtual Boy anaglyph red/cyan crosstalk suppression percentage (`0..=100`, default `0`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub vb_anaglyph_ghosting: Option<u8>,
+
+    /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
+    pub vb_parallax_scale: Option<u16>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1359,6 +1519,23 @@ impl Default for BenchArgs {
             cps_qsound_echo: None,
             no_cps_qsound_echo: false,
             cps_dips: None,
+            ws_orientation: None,
+            ws_auto_rotate_controls: None,
+            no_ws_auto_rotate_controls: false,
+            ws_lcd_color_correction: None,
+            no_ws_lcd_color_correction: false,
+            ws_lcd_persistence: None,
+            no_ws_lcd_persistence: false,
+            ws_mono_palette: None,
+            ngp_language: None,
+            ngp_lcd_color_correction: None,
+            no_ngp_lcd_color_correction: false,
+            ngp_mono_palette: None,
+            ngp_bios_mode: None,
+            vb_stereo_mode: None,
+            vb_eye_select: None,
+            vb_anaglyph_ghosting: None,
+            vb_parallax_scale: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1425,8 +1602,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1470,11 +1647,11 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -1966,6 +2143,86 @@ pub struct DebugArgs {
     /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
     #[arg(long)]
     pub cps_dips: Option<String>,
+
+    /// WonderSwan screen orientation (`auto` [default], `horizontal` [`224×144`], `vertical` [TATE `144×224`]).
+    #[arg(long)]
+    pub ws_orientation: Option<String>,
+
+    /// Enable or disable WonderSwan automatic X/Y directional rotation in vertical TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_auto_rotate_controls: Option<bool>,
+
+    /// Disable WonderSwan automatic X/Y directional rotation in vertical TATE mode.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_auto_rotate_controls"
+    )]
+    pub no_ws_auto_rotate_controls: bool,
+
+    /// Enable or disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_color_correction: Option<bool>,
+
+    /// Disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_lcd_color_correction"
+    )]
+    pub no_ws_lcd_color_correction: bool,
+
+    /// Enable or disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting (`true` or `false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_persistence: Option<bool>,
+
+    /// Disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting.
+    #[arg(long, default_value_t = false, conflicts_with = "ws_lcd_persistence")]
+    pub no_ws_lcd_persistence: bool,
+
+    /// WonderSwan Mono 8-shade LCD palette preset (`classic` [default], `grayscale`, `amber`).
+    #[arg(long)]
+    pub ws_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS / HLE system language (`en` [default] or `jp`).
+    #[arg(long)]
+    pub ngp_language: Option<String>,
+
+    /// Enable or disable Neo Geo Pocket Color reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ngp_lcd_color_correction: Option<bool>,
+
+    /// Disable Neo Geo Pocket Color reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ngp_lcd_color_correction"
+    )]
+    pub no_ngp_lcd_color_correction: bool,
+
+    /// Neo Geo Pocket Monochrome K1GE 8-shade palette (`grayscale` [default], `k1ge-green`, `k1ge-amber`, `k1ge-red`).
+    #[arg(long)]
+    pub ngp_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, `bios`).
+    #[arg(long)]
+    pub ngp_bios_mode: Option<String>,
+
+    /// Virtual Boy stereoscopic presentation mode (`anaglyph-red-cyan` [default, `384×224`], `2d-red`, `2d-grayscale`, `sbs-3d` [`768×224`], `anaglyph-red-blue`).
+    #[arg(long)]
+    pub vb_stereo_mode: Option<String>,
+
+    /// Virtual Boy 2D single-eye selection (`left` [default] or `right`).
+    #[arg(long)]
+    pub vb_eye_select: Option<String>,
+
+    /// Virtual Boy anaglyph red/cyan crosstalk suppression percentage (`0..=100`, default `0`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub vb_anaglyph_ghosting: Option<u8>,
+
+    /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
+    pub vb_parallax_scale: Option<u16>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1991,8 +2248,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -2036,11 +2293,11 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -2532,6 +2789,86 @@ pub struct TuiArgs {
     /// Capcom CPS-1 DIP switches A,B,C as 3 comma-separated bytes (decimal or `0x` hex, e.g. `0xFF,0xFF,0xFF`).
     #[arg(long)]
     pub cps_dips: Option<String>,
+
+    /// WonderSwan screen orientation (`auto` [default], `horizontal` [`224×144`], `vertical` [TATE `144×224`]).
+    #[arg(long)]
+    pub ws_orientation: Option<String>,
+
+    /// Enable or disable WonderSwan automatic X/Y directional rotation in vertical TATE mode (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_auto_rotate_controls: Option<bool>,
+
+    /// Disable WonderSwan automatic X/Y directional rotation in vertical TATE mode.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_auto_rotate_controls"
+    )]
+    pub no_ws_auto_rotate_controls: bool,
+
+    /// Enable or disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_color_correction: Option<bool>,
+
+    /// Disable WonderSwan Color / SwanCrystal reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ws_lcd_color_correction"
+    )]
+    pub no_ws_lcd_color_correction: bool,
+
+    /// Enable or disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting (`true` or `false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ws_lcd_persistence: Option<bool>,
+
+    /// Disable WonderSwan passive STN/FSTN LCD frame-persistence ghosting.
+    #[arg(long, default_value_t = false, conflicts_with = "ws_lcd_persistence")]
+    pub no_ws_lcd_persistence: bool,
+
+    /// WonderSwan Mono 8-shade LCD palette preset (`classic` [default], `grayscale`, `amber`).
+    #[arg(long)]
+    pub ws_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS / HLE system language (`en` [default] or `jp`).
+    #[arg(long)]
+    pub ngp_language: Option<String>,
+
+    /// Enable or disable Neo Geo Pocket Color reflective TFT LCD color correction (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub ngp_lcd_color_correction: Option<bool>,
+
+    /// Disable Neo Geo Pocket Color reflective TFT LCD color correction.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "ngp_lcd_color_correction"
+    )]
+    pub no_ngp_lcd_color_correction: bool,
+
+    /// Neo Geo Pocket Monochrome K1GE 8-shade palette (`grayscale` [default], `k1ge-green`, `k1ge-amber`, `k1ge-red`).
+    #[arg(long)]
+    pub ngp_mono_palette: Option<String>,
+
+    /// Neo Geo Pocket BIOS execution mode (`auto` [default: BYO if mounted else HLE], `hle`, `bios`).
+    #[arg(long)]
+    pub ngp_bios_mode: Option<String>,
+
+    /// Virtual Boy stereoscopic presentation mode (`anaglyph-red-cyan` [default, `384×224`], `2d-red`, `2d-grayscale`, `sbs-3d` [`768×224`], `anaglyph-red-blue`).
+    #[arg(long)]
+    pub vb_stereo_mode: Option<String>,
+
+    /// Virtual Boy 2D single-eye selection (`left` [default] or `right`).
+    #[arg(long)]
+    pub vb_eye_select: Option<String>,
+
+    /// Virtual Boy anaglyph red/cyan crosstalk suppression percentage (`0..=100`, default `0`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub vb_anaglyph_ghosting: Option<u8>,
+
+    /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
+    pub vb_parallax_scale: Option<u16>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2698,7 +3035,7 @@ pub fn parse_u8_radix(raw: &str) -> Result<u8, String> {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb)"
         ))
     })
 }
@@ -2993,6 +3330,16 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("cps2")
     {
         Some(SystemId::Cps)
+    } else if ext.eq_ignore_ascii_case("ws") || ext.eq_ignore_ascii_case("wsc") {
+        Some(SystemId::Ws)
+    } else if ext.eq_ignore_ascii_case("ngp")
+        || ext.eq_ignore_ascii_case("ngc")
+        || ext.eq_ignore_ascii_case("npc")
+        || ext.eq_ignore_ascii_case("ngf")
+    {
+        Some(SystemId::Ngp)
+    } else if ext.eq_ignore_ascii_case("vb") || ext.eq_ignore_ascii_case("vboy") {
+        Some(SystemId::Vb)
     } else {
         None
     }
@@ -3031,7 +3378,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy)",
     )))
 }
 
@@ -3619,6 +3966,49 @@ pub fn collect_all_media_slots(
                     || e.eq_ignore_ascii_case("sav")
                     || e.eq_ignore_ascii_case("srm")
             })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Ws
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("srm")
+                    || e.eq_ignore_ascii_case("eep")
+                    || e.eq_ignore_ascii_case("rtc")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Ngp
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("ngf")
+                    || e.eq_ignore_ascii_case("sav")
+                    || e.eq_ignore_ascii_case("fla")
+                    || e.eq_ignore_ascii_case("srm")
+            })
+        {
+            if extra.iter().any(|&(s, _)| s == 1) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot 1 specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((1, path));
+        } else if system == SystemId::Vb
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sav") || e.eq_ignore_ascii_case("srm"))
         {
             if extra.iter().any(|&(s, _)| s == 1) {
                 return Err(CliError::InvalidArgument(format!(
@@ -4296,7 +4686,13 @@ mod tests {
         assert_eq!(parse_system_id("NEOGEO").unwrap(), SystemId::NeoGeo);
         assert_eq!(parse_system_id("cps").unwrap(), SystemId::Cps);
         assert_eq!(parse_system_id("CPS").unwrap(), SystemId::Cps);
-        let err = parse_system_id("ws").unwrap_err().to_string();
+        assert_eq!(parse_system_id("ws").unwrap(), SystemId::Ws);
+        assert_eq!(parse_system_id("WS").unwrap(), SystemId::Ws);
+        assert_eq!(parse_system_id("ngp").unwrap(), SystemId::Ngp);
+        assert_eq!(parse_system_id("NGP").unwrap(), SystemId::Ngp);
+        assert_eq!(parse_system_id("vb").unwrap(), SystemId::Vb);
+        assert_eq!(parse_system_id("VB").unwrap(), SystemId::Vb);
+        let err = parse_system_id("dos").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -4311,6 +4707,9 @@ mod tests {
         assert!(err.contains("saturn"), "error should list saturn: {err}");
         assert!(err.contains("neogeo"), "error should list neogeo: {err}");
         assert!(err.contains("cps"), "error should list cps: {err}");
+        assert!(err.contains("ws"), "error should list ws: {err}");
+        assert!(err.contains("ngp"), "error should list ngp: {err}");
+        assert!(err.contains("vb"), "error should list vb: {err}");
     }
 
     #[test]
@@ -5562,7 +5961,7 @@ mod tests {
         };
         assert_eq!(tui.n64_pak, vec!["1=none", "3=rumble"]);
 
-        // `--system` help docs on run/bench/debug/tui must list all 20 systems cleanly.
+        // `--system` help docs on run/bench/debug/tui must list all 23 systems cleanly.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
         for sub_name in ["run", "bench", "debug", "tui"] {
@@ -5573,7 +5972,7 @@ mod tests {
             let help = sub.render_long_help().to_string();
             for slug in [
                 "nes", "msx", "snes", "nds", "psp", "gba", "gb", "psx", "pce", "pc88", "md", "32x",
-                "sms", "x68k", "pc98", "n64", "dc", "saturn", "neogeo", "cps",
+                "sms", "x68k", "pc98", "n64", "dc", "saturn", "neogeo", "cps", "ws", "ngp", "vb",
             ] {
                 assert!(
                     help.contains(slug),
@@ -6053,5 +6452,222 @@ mod tests {
             "--no-cps-qsound-echo",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_ws_ngp_vb_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("ws").unwrap(), SystemId::Ws);
+        assert_eq!(parse_system_id("wsc").unwrap(), SystemId::Ws);
+        assert_eq!(parse_system_id("wonderswan").unwrap(), SystemId::Ws);
+        assert_eq!(parse_system_id("ngp").unwrap(), SystemId::Ngp);
+        assert_eq!(parse_system_id("ngpc").unwrap(), SystemId::Ngp);
+        assert_eq!(parse_system_id("vb").unwrap(), SystemId::Vb);
+        assert_eq!(parse_system_id("virtualboy").unwrap(), SystemId::Vb);
+
+        for (sample, expected) in [
+            ("demo.ws", SystemId::Ws),
+            ("demo.wsc", SystemId::Ws),
+            ("demo.ngp", SystemId::Ngp),
+            ("demo.ngc", SystemId::Ngp),
+            ("demo.npc", SystemId::Ngp),
+            ("demo.vb", SystemId::Vb),
+            ("demo.vboy", SystemId::Vb),
+        ] {
+            assert_eq!(infer_system_from_path(Path::new(sample)), Some(expected));
+            assert_eq!(
+                resolve_system_id(None, &[sample.to_string()], &[]).unwrap(),
+                expected
+            );
+        }
+
+        let cli_ws = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "smoke.wsc",
+            "--media",
+            "smoke.eep",
+            "--firmware",
+            "ws-boot=ws_boot.rom",
+            "--profile",
+            "swancrystal",
+            "--ws-orientation",
+            "vertical",
+            "--no-ws-auto-rotate-controls",
+            "--no-ws-lcd-color-correction",
+            "--ws-lcd-persistence",
+            "--ws-mono-palette",
+            "amber",
+        ])
+        .unwrap();
+        let Command::Run(run_ws) = cli_ws.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_ws.profile.as_deref(), Some("swancrystal"));
+        assert_eq!(run_ws.ws_orientation.as_deref(), Some("vertical"));
+        assert_eq!(
+            resolve_bool_override(
+                run_ws.ws_auto_rotate_controls,
+                run_ws.no_ws_auto_rotate_controls
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(
+                run_ws.ws_lcd_color_correction,
+                run_ws.no_ws_lcd_color_correction
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(run_ws.ws_lcd_persistence, run_ws.no_ws_lcd_persistence),
+            Some(true)
+        );
+        assert_eq!(run_ws.ws_mono_palette.as_deref(), Some("amber"));
+        let (ws_primary, ws_extra) =
+            collect_all_media_slots(SystemId::Ws, &run_ws.media, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(ws_primary, Some(PathBuf::from("smoke.wsc")));
+        assert_eq!(ws_extra, vec![(1, PathBuf::from("smoke.eep"))]);
+
+        let cli_ngp = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "smoke.ngc",
+            "--media",
+            "smoke.ngf",
+            "--firmware",
+            "ngp-bios=ngp_bios.rom",
+            "--profile",
+            "mono",
+            "--ngp-language",
+            "jp",
+            "--no-ngp-lcd-color-correction",
+            "--ngp-mono-palette",
+            "k1ge-green",
+            "--ngp-bios-mode",
+            "hle",
+        ])
+        .unwrap();
+        let Command::Run(run_ngp) = cli_ngp.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_ngp.profile.as_deref(), Some("mono"));
+        assert_eq!(run_ngp.ngp_language.as_deref(), Some("jp"));
+        assert_eq!(
+            resolve_bool_override(
+                run_ngp.ngp_lcd_color_correction,
+                run_ngp.no_ngp_lcd_color_correction
+            ),
+            Some(false)
+        );
+        assert_eq!(run_ngp.ngp_mono_palette.as_deref(), Some("k1ge-green"));
+        assert_eq!(run_ngp.ngp_bios_mode.as_deref(), Some("hle"));
+        let (ngp_primary, ngp_extra) =
+            collect_all_media_slots(SystemId::Ngp, &run_ngp.media, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(ngp_primary, Some(PathBuf::from("smoke.ngc")));
+        assert_eq!(ngp_extra, vec![(1, PathBuf::from("smoke.ngf"))]);
+
+        let cli_vb = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "smoke.vb",
+            "--media",
+            "smoke.sav",
+            "--vb-stereo-mode",
+            "sbs-3d",
+            "--vb-eye-select",
+            "right",
+            "--vb-anaglyph-ghosting",
+            "25",
+            "--vb-parallax-scale",
+            "150",
+        ])
+        .unwrap();
+        let Command::Run(run_vb) = cli_vb.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_vb.vb_stereo_mode.as_deref(), Some("sbs-3d"));
+        assert_eq!(run_vb.vb_eye_select.as_deref(), Some("right"));
+        assert_eq!(run_vb.vb_anaglyph_ghosting, Some(25));
+        assert_eq!(run_vb.vb_parallax_scale, Some(150));
+        let (vb_primary, vb_extra) =
+            collect_all_media_slots(SystemId::Vb, &run_vb.media, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(vb_primary, Some(PathBuf::from("smoke.vb")));
+        assert_eq!(vb_extra, vec![(1, PathBuf::from("smoke.sav"))]);
+
+        // Negation and range validation checks.
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "ws",
+            "--ws-lcd-persistence",
+            "--no-ws-lcd-persistence",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "ngp",
+            "--ngp-lcd-color-correction",
+            "--no-ngp-lcd-color-correction",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "vb",
+            "--vb-anaglyph-ghosting",
+            "101",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "vb",
+            "--vb-parallax-scale",
+            "201",
+        ])
+        .is_err());
+
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for sub_name in ["run", "bench", "debug", "tui"] {
+            let mut sub = root_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"))
+                .clone();
+            let help = sub.render_long_help().to_string();
+            for needle in [
+                "ws-boot",
+                "ngp-bios",
+                "--ws-orientation",
+                "--ws-auto-rotate-controls",
+                "--ws-lcd-color-correction",
+                "--ws-lcd-persistence",
+                "--ws-mono-palette",
+                "--ngp-language",
+                "--ngp-lcd-color-correction",
+                "--ngp-mono-palette",
+                "--ngp-bios-mode",
+                "--vb-stereo-mode",
+                "--vb-eye-select",
+                "--vb-anaglyph-ghosting",
+                "--vb-parallax-scale",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "subcommand '{sub_name}' help is missing '{needle}'"
+                );
+            }
+        }
     }
 }

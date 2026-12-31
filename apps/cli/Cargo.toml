@@ -36,7 +36,10 @@ sys-saturn = ["dep:wasmulator-saturn", "dep:wasmulator-cdrom-drive", "wasmulator
 sys-32x = ["dep:wasmulator-32x", "wasmulator-native-engine/sys-32x", "native-jit"]
 sys-neogeo = ["dep:wasmulator-neogeo", "wasmulator-native-engine/sys-neogeo"]
 sys-cps = ["dep:wasmulator-cps", "wasmulator-native-engine/sys-cps"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64", "sys-dc", "sys-saturn", "sys-32x", "sys-neogeo", "sys-cps"]
+sys-ws = ["dep:wasmulator-ws", "wasmulator-native-engine/sys-ws"]
+sys-ngp = ["dep:wasmulator-ngp", "wasmulator-native-engine/sys-ngp"]
+sys-vb = ["dep:wasmulator-vb", "wasmulator-native-engine/sys-vb"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64", "sys-dc", "sys-saturn", "sys-32x", "sys-neogeo", "sys-cps", "sys-ws", "sys-ngp", "sys-vb"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -66,6 +69,9 @@ wasmulator-saturn = { workspace = true, optional = true }
 wasmulator-32x = { workspace = true, optional = true }
 wasmulator-neogeo = { workspace = true, optional = true }
 wasmulator-cps = { workspace = true, optional = true }
+wasmulator-ws = { workspace = true, default-features = false, optional = true }
+wasmulator-ngp = { workspace = true, default-features = false, optional = true }
+wasmulator-vb = { workspace = true, default-features = false, optional = true }
 wasmulator-cdrom-drive = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

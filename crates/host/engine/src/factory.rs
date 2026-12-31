@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 20-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 23-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -39,6 +39,10 @@ use wasmulator_neogeo::{
 };
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
+#[cfg(feature = "sys-ngp")]
+use wasmulator_ngp::{
+    NgpBiosMode, NgpConfig, NgpEffectiveModel, NgpLanguage, NgpMachine, NgpModel, NgpMonoPalette,
+};
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
 #[cfg(feature = "sys-pc98")]
@@ -57,6 +61,10 @@ use wasmulator_saturn::{
 use wasmulator_sms::{SmsConfig, SmsMachine, SmsProfile};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::{SnesConfig, SnesMachine, SnesRegion};
+#[cfg(feature = "sys-vb")]
+use wasmulator_vb::{VbConfig, VbEyeSelect, VbMachine, VbStereoMode};
+#[cfg(feature = "sys-ws")]
+use wasmulator_ws::{WsConfig, WsMachine, WsModel, WsMonoPalette, WsOrientation};
 #[cfg(feature = "sys-x68k")]
 use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile};
 
@@ -1188,6 +1196,487 @@ pub fn apply_cps_runtime_config(
     Ok(None)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::Ws` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WsRuntimeConfigUpdate {
+    pub model: Option<String>,
+    pub orientation: Option<String>,
+    pub auto_rotate_controls: Option<bool>,
+    pub lcd_color_correction: Option<bool>,
+    pub lcd_persistence: Option<bool>,
+    pub mono_palette: Option<String>,
+}
+
+impl WsRuntimeConfigUpdate {
+    /// Returns `true` when no WonderSwan runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.orientation.is_none()
+            && self.auto_rotate_controls.is_none()
+            && self.lcd_color_correction.is_none()
+            && self.lcd_persistence.is_none()
+            && self.mono_palette.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Ws` runtime configuration returned by
+/// [`apply_ws_runtime_config`] and [`inspect_ws_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsRuntimeConfigSnapshot {
+    pub model: String,
+    pub effective_model: String,
+    pub orientation: String,
+    pub effective_vertical: bool,
+    pub auto_rotate_controls: bool,
+    pub lcd_color_correction: bool,
+    pub lcd_persistence: bool,
+    pub mono_palette: String,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub clear_rewind: bool,
+    pub dimensions_changed: bool,
+}
+
+#[cfg(feature = "sys-ws")]
+fn snapshot_ws_machine(
+    ws: &WsMachine,
+    clear_rewind: bool,
+    dimensions_changed: bool,
+) -> WsRuntimeConfigSnapshot {
+    let cfg = ws.config();
+    let effective_vertical = ws.effective_vertical();
+    let (output_width, output_height) = if effective_vertical {
+        (
+            wasmulator_ws::WS_TATE_DISPLAY_WIDTH,
+            wasmulator_ws::WS_TATE_DISPLAY_HEIGHT,
+        )
+    } else {
+        (
+            wasmulator_ws::WS_DISPLAY_WIDTH,
+            wasmulator_ws::WS_DISPLAY_HEIGHT,
+        )
+    };
+    WsRuntimeConfigSnapshot {
+        model: String::from(cfg.model.as_str()),
+        effective_model: String::from(ws.effective_model().as_str()),
+        orientation: String::from(cfg.orientation.as_str()),
+        effective_vertical,
+        auto_rotate_controls: cfg.auto_rotate_controls,
+        lcd_color_correction: cfg.lcd_color_correction,
+        lcd_persistence: cfg.lcd_persistence,
+        mono_palette: String::from(cfg.mono_palette.as_str()),
+        output_width,
+        output_height,
+        clear_rewind,
+        dimensions_changed,
+    }
+}
+
+#[cfg(feature = "sys-ws")]
+fn parse_ws_model_strict(raw: &str) -> Result<WsModel, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WsModel::Auto),
+        "mono" | "ws" => Ok(WsModel::Mono),
+        "color" | "wsc" => Ok(WsModel::Color),
+        "swancrystal" | "swan-crystal" | "crystal" | "sc" => Ok(WsModel::SwanCrystal),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown WonderSwan model '{raw}' (expected 'auto', 'mono', 'color', or 'swancrystal')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-ws")]
+fn parse_ws_orientation_strict(raw: &str) -> Result<WsOrientation, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WsOrientation::Auto),
+        "horizontal" | "horiz" | "landscape" => Ok(WsOrientation::Horizontal),
+        "vertical" | "vert" | "tate" | "portrait" => Ok(WsOrientation::Vertical),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown WonderSwan orientation '{raw}' (expected 'auto', 'horizontal', or 'vertical')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-ws")]
+fn parse_ws_mono_palette_strict(raw: &str) -> Result<WsMonoPalette, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "classic" | "green" => Ok(WsMonoPalette::Classic),
+        "grayscale" | "greyscale" | "gray" | "grey" => Ok(WsMonoPalette::Grayscale),
+        "amber" => Ok(WsMonoPalette::Amber),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown WonderSwan mono palette '{raw}' (expected 'classic', 'grayscale', or 'amber')"
+        ))),
+    }
+}
+
+/// Inspects the active Bandai WonderSwan / Color runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`WsMachine`] (or `sys-ws` is disabled).
+#[must_use]
+pub fn inspect_ws_runtime_config(machine: &dyn NativeMachine) -> Option<WsRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-ws")]
+    if let Some(ws) = machine.as_any().downcast_ref::<WsMachine>() {
+        return Some(snapshot_ws_machine(ws, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`WsRuntimeConfigUpdate`] to a live [`WsMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`WsMachine`] (or `sys-ws` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_ws_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &WsRuntimeConfigUpdate,
+) -> Result<Option<WsRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-ws")]
+    if let Some(ws) = machine.as_any_mut().downcast_mut::<WsMachine>() {
+        let parsed_model = match update.model.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ws_model_strict(raw)?),
+        };
+        let parsed_orientation = match update.orientation.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ws_orientation_strict(raw)?),
+        };
+        let parsed_mono_palette = match update.mono_palette.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ws_mono_palette_strict(raw)?),
+        };
+
+        let prev = ws.config();
+        let prev_vert = ws.effective_vertical();
+        let next = WsConfig {
+            model: parsed_model.unwrap_or(prev.model),
+            orientation: parsed_orientation.unwrap_or(prev.orientation),
+            auto_rotate_controls: update
+                .auto_rotate_controls
+                .unwrap_or(prev.auto_rotate_controls),
+            lcd_color_correction: update
+                .lcd_color_correction
+                .unwrap_or(prev.lcd_color_correction),
+            lcd_persistence: update.lcd_persistence.unwrap_or(prev.lcd_persistence),
+            mono_palette: parsed_mono_palette.unwrap_or(prev.mono_palette),
+        };
+        let clear_rewind = ws.set_config(next);
+        let dimensions_changed = ws.effective_vertical() != prev_vert;
+        return Ok(Some(snapshot_ws_machine(
+            ws,
+            clear_rewind,
+            dimensions_changed,
+        )));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO `"ws-boot"` on a live [`WsMachine`], reverting cleanly to
+/// Clean-Room Direct Boot. Returns `Ok(true)` if cleared, `Ok(false)` if not a WonderSwan machine.
+pub fn clear_ws_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-ws")]
+    if let Some(ws) = machine.as_any_mut().downcast_mut::<WsMachine>() {
+        ws.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Ngp` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NgpRuntimeConfigUpdate {
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub lcd_color_correction: Option<bool>,
+    pub mono_palette: Option<String>,
+    pub bios_mode: Option<String>,
+}
+
+impl NgpRuntimeConfigUpdate {
+    /// Returns `true` when no Neo Geo Pocket runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.language.is_none()
+            && self.lcd_color_correction.is_none()
+            && self.mono_palette.is_none()
+            && self.bios_mode.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Ngp` runtime configuration returned by
+/// [`apply_ngp_runtime_config`] and [`inspect_ngp_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NgpRuntimeConfigSnapshot {
+    pub model: String,
+    pub effective_model: String,
+    pub language: String,
+    pub lcd_color_correction: bool,
+    pub mono_palette: String,
+    pub bios_mode: String,
+    pub hle_active: bool,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-ngp")]
+fn snapshot_ngp_machine(ngp: &NgpMachine, clear_rewind: bool) -> NgpRuntimeConfigSnapshot {
+    let cfg = ngp.config();
+    let effective_model = match ngp.effective_model() {
+        NgpEffectiveModel::Mono => "mono",
+        NgpEffectiveModel::Color => "color",
+    };
+    NgpRuntimeConfigSnapshot {
+        model: String::from(cfg.model.as_str()),
+        effective_model: String::from(effective_model),
+        language: String::from(cfg.language.as_str()),
+        lcd_color_correction: cfg.lcd_color_correction,
+        mono_palette: String::from(cfg.mono_palette.as_str()),
+        bios_mode: String::from(cfg.bios_mode.as_str()),
+        hle_active: ngp.hle_active(),
+        output_width: wasmulator_ngp::NGP_DISPLAY_WIDTH,
+        output_height: wasmulator_ngp::NGP_DISPLAY_HEIGHT,
+        clear_rewind,
+    }
+}
+
+#[cfg(feature = "sys-ngp")]
+fn parse_ngp_model_strict(raw: &str) -> Result<NgpModel, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(NgpModel::Auto),
+        "mono" | "k1ge" | "1" => Ok(NgpModel::Mono),
+        "color" | "ngpc" | "k2ge" | "2" => Ok(NgpModel::Color),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown NGP model '{raw}' (expected 'auto', 'mono', or 'color')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-ngp")]
+fn parse_ngp_language_strict(raw: &str) -> Result<NgpLanguage, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" | "english" | "1" => Ok(NgpLanguage::En),
+        "jp" | "jpn" | "japan" | "japanese" | "0" => Ok(NgpLanguage::Jp),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown NGP language '{raw}' (expected 'en' or 'jp')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-ngp")]
+fn parse_ngp_mono_palette_strict(raw: &str) -> Result<NgpMonoPalette, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grayscale" | "greyscale" | "gray" | "grey" | "0" => Ok(NgpMonoPalette::Grayscale),
+        "k1ge-green" | "green" | "1" => Ok(NgpMonoPalette::K1geGreen),
+        "k1ge-amber" | "amber" | "2" => Ok(NgpMonoPalette::K1geAmber),
+        "k1ge-red" | "red" | "3" => Ok(NgpMonoPalette::K1geRed),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown NGP mono palette '{raw}' (expected 'grayscale', 'k1ge-green', 'k1ge-amber', or 'k1ge-red')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-ngp")]
+fn parse_ngp_bios_mode_strict(raw: &str) -> Result<NgpBiosMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(NgpBiosMode::Auto),
+        "hle" | "1" => Ok(NgpBiosMode::Hle),
+        "bios" | "byo" | "2" => Ok(NgpBiosMode::Bios),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown NGP BIOS mode '{raw}' (expected 'auto', 'hle', or 'bios')"
+        ))),
+    }
+}
+
+/// Inspects the active SNK Neo Geo Pocket / Color runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not an [`NgpMachine`] (or `sys-ngp` is disabled).
+#[must_use]
+pub fn inspect_ngp_runtime_config(machine: &dyn NativeMachine) -> Option<NgpRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-ngp")]
+    if let Some(ngp) = machine.as_any().downcast_ref::<NgpMachine>() {
+        return Some(snapshot_ngp_machine(ngp, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`NgpRuntimeConfigUpdate`] to a live [`NgpMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not an [`NgpMachine`] (or `sys-ngp` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_ngp_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &NgpRuntimeConfigUpdate,
+) -> Result<Option<NgpRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-ngp")]
+    if let Some(ngp) = machine.as_any_mut().downcast_mut::<NgpMachine>() {
+        let parsed_model = match update.model.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ngp_model_strict(raw)?),
+        };
+        let parsed_language = match update.language.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ngp_language_strict(raw)?),
+        };
+        let parsed_mono_palette = match update.mono_palette.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ngp_mono_palette_strict(raw)?),
+        };
+        let parsed_bios_mode = match update.bios_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_ngp_bios_mode_strict(raw)?),
+        };
+
+        let prev = ngp.config();
+        let next = NgpConfig {
+            model: parsed_model.unwrap_or(prev.model),
+            language: parsed_language.unwrap_or(prev.language),
+            lcd_color_correction: update
+                .lcd_color_correction
+                .unwrap_or(prev.lcd_color_correction),
+            mono_palette: parsed_mono_palette.unwrap_or(prev.mono_palette),
+            bios_mode: parsed_bios_mode.unwrap_or(prev.bios_mode),
+        };
+        let clear_rewind = ngp.set_config(next);
+        return Ok(Some(snapshot_ngp_machine(ngp, clear_rewind)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO `"ngp-bios"` on a live [`NgpMachine`], reverting cleanly to
+/// Clean-Room HLE BIOS. Returns `Ok(true)` if cleared, `Ok(false)` if not an NGP machine.
+pub fn clear_ngp_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-ngp")]
+    if let Some(ngp) = machine.as_any_mut().downcast_mut::<NgpMachine>() {
+        ngp.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Vb` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VbRuntimeConfigUpdate {
+    pub stereo_mode: Option<String>,
+    pub eye_select: Option<String>,
+    pub anaglyph_ghosting: Option<u8>,
+    pub parallax_scale: Option<u16>,
+}
+
+impl VbRuntimeConfigUpdate {
+    /// Returns `true` when no Virtual Boy runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stereo_mode.is_none()
+            && self.eye_select.is_none()
+            && self.anaglyph_ghosting.is_none()
+            && self.parallax_scale.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Vb` runtime configuration returned by
+/// [`apply_vb_runtime_config`] and [`inspect_vb_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VbRuntimeConfigSnapshot {
+    pub stereo_mode: String,
+    pub eye_select: String,
+    pub anaglyph_ghosting: u8,
+    pub parallax_scale: u16,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub dimensions_changed: bool,
+}
+
+#[cfg(feature = "sys-vb")]
+fn snapshot_vb_machine(vb: &VbMachine, dimensions_changed: bool) -> VbRuntimeConfigSnapshot {
+    let cfg = vb.config();
+    let (output_width, output_height) = cfg.stereo_mode.output_dimensions();
+    VbRuntimeConfigSnapshot {
+        stereo_mode: String::from(cfg.stereo_mode.as_str()),
+        eye_select: String::from(cfg.eye_select.as_str()),
+        anaglyph_ghosting: cfg.anaglyph_ghosting,
+        parallax_scale: cfg.parallax_scale,
+        output_width,
+        output_height,
+        dimensions_changed,
+    }
+}
+
+/// Inspects the active Nintendo Virtual Boy runtime configuration of a concrete [`NativeMachine`].
+/// Returns `None` when `machine` is not a [`VbMachine`] (or `sys-vb` is disabled).
+#[must_use]
+pub fn inspect_vb_runtime_config(machine: &dyn NativeMachine) -> Option<VbRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-vb")]
+    if let Some(vb) = machine.as_any().downcast_ref::<VbMachine>() {
+        return Some(snapshot_vb_machine(vb, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`VbRuntimeConfigUpdate`] to a live [`VbMachine`].
+///
+/// Returns `Ok(None)` when `machine` is not a [`VbMachine`] (or `sys-vb` is disabled),
+/// `Ok(Some(snapshot))` after applying all validated fields, or `Err(NativeEngineError::Config)`
+/// without mutating the machine if any parameter is invalid.
+pub fn apply_vb_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &VbRuntimeConfigUpdate,
+) -> Result<Option<VbRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-vb")]
+    if let Some(vb) = machine.as_any_mut().downcast_mut::<VbMachine>() {
+        let parsed_stereo_mode = match update.stereo_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(VbStereoMode::try_from_slug(raw).ok_or_else(|| {
+                NativeEngineError::Config(format!(
+                    "unknown Virtual Boy stereo mode '{raw}' (expected 'anaglyph-red-cyan', '2d-red', '2d-grayscale', 'sbs-3d', or 'anaglyph-red-blue')"
+                ))
+            })?),
+        };
+        let parsed_eye_select = match update.eye_select.as_deref() {
+            None => None,
+            Some(raw) => Some(VbEyeSelect::try_from_slug(raw).ok_or_else(|| {
+                NativeEngineError::Config(format!(
+                    "unknown Virtual Boy eye select '{raw}' (expected 'left' or 'right')"
+                ))
+            })?),
+        };
+
+        let prev = vb.config();
+        let next = VbConfig {
+            stereo_mode: parsed_stereo_mode.unwrap_or(prev.stereo_mode),
+            eye_select: parsed_eye_select.unwrap_or(prev.eye_select),
+            anaglyph_ghosting: update.anaglyph_ghosting.unwrap_or(prev.anaglyph_ghosting),
+            parallax_scale: update.parallax_scale.unwrap_or(prev.parallax_scale),
+        }
+        .normalized();
+        let dimensions_changed =
+            prev.stereo_mode.output_dimensions() != next.stereo_mode.output_dimensions();
+        vb.set_config(next);
+        return Ok(Some(snapshot_vb_machine(vb, dimensions_changed)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
 /// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast,
 /// Sega Saturn, and Sega 32X).
@@ -1250,7 +1739,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(20);
+    let mut out = Vec::with_capacity(23);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -1291,6 +1780,12 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::NeoGeo);
     #[cfg(feature = "sys-cps")]
     out.push(SystemId::Cps);
+    #[cfg(feature = "sys-ws")]
+    out.push(SystemId::Ws);
+    #[cfg(feature = "sys-ngp")]
+    out.push(SystemId::Ngp);
+    #[cfg(feature = "sys-vb")]
+    out.push(SystemId::Vb);
     out
 }
 
@@ -1528,6 +2023,48 @@ pub struct LoadSystemParams {
     pub cps_dip_b: Option<u8>,
     #[serde(rename = "cpsDipC", alias = "cps_dip_c", default)]
     pub cps_dip_c: Option<u8>,
+    #[serde(rename = "wsModel", alias = "ws_model", default)]
+    pub ws_model: Option<String>,
+    #[serde(rename = "wsOrientation", alias = "ws_orientation", default)]
+    pub ws_orientation: Option<String>,
+    #[serde(
+        rename = "wsAutoRotateControls",
+        alias = "ws_auto_rotate_controls",
+        default
+    )]
+    pub ws_auto_rotate_controls: Option<bool>,
+    #[serde(
+        rename = "wsLcdColorCorrection",
+        alias = "ws_lcd_color_correction",
+        default
+    )]
+    pub ws_lcd_color_correction: Option<bool>,
+    #[serde(rename = "wsLcdPersistence", alias = "ws_lcd_persistence", default)]
+    pub ws_lcd_persistence: Option<bool>,
+    #[serde(rename = "wsMonoPalette", alias = "ws_mono_palette", default)]
+    pub ws_mono_palette: Option<String>,
+    #[serde(rename = "ngpModel", alias = "ngp_model", default)]
+    pub ngp_model: Option<String>,
+    #[serde(rename = "ngpLanguage", alias = "ngp_language", default)]
+    pub ngp_language: Option<String>,
+    #[serde(
+        rename = "ngpLcdColorCorrection",
+        alias = "ngp_lcd_color_correction",
+        default
+    )]
+    pub ngp_lcd_color_correction: Option<bool>,
+    #[serde(rename = "ngpMonoPalette", alias = "ngp_mono_palette", default)]
+    pub ngp_mono_palette: Option<String>,
+    #[serde(rename = "ngpBiosMode", alias = "ngp_bios_mode", default)]
+    pub ngp_bios_mode: Option<String>,
+    #[serde(rename = "vbStereoMode", alias = "vb_stereo_mode", default)]
+    pub vb_stereo_mode: Option<String>,
+    #[serde(rename = "vbEyeSelect", alias = "vb_eye_select", default)]
+    pub vb_eye_select: Option<String>,
+    #[serde(rename = "vbAnaglyphGhosting", alias = "vb_anaglyph_ghosting", default)]
+    pub vb_anaglyph_ghosting: Option<u8>,
+    #[serde(rename = "vbParallaxScale", alias = "vb_parallax_scale", default)]
+    pub vb_parallax_scale: Option<u16>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -2062,6 +2599,111 @@ pub fn create_native_machine_with_jit(
                 "sys-cps feature disabled",
             )))
         }
+        SystemId::Ws => {
+            #[cfg(feature = "sys-ws")]
+            {
+                let model = params
+                    .ws_model
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .map(WsModel::from_slug)
+                    .unwrap_or(WsModel::Auto);
+                let orientation = params
+                    .ws_orientation
+                    .as_deref()
+                    .map(WsOrientation::from_slug)
+                    .unwrap_or(WsOrientation::Auto);
+                let mono_palette = params
+                    .ws_mono_palette
+                    .as_deref()
+                    .map(WsMonoPalette::from_slug)
+                    .unwrap_or(WsMonoPalette::Classic);
+                let cfg = WsConfig {
+                    model,
+                    orientation,
+                    auto_rotate_controls: params.ws_auto_rotate_controls.unwrap_or(true),
+                    lcd_color_correction: params
+                        .ws_lcd_color_correction
+                        .or(params.lcd_color_correction)
+                        .unwrap_or(true),
+                    lcd_persistence: params.ws_lcd_persistence.unwrap_or(false),
+                    mono_palette,
+                };
+                Ok(Box::new(WsMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-ws"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-ws feature disabled",
+            )))
+        }
+        SystemId::Ngp => {
+            #[cfg(feature = "sys-ngp")]
+            {
+                let model = params
+                    .ngp_model
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .map(NgpModel::parse_str)
+                    .unwrap_or(NgpModel::Auto);
+                let language = params
+                    .ngp_language
+                    .as_deref()
+                    .map(NgpLanguage::parse_str)
+                    .unwrap_or(NgpLanguage::En);
+                let mono_palette = params
+                    .ngp_mono_palette
+                    .as_deref()
+                    .map(NgpMonoPalette::parse_str)
+                    .unwrap_or(NgpMonoPalette::Grayscale);
+                let bios_mode = params
+                    .ngp_bios_mode
+                    .as_deref()
+                    .map(NgpBiosMode::parse_str)
+                    .unwrap_or(NgpBiosMode::Auto);
+                let cfg = NgpConfig {
+                    model,
+                    language,
+                    lcd_color_correction: params
+                        .ngp_lcd_color_correction
+                        .or(params.lcd_color_correction)
+                        .unwrap_or(true),
+                    mono_palette,
+                    bios_mode,
+                };
+                Ok(Box::new(NgpMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-ngp"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-ngp feature disabled",
+            )))
+        }
+        SystemId::Vb => {
+            #[cfg(feature = "sys-vb")]
+            {
+                let stereo_mode = params
+                    .vb_stereo_mode
+                    .as_deref()
+                    .map(VbStereoMode::from_slug)
+                    .unwrap_or(VbStereoMode::AnaglyphRedCyan);
+                let eye_select = params
+                    .vb_eye_select
+                    .as_deref()
+                    .map(VbEyeSelect::from_slug)
+                    .unwrap_or(VbEyeSelect::Left);
+                let cfg = VbConfig {
+                    stereo_mode,
+                    eye_select,
+                    anaglyph_ghosting: params.vb_anaglyph_ghosting.unwrap_or(0),
+                    parallax_scale: params.vb_parallax_scale.unwrap_or(100),
+                }
+                .normalized();
+                Ok(Box::new(VbMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-vb"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-vb feature disabled",
+            )))
+        }
     }
 }
 
@@ -2282,8 +2924,16 @@ pub fn mount_synthetic_smoke(
             let rom = wasmulator_n64::build_synthetic_smoke_z64();
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
-        // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, and `CpsMachine` preload their clean-room built-in smoke workloads.
-        SystemId::Dc | SystemId::Saturn | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps => {}
+        // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, `CpsMachine`, `WsMachine`,
+        // `NgpMachine`, and `VbMachine` preload their clean-room built-in smoke workloads.
+        SystemId::Dc
+        | SystemId::Saturn
+        | SystemId::Sega32x
+        | SystemId::NeoGeo
+        | SystemId::Cps
+        | SystemId::Ws
+        | SystemId::Ngp
+        | SystemId::Vb => {}
         _ => {}
     }
     Ok(())
@@ -2397,12 +3047,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_20_systems() {
+    fn native_factory_instantiates_all_23_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            20,
-            "all-systems default feature must compile all 20 systems"
+            23,
+            "all-systems default feature must compile all 23 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -3394,6 +4044,314 @@ mod tests {
                     0u8;
                     CPS_EEPROM_BYTES
                 ])),
+            )
+            .unwrap();
+        fb.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-ws")]
+    #[test]
+    fn ws_factory_runs_smoke_tate_boot_firmware_clear_config_and_inspector() {
+        use wasmulator_ws::{
+            build_synthetic_smoke_rom, firmware_ids, media_slots, WS_BOOT_COLOR_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("ws"),
+            ws_model: Some(String::from("color")),
+            ws_orientation: Some(String::from("horizontal")),
+            ws_auto_rotate_controls: Some(true),
+            ws_lcd_color_correction: Some(true),
+            ws_lcd_persistence: Some(false),
+            ws_mono_palette: Some(String::from("classic")),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Ws, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Ws);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Ws).unwrap();
+
+        let snap0 = inspect_ws_runtime_config(machine.as_ref()).expect("WS config");
+        assert_eq!(snap0.model, "color");
+        assert_eq!(snap0.effective_model, "color");
+        assert_eq!(snap0.orientation, "horizontal");
+        assert!(!snap0.effective_vertical);
+        assert!(snap0.auto_rotate_controls);
+        assert!(snap0.lcd_color_correction);
+        assert!(!snap0.lcd_persistence);
+        assert_eq!(snap0.mono_palette, "classic");
+        assert_eq!((snap0.output_width, snap0.output_height), (224, 144));
+
+        // Step frames in 224×144 horizontal mode.
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0_h = fb.meta(0).expect("WS display 0");
+        assert!(d0_h.presented);
+        assert_eq!((d0_h.width, d0_h.height), (224, 144));
+
+        // Single-CPU V30MZ DebugInspector exposes 16-bit x86 registers.
+        let insp = machine.inspector().expect("WS DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "AX"));
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "CS"));
+
+        // Dynamic TATE vertical rotation (224×144 -> 144×224) + SwanCrystal + Amber palette + atomic error.
+        let upd = WsRuntimeConfigUpdate {
+            model: Some(String::from("swancrystal")),
+            orientation: Some(String::from("vertical")),
+            auto_rotate_controls: Some(true),
+            lcd_color_correction: Some(false),
+            lcd_persistence: Some(true),
+            mono_palette: Some(String::from("amber")),
+        };
+        let snap1 = apply_ws_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("WS updated");
+        assert_eq!(snap1.model, "swancrystal");
+        assert_eq!(snap1.effective_model, "swancrystal");
+        assert_eq!(snap1.orientation, "vertical");
+        assert!(snap1.effective_vertical);
+        assert!(!snap1.lcd_color_correction);
+        assert!(snap1.lcd_persistence);
+        assert_eq!(snap1.mono_palette, "amber");
+        assert_eq!((snap1.output_width, snap1.output_height), (144, 224));
+        assert!(snap1.clear_rewind);
+        assert!(snap1.dimensions_changed);
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+        let d0_v = fb.meta(0).expect("WS TATE display 0");
+        assert_eq!((d0_v.width, d0_v.height), (144, 224));
+
+        let bad = WsRuntimeConfigUpdate {
+            model: Some(String::from("mono")),
+            mono_palette: Some(String::from("bogus-palette")),
+            ..Default::default()
+        };
+        assert!(apply_ws_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_ws_runtime_config(machine.as_ref()).unwrap().model,
+            "swancrystal"
+        );
+
+        // Mount optional BYO ws-boot (8 KiB Color) + clear cleanly back to Direct Boot.
+        let mut dummy_boot = vec![0x90u8; WS_BOOT_COLOR_BYTES];
+        dummy_boot[WS_BOOT_COLOR_BYTES - 16] = 0xEB;
+        dummy_boot[WS_BOOT_COLOR_BYTES - 15] = 0xFE;
+        machine
+            .mount_firmware(firmware_ids::WS_BOOT, dummy_boot)
+            .unwrap();
+        assert!(clear_ws_firmware(machine.as_mut(), firmware_ids::WS_BOOT).unwrap());
+
+        machine
+            .mount_media(
+                media_slots::CART,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_synthetic_smoke_rom(),
+                )),
+            )
+            .unwrap();
+        fb.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-ngp")]
+    #[test]
+    fn ngp_factory_runs_smoke_byo_bios_clear_config_and_dual_cpu_inspector() {
+        use wasmulator_ngp::{
+            build_clean_room_hle_bios, build_synthetic_smoke_rom, firmware_ids, media_slots,
+            NGP_BIOS_BYTES,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("ngp"),
+            ngp_model: Some(String::from("color")),
+            ngp_language: Some(String::from("en")),
+            ngp_lcd_color_correction: Some(true),
+            ngp_mono_palette: Some(String::from("grayscale")),
+            ngp_bios_mode: Some(String::from("hle")),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Ngp, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Ngp);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Ngp).unwrap();
+
+        let snap0 = inspect_ngp_runtime_config(machine.as_ref()).expect("NGP config");
+        assert_eq!(snap0.model, "color");
+        assert_eq!(snap0.effective_model, "color");
+        assert_eq!(snap0.language, "en");
+        assert!(snap0.lcd_color_correction);
+        assert_eq!(snap0.mono_palette, "grayscale");
+        assert_eq!(snap0.bios_mode, "hle");
+        assert!(snap0.hle_active);
+        assert_eq!((snap0.output_width, snap0.output_height), (160, 152));
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("NGP display 0");
+        assert!(d0.presented);
+        assert_eq!((d0.width, d0.height), (160, 152));
+
+        // Dual-CPU DebugInspector exposes TLCS-900/H (0) + Z80A (1).
+        let insp = machine.inspector().expect("NGP DebugInspector");
+        assert_eq!(insp.cpu_count(), 2);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "XWA"));
+        assert!(insp.read_registers(1).iter().any(|r| r.name == "AF"));
+
+        // Switch to Mono JP + K1GE Green palette + atomic invalid rejection.
+        let upd = NgpRuntimeConfigUpdate {
+            model: Some(String::from("mono")),
+            language: Some(String::from("jp")),
+            lcd_color_correction: Some(false),
+            mono_palette: Some(String::from("k1ge-green")),
+            bios_mode: Some(String::from("auto")),
+        };
+        let snap1 = apply_ngp_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("NGP updated");
+        assert_eq!(snap1.model, "mono");
+        assert_eq!(snap1.effective_model, "mono");
+        assert_eq!(snap1.language, "jp");
+        assert!(!snap1.lcd_color_correction);
+        assert_eq!(snap1.mono_palette, "k1ge-green");
+        assert_eq!(snap1.bios_mode, "auto");
+        assert!(snap1.clear_rewind);
+
+        let bad = NgpRuntimeConfigUpdate {
+            model: Some(String::from("color")),
+            bios_mode: Some(String::from("bogus")),
+            ..Default::default()
+        };
+        assert!(apply_ngp_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_ngp_runtime_config(machine.as_ref()).unwrap().model,
+            "mono"
+        );
+
+        // Mount optional BYO ngp-bios (64 KiB) + clear cleanly back to HLE BIOS.
+        let byo_bios = build_clean_room_hle_bios();
+        assert_eq!(byo_bios.len(), NGP_BIOS_BYTES);
+        machine
+            .mount_firmware(firmware_ids::NGP_BIOS, byo_bios)
+            .unwrap();
+        assert!(clear_ngp_firmware(machine.as_mut(), firmware_ids::NGP_BIOS).unwrap());
+
+        machine
+            .mount_media(
+                media_slots::CART,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_synthetic_smoke_rom(),
+                )),
+            )
+            .unwrap();
+        fb.begin_frame();
+        let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-vb")]
+    #[test]
+    fn vb_factory_runs_smoke_sbs_768x224_config_and_v810_inspector() {
+        use wasmulator_vb::{build_synthetic_smoke_rom, media_slots};
+
+        let params = LoadSystemParams {
+            system: String::from("vb"),
+            vb_stereo_mode: Some(String::from("anaglyph-red-cyan")),
+            vb_eye_select: Some(String::from("left")),
+            vb_anaglyph_ghosting: Some(10),
+            vb_parallax_scale: Some(115),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Vb, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Vb);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Vb).unwrap();
+
+        let snap0 = inspect_vb_runtime_config(machine.as_ref()).expect("VB config");
+        assert_eq!(snap0.stereo_mode, "anaglyph-red-cyan");
+        assert_eq!(snap0.eye_select, "left");
+        assert_eq!(snap0.anaglyph_ghosting, 10);
+        assert_eq!(snap0.parallax_scale, 115);
+        assert_eq!((snap0.output_width, snap0.output_height), (384, 224));
+
+        // Step frames in 384×224 anaglyph mode.
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            let stats = machine.run_frame(&mut ctx).unwrap();
+            assert!(stats.cycles_executed > 0);
+        }
+        let d0 = fb.meta(0).expect("VB display 0");
+        assert!(d0.presented);
+        assert_eq!((d0.width, d0.height), (384, 224));
+
+        // Single-CPU NEC V810 DebugInspector exposes R0..R31, PC, PSW.
+        let insp = machine.inspector().expect("VB DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "R31"));
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "PSW"));
+
+        // Dynamic resize to 768×224 Side-by-Side 3D + clamping + atomic invalid rejection.
+        let upd = VbRuntimeConfigUpdate {
+            stereo_mode: Some(String::from("sbs-3d")),
+            eye_select: Some(String::from("right")),
+            anaglyph_ghosting: Some(25),
+            parallax_scale: Some(150),
+        };
+        let snap1 = apply_vb_runtime_config(machine.as_mut(), &upd)
+            .unwrap()
+            .expect("VB updated");
+        assert_eq!(snap1.stereo_mode, "sbs-3d");
+        assert_eq!(snap1.eye_select, "right");
+        assert_eq!(snap1.anaglyph_ghosting, 25);
+        assert_eq!(snap1.parallax_scale, 150);
+        assert_eq!((snap1.output_width, snap1.output_height), (768, 224));
+        assert!(snap1.dimensions_changed);
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+        let d0_sbs = fb.meta(0).expect("VB SBS 3D display 0");
+        assert_eq!((d0_sbs.width, d0_sbs.height), (768, 224));
+
+        let bad = VbRuntimeConfigUpdate {
+            stereo_mode: Some(String::from("bogus-mode")),
+            eye_select: Some(String::from("left")),
+            ..Default::default()
+        };
+        assert!(apply_vb_runtime_config(machine.as_mut(), &bad).is_err());
+        assert_eq!(
+            inspect_vb_runtime_config(machine.as_ref())
+                .unwrap()
+                .stereo_mode,
+            "sbs-3d"
+        );
+
+        machine
+            .mount_media(
+                media_slots::CART,
+                Box::new(MemoryBlockStorage::new_read_only(
+                    build_synthetic_smoke_rom(),
+                )),
             )
             .unwrap();
         fb.begin_frame();

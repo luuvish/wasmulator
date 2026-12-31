@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(local_server_protocol_version(), 1);
 
         let systems = available_systems();
-        assert_eq!(systems.len(), 20);
+        assert_eq!(systems.len(), 23);
         assert!(systems.iter().any(|s| s == "nes"));
         assert!(systems.iter().any(|s| s == "nds"));
         assert!(systems.iter().any(|s| s == "psp"));
@@ -277,6 +277,9 @@ mod tests {
         assert!(systems.iter().any(|s| s == "32x"));
         assert!(systems.iter().any(|s| s == "neogeo"));
         assert!(systems.iter().any(|s| s == "cps"));
+        assert!(systems.iter().any(|s| s == "ws"));
+        assert!(systems.iter().any(|s| s == "ngp"));
+        assert!(systems.iter().any(|s| s == "vb"));
     }
 
     #[test]

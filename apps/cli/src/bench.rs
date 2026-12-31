@@ -55,8 +55,9 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
     cps_media_slots, dc_media_slots, flush_x68k_persistent_save, md_media_slots,
-    mount_launch_assets, n64_media_slots, neogeo_media_slots, psp_media_slots, psx_media_slots,
-    saturn_media_slots, sega32x_media_slots, sms_media_slots, MachineFactory, MachineLaunchConfig,
+    mount_launch_assets, n64_media_slots, neogeo_media_slots, ngp_media_slots, psp_media_slots,
+    psx_media_slots, saturn_media_slots, sega32x_media_slots, sms_media_slots, vb_media_slots,
+    ws_media_slots, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -304,6 +305,31 @@ pub fn execute_bench(
         cps_players: args.cps_players,
         cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
         cps_dips: args.cps_dips.clone(),
+        ws_orientation: args.ws_orientation.clone(),
+        ws_auto_rotate_controls: resolve_bool_override(
+            args.ws_auto_rotate_controls,
+            args.no_ws_auto_rotate_controls,
+        ),
+        ws_lcd_color_correction: resolve_bool_override(
+            args.ws_lcd_color_correction,
+            args.no_ws_lcd_color_correction,
+        ),
+        ws_lcd_persistence: resolve_bool_override(
+            args.ws_lcd_persistence,
+            args.no_ws_lcd_persistence,
+        ),
+        ws_mono_palette: args.ws_mono_palette.clone(),
+        ngp_language: args.ngp_language.clone(),
+        ngp_lcd_color_correction: resolve_bool_override(
+            args.ngp_lcd_color_correction,
+            args.no_ngp_lcd_color_correction,
+        ),
+        ngp_mono_palette: args.ngp_mono_palette.clone(),
+        ngp_bios_mode: args.ngp_bios_mode.clone(),
+        vb_stereo_mode: args.vb_stereo_mode.clone(),
+        vb_eye_select: args.vb_eye_select.clone(),
+        vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
+        vb_parallax_scale: args.vb_parallax_scale,
         writable_file_backing: system != SystemId::Pc98,
     };
     let mut machine = factory.create(&config)?;
@@ -643,6 +669,30 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == cps_media_slots::ROMSET)
         {
             String::from("cps-synthetic-smoke.cps")
+        } else if system == SystemId::Ws
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == ws_media_slots::CART)
+        {
+            String::from("ws-synthetic-smoke.wsc")
+        } else if system == SystemId::Ngp
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == ngp_media_slots::CART)
+        {
+            String::from("ngp-synthetic-smoke.ngc")
+        } else if system == SystemId::Vb
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == vb_media_slots::CART)
+        {
+            String::from("vb-synthetic-smoke.vb")
         } else {
             config.media_display_label()
         }
@@ -761,7 +811,10 @@ mod tests {
         feature = "sys-saturn",
         feature = "sys-32x",
         feature = "sys-neogeo",
-        feature = "sys-cps"
+        feature = "sys-cps",
+        feature = "sys-ws",
+        feature = "sys-ngp",
+        feature = "sys-vb"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1261,6 +1314,72 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "cps");
         assert_eq!(report.media, "cps-synthetic-smoke.cps");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-ws")]
+    #[test]
+    fn execute_bench_ws_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("ws")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "ws");
+        assert_eq!(report.media, "ws-synthetic-smoke.wsc");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-ngp")]
+    #[test]
+    fn execute_bench_ngp_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("ngp")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "ngp");
+        assert_eq!(report.media, "ngp-synthetic-smoke.ngc");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-vb")]
+    #[test]
+    fn execute_bench_vb_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("vb")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "vb");
+        assert_eq!(report.media, "vb-synthetic-smoke.vb");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

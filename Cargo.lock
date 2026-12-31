@@ -2547,6 +2547,7 @@ dependencies = [
  "wasmulator-nds",
  "wasmulator-neogeo",
  "wasmulator-nes",
+ "wasmulator-ngp",
  "wasmulator-pc88",
  "wasmulator-pc98",
  "wasmulator-pce",
@@ -2556,6 +2557,8 @@ dependencies = [
  "wasmulator-saturn",
  "wasmulator-sms",
  "wasmulator-snes",
+ "wasmulator-vb",
+ "wasmulator-ws",
  "wasmulator-x68k",
 ]
 
@@ -2682,6 +2685,24 @@ dependencies = [
 
 [[package]]
 name = "wasmulator-cpu-spc700"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-cpu-tlcs900h"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-cpu-v810"
 version = "0.1.0"
 dependencies = [
  "postcard",
@@ -2888,6 +2909,7 @@ dependencies = [
  "wasmulator-nds",
  "wasmulator-neogeo",
  "wasmulator-nes",
+ "wasmulator-ngp",
  "wasmulator-pc88",
  "wasmulator-pc98",
  "wasmulator-pce",
@@ -2897,6 +2919,8 @@ dependencies = [
  "wasmulator-saturn",
  "wasmulator-sms",
  "wasmulator-snes",
+ "wasmulator-vb",
+ "wasmulator-ws",
  "wasmulator-x68k",
 ]
 
@@ -2942,6 +2966,23 @@ dependencies = [
  "wasmulator-runtime",
  "wasmulator-sound-opll",
  "wasmulator-sound-psg",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-ngp"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-tlcs900h",
+ "wasmulator-cpu-z80",
+ "wasmulator-runtime",
+ "wasmulator-sound-sn76489",
  "wasmulator-wasm-abi",
 ]
 
@@ -3253,6 +3294,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-vb"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-v810",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
 name = "wasmulator-wasm-abi"
 version = "0.1.0"
 dependencies = [
@@ -3261,6 +3317,19 @@ dependencies = [
  "wasm-bindgen",
  "wasmulator-core-api",
  "wasmulator-runtime",
+]
+
+[[package]]
+name = "wasmulator-ws"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-x86",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]

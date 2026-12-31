@@ -35,6 +35,8 @@ use wasmulator_n64::{N64Machine, N64PakKind, N64RdpMode, RspMode};
 use wasmulator_nds::NdsMachine;
 #[cfg(feature = "sys-neogeo")]
 use wasmulator_neogeo::{NeoGeoMachine, NeoGeoMachineMode, NeoGeoRegion};
+#[cfg(feature = "sys-ngp")]
+use wasmulator_ngp::{NgpLanguage, NgpMachine, NgpMonoPalette};
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::Pc88Machine;
 #[cfg(feature = "sys-pc98")]
@@ -57,6 +59,10 @@ use wasmulator_saturn::{SaturnMachine, SaturnPadMode};
 use wasmulator_sms::{SmsEffectiveProfile, SmsFmMode, SmsMachine, VdpMode};
 #[cfg(feature = "sys-snes")]
 use wasmulator_snes::SnesMachine;
+#[cfg(feature = "sys-vb")]
+use wasmulator_vb::{VbEyeSelect, VbMachine, VbStereoMode};
+#[cfg(feature = "sys-ws")]
+use wasmulator_ws::{WsMachine, WsMonoPalette, WsOrientation};
 #[cfg(feature = "sys-x68k")]
 use wasmulator_x68k::{X68kMachine, X68kProfile};
 
@@ -177,6 +183,7 @@ pub struct InspectorCache {
     pub sega32x_ssh2_registers: Vec<RegisterEntry>,
     pub neogeo_z80_registers: Vec<RegisterEntry>,
     pub cps_z80_registers: Vec<RegisterEntry>,
+    pub ngp_z80_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -229,6 +236,15 @@ pub struct InspectorCache {
     pub cps_cpu_summary: Option<String>,
     pub cps_ppu_summary: Option<String>,
     pub cps_audio_summary: Option<String>,
+    pub ws_cpu_summary: Option<String>,
+    pub ws_ppu_summary: Option<String>,
+    pub ws_audio_summary: Option<String>,
+    pub ngp_cpu_summary: Option<String>,
+    pub ngp_ppu_summary: Option<String>,
+    pub ngp_audio_summary: Option<String>,
+    pub vb_cpu_summary: Option<String>,
+    pub vb_vip_summary: Option<String>,
+    pub vb_vsu_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -477,6 +493,28 @@ pub struct TuiApp {
     pub cps_is_tate: bool,
     pub cps_players: u8,
     pub cps_qsound_echo: bool,
+
+    /// Bandai WonderSwan / Color live hardware configuration badges & toggles (`F6`/`F11`/`F12`).
+    pub ws_model_label: String,
+    pub ws_orientation_label: String,
+    pub ws_is_vertical: bool,
+    pub ws_lcd_cc: bool,
+    pub ws_lcd_persistence: bool,
+    pub ws_mono_palette_label: String,
+
+    /// SNK Neo Geo Pocket / Color live hardware configuration badges & toggles (`F3`/`F6`/`F11`).
+    pub ngp_model_label: String,
+    pub ngp_lang_label: String,
+    pub ngp_lcd_cc: bool,
+    pub ngp_mono_palette_label: String,
+    pub ngp_byo_bios: bool,
+
+    /// Nintendo Virtual Boy live stereo configuration badges & toggles (`F6`/`F11`/`F12`).
+    pub vb_stereo_mode_label: String,
+    pub vb_is_sbs: bool,
+    pub vb_eye_label: String,
+    pub vb_anaglyph_ghosting: u8,
+    pub vb_parallax_scale: u16,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -955,6 +993,138 @@ impl TuiApp {
         #[cfg(not(feature = "sys-cps"))]
         let (cps_board_label, cps_rotation_label, cps_is_tate, cps_players, cps_qsound_echo) =
             (String::from("CPS-1"), String::from("0deg"), false, 2, true);
+        #[cfg(feature = "sys-ws")]
+        let (
+            ws_model_label,
+            ws_orientation_label,
+            ws_is_vertical,
+            ws_lcd_cc,
+            ws_lcd_persistence,
+            ws_mono_palette_label,
+        ) = machine
+            .as_any()
+            .downcast_ref::<WsMachine>()
+            .map(|ws| {
+                let c = ws.config();
+                (
+                    ws.effective_model().as_str().to_ascii_uppercase(),
+                    c.orientation.as_str().to_string(),
+                    ws.effective_vertical(),
+                    c.lcd_color_correction,
+                    c.lcd_persistence,
+                    c.mono_palette.as_str().to_string(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("COLOR"),
+                    String::from("auto"),
+                    false,
+                    true,
+                    false,
+                    String::from("classic"),
+                )
+            });
+        #[cfg(not(feature = "sys-ws"))]
+        let (
+            ws_model_label,
+            ws_orientation_label,
+            ws_is_vertical,
+            ws_lcd_cc,
+            ws_lcd_persistence,
+            ws_mono_palette_label,
+        ) = (
+            String::from("COLOR"),
+            String::from("auto"),
+            false,
+            true,
+            false,
+            String::from("classic"),
+        );
+        #[cfg(feature = "sys-ngp")]
+        let (ngp_model_label, ngp_lang_label, ngp_lcd_cc, ngp_mono_palette_label, ngp_byo_bios) =
+            machine
+                .as_any()
+                .downcast_ref::<NgpMachine>()
+                .map(|ngp| {
+                    let c = ngp.config();
+                    let mdl = if ngp.effective_model().is_color() {
+                        "NGPC"
+                    } else {
+                        "NGP"
+                    };
+                    let lang = match c.language {
+                        NgpLanguage::En => "EN",
+                        NgpLanguage::Jp => "JP",
+                    };
+                    (
+                        mdl.to_string(),
+                        lang.to_string(),
+                        c.lcd_color_correction,
+                        c.mono_palette.as_str().to_string(),
+                        ngp.bus().byo_bios.is_some(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        String::from("NGPC"),
+                        String::from("EN"),
+                        true,
+                        String::from("grayscale"),
+                        false,
+                    )
+                });
+        #[cfg(not(feature = "sys-ngp"))]
+        let (ngp_model_label, ngp_lang_label, ngp_lcd_cc, ngp_mono_palette_label, ngp_byo_bios) = (
+            String::from("NGPC"),
+            String::from("EN"),
+            true,
+            String::from("grayscale"),
+            false,
+        );
+        #[cfg(feature = "sys-vb")]
+        let (
+            vb_stereo_mode_label,
+            vb_is_sbs,
+            vb_eye_label,
+            vb_anaglyph_ghosting,
+            vb_parallax_scale,
+        ) = machine
+            .as_any()
+            .downcast_ref::<VbMachine>()
+            .map(|vb| {
+                let c = vb.config();
+                (
+                    c.stereo_mode.as_str().to_string(),
+                    c.stereo_mode == VbStereoMode::SideBySide3d,
+                    c.eye_select.as_str().to_string(),
+                    c.anaglyph_ghosting,
+                    c.parallax_scale,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("anaglyph-red-cyan"),
+                    false,
+                    String::from("left"),
+                    0,
+                    100,
+                )
+            });
+        #[cfg(not(feature = "sys-vb"))]
+        let (
+            vb_stereo_mode_label,
+            vb_is_sbs,
+            vb_eye_label,
+            vb_anaglyph_ghosting,
+            vb_parallax_scale,
+        ) = (
+            String::from("anaglyph-red-cyan"),
+            false,
+            String::from("left"),
+            0,
+            100,
+        );
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -1117,6 +1287,22 @@ impl TuiApp {
             cps_is_tate,
             cps_players,
             cps_qsound_echo,
+            ws_model_label,
+            ws_orientation_label,
+            ws_is_vertical,
+            ws_lcd_cc,
+            ws_lcd_persistence,
+            ws_mono_palette_label,
+            ngp_model_label,
+            ngp_lang_label,
+            ngp_lcd_cc,
+            ngp_mono_palette_label,
+            ngp_byo_bios,
+            vb_stereo_mode_label,
+            vb_is_sbs,
+            vb_eye_label,
+            vb_anaglyph_ghosting,
+            vb_parallax_scale,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -1595,6 +1781,175 @@ impl TuiApp {
             self.cps_qsound_echo = next;
             self.refresh_inspector_cache();
             self.status_message = format!("CPS QSound Echo: {}", if next { "ON" } else { "OFF" });
+        }
+    }
+
+    /// Cycles WonderSwan orientation (`horizontal` [224×144] -> `vertical` [TATE 144×224] -> `auto`) live (`F6`).
+    pub fn cycle_ws_orientation(&mut self) {
+        #[cfg(feature = "sys-ws")]
+        {
+            let Some(ws) = self.machine.as_any_mut().downcast_mut::<WsMachine>() else {
+                return;
+            };
+            let c = ws.config();
+            let next = match c.orientation {
+                WsOrientation::Auto => WsOrientation::Vertical,
+                WsOrientation::Vertical => WsOrientation::Horizontal,
+                WsOrientation::Horizontal => WsOrientation::Auto,
+            };
+            ws.set_orientation(next, c.auto_rotate_controls);
+            self.ws_orientation_label = next.as_str().to_string();
+            self.ws_is_vertical = ws.effective_vertical();
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "WonderSwan Orientation: {} ({})",
+                next.as_str(),
+                if self.ws_is_vertical {
+                    "144x224 TATE"
+                } else {
+                    "224x144"
+                }
+            );
+        }
+    }
+
+    /// Cycles WonderSwan Mono 8-shade LCD palette (`classic` -> `grayscale` -> `amber`) live (`F11`).
+    pub fn cycle_ws_mono_palette(&mut self) {
+        #[cfg(feature = "sys-ws")]
+        {
+            let Some(ws) = self.machine.as_any_mut().downcast_mut::<WsMachine>() else {
+                return;
+            };
+            let next = match ws.config().mono_palette {
+                WsMonoPalette::Classic => WsMonoPalette::Grayscale,
+                WsMonoPalette::Grayscale => WsMonoPalette::Amber,
+                WsMonoPalette::Amber => WsMonoPalette::Classic,
+            };
+            ws.set_mono_palette(next);
+            self.ws_mono_palette_label = next.as_str().to_string();
+            self.refresh_inspector_cache();
+            self.status_message = format!("WonderSwan Mono Palette: {}", next.as_str());
+        }
+    }
+
+    /// Toggles WonderSwan Color reflective TFT LCD color correction live (`F12`).
+    pub fn toggle_ws_lcd_color_correction(&mut self) {
+        #[cfg(feature = "sys-ws")]
+        {
+            let Some(ws) = self.machine.as_any_mut().downcast_mut::<WsMachine>() else {
+                return;
+            };
+            let c = ws.config();
+            let next = !c.lcd_color_correction;
+            ws.set_video_options(next, c.lcd_persistence);
+            self.ws_lcd_cc = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "WonderSwan LCD Color Correction: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Toggles Neo Geo Pocket Color reflective TFT LCD color correction live (`F6`).
+    pub fn toggle_ngp_lcd_color_correction(&mut self) {
+        #[cfg(feature = "sys-ngp")]
+        {
+            let Some(ngp) = self.machine.as_any_mut().downcast_mut::<NgpMachine>() else {
+                return;
+            };
+            let c = ngp.config();
+            let next = !c.lcd_color_correction;
+            ngp.set_video_options(next, c.mono_palette);
+            self.ngp_lcd_cc = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "NGP LCD Color Correction: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Cycles Neo Geo Pocket K1GE monochrome 8-shade palette (`grayscale` -> `k1ge-green` -> `k1ge-amber` -> `k1ge-red`) live (`F11`).
+    pub fn cycle_ngp_mono_palette(&mut self) {
+        #[cfg(feature = "sys-ngp")]
+        {
+            let Some(ngp) = self.machine.as_any_mut().downcast_mut::<NgpMachine>() else {
+                return;
+            };
+            let c = ngp.config();
+            let next = match c.mono_palette {
+                NgpMonoPalette::Grayscale => NgpMonoPalette::K1geGreen,
+                NgpMonoPalette::K1geGreen => NgpMonoPalette::K1geAmber,
+                NgpMonoPalette::K1geAmber => NgpMonoPalette::K1geRed,
+                NgpMonoPalette::K1geRed => NgpMonoPalette::Grayscale,
+            };
+            ngp.set_video_options(c.lcd_color_correction, next);
+            self.ngp_mono_palette_label = next.as_str().to_string();
+            self.refresh_inspector_cache();
+            self.status_message = format!("NGP Mono Palette: {}", next.as_str());
+        }
+    }
+
+    /// Cycles Virtual Boy stereoscopic output mode (`anaglyph-red-cyan` -> `2d-red` -> `2d-grayscale` -> `sbs-3d` [768×224] -> `anaglyph-red-blue`) live (`F6`).
+    pub fn cycle_vb_stereo_mode(&mut self) {
+        #[cfg(feature = "sys-vb")]
+        {
+            let Some(vb) = self.machine.as_any_mut().downcast_mut::<VbMachine>() else {
+                return;
+            };
+            let next = match vb.config().stereo_mode {
+                VbStereoMode::AnaglyphRedCyan => VbStereoMode::MonochromeRed,
+                VbStereoMode::MonochromeRed => VbStereoMode::Grayscale,
+                VbStereoMode::Grayscale => VbStereoMode::SideBySide3d,
+                VbStereoMode::SideBySide3d => VbStereoMode::AnaglyphRedBlue,
+                VbStereoMode::AnaglyphRedBlue => VbStereoMode::AnaglyphRedCyan,
+            };
+            vb.set_stereo_mode(next);
+            self.vb_stereo_mode_label = next.as_str().to_string();
+            self.vb_is_sbs = next == VbStereoMode::SideBySide3d;
+            self.refresh_inspector_cache();
+            let (w, h) = next.output_dimensions();
+            self.status_message = format!("Virtual Boy Stereo Mode: {} ({w}x{h})", next.as_str());
+        }
+    }
+
+    /// Toggles Virtual Boy 2D single-eye selection (`left` <-> `right`) live (`F11`).
+    pub fn toggle_vb_eye_select(&mut self) {
+        #[cfg(feature = "sys-vb")]
+        {
+            let Some(vb) = self.machine.as_any_mut().downcast_mut::<VbMachine>() else {
+                return;
+            };
+            let next = match vb.config().eye_select {
+                VbEyeSelect::Left => VbEyeSelect::Right,
+                VbEyeSelect::Right => VbEyeSelect::Left,
+            };
+            vb.set_eye_select(next);
+            self.vb_eye_label = next.as_str().to_string();
+            self.refresh_inspector_cache();
+            self.status_message = format!("Virtual Boy Eye Select: {}", next.as_str());
+        }
+    }
+
+    /// Cycles Virtual Boy stereoscopic parallax depth scale (`100%` -> `125%` -> `150%` -> `0%` -> `50%`) live (`F12`).
+    pub fn cycle_vb_parallax_scale(&mut self) {
+        #[cfg(feature = "sys-vb")]
+        {
+            let Some(vb) = self.machine.as_any_mut().downcast_mut::<VbMachine>() else {
+                return;
+            };
+            let next = match vb.config().parallax_scale {
+                100 => 125,
+                125 => 150,
+                150 => 0,
+                0 => 50,
+                _ => 100,
+            };
+            vb.set_parallax_scale(next);
+            self.vb_parallax_scale = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!("Virtual Boy Parallax Scale: {next}%");
         }
     }
 
@@ -3591,6 +3946,153 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None);
 
+        #[cfg(feature = "sys-ws")]
+        let (ws_cpu_summary, ws_ppu_summary, ws_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<WsMachine>()
+            .map(|ws| {
+                let c = ws.config();
+                self.ws_model_label = ws.effective_model().as_str().to_ascii_uppercase();
+                self.ws_orientation_label = c.orientation.as_str().to_string();
+                self.ws_is_vertical = ws.effective_vertical();
+                self.ws_lcd_cc = c.lcd_color_correction;
+                self.ws_lcd_persistence = c.lcd_persistence;
+                self.ws_mono_palette_label = c.mono_palette.as_str().to_string();
+                let st = ws.cpu().state();
+                let (w, h) = if self.ws_is_vertical {
+                    (144, 224)
+                } else {
+                    (224, 144)
+                };
+                let cpu_sum = format!(
+                    "V30MZ IP:${:04X} | {} Boot:{} 64K:{}",
+                    st.eip & 0xFFFF,
+                    self.ws_model_label,
+                    if ws.bus().boot_rom_active() {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                    if ws.bus().iram_64k_unlocked() {
+                        "YES"
+                    } else {
+                        "NO"
+                    },
+                );
+                let ppu_sum = format!(
+                    "LCD:{w}x{h} Ori:{} RotCtrl:{} CC:{} Pers:{} Pal:{}",
+                    self.ws_orientation_label,
+                    if c.auto_rotate_controls { "ON" } else { "OFF" },
+                    if c.lcd_color_correction { "ON" } else { "OFF" },
+                    if c.lcd_persistence { "ON" } else { "OFF" },
+                    self.ws_mono_palette_label,
+                );
+                let audio_sum = format!(
+                    "WS APU 4-Ch Wavetable + Noise + Sweep + HyperVoice ({})",
+                    self.ws_model_label
+                );
+                (Some(cpu_sum), Some(ppu_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-ws"))]
+        let (ws_cpu_summary, ws_ppu_summary, ws_audio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
+        #[cfg(feature = "sys-ngp")]
+        let (ngp_cpu_summary, ngp_ppu_summary, ngp_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<NgpMachine>()
+            .map(|ngp| {
+                let c = ngp.config();
+                self.ngp_model_label = if ngp.effective_model().is_color() {
+                    String::from("NGPC")
+                } else {
+                    String::from("NGP")
+                };
+                self.ngp_lang_label = match c.language {
+                    NgpLanguage::En => String::from("EN"),
+                    NgpLanguage::Jp => String::from("JP"),
+                };
+                self.ngp_lcd_cc = c.lcd_color_correction;
+                self.ngp_mono_palette_label = c.mono_palette.as_str().to_string();
+                self.ngp_byo_bios = ngp.bus().byo_bios.is_some();
+
+                let bios_lbl = if ngp.hle_active() { "HLE" } else { "BYO" };
+                let cpu_sum = format!(
+                    "TLCS:${:06X} Z80:${:04X} ({}) | {} {} BIOS:{bios_lbl}",
+                    ngp.cpu().pc() & 0x00FF_FFFF,
+                    ngp.z80().pc,
+                    if ngp.bus().z80_enabled { "RUN" } else { "HALT" },
+                    self.ngp_model_label,
+                    self.ngp_lang_label,
+                );
+                let ppu_sum = format!(
+                    "{} 160x152 CC:{} MonoPal:{} BiosMode:{}",
+                    if ngp.effective_model().is_color() {
+                        "K2GE"
+                    } else {
+                        "K1GE"
+                    },
+                    if c.lcd_color_correction { "ON" } else { "OFF" },
+                    self.ngp_mono_palette_label,
+                    c.bios_mode.as_str(),
+                );
+                let audio_sum = format!(
+                    "T6W28 Dual-PSG + Dual 8-bit DAC | Z80En:${:02X}",
+                    ngp.bus().z80_enable_latch
+                );
+                (Some(cpu_sum), Some(ppu_sum), Some(audio_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-ngp"))]
+        let (ngp_cpu_summary, ngp_ppu_summary, ngp_audio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
+        #[cfg(feature = "sys-vb")]
+        let (vb_cpu_summary, vb_vip_summary, vb_vsu_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<VbMachine>()
+            .map(|vb| {
+                let c = vb.config();
+                self.vb_stereo_mode_label = c.stereo_mode.as_str().to_string();
+                self.vb_is_sbs = c.stereo_mode == VbStereoMode::SideBySide3d;
+                self.vb_eye_label = c.eye_select.as_str().to_string();
+                self.vb_anaglyph_ghosting = c.anaglyph_ghosting;
+                self.vb_parallax_scale = c.parallax_scale;
+                let st = vb.cpu().state();
+                let (w, h) = c.stereo_mode.output_dimensions();
+                let cpu_sum = format!(
+                    "V810 PC:${:08X} PSW:${:08X} SP:${:08X} LP:${:08X}",
+                    st.pc, st.psw, st.gpr[3], st.gpr[31],
+                );
+                let vip_sum = format!(
+                    "VIP:{w}x{h} Mode:{} Eye:{} Ghost:{}% Par:{}%",
+                    self.vb_stereo_mode_label,
+                    self.vb_eye_label,
+                    c.anaglyph_ghosting,
+                    c.parallax_scale,
+                );
+                let vsu_sum =
+                    String::from("VSU 6-Ch Stereo Wavetable (Ch1-4 + Ch5 Sweep + Ch6 LFSR)");
+                (Some(cpu_sum), Some(vip_sum), Some(vsu_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-vb"))]
+        let (vb_cpu_summary, vb_vip_summary, vb_vsu_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -3604,6 +4106,7 @@ impl TuiApp {
             .find(|r| {
                 r.name.eq_ignore_ascii_case("PC")
                     || r.name.eq_ignore_ascii_case("EIP")
+                    || r.name.eq_ignore_ascii_case("IP")
                     || r.name.eq_ignore_ascii_case("SP_PC")
             })
             .map(|r| r.value)
@@ -3687,6 +4190,11 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let ngp_z80_registers = if system == SystemId::Ngp && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -3737,6 +4245,10 @@ impl TuiApp {
             (SystemId::NeoGeo, 1) => String::from("Z80 (Sound)"),
             (SystemId::Cps, 0) => String::from("M68000"),
             (SystemId::Cps, 1) => String::from("Z80 (Sound)"),
+            (SystemId::Ws, _) => String::from("V30MZ"),
+            (SystemId::Ngp, 0) => String::from("TLCS-900/H"),
+            (SystemId::Ngp, 1) => String::from("Z80A (Sound)"),
+            (SystemId::Vb, _) => String::from("NEC V810"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -3776,6 +4288,7 @@ impl TuiApp {
             sega32x_ssh2_registers,
             neogeo_z80_registers,
             cps_z80_registers,
+            ngp_z80_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -3828,6 +4341,15 @@ impl TuiApp {
             cps_cpu_summary,
             cps_ppu_summary,
             cps_audio_summary,
+            ws_cpu_summary,
+            ws_ppu_summary,
+            ws_audio_summary,
+            ngp_cpu_summary,
+            ngp_ppu_summary,
+            ngp_audio_summary,
+            vb_cpu_summary,
+            vb_vip_summary,
+            vb_vsu_summary,
         };
     }
 
@@ -3924,13 +4446,19 @@ impl TuiApp {
                 | SystemId::N64
                 | SystemId::Dc
                 | SystemId::Saturn
+                | SystemId::Vb
         ) || (sys == SystemId::Sega32x && matches!(self.selected_cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
         } else if (matches!(
             sys,
-            SystemId::Snes | SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+            SystemId::Snes
+                | SystemId::Md
+                | SystemId::Sega32x
+                | SystemId::NeoGeo
+                | SystemId::Cps
+                | SystemId::Ngp
         ) && self.selected_cpu_id != 1)
             || sys == SystemId::X68k
         {
@@ -4052,13 +4580,19 @@ impl TuiApp {
                 | SystemId::N64
                 | SystemId::Dc
                 | SystemId::Saturn
+                | SystemId::Vb
         ) || (sys == SystemId::Sega32x && matches!(cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
             8
         } else if (matches!(
             sys,
-            SystemId::Snes | SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+            SystemId::Snes
+                | SystemId::Md
+                | SystemId::Sega32x
+                | SystemId::NeoGeo
+                | SystemId::Cps
+                | SystemId::Ngp
         ) && cpu_id != 1)
             || sys == SystemId::X68k
         {
@@ -5138,6 +5672,194 @@ impl TuiApp {
         let is_sega32x = self.machine.descriptor().id == SystemId::Sega32x;
         let is_neogeo = self.machine.descriptor().id == SystemId::NeoGeo;
         let is_cps = self.machine.descriptor().id == SystemId::Cps;
+        let is_ws = self.machine.descriptor().id == SystemId::Ws;
+        let is_ngp = self.machine.descriptor().id == SystemId::Ngp;
+        let is_vb = self.machine.descriptor().id == SystemId::Vb;
+
+        if is_ws {
+            match key.code {
+                KeyCode::F(6) => {
+                    self.cycle_ws_orientation();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.cycle_ws_mono_palette();
+                    return Ok(());
+                }
+                KeyCode::F(12) => {
+                    self.toggle_ws_lcd_color_correction();
+                    return Ok(());
+                }
+                // WonderSwan X1..X4 (bits 0..3: Up, Right, Down, Left), Y1..Y4 (bits 4..7), A=8, B=9, Start=10.
+                KeyCode::Up => {
+                    self.press_gamepad_bit(0);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.press_gamepad_bit(1);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.press_gamepad_bit(2);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    self.press_gamepad_bit(3);
+                    return Ok(());
+                }
+                KeyCode::Char('w') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('d') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Char('s') => {
+                    self.press_gamepad_bit(6);
+                    return Ok(());
+                }
+                KeyCode::Char('a') => {
+                    self.press_gamepad_bit(7);
+                    return Ok(());
+                }
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(8);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(9);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(10);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if is_ngp {
+            match key.code {
+                KeyCode::F(3) | KeyCode::Char('C') => {
+                    self.cycle_cpu_view();
+                    return Ok(());
+                }
+                KeyCode::F(6) => {
+                    self.toggle_ngp_lcd_color_correction();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.cycle_ngp_mono_palette();
+                    return Ok(());
+                }
+                // NGP handheld inputs: Up=0, Down=1, Left=2, Right=3, A=4, B=5, Option=6.
+                KeyCode::Up => {
+                    self.press_gamepad_bit(0);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.press_gamepad_bit(1);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    self.press_gamepad_bit(2);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.press_gamepad_bit(3);
+                    return Ok(());
+                }
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(6);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if is_vb {
+            match key.code {
+                KeyCode::F(6) => {
+                    self.cycle_vb_stereo_mode();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_vb_eye_select();
+                    return Ok(());
+                }
+                KeyCode::F(12) => {
+                    self.cycle_vb_parallax_scale();
+                    return Ok(());
+                }
+                // Virtual Boy Dual-D-Pad: L-Pad=0..3, R-Pad=4..7 (i/k/j/l), A=8, B=9, L=10 (w), R=11 (e), Start=12, Select=13 (s).
+                KeyCode::Up => {
+                    self.press_gamepad_bit(0);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.press_gamepad_bit(1);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    self.press_gamepad_bit(2);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.press_gamepad_bit(3);
+                    return Ok(());
+                }
+                KeyCode::Char('i') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('k') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Char('j') => {
+                    self.press_gamepad_bit(6);
+                    return Ok(());
+                }
+                KeyCode::Char('l') => {
+                    self.press_gamepad_bit(7);
+                    return Ok(());
+                }
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(8);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(9);
+                    return Ok(());
+                }
+                KeyCode::Char('w') => {
+                    self.press_gamepad_bit(10);
+                    return Ok(());
+                }
+                KeyCode::Char('e') => {
+                    self.press_gamepad_bit(11);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(12);
+                    return Ok(());
+                }
+                KeyCode::Char('s') => {
+                    self.press_gamepad_bit(13);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
 
         if is_saturn {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {

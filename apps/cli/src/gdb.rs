@@ -290,6 +290,14 @@ fn read_cpu_memory_for_cpu(
                 return inspector.read_memory(r.id, addr, out);
             }
         }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("z80_ram") && r.base_addr == 0x0000_7000)
+        {
+            if addr < r.size {
+                return inspector.read_memory(r.id, addr, out);
+            }
+        }
         if let Some(r) = regions.iter().find(|r| {
             (r.name.eq_ignore_ascii_case("arm7_bus")
                 || r.name.eq_ignore_ascii_case("sub_ram")
@@ -312,7 +320,7 @@ fn write_cpu_memory_for_cpu(
     let regions = inspector.memory_regions();
     if let Some(r) = regions
         .iter()
-        .find(|r| r.name.eq_ignore_ascii_case("psp_bus"))
+        .find(|r| r.name.eq_ignore_ascii_case("psp_bus") || r.name.eq_ignore_ascii_case("bus_v810"))
     {
         return inspector.write_memory(r.id, addr, data);
     }
@@ -562,6 +570,14 @@ fn write_cpu_memory_for_cpu(
                 return inspector.write_memory(r.id, addr, data);
             }
         }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("z80_ram") && r.base_addr == 0x0000_7000)
+        {
+            if addr < r.size {
+                return inspector.write_memory(r.id, addr, data);
+            }
+        }
         if let Some(r) = regions.iter().find(|r| {
             (r.name.eq_ignore_ascii_case("arm7_bus")
                 || r.name.eq_ignore_ascii_case("sub_ram")
@@ -578,6 +594,7 @@ fn write_cpu_memory_for_cpu(
             || n == "cpu_bus"
             || n == "bus"
             || n == "bus24"
+            || n == "bus_24bit"
             || n == "bus_main"
             || n == "bus_68k"
             || n == "phys_bus"
@@ -1116,6 +1133,91 @@ pub const SCU_DSP_GDB_REGS: &[(&str, &str, u8)] = &[
     ("ppaf", "PPAF", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol Bandai WonderSwan NEC V30MZ (`SystemId::Ws`) 16-bit x86
+/// little-endian register mapping: 14 × 16-bit = 28 bytes (56 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const WS_X86_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("ax", "AX", 16),
+    ("cx", "CX", 16),
+    ("dx", "DX", 16),
+    ("bx", "BX", 16),
+    ("sp", "SP", 16),
+    ("bp", "BP", 16),
+    ("si", "SI", 16),
+    ("di", "DI", 16),
+    ("ip", "IP", 16),
+    ("flags", "FLAGS", 16),
+    ("cs", "CS", 16),
+    ("ss", "SS", 16),
+    ("ds", "DS", 16),
+    ("es", "ES", 16),
+];
+
+/// Canonical GDB Remote Serial Protocol SNK Neo Geo Pocket Toshiba TLCS-900/H (`SystemId::Ngp`,
+/// thread 1 / cpu 0) little-endian register mapping: 9 × 32-bit + 1 × 16-bit = 38 bytes (76 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const TLCS900H_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("xwa", "XWA", 32),
+    ("xbc", "XBC", 32),
+    ("xde", "XDE", 32),
+    ("xhl", "XHL", 32),
+    ("xix", "XIX", 32),
+    ("xiy", "XIY", 32),
+    ("xiz", "XIZ", 32),
+    ("xsp", "XSP", 32),
+    ("pc", "PC", 32),
+    ("sr", "SR", 16),
+];
+
+/// Canonical GDB Remote Serial Protocol Nintendo Virtual Boy NEC V810 (`SystemId::Vb`) 32-bit
+/// little-endian register mapping: 43 × 32-bit = 172 bytes (344 hex chars).
+/// Tuple layout: `(gdb_name, inspector_name, bits)`.
+pub const V810_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("r0", "R0", 32),
+    ("r1", "R1", 32),
+    ("r2", "R2", 32),
+    ("r3", "R3", 32),
+    ("r4", "R4", 32),
+    ("r5", "R5", 32),
+    ("r6", "R6", 32),
+    ("r7", "R7", 32),
+    ("r8", "R8", 32),
+    ("r9", "R9", 32),
+    ("r10", "R10", 32),
+    ("r11", "R11", 32),
+    ("r12", "R12", 32),
+    ("r13", "R13", 32),
+    ("r14", "R14", 32),
+    ("r15", "R15", 32),
+    ("r16", "R16", 32),
+    ("r17", "R17", 32),
+    ("r18", "R18", 32),
+    ("r19", "R19", 32),
+    ("r20", "R20", 32),
+    ("r21", "R21", 32),
+    ("r22", "R22", 32),
+    ("r23", "R23", 32),
+    ("r24", "R24", 32),
+    ("r25", "R25", 32),
+    ("r26", "R26", 32),
+    ("r27", "R27", 32),
+    ("r28", "R28", 32),
+    ("r29", "R29", 32),
+    ("r30", "R30", 32),
+    ("r31", "R31", 32),
+    ("pc", "PC", 32),
+    ("psw", "PSW", 32),
+    ("eipc", "EIPC", 32),
+    ("eipsw", "EIPSW", 32),
+    ("fepc", "FEPC", 32),
+    ("fepsw", "FEPSW", 32),
+    ("ecr", "ECR", 32),
+    ("pir", "PIR", 32),
+    ("tkcw", "TKCW", 32),
+    ("chcw", "CHCW", 32),
+    ("adtre", "ADTRE", 32),
+];
+
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
@@ -1210,7 +1312,10 @@ fn gdb_register_entries(
             })
             .collect(),
         (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _)
-        | (SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps, 1) => Z80_GDB_REGS
+        | (
+            SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
+            1,
+        ) => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -1299,6 +1404,39 @@ fn gdb_register_entries(
             })
             .collect(),
         (SystemId::Pc98, _) => I386_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Ws, _) => WS_X86_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Ngp, 0) => TLCS900H_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
+        (SystemId::Vb, _) => V810_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -1478,15 +1616,19 @@ fn build_target_xml(
         }
         (SystemId::Saturn, 2) => xml.push_str("<architecture>scu-dsp</architecture>"),
         (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _)
-        | (SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps, 1) => {
-            xml.push_str("<architecture>z80</architecture>")
-        }
+        | (
+            SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
+            1,
+        ) => xml.push_str("<architecture>z80</architecture>"),
         (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
         (SystemId::Nds | SystemId::Gba, _) | (SystemId::Dc, 1) => {
             xml.push_str("<architecture>arm</architecture>")
         }
         (SystemId::Pce, _) => xml.push_str("<architecture>huc6280</architecture>"),
         (SystemId::Pc98, _) => xml.push_str("<architecture>i386</architecture>"),
+        (SystemId::Ws, _) => xml.push_str("<architecture>i8086</architecture>"),
+        (SystemId::Ngp, 0) => xml.push_str("<architecture>tlcs900h</architecture>"),
+        (SystemId::Vb, _) => xml.push_str("<architecture>v810</architecture>"),
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba)
@@ -1506,21 +1648,27 @@ fn build_target_xml(
         "org.gnu.gdb.sh.core"
     } else if system == SystemId::Saturn && selected_cpu == 2 {
         "org.wasmulator.saturn.scudsp"
-    } else if system == SystemId::Pc98 {
+    } else if matches!(system, SystemId::Pc98 | SystemId::Ws) {
         "org.gnu.gdb.i386.core"
+    } else if system == SystemId::Ngp && selected_cpu == 0 {
+        "org.wasmulator.ngp.tlcs900h"
+    } else if system == SystemId::Vb {
+        "org.wasmulator.vb.v810"
     } else {
         "org.wasmulator.cpu"
     };
     xml.push_str(&format!("<feature name=\"{feature_name}\">"));
     for (idx, (name, _, bits, _)) in entries.iter().enumerate() {
         let lower = name.to_ascii_lowercase().replace('\'', "_alt");
-        let type_attr = if lower == "pc" || lower == "eip" {
+        let type_attr = if lower == "pc" || lower == "eip" || lower == "ip" {
             " type=\"code_ptr\""
         } else if lower == "sp"
             || lower == "esp"
+            || lower == "xsp"
             || lower == "s"
             || lower == "a7"
             || (feature_name == "org.gnu.gdb.sh.core" && lower == "r15")
+            || (feature_name == "org.wasmulator.vb.v810" && lower == "r3")
         {
             " type=\"data_ptr\""
         } else {
@@ -1557,6 +1705,8 @@ const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'st
         (SystemId::NeoGeo, 1) => Some("Z80"),
         (SystemId::Cps, 0) => Some("M68000"),
         (SystemId::Cps, 1) => Some("Z80"),
+        (SystemId::Ngp, 0) => Some("TLCS-900/H"),
+        (SystemId::Ngp, 1) => Some("Z80A"),
         (SystemId::Snes, 0) => Some("65C816"),
         (SystemId::Snes, 1) => Some("SPC700"),
         (SystemId::Pc88, 0) => Some("Main Z80"),
@@ -1902,6 +2052,8 @@ impl GdbSession {
                     if let Some(insp) = machine.inspector() {
                         if system == SystemId::Pc98 {
                             insp.write_register(self.selected_cpu, "EIP", addr);
+                        } else if system == SystemId::Ws {
+                            insp.write_register(self.selected_cpu, "IP", addr & 0xFFFF);
                         } else if matches!(
                             system,
                             SystemId::Nds
@@ -1911,9 +2063,14 @@ impl GdbSession {
                                 | SystemId::N64
                                 | SystemId::Dc
                                 | SystemId::Saturn
+                                | SystemId::Vb
                         ) || (matches!(
                             system,
-                            SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+                            SystemId::Md
+                                | SystemId::X68k
+                                | SystemId::NeoGeo
+                                | SystemId::Cps
+                                | SystemId::Ngp
                         ) && self.selected_cpu == 0)
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
@@ -1949,6 +2106,8 @@ impl GdbSession {
                     if let Some(insp) = machine.inspector() {
                         if system == SystemId::Pc98 {
                             insp.write_register(self.selected_cpu, "EIP", addr);
+                        } else if system == SystemId::Ws {
+                            insp.write_register(self.selected_cpu, "IP", addr & 0xFFFF);
                         } else if matches!(
                             system,
                             SystemId::Nds
@@ -1958,9 +2117,14 @@ impl GdbSession {
                                 | SystemId::N64
                                 | SystemId::Dc
                                 | SystemId::Saturn
+                                | SystemId::Vb
                         ) || (matches!(
                             system,
-                            SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+                            SystemId::Md
+                                | SystemId::X68k
+                                | SystemId::NeoGeo
+                                | SystemId::Cps
+                                | SystemId::Ngp
                         ) && self.selected_cpu == 0)
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
@@ -2232,6 +2396,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     | SystemId::N64
                     | SystemId::Dc
                     | SystemId::Saturn
+                    | SystemId::Vb
             ) || (sys_id == SystemId::Sega32x && matches!(selected_cpu, 2 | 3))
                 || addr > 0x00FF_FFFF
             {
@@ -2244,6 +2409,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         | SystemId::Sega32x
                         | SystemId::NeoGeo
                         | SystemId::Cps
+                        | SystemId::Ngp
                 ) && selected_cpu == 0)
                 || addr > 0xFFFF
             {
@@ -2294,6 +2460,10 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::NeoGeo, 1) => "Z80A (4 MHz)",
                         (SystemId::Cps, 0) => "M68000 (CPS)",
                         (SystemId::Cps, 1) => "Z80A (Sound)",
+                        (SystemId::Ws, _) => "V30MZ (16-bit x86)",
+                        (SystemId::Ngp, 0) => "TLCS-900/H",
+                        (SystemId::Ngp, 1) => "Z80A (Sound)",
+                        (SystemId::Vb, _) => "NEC V810 (32-bit)",
                         _ => "CPU",
                     }
                 };
@@ -2352,12 +2522,16 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                             | SystemId::Dc
                             | SystemId::NeoGeo
                             | SystemId::Cps
+                            | SystemId::Ngp
                     ) && (arg.eq_ignore_ascii_case("main")
                         || arg.eq_ignore_ascii_case("m68k")
                         || arg.eq_ignore_ascii_case("vr4300")
                         || arg.eq_ignore_ascii_case("vr4300i")
                         || arg.eq_ignore_ascii_case("sh4")
-                        || arg.eq_ignore_ascii_case("sh-4"))
+                        || arg.eq_ignore_ascii_case("sh-4")
+                        || arg.eq_ignore_ascii_case("tlcs")
+                        || arg.eq_ignore_ascii_case("tlcs900")
+                        || arg.eq_ignore_ascii_case("tlcs900h"))
                     {
                         Ok(0u8)
                     } else if matches!(
@@ -2368,8 +2542,11 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                             | SystemId::Dc
                             | SystemId::NeoGeo
                             | SystemId::Cps
+                            | SystemId::Ngp
                     ) && (arg.eq_ignore_ascii_case("sub")
                         || arg.eq_ignore_ascii_case("z80")
+                        || arg.eq_ignore_ascii_case("z80a")
+                        || arg.eq_ignore_ascii_case("sound")
                         || arg.eq_ignore_ascii_case("rsp")
                         || arg.eq_ignore_ascii_case("arm7")
                         || arg.eq_ignore_ascii_case("arm7di")
@@ -2505,7 +2682,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     let pc_raw = regs
                         .iter()
                         .find(|r| {
-                            r.name.eq_ignore_ascii_case("PC") || r.name.eq_ignore_ascii_case("EIP")
+                            r.name.eq_ignore_ascii_case("PC")
+                                || r.name.eq_ignore_ascii_case("EIP")
+                                || r.name.eq_ignore_ascii_case("IP")
                         })
                         .map(|r| r.value)
                         .unwrap_or(0);
@@ -2833,6 +3012,31 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         cps_players: args.cps_players,
         cps_qsound_echo: resolve_bool_override(args.cps_qsound_echo, args.no_cps_qsound_echo),
         cps_dips: args.cps_dips.clone(),
+        ws_orientation: args.ws_orientation.clone(),
+        ws_auto_rotate_controls: resolve_bool_override(
+            args.ws_auto_rotate_controls,
+            args.no_ws_auto_rotate_controls,
+        ),
+        ws_lcd_color_correction: resolve_bool_override(
+            args.ws_lcd_color_correction,
+            args.no_ws_lcd_color_correction,
+        ),
+        ws_lcd_persistence: resolve_bool_override(
+            args.ws_lcd_persistence,
+            args.no_ws_lcd_persistence,
+        ),
+        ws_mono_palette: args.ws_mono_palette.clone(),
+        ngp_language: args.ngp_language.clone(),
+        ngp_lcd_color_correction: resolve_bool_override(
+            args.ngp_lcd_color_correction,
+            args.no_ngp_lcd_color_correction,
+        ),
+        ngp_mono_palette: args.ngp_mono_palette.clone(),
+        ngp_bios_mode: args.ngp_bios_mode.clone(),
+        vb_stereo_mode: args.vb_stereo_mode.clone(),
+        vb_eye_select: args.vb_eye_select.clone(),
+        vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
+        vb_parallax_scale: args.vb_parallax_scale,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;

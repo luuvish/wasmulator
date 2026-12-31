@@ -112,6 +112,9 @@ const EXPECTED_SYSTEMS_SUBSET = [
   "saturn",
   "neogeo",
   "cps",
+  "ws",
+  "ngp",
+  "vb",
 ];
 
 function encodeEnvelope(msgType, flags, channel, payloadBuf) {
@@ -787,6 +790,26 @@ function buildSyntheticNeoGeoByoBios() {
 }
 
 // ---------------------------------------------------------------------------
+// Clean-Room 64 KiB Synthetic NGP BYO BIOS (Valid TLCS-900/H Vectors + Idle Loop)
+// ---------------------------------------------------------------------------
+
+function buildSyntheticNgpByoBios() {
+  const bios = Buffer.alloc(64 * 1024, 0xff);
+  // $FF00F0: RETI (0x07)
+  bios[0x00f0] = 0x07;
+  // $FF0100: HALT; JR T, -3 (0x05, 0x68, 0xFD)
+  bios[0x0100] = 0x05;
+  bios[0x0101] = 0x68;
+  bios[0x0102] = 0xfd;
+  // $FFFF00: Reset vector -> $FF0100; remaining hardware vectors -> $FF00F0 (RETI)
+  bios.writeUInt32LE(0x00ff0100, 0xff00);
+  for (let i = 1; i < 40; i++) {
+    bios.writeUInt32LE(0x00ff00f0, 0xff00 + i * 4);
+  }
+  return bios;
+}
+
+// ---------------------------------------------------------------------------
 // Fixture & Subprocess Harness
 // ---------------------------------------------------------------------------
 
@@ -964,6 +987,17 @@ async function runFullServerConformance({
     cpsLandscapeRgbaSha256: "",
     cpsTateCwDimensions: null,
     cpsTateCwRgbaSha256: "",
+    wsHorizDimensions: null,
+    wsHorizRgbaSha256: "",
+    wsTateDimensions: null,
+    wsTateRgbaSha256: "",
+    ngpDimensions: null,
+    ngpHleRgbaSha256: "",
+    ngpBiosClearedRgbaSha256: "",
+    vbAnaglyphDimensions: null,
+    vbAnaglyphRgbaSha256: "",
+    vbSbsDimensions: null,
+    vbSbsRgbaSha256: "",
   };
 
   // =========================================================================
@@ -1652,6 +1686,312 @@ async function runFullServerConformance({
       .update(cpsTateFb.rgba)
       .digest("hex");
 
+    // =======================================================================
+    // 10. Bandai WonderSwan / Color Live Emulation (224x144 <-> Dynamic TATE 144x224)
+    // =======================================================================
+    const loadWs = await callControl("load_system", {
+      system: "ws",
+      syntheticSmoke: true,
+      wsModel: "color",
+      wsOrientation: "horizontal",
+      wsAutoRotateControls: true,
+      wsLcdColorCorrection: true,
+      wsLcdPersistence: false,
+      wsMonoPalette: "classic",
+    });
+    assert.equal(loadWs.ok, true, `WS load_system failed: ${loadWs.error}`);
+    assert.equal(loadWs.result.system, "ws");
+
+    let wsHorizFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(20 + i, (20 + i) * 13250));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 224);
+      assert.equal(vMsg.payload.height, 144);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "WS initial frame must be keyframe");
+      }
+      wsHorizFb = tierA.apply(vMsg.payload);
+      assert.equal(wsHorizFb.rgba.length, 224 * 144 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.wsHorizDimensions = `${wsHorizFb.width}x${wsHorizFb.height}`;
+    summary.wsHorizRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(wsHorizFb.rgba)
+      .digest("hex");
+
+    // Dynamic Vertical TATE 90 deg CCW rotation: 224x144 -> 144x224.
+    const wsTateResp = await callControl("set_config", {
+      wsOrientation: "vertical",
+      wsAutoRotateControls: true,
+      wsLcdColorCorrection: true,
+      wsLcdPersistence: false,
+      wsMonoPalette: "amber",
+    });
+    assert.equal(wsTateResp.ok, true, `WS set_config failed: ${wsTateResp.error}`);
+    assert.equal(wsTateResp.result.wsConfig.orientation, "vertical");
+    assert.equal(wsTateResp.result.wsConfig.effectiveVertical, true);
+    assert.equal(wsTateResp.result.wsConfig.outputWidth, 144);
+    assert.equal(wsTateResp.result.wsConfig.outputHeight, 224);
+
+    let wsTateFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(22 + i, (22 + i) * 13250));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 144);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "WS TATE resize must emit keyframe");
+      }
+      wsTateFb = tierA.apply(vMsg.payload);
+      assert.equal(wsTateFb.rgba.length, 144 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.wsTateDimensions = `${wsTateFb.width}x${wsTateFb.height}`;
+    summary.wsTateRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(wsTateFb.rgba)
+      .digest("hex");
+
+    // =======================================================================
+    // 11. SNK Neo Geo Pocket / Color Live Emulation (160x152 + BYO ngp-bios Mount/Clear)
+    // =======================================================================
+    const loadNgp = await callControl("load_system", {
+      system: "ngp",
+      syntheticSmoke: true,
+      ngpModel: "color",
+      ngpLanguage: "en",
+      ngpLcdColorCorrection: true,
+      ngpMonoPalette: "grayscale",
+      ngpBiosMode: "hle",
+    });
+    assert.equal(loadNgp.ok, true, `NGP load_system failed: ${loadNgp.error}`);
+    assert.equal(loadNgp.result.system, "ngp");
+
+    let ngpHleFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(24 + i, (24 + i) * 16680));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 160);
+      assert.equal(vMsg.payload.height, 152);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "NGP initial frame must be keyframe");
+      }
+      ngpHleFb = tierA.apply(vMsg.payload);
+      assert.equal(ngpHleFb.rgba.length, 160 * 152 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.ngpDimensions = `${ngpHleFb.width}x${ngpHleFb.height}`;
+    summary.ngpHleRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(ngpHleFb.rgba)
+      .digest("hex");
+
+    // Verify rewind populated before BYO ngp-bios mount, invalid size rejected, mount & clear reset.
+    const ngpRwPre = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngpRwPre.ok, true);
+    assert.ok(
+      ngpRwPre.result.framesRewindable >= 1,
+      "NGP rewind should have frames before BIOS mount",
+    );
+
+    const ngpBadBios = await callControl("mount_firmware", {
+      slotKey: "ngp-bios",
+      dataBase64: Buffer.alloc(1024).toString("base64"),
+    });
+    assert.equal(ngpBadBios.ok, false, "invalid 1 KiB ngp-bios must be rejected");
+
+    const ngpCfgAuto = await callControl("set_config", {
+      ngpBiosMode: "auto",
+      rewindStride: 1,
+    });
+    assert.equal(ngpCfgAuto.ok, true);
+
+    const ngpByoBios = buildSyntheticNgpByoBios();
+    const ngpMountBios = await callControl("mount_firmware", {
+      slotKey: "ngp-bios",
+      dataBase64: ngpByoBios.toString("base64"),
+    });
+    assert.equal(ngpMountBios.ok, true, `NGP mount_firmware failed: ${ngpMountBios.error}`);
+    assert.equal(ngpMountBios.result.mounted, true);
+    assert.equal(ngpMountBios.result.byteLength, 64 * 1024);
+
+    const ngpRwPostMount = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngpRwPostMount.ok, true);
+    assert.equal(
+      ngpRwPostMount.result.framesRewindable,
+      0,
+      "NGP mount_firmware must clear rewind buffer",
+    );
+
+    ws.sendBinary(encodeInputPacket(26, 26 * 16680));
+    const ngpBiosV = await ws.nextServerMsg();
+    const ngpBiosA = await ws.nextServerMsg();
+    const ngpBiosM = await ws.nextServerMsg();
+    assert.equal(ngpBiosV.msgType, MsgType.VideoPacket);
+    assert.equal(ngpBiosV.payload.displayId, 0);
+    assert.equal(ngpBiosV.payload.width, 160);
+    assert.equal(ngpBiosV.payload.height, 152);
+    assert.equal(
+      ngpBiosV.payload.isKeyframe,
+      true,
+      "NGP mount_firmware must reset video encoder to keyframe",
+    );
+    tierA.apply(ngpBiosV.payload);
+    assert.equal(ngpBiosA.msgType, MsgType.AudioPacket);
+    assert.equal(ngpBiosM.msgType, MsgType.FrameMeta);
+    assert.ok(ngpBiosM.payload.cyclesExecuted > 0n);
+
+    const ngpClearBios = await callControl("mount_firmware", {
+      slotKey: "ngp-bios",
+      clear: true,
+    });
+    assert.equal(ngpClearBios.ok, true, `NGP clear_firmware failed: ${ngpClearBios.error}`);
+    assert.equal(ngpClearBios.result.mounted, false);
+    assert.equal(ngpClearBios.result.cleared, true);
+
+    const ngpRwPostClear = await callControl("rewind_op", { action: "stats" });
+    assert.equal(ngpRwPostClear.ok, true);
+    assert.equal(ngpRwPostClear.result.framesRewindable, 0);
+
+    let ngpPostClearFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(27 + i, (27 + i) * 16680));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 160);
+      assert.equal(vMsg.payload.height, 152);
+      if (i === 0) {
+        assert.equal(
+          vMsg.payload.isKeyframe,
+          true,
+          "NGP clear_firmware must reset encoder to keyframe",
+        );
+      }
+      ngpPostClearFb = tierA.apply(vMsg.payload);
+      assert.equal(ngpPostClearFb.rgba.length, 160 * 152 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.ngpBiosClearedRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(ngpPostClearFb.rgba)
+      .digest("hex");
+
+    // =======================================================================
+    // 12. Nintendo Virtual Boy Live Emulation (384x224 Anaglyph <-> 768x224 SBS 3D)
+    // =======================================================================
+    const loadVb = await callControl("load_system", {
+      system: "vb",
+      syntheticSmoke: true,
+      vbStereoMode: "anaglyph-red-cyan",
+      vbEyeSelect: "left",
+      vbAnaglyphGhosting: 0,
+      vbParallaxScale: 100,
+    });
+    assert.equal(loadVb.ok, true, `VB load_system failed: ${loadVb.error}`);
+    assert.equal(loadVb.result.system, "vb");
+
+    let vbAnaFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(29 + i, (29 + i) * 19892));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 384);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "VB initial frame must be keyframe");
+      }
+      vbAnaFb = tierA.apply(vMsg.payload);
+      assert.equal(vbAnaFb.rgba.length, 384 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.vbAnaglyphDimensions = `${vbAnaFb.width}x${vbAnaFb.height}`;
+    summary.vbAnaglyphRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(vbAnaFb.rgba)
+      .digest("hex");
+
+    // Dynamic stereoscopic resize: 384x224 Anaglyph -> 768x224 Side-by-Side 3D.
+    const vbSbsResp = await callControl("set_config", {
+      vbStereoMode: "sbs-3d",
+      vbEyeSelect: "left",
+      vbAnaglyphGhosting: 15,
+      vbParallaxScale: 125,
+    });
+    assert.equal(vbSbsResp.ok, true, `VB set_config failed: ${vbSbsResp.error}`);
+    assert.equal(vbSbsResp.result.vbConfig.stereoMode, "sbs-3d");
+    assert.equal(vbSbsResp.result.vbConfig.anaglyphGhosting, 15);
+    assert.equal(vbSbsResp.result.vbConfig.parallaxScale, 125);
+    assert.equal(vbSbsResp.result.vbConfig.outputWidth, 768);
+    assert.equal(vbSbsResp.result.vbConfig.outputHeight, 224);
+
+    let vbSbsFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(31 + i, (31 + i) * 19892));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      assert.equal(vMsg.payload.width, 768);
+      assert.equal(vMsg.payload.height, 224);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "VB SBS 3D resize must emit keyframe");
+      }
+      vbSbsFb = tierA.apply(vMsg.payload);
+      assert.equal(vbSbsFb.rgba.length, 768 * 224 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.vbSbsDimensions = `${vbSbsFb.width}x${vbSbsFb.height}`;
+    summary.vbSbsRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(vbSbsFb.rgba)
+      .digest("hex");
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -1675,7 +2015,7 @@ describe("@wasmulator/server native API & CLI flag parser", () => {
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
 
     const systems = availableSystems();
-    assert.equal(systems.length, 20);
+    assert.equal(systems.length, 23);
     for (const s of EXPECTED_SYSTEMS_SUBSET) {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }
@@ -1983,6 +2323,46 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.cpsTateCwRgbaSha256,
           napiSummary.cpsTateCwRgbaSha256,
           "CPS 224x384 TATE CW RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.wsHorizDimensions, "224x144");
+        assert.equal(rustSummary.wsHorizDimensions, napiSummary.wsHorizDimensions);
+        assert.equal(
+          rustSummary.wsHorizRgbaSha256,
+          napiSummary.wsHorizRgbaSha256,
+          "WS 224x144 horizontal RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.wsTateDimensions, "144x224");
+        assert.equal(rustSummary.wsTateDimensions, napiSummary.wsTateDimensions);
+        assert.equal(
+          rustSummary.wsTateRgbaSha256,
+          napiSummary.wsTateRgbaSha256,
+          "WS 144x224 TATE RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.ngpDimensions, "160x152");
+        assert.equal(rustSummary.ngpDimensions, napiSummary.ngpDimensions);
+        assert.equal(
+          rustSummary.ngpHleRgbaSha256,
+          napiSummary.ngpHleRgbaSha256,
+          "NGP 160x152 HLE RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(
+          rustSummary.ngpBiosClearedRgbaSha256,
+          napiSummary.ngpBiosClearedRgbaSha256,
+          "NGP post-BIOS-clear 160x152 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.vbAnaglyphDimensions, "384x224");
+        assert.equal(rustSummary.vbAnaglyphDimensions, napiSummary.vbAnaglyphDimensions);
+        assert.equal(
+          rustSummary.vbAnaglyphRgbaSha256,
+          napiSummary.vbAnaglyphRgbaSha256,
+          "VB 384x224 anaglyph RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.vbSbsDimensions, "768x224");
+        assert.equal(rustSummary.vbSbsDimensions, napiSummary.vbSbsDimensions);
+        assert.equal(
+          rustSummary.vbSbsRgbaSha256,
+          napiSummary.vbSbsRgbaSha256,
+          "VB 768x224 SBS 3D RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

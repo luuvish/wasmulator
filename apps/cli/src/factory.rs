@@ -47,6 +47,8 @@ use wasmulator_neogeo::{
 };
 #[cfg(feature = "sys-nes")]
 use wasmulator_nes::{NesConfig, NesMachine, NesRegion};
+#[cfg(feature = "sys-ngp")]
+use wasmulator_ngp::{NgpBiosMode, NgpConfig, NgpLanguage, NgpMachine, NgpModel, NgpMonoPalette};
 #[cfg(feature = "sys-pc88")]
 use wasmulator_pc88::{Pc88BootMode, Pc88Config, Pc88Machine, Pc88Profile};
 #[cfg(feature = "sys-pc98")]
@@ -74,6 +76,10 @@ use wasmulator_snes::{
     compute_snes_checksum, SnesConfig, SnesDeinterlaceMode, SnesMachine, SnesRegion,
     SnesVideoOptions,
 };
+#[cfg(feature = "sys-vb")]
+use wasmulator_vb::{VbConfig, VbEyeSelect, VbMachine, VbStereoMode};
+#[cfg(feature = "sys-ws")]
+use wasmulator_ws::{WsConfig, WsMachine, WsModel, WsMonoPalette, WsOrientation};
 #[cfg(feature = "sys-x68k")]
 use wasmulator_x68k::{X68kConfig, X68kMachine, X68kProfile, X68kVideoOptions, X68K_SRAM_BYTES};
 
@@ -312,6 +318,34 @@ pub(crate) mod cps_media_slots {
     pub const EEPROM: u8 = 1;
 }
 
+#[allow(dead_code)]
+pub(crate) mod ws_media_slots {
+    pub const CART: u8 = 0;
+    pub const SRAM: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod ws_firmware_ids {
+    pub const WS_BOOT: &str = "ws-boot";
+}
+
+#[allow(dead_code)]
+pub(crate) mod ngp_media_slots {
+    pub const CART: u8 = 0;
+    pub const FLASH: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod ngp_firmware_ids {
+    pub const NGP_BIOS: &str = "ngp-bios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod vb_media_slots {
+    pub const CART: u8 = 0;
+    pub const SRAM: u8 = 1;
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -327,7 +361,9 @@ pub(crate) mod cps_media_slots {
     feature = "sys-dc",
     feature = "sys-saturn",
     feature = "sys-32x",
-    feature = "sys-neogeo"
+    feature = "sys-neogeo",
+    feature = "sys-ws",
+    feature = "sys-ngp"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -537,6 +573,29 @@ const _: () = {
     assert!(cps_media_slots::EEPROM == slots::EEPROM);
 };
 
+#[cfg(feature = "sys-ws")]
+const _: () = {
+    use wasmulator_ws::{firmware_ids as fw, media_slots as slots};
+    assert!(ws_media_slots::CART == slots::CART);
+    assert!(ws_media_slots::SRAM == slots::SRAM);
+    assert!(const_str_eq(ws_firmware_ids::WS_BOOT, fw::WS_BOOT));
+};
+
+#[cfg(feature = "sys-ngp")]
+const _: () = {
+    use wasmulator_ngp::{firmware_ids as fw, media_slots as slots};
+    assert!(ngp_media_slots::CART == slots::CART);
+    assert!(ngp_media_slots::FLASH == slots::FLASH);
+    assert!(const_str_eq(ngp_firmware_ids::NGP_BIOS, fw::NGP_BIOS));
+};
+
+#[cfg(feature = "sys-vb")]
+const _: () = {
+    use wasmulator_vb::media_slots as slots;
+    assert!(vb_media_slots::CART == slots::CART);
+    assert!(vb_media_slots::SRAM == slots::SRAM);
+};
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -557,7 +616,10 @@ const _: () = {
     feature = "sys-dc",
     feature = "sys-saturn",
     feature = "sys-neogeo",
-    feature = "sys-cps"
+    feature = "sys-cps",
+    feature = "sys-ws",
+    feature = "sys-ngp",
+    feature = "sys-vb"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1306,6 +1368,23 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Ws => match lowered.as_str() {
+            "ws-boot" | "ws_boot" | "wsboot" | "wsc-boot" | "wsc_boot" | "boot" | "bootrom" => {
+                String::from(ws_firmware_ids::WS_BOOT)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(ws_firmware_ids::WS_BOOT)
+            }
+            _ => lowered,
+        },
+        SystemId::Ngp => match lowered.as_str() {
+            "ngp-bios" | "ngp_bios" | "ngpbios" | "ngpc-bios" | "ngpc_bios" | "boot"
+            | "biosrom" => String::from(ngp_firmware_ids::NGP_BIOS),
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(ngp_firmware_ids::NGP_BIOS)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1518,6 +1597,32 @@ pub struct MachineLaunchConfig {
     pub cps_qsound_echo: Option<bool>,
     /// Optional Capcom CPS-1 DIP switches (`A,B,C`, e.g. `0xFF,0xFF,0xFF`).
     pub cps_dips: Option<String>,
+    /// Optional WonderSwan screen orientation (`auto` [default], `horizontal`, `vertical`).
+    pub ws_orientation: Option<String>,
+    /// Optional WonderSwan automatic X/Y directional rotation in vertical TATE mode (`None` defaults to `true`).
+    pub ws_auto_rotate_controls: Option<bool>,
+    /// Optional WonderSwan Color reflective TFT LCD color correction (`None` defaults to `true`).
+    pub ws_lcd_color_correction: Option<bool>,
+    /// Optional WonderSwan passive STN/FSTN LCD persistence ghosting (`None` defaults to `false`).
+    pub ws_lcd_persistence: Option<bool>,
+    /// Optional WonderSwan Mono 8-shade palette (`classic` [default], `grayscale`, `amber`).
+    pub ws_mono_palette: Option<String>,
+    /// Optional Neo Geo Pocket system language (`en` [default] or `jp`).
+    pub ngp_language: Option<String>,
+    /// Optional Neo Geo Pocket Color reflective TFT LCD color correction (`None` defaults to `true`).
+    pub ngp_lcd_color_correction: Option<bool>,
+    /// Optional Neo Geo Pocket Mono K1GE 8-shade palette (`grayscale` [default], `k1ge-green`, `k1ge-amber`, `k1ge-red`).
+    pub ngp_mono_palette: Option<String>,
+    /// Optional Neo Geo Pocket BIOS execution mode (`auto` [default], `hle`, `bios`).
+    pub ngp_bios_mode: Option<String>,
+    /// Optional Virtual Boy stereo presentation mode (`anaglyph-red-cyan` [default], `2d-red`, `2d-grayscale`, `sbs-3d`, `anaglyph-red-blue`).
+    pub vb_stereo_mode: Option<String>,
+    /// Optional Virtual Boy 2D single-eye selection (`left` [default] or `right`).
+    pub vb_eye_select: Option<String>,
+    /// Optional Virtual Boy anaglyph crosstalk suppression percentage (`0..=100`, default `0`).
+    pub vb_anaglyph_ghosting: Option<u8>,
+    /// Optional Virtual Boy stereo parallax scale percentage (`0..=200`, default `100`).
+    pub vb_parallax_scale: Option<u16>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1620,6 +1725,19 @@ impl MachineLaunchConfig {
             cps_players: None,
             cps_qsound_echo: None,
             cps_dips: None,
+            ws_orientation: None,
+            ws_auto_rotate_controls: None,
+            ws_lcd_color_correction: None,
+            ws_lcd_persistence: None,
+            ws_mono_palette: None,
+            ngp_language: None,
+            ngp_lcd_color_correction: None,
+            ngp_mono_palette: None,
+            ngp_bios_mode: None,
+            vb_stereo_mode: None,
+            vb_eye_select: None,
+            vb_anaglyph_ghosting: None,
+            vb_parallax_scale: None,
             writable_file_backing: true,
         }
     }
@@ -2672,6 +2790,187 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Cps, "sys-cps"))
                 }
             }
+            SystemId::Ws => {
+                #[cfg(feature = "sys-ws")]
+                {
+                    let model = match config.profile.as_deref() {
+                        None => WsModel::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => WsModel::Auto,
+                            "mono" | "ws" => WsModel::Mono,
+                            "color" | "wsc" => WsModel::Color,
+                            "swancrystal" | "swan-crystal" | "crystal" | "sc" => {
+                                WsModel::SwanCrystal
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown WonderSwan model '{raw}' (expected one of: auto, mono, color, swancrystal)"
+                                )));
+                            }
+                        },
+                    };
+                    let orientation = match config.ws_orientation.as_deref() {
+                        None => WsOrientation::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => WsOrientation::Auto,
+                            "horizontal" | "horiz" | "landscape" => WsOrientation::Horizontal,
+                            "vertical" | "vert" | "tate" | "portrait" => WsOrientation::Vertical,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown WonderSwan orientation '{raw}' (expected one of: auto, horizontal, vertical)"
+                                )));
+                            }
+                        },
+                    };
+                    let mono_palette = match config.ws_mono_palette.as_deref() {
+                        None => WsMonoPalette::Classic,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "classic" | "green" => WsMonoPalette::Classic,
+                            "grayscale" | "greyscale" | "gray" | "grey" => WsMonoPalette::Grayscale,
+                            "amber" => WsMonoPalette::Amber,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown WonderSwan mono palette '{raw}' (expected one of: classic, grayscale, amber)"
+                                )));
+                            }
+                        },
+                    };
+                    let ws_cfg = WsConfig {
+                        model,
+                        orientation,
+                        auto_rotate_controls: config.ws_auto_rotate_controls.unwrap_or(true),
+                        lcd_color_correction: config.ws_lcd_color_correction.unwrap_or(true),
+                        lcd_persistence: config.ws_lcd_persistence.unwrap_or(false),
+                        mono_palette,
+                    };
+                    Ok(Box::new(WsMachine::with_config(ws_cfg)))
+                }
+                #[cfg(not(feature = "sys-ws"))]
+                {
+                    Err(disabled_system_error(SystemId::Ws, "sys-ws"))
+                }
+            }
+            SystemId::Ngp => {
+                #[cfg(feature = "sys-ngp")]
+                {
+                    let model = match config.profile.as_deref() {
+                        None => NgpModel::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => NgpModel::Auto,
+                            "mono" | "k1ge" | "1" => NgpModel::Mono,
+                            "color" | "ngpc" | "k2ge" | "2" => NgpModel::Color,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo Pocket model '{raw}' (expected one of: auto, mono, color)"
+                                )));
+                            }
+                        },
+                    };
+                    let language = match config.ngp_language.as_deref() {
+                        None => NgpLanguage::En,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "en" | "eng" | "english" | "1" => NgpLanguage::En,
+                            "jp" | "jpn" | "japan" | "japanese" | "0" => NgpLanguage::Jp,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo Pocket language '{raw}' (expected one of: en, jp)"
+                                )));
+                            }
+                        },
+                    };
+                    let mono_palette = match config.ngp_mono_palette.as_deref() {
+                        None => NgpMonoPalette::Grayscale,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "grayscale" | "greyscale" | "gray" | "grey" | "0" => {
+                                NgpMonoPalette::Grayscale
+                            }
+                            "k1ge-green" | "green" | "1" => NgpMonoPalette::K1geGreen,
+                            "k1ge-amber" | "amber" | "2" => NgpMonoPalette::K1geAmber,
+                            "k1ge-red" | "red" | "3" => NgpMonoPalette::K1geRed,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo Pocket mono palette '{raw}' (expected one of: grayscale, k1ge-green, k1ge-amber, k1ge-red)"
+                                )));
+                            }
+                        },
+                    };
+                    let bios_mode = match config.ngp_bios_mode.as_deref() {
+                        None => NgpBiosMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => NgpBiosMode::Auto,
+                            "hle" | "1" => NgpBiosMode::Hle,
+                            "bios" | "byo" | "2" => NgpBiosMode::Bios,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Neo Geo Pocket BIOS mode '{raw}' (expected one of: auto, hle, bios)"
+                                )));
+                            }
+                        },
+                    };
+                    let ngp_cfg = NgpConfig {
+                        model,
+                        language,
+                        lcd_color_correction: config.ngp_lcd_color_correction.unwrap_or(true),
+                        mono_palette,
+                        bios_mode,
+                    };
+                    Ok(Box::new(NgpMachine::with_config(ngp_cfg)))
+                }
+                #[cfg(not(feature = "sys-ngp"))]
+                {
+                    Err(disabled_system_error(SystemId::Ngp, "sys-ngp"))
+                }
+            }
+            SystemId::Vb => {
+                #[cfg(feature = "sys-vb")]
+                {
+                    let stereo_mode = match config.vb_stereo_mode.as_deref() {
+                        None => VbStereoMode::AnaglyphRedCyan,
+                        Some(raw) => VbStereoMode::try_from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown Virtual Boy stereo mode '{raw}' (expected one of: anaglyph-red-cyan, 2d-red, 2d-grayscale, sbs-3d, anaglyph-red-blue)"
+                            ))
+                        })?,
+                    };
+                    let eye_select = match config.vb_eye_select.as_deref() {
+                        None => VbEyeSelect::Left,
+                        Some(raw) => VbEyeSelect::try_from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown Virtual Boy eye select '{raw}' (expected one of: left, right)"
+                            ))
+                        })?,
+                    };
+                    let anaglyph_ghosting = match config.vb_anaglyph_ghosting {
+                        None => 0,
+                        Some(v) if v <= 100 => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Virtual Boy anaglyph ghosting '{other}' (expected 0..=100)"
+                            )));
+                        }
+                    };
+                    let parallax_scale = match config.vb_parallax_scale {
+                        None => 100,
+                        Some(v) if v <= 200 => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Virtual Boy parallax scale '{other}' (expected 0..=200)"
+                            )));
+                        }
+                    };
+                    let vb_cfg = VbConfig {
+                        stereo_mode,
+                        eye_select,
+                        anaglyph_ghosting,
+                        parallax_scale,
+                    };
+                    Ok(Box::new(VbMachine::with_config(vb_cfg)))
+                }
+                #[cfg(not(feature = "sys-vb"))]
+                {
+                    Err(disabled_system_error(SystemId::Vb, "sys-vb"))
+                }
+            }
         }
     }
 }
@@ -3446,6 +3745,42 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::Ws {
+            if slot_id == ws_media_slots::CART {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == ws_media_slots::SRAM {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Ngp {
+            if slot_id == ngp_media_slots::CART {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == ngp_media_slots::FLASH {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Vb {
+            if slot_id == vb_media_slots::CART {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == vb_media_slots::SRAM {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -3531,6 +3866,9 @@ pub fn mount_launch_assets(
                 && slot.slot_id == sega32x_media_slots::CARTRIDGE)
             || (config.system == SystemId::NeoGeo && slot.slot_id == neogeo_media_slots::CART)
             || (config.system == SystemId::Cps && slot.slot_id == cps_media_slots::ROMSET)
+            || (config.system == SystemId::Ws && slot.slot_id == ws_media_slots::CART)
+            || (config.system == SystemId::Ngp && slot.slot_id == ngp_media_slots::CART)
+            || (config.system == SystemId::Vb && slot.slot_id == vb_media_slots::CART)
         {
             continue;
         }
@@ -6374,6 +6712,139 @@ mod tests {
         let engine = parse_cheat_specs(
             SystemId::Cps,
             &[String::from("FF0100:99,FF0200:16:CAFE,1:0010:8:55")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-ws")]
+    #[test]
+    fn default_factory_creates_ws_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Ws, None);
+        cfg.profile = Some(String::from("swancrystal"));
+        cfg.ws_orientation = Some(String::from("vertical"));
+        cfg.ws_auto_rotate_controls = Some(false);
+        cfg.ws_lcd_color_correction = Some(false);
+        cfg.ws_lcd_persistence = Some(true);
+        cfg.ws_mono_palette = Some(String::from("amber"));
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Ws);
+        let ws = machine.as_any().downcast_ref::<WsMachine>().unwrap();
+        assert_eq!(ws.config().model, WsModel::SwanCrystal);
+        assert_eq!(ws.config().orientation, WsOrientation::Vertical);
+        assert!(!ws.config().auto_rotate_controls);
+        assert!(!ws.config().lcd_color_correction);
+        assert!(ws.config().lcd_persistence);
+        assert_eq!(ws.config().mono_palette, WsMonoPalette::Amber);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Ws, None);
+        bad.ws_orientation = Some(String::from("diagonal"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Ws, "ws-boot", Path::new("boot.rom")),
+            ws_firmware_ids::WS_BOOT
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Ws, "bios", Path::new("boot.rom")),
+            ws_firmware_ids::WS_BOOT
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Ws, Path::new("smoke.wsc")),
+            ws_media_slots::CART
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Ws, Path::new("smoke.eep")),
+            ws_media_slots::SRAM
+        );
+
+        let engine =
+            parse_cheat_specs(SystemId::Ws, &[String::from("0100:42,SRAM:0010=5A")]).unwrap();
+        assert_eq!(engine.table().entries().len(), 2);
+    }
+
+    #[cfg(feature = "sys-ngp")]
+    #[test]
+    fn default_factory_creates_ngp_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Ngp, None);
+        cfg.profile = Some(String::from("mono"));
+        cfg.ngp_language = Some(String::from("jp"));
+        cfg.ngp_lcd_color_correction = Some(false);
+        cfg.ngp_mono_palette = Some(String::from("k1ge-green"));
+        cfg.ngp_bios_mode = Some(String::from("hle"));
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Ngp);
+        let ngp = machine.as_any().downcast_ref::<NgpMachine>().unwrap();
+        assert_eq!(ngp.config().model, NgpModel::Mono);
+        assert_eq!(ngp.config().language, NgpLanguage::Jp);
+        assert!(!ngp.config().lcd_color_correction);
+        assert_eq!(ngp.config().mono_palette, NgpMonoPalette::K1geGreen);
+        assert_eq!(ngp.config().bios_mode, NgpBiosMode::Hle);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Ngp, None);
+        bad.ngp_language = Some(String::from("fr"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Ngp, "ngp-bios", Path::new("bios.rom")),
+            ngp_firmware_ids::NGP_BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Ngp, "bios", Path::new("bios.rom")),
+            ngp_firmware_ids::NGP_BIOS
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Ngp, Path::new("smoke.ngc")),
+            ngp_media_slots::CART
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Ngp, Path::new("smoke.ngf")),
+            ngp_media_slots::FLASH
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Ngp,
+            &[String::from("004010:64,004012=0099,Z80:0004:2A")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-vb")]
+    #[test]
+    fn default_factory_creates_vb_with_config_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Vb, None);
+        cfg.vb_stereo_mode = Some(String::from("sbs-3d"));
+        cfg.vb_eye_select = Some(String::from("right"));
+        cfg.vb_anaglyph_ghosting = Some(20);
+        cfg.vb_parallax_scale = Some(150);
+        let machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Vb);
+        let vb = machine.as_any().downcast_ref::<VbMachine>().unwrap();
+        assert_eq!(vb.config().stereo_mode, VbStereoMode::SideBySide3d);
+        assert_eq!(vb.config().eye_select, VbEyeSelect::Right);
+        assert_eq!(vb.config().anaglyph_ghosting, 20);
+        assert_eq!(vb.config().parallax_scale, 150);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Vb, None);
+        bad.vb_parallax_scale = Some(250);
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Vb, Path::new("smoke.vb")),
+            vb_media_slots::CART
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Vb, Path::new("smoke.sav")),
+            vb_media_slots::SRAM
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Vb,
+            &[String::from("05000010:09,05000012=00FF,SRAM:0004:77")],
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 3);
