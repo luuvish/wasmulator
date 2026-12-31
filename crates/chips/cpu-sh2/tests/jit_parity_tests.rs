@@ -754,3 +754,526 @@ fn test_four_way_parity_inlined_byte_word_mem_ops_and_scratchpad() {
         );
     }
 }
+
+#[test]
+fn test_four_way_parity_page_boundary_delayed_branches_bf_s_bra_bsr_rts() {
+    // Regression test for P0-3: delayed branch sitting on the last 2 bytes of a 4 KiB page
+    // (`0x0600_0FFE`) crossing into delay slot at `0x0600_1000`.
+    // Crucially, `0x0600_1000` is pre-warmed into `DecodedBlockCache` BEFORE executing `0x0600_0FFE`
+    // and contains a trailing `BRA` (`0x0600_100E`) that raises `SLOT_ILLEGAL` (vec 6 -> R14=0xDEAD)
+    // if Stage 1 IR ever chains into `0x0600_1000` while `state.in_delay_slot == true`!
+    const VBR_BASE: u32 = 0x0600_5000;
+    const SLOT_ILLEGAL_HANDLER: u32 = 0x0600_5800;
+
+    let setup_slot_illegal_trap = |bus: &mut ParityBus| {
+        bus.put_u32(VBR_BASE + 6 * 4, SLOT_ILLEGAL_HANDLER);
+        bus.put_u32(0x0600_5820, 0x0000_DEAD);
+        // 5800: MOV.L @(0x0600_5820), R14; BRA -2; NOP
+        // pc=5800 -> (5800+4 & !3) = 5804; 5820 - 5804 = 0x1C = 7*4 -> 0xDE07
+        bus.load_code(SLOT_ILLEGAL_HANDLER, &[0xDE07, 0xAFFE, 0x0009]);
+    };
+
+    // 1. `BF/S` at 0x0600_0FFE crossing into 0x0600_1000 (taken loop crossing 4 KiB page boundary)
+    {
+        let mut bus = ParityBus::new(0x20000);
+        setup_slot_illegal_trap(&mut bus);
+
+        // Pre-warm entry at 0x0600_1000:
+        //   1000: ADD #11, R8    (0x780B) -- also serves as BF/S delay slot!
+        //   1002: ADD #1, R9     (0x7901)
+        //   1004: DT R1          (0x4110) -- warm-up counter (1 -> 0 -> T=1)
+        //   1006: BT 0x0600_0FF0 (0x89F3: 1006+4 = 100A; 0FF0-100A = -26 -> disp=-13 = 0xF3)
+        //   1008: NOP            (0x0009)
+        //   100A: NOP            (0x0009)
+        //   100C: NOP            (0x0009)
+        //   100E: BRA -2         (0xAFFE) -- would trigger SLOT_ILLEGAL if chained w/ in_delay_slot!
+        //   1010: NOP            (0x0009)
+        bus.load_code(
+            0x0600_1000,
+            &[
+                0x780B, 0x7901, 0x4110, 0x89F3, 0x0009, 0x0009, 0x0009, 0xAFFE, 0x0009,
+            ],
+        );
+
+        // Loop ending at 0x0600_0FFE:
+        //   0FF0: ADD #1, R2     (0x7201)
+        //   0FF2: ADD #2, R3     (0x7302)
+        //   0FF4: NOP            (0x0009)
+        //   0FF6: NOP            (0x0009)
+        //   0FF8: NOP            (0x0009)
+        //   0FFA: NOP            (0x0009)
+        //   0FFC: DT R6          (0x4610)
+        //   0FFE: BF/S 0x0600_0FF0 (0x8FF7: 0FFE+4 = 1002; 0FF0-1002 = -18 -> disp=-9 = 0xF7)
+        bus.load_code(
+            0x0600_0FF0,
+            &[0x7201, 0x7302, 0x0009, 0x0009, 0x0009, 0x0009, 0x4610, 0x8FF7],
+        );
+
+        for quanta in [
+            &[200u32, 200][..],
+            &[1u32, 1, 2, 3, 5, 7, 11, 13, 64, 256][..],
+        ] {
+            assert_four_way_parity(bus.clone(), 0x0600_1000, quanta, false, |cpu| {
+                cpu.set_vbr(VBR_BASE);
+                cpu.set_gpr(reg::SP, 0x0600_9000);
+                cpu.set_gpr(1, 1); // warm-up pass executes 0x1000..0x1006 once, jumps to 0x0FF0
+                cpu.set_gpr(6, 5); // 5 BF/S iterations crossing 0x0FFE -> 0x1000!
+            });
+        }
+
+        // Explicitly confirm zero SLOT_ILLEGAL (`R14 == 0`) and exact loop counts in Stage 1 IR.
+        let mut cpu_ir = CpuSh2::with_executor(DecodedBlockCache::new());
+        cpu_ir.set_vbr(VBR_BASE);
+        cpu_ir.set_pc(0x0600_1000);
+        cpu_ir.set_sr(0);
+        cpu_ir.set_gpr(reg::SP, 0x0600_9000);
+        cpu_ir.set_gpr(1, 1);
+        cpu_ir.set_gpr(6, 5);
+        let mut b = bus;
+        cpu_ir.step_block(&mut b, 400);
+        assert_eq!(cpu_ir.gpr(14), 0, "BF/S @ 0x0FFE must NOT trigger SLOT_ILLEGAL");
+        assert_eq!(cpu_ir.gpr(2), 5);
+        // R8 += 11 once on warm-up + 4 taken delay slots + 1 final fallthrough = 6 * 11 = 66!
+        assert_eq!(cpu_ir.gpr(8), 66);
+        assert_eq!(cpu_ir.gpr(9), 2); // warm-up + final fallthrough only!
+    }
+
+    // 2. `BRA`, `BSR`, and `RTS` each sitting at 0x0600_0FFE crossing into pre-warmed 0x0600_1000!
+    {
+        let mut bus = ParityBus::new(0x20000);
+        setup_slot_illegal_trap(&mut bus);
+
+        // Pre-warm block at 0x0600_1000 (shared delay slot at 0x0600_1000):
+        //   1000: ADD #7, R8     (0x7807) -- delay slot for BRA/BSR/RTS at 0x0FFE!
+        //   1002: DT R1          (0x4110) -- only reached during warm-up (R1: 1->0)
+        //   1004: BT 0x0600_0FF8 (0x89F8: 1004+4=1008; 0FF8-1008 = -16 -> disp=-8 = 0xF8)
+        //   1006: BRA -2         (0xAFFE) -- traps SLOT_ILLEGAL if chained w/ in_delay_slot!
+        //   1008: NOP            (0x0009)
+        bus.load_code(0x0600_1000, &[0x7807, 0x4110, 0x89F8, 0xAFFE, 0x0009]);
+
+        // Case 2a: `BRA 0x0600_1020` at 0x0600_0FFE (`0FFE+4 = 1002`, `1020-1002 = 30 -> disp=15`)
+        bus.load_code(0x0600_0FF8, &[0x7201, 0x0009, 0x0009, 0xA00F]);
+        // Target 0x0600_1020: ADD #3, R2; BRA -2; NOP
+        bus.load_code(0x0600_1020, &[0x7203, 0xAFFE, 0x0009]);
+        assert_four_way_parity(bus.clone(), 0x0600_1000, &[1, 2, 5, 100], false, |cpu| {
+            cpu.set_vbr(VBR_BASE);
+            cpu.set_gpr(reg::SP, 0x0600_9000);
+            cpu.set_gpr(1, 1);
+        });
+
+        // Case 2b: `BSR` at `0x0600_0FFE` (crossing `0x0600_1000`) and `RTS` at `0x0600_1FFE`
+        // (crossing `0x0600_2000`), with both target pages pre-warmed in `DecodedBlockCache`.
+        let mut bsr_rts_bus = ParityBus::new(0x20000);
+        setup_slot_illegal_trap(&mut bsr_rts_bus);
+
+        // Pre-warm 0x0600_2000 (delay slot for RTS @ 0x1FFE) then jump to 0x0600_1000 via JMP @R10:
+        //   2000: ADD #5, R9     (0x7905)
+        //   2002: DT R1          (0x4110)
+        //   2004: BF 0x0600_200C (0x8B02: 2004+4=2008; +4 -> 200C)
+        //   2006: JMP @R10       (0x4A2B) -> warms 0x0600_1000!
+        //   2008: NOP            (0x0009)
+        //   200A: NOP            (0x0009)
+        //   200C: BRA -2         (0xAFFE) -- traps SLOT_ILLEGAL if chained w/ in_delay_slot!
+        //   200E: NOP            (0x0009)
+        bsr_rts_bus.load_code(
+            0x0600_2000,
+            &[0x7905, 0x4110, 0x8B02, 0x4A2B, 0x0009, 0x0009, 0xAFFE, 0x0009],
+        );
+
+        //   1000: ADD #7, R8     (0x7807) -- delay slot for BSR @ 0x0FFE!
+        //   1002: DT R2          (0x4210) -- warm-up (2 -> 1 -> BF 0x0FF8; after RTS returns to 1002: 1 -> 0 -> finishes!)
+        //   1004: BF 0x0600_0FF8 (0x8BF8: 1004+4=1008; 0FF8-1008 = -16 -> disp=-8 = 0xF8)
+        //   1006: ADD #13, R3    (0x730D) -- executed AFTER RTS returns to PR=0x0600_1002!
+        //   1008: BRA -2         (0xAFFE) -- traps SLOT_ILLEGAL if chained!
+        //   100A: NOP            (0x0009)
+        bsr_rts_bus.load_code(0x0600_1000, &[0x7807, 0x4210, 0x8BF8, 0x730D, 0xAFFE, 0x0009]);
+
+        //   0FF8: ADD #1, R4     (0x7401)
+        //   0FFA: NOP            (0x0009)
+        //   0FFC: NOP            (0x0009)
+        //   0FFE: BSR 0x0600_1FFA (0xB7FC: 0FFE+4 = 1002; 1FFA-1002 = 0x0FF8 -> disp = +0x7FC = +2044)
+        //         Check: 0x0600_1002 + (0x7FC << 1) = 0x0600_1002 + 0x0FF8 = 0x0600_1FFA!
+        bsr_rts_bus.load_code(0x0600_0FF8, &[0x7401, 0x0009, 0x0009, 0xB7FC]);
+
+        // Subroutine ending with `RTS` at 0x0600_1FFE crossing into 0x0600_2000:
+        //   1FFA: ADD #4, R5     (0x7504)
+        //   1FFC: NOP            (0x0009)
+        //   1FFE: RTS            (0x000B) -- delay slot at 0x0600_2000 (`ADD #5, R9`), returns to PR=0x0600_1002!
+        bsr_rts_bus.load_code(0x0600_1FFA, &[0x7504, 0x0009, 0x000B]);
+
+        assert_four_way_parity(
+            bsr_rts_bus.clone(),
+            0x0600_2000,
+            &[1, 1, 3, 7, 15, 200],
+            false,
+            |cpu| {
+                cpu.set_vbr(VBR_BASE);
+                cpu.set_gpr(reg::SP, 0x0600_9000);
+                cpu.set_gpr(1, 1);
+                cpu.set_gpr(2, 2);
+                cpu.set_gpr(10, 0x0600_1000);
+            },
+        );
+
+        let mut cpu_ir = CpuSh2::with_executor(DecodedBlockCache::new());
+        cpu_ir.set_vbr(VBR_BASE);
+        cpu_ir.set_pc(0x0600_2000);
+        cpu_ir.set_sr(0);
+        cpu_ir.set_gpr(reg::SP, 0x0600_9000);
+        cpu_ir.set_gpr(1, 1);
+        cpu_ir.set_gpr(2, 2);
+        cpu_ir.set_gpr(10, 0x0600_1000);
+        cpu_ir.step_block(&mut bsr_rts_bus, 300);
+        assert_eq!(
+            cpu_ir.gpr(14),
+            0,
+            "BSR @ 0x0FFE and RTS @ 0x1FFE must NOT trigger SLOT_ILLEGAL"
+        );
+        assert_eq!(cpu_ir.gpr(3), 13, "RTS must return to PR=0x0600_1002 and execute ADD #13, R3");
+        assert_eq!(cpu_ir.gpr(4), 1);
+        assert_eq!(cpu_ir.gpr(5), 4);
+        assert_eq!(cpu_ir.gpr(8), 14, "0x1000 delay slot ran once on warm-up + once for BSR");
+        assert_eq!(cpu_ir.gpr(9), 10, "0x2000 delay slot ran once on warm-up + once for RTS");
+    }
+
+    // 3. Not-taken `BT/S` followed immediately by `BRA` as `delay_op` (paired block edge case!)
+    {
+        let mut bus = ParityBus::new(0x20000);
+        setup_slot_illegal_trap(&mut bus);
+        // 1000: CLRT          (0x0008) -> T=0
+        // 1002: BT/S 0x1020   (0x8D0D) -> NOT taken! Next op 1004 executes normally (not delay slot!)
+        // 1004: BRA 0x1010    (0xA004: 1004+4=1008; 1010-1008 = +8 -> disp=+4)
+        // 1006: ADD #9, R4    (0x7409) -- delay slot of BRA @ 1004!
+        // 1008: BRA -2        (0xAFFE) -- traps SLOT_ILLEGAL if chained w/ in_delay_slot!
+        // 100A: NOP           (0x0009)
+        // 1010: ADD #2, R4    (0x7402)
+        // 1012: BRA -2        (0xAFFE)
+        // 1014: NOP           (0x0009)
+        bus.load_code(0x0600_1000, &[0x0008, 0x8D0D, 0xA004, 0x7409, 0xAFFE, 0x0009]);
+        bus.load_code(0x0600_1010, &[0x7402, 0xAFFE, 0x0009]);
+
+        assert_four_way_parity(bus, 0x0600_1000, &[1, 2, 4, 50], false, |cpu| {
+            cpu.set_vbr(VBR_BASE);
+            cpu.set_gpr(reg::SP, 0x0600_9000);
+        });
+    }
+}
+
+#[test]
+fn test_ccr_cp_preserves_clean_jit_blocks_and_64b_subpage_smc_isolation() {
+    // Regression test for P1-2:
+    // 1. Writing `CCR.CP | CCR.CE` (`0x11` -> `0xFFFF_FE92`) purges the 4 KiB SH-2 data cache
+    //    accurately while PRESERVING clean ROM (`0x0200_1000`) and clean RAM (`0x0600_38C4`)
+    //    compiled blocks across Stage 1 IR, Stage 2A WASM-JIT, and Stage 2B Cranelift Native JIT!
+    // 2. `invalidate_subpage(0x0600_3940)` (same 4 KiB page `0x0600_3000`, disjoint 64-byte data
+    //    sub-page) does NOT evict compiled code at `0x0600_38C4`, whereas
+    //    `invalidate_subpage(0x0600_38C0)` DOES evict it cleanly!
+    let mut bus = ParityBus::new(0x20000);
+    bus.put_u32(0x0600_8000, 0x1111_2222);
+
+    // Hot Cartridge ROM loop at 0x0200_1000 (`0x0200_1000..=0x0200_100D`):
+    //   ADD #1, R1; DT R2; BF/S 0x0200_1000; NOP; BRA -2; NOP
+    let rom_loop: [u16; 6] = [0x7101, 0x4210, 0x8FFC, 0x0009, 0xAFFE, 0x0009];
+    bus.load_code(0x0200_1000, &rom_loop);
+
+    // Hot SDRAM rasterizer loop at 0x0600_38C4 (`0x0600_38C4..=0x0600_38CF`, 64B sub-page `0x0600_38C0`):
+    //   ADD #2, R1; DT R2; BF/S 0x0600_38C4; NOP; BRA -2; NOP
+    let ram_loop: [u16; 6] = [0x7102, 0x4210, 0x8FFC, 0x0009, 0xAFFE, 0x0009];
+    bus.load_code(0x0600_38C4, &ram_loop);
+
+    // Guest CCR.CP data-cache purge routine at 0x0600_5000:
+    //   5000: MOV.L @R11, R8    (0x68B2) -- cached read BEFORE purge -> sees stale 0x1111_2222
+    //   5002: MOV #0x11, R0     (0xE011) -- CCR.CP | CCR.CE
+    //   5004: MOV.B R0, @R10    (0x2A00) -- writes 0x11 to 0xFFFF_FE92 (bumps icache_epoch!)
+    //   5006: MOV.L @R11, R9    (0x69B2) -- cached read AFTER purge -> sees fresh 0xCAFE_BABE!
+    //   5008: BRA -2; NOP
+    bus.load_code(0x0600_5000, &[0x68B2, 0xE011, 0x2A00, 0x69B2, 0xAFFE, 0x0009]);
+
+    // --- Stage 1 IR (`DecodedBlockCache`) ---
+    {
+        let mut b = bus.clone();
+        let mut cpu = CpuSh2::with_executor(DecodedBlockCache::new());
+        cpu.set_sr(0);
+        cpu.cache_mut().write_ccr(ccr_bit::CE | ccr_bit::CP);
+
+        // Prime cached data line 0x0600_8000 = 0x1111_2222, then overwrite via cache-through.
+        assert_eq!(
+            cpu.state_mut().read_mem32(&mut b, 0x0600_8000).unwrap(),
+            0x1111_2222
+        );
+        cpu.state_mut()
+            .write_mem32(&mut b, 0x2600_8000, 0xCAFE_BABE)
+            .unwrap();
+
+        // Warm ROM & RAM loops into Stage 1 IR cache.
+        cpu.set_pc(0x0200_1000);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.gpr(1), 6);
+
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.gpr(1), 12);
+
+        let misses_after_warm = cpu.executor().misses();
+        let epoch_before = cpu.state().icache_epoch;
+
+        // Execute guest `CCR.CP` purge!
+        cpu.set_pc(0x0600_5000);
+        cpu.set_gpr(10, 0xFFFF_FE92);
+        cpu.set_gpr(11, 0x0600_8000);
+        cpu.step_block(&mut b, 30);
+        assert_eq!(cpu.state().icache_epoch, epoch_before + 1);
+        assert_eq!(cpu.gpr(8), 0x1111_2222, "cached read before CCR.CP must see stale line");
+        assert_eq!(cpu.gpr(9), 0xCAFE_BABE, "cached read after CCR.CP must see fresh RAM");
+
+        let misses_after_ccr = cpu.executor().misses();
+        // Re-running ROM & RAM loops MUST hit Stage 1 IR with ZERO cache misses!
+        cpu.set_pc(0x0200_1000);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.gpr(1), 6);
+
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.gpr(1), 12);
+        assert_eq!(
+            cpu.executor().misses(),
+            misses_after_ccr,
+            "CCR.CP must preserve clean ROM and RAM blocks in Stage 1 IR (misses_after_warm={misses_after_warm})"
+        );
+        assert_eq!(cpu.executor().smc_invalidations(), 0);
+
+        // 64-byte sub-page SMC isolation: 0x0600_3940 (data) MUST NOT evict 0x0600_38C4 (code)!
+        cpu.invalidate_subpage(0x0600_3940);
+        cpu.invalidate_subpage(0x2600_3940);
+        assert_eq!(cpu.executor().smc_invalidations(), 0);
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.executor().misses(), misses_after_ccr);
+
+        // Overlapping 64-byte sub-page 0x0600_38C0 MUST evict 0x0600_38C4!
+        b.load_code(0x0600_38C4, &[0x7109]); // patch ADD #2, R1 -> ADD #9, R1
+        cpu.invalidate_subpage(0x0600_38C0);
+        assert_eq!(cpu.executor().smc_invalidations(), 1);
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 6);
+        cpu.step_block(&mut b, 60);
+        assert_eq!(cpu.gpr(1), 54, "Stage 1 IR must execute patched instruction after invalidate_subpage(0x0600_38C0)");
+    }
+
+    // --- Stage 2A WASM-JIT (`Sh2WasmJitBackend`) ---
+    {
+        let mut b = bus.clone();
+        let mut cpu = CpuSh2::with_executor(Sh2WasmJitBackend::with_hot_threshold(
+            EmbeddedWasmRunner::default(),
+            2,
+        ));
+        cpu.set_sr(0);
+        cpu.cache_mut().write_ccr(ccr_bit::CE | ccr_bit::CP);
+
+        assert_eq!(
+            cpu.state_mut().read_mem32(&mut b, 0x0600_8000).unwrap(),
+            0x1111_2222
+        );
+        cpu.state_mut()
+            .write_mem32(&mut b, 0x2600_8000, 0xCAFE_BABE)
+            .unwrap();
+
+        // Warm & promote BOTH ROM (`0x0200_1000`) and RAM (`0x0600_38C4`) blocks!
+        for _ in 0..3 {
+            cpu.set_pc(0x0200_1000);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(cpu.gpr(1), 8);
+
+            cpu.set_pc(0x0600_38C4);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(cpu.gpr(1), 16);
+        }
+        assert!(cpu.executor().has_compiled_block(0x0200_1000));
+        assert!(cpu.executor().has_compiled_block(0x0600_38C4));
+        let comps_before = cpu.executor().compilations();
+        let hits_before = cpu.executor().jit_hits();
+
+        // Execute guest `CCR.CP` purge -> data cache purged, compiled ROM/RAM blocks preserved!
+        cpu.set_pc(0x0600_5000);
+        cpu.set_gpr(10, 0xFFFF_FE92);
+        cpu.set_gpr(11, 0x0600_8000);
+        cpu.step_block(&mut b, 30);
+        assert_eq!(cpu.gpr(8), 0x1111_2222);
+        assert_eq!(cpu.gpr(9), 0xCAFE_BABE);
+        assert!(
+            cpu.executor().has_compiled_block(0x0200_1000),
+            "WASM-JIT must preserve clean ROM block across CCR.CP"
+        );
+        assert!(
+            cpu.executor().has_compiled_block(0x0600_38C4),
+            "WASM-JIT must preserve clean RAM block across CCR.CP"
+        );
+        assert_eq!(cpu.executor().wasm_stats().smc_invalidations, 0);
+
+        // Re-execute both blocks -> MUST hit WASM-JIT with ZERO new compilations!
+        cpu.set_pc(0x0200_1000);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 8);
+        cpu.step_block(&mut b, 80);
+        assert_eq!(cpu.gpr(1), 8);
+
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 8);
+        cpu.step_block(&mut b, 80);
+        assert_eq!(cpu.gpr(1), 16);
+        assert_eq!(cpu.executor().compilations(), comps_before);
+        assert!(cpu.executor().jit_hits() > hits_before);
+
+        // 64-byte sub-page SMC isolation: 0x0600_3940 (and 0x2600_3940) MUST NOT evict 0x0600_38C4!
+        let hits_pre_subpage = cpu.executor().jit_hits();
+        cpu.invalidate_subpage(0x0600_3940);
+        cpu.invalidate_subpage(0x2600_3940);
+        assert!(
+            cpu.executor().has_compiled_block(0x0600_38C4),
+            "WASM-JIT invalidate_subpage(0x0600_3940) must NOT evict block at 0x0600_38C4"
+        );
+        assert_eq!(cpu.executor().wasm_stats().smc_invalidations, 0);
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 8);
+        cpu.step_block(&mut b, 80);
+        assert_eq!(cpu.executor().compilations(), comps_before);
+        assert!(cpu.executor().jit_hits() > hits_pre_subpage);
+
+        // Overlapping sub-page 0x0600_38C0 MUST evict 0x0600_38C4 while preserving ROM 0x0200_1000!
+        b.load_code(0x0600_38C4, &[0x7109]); // patch ADD #2, R1 -> ADD #9, R1
+        cpu.invalidate_subpage(0x0600_38C0);
+        assert!(
+            !cpu.executor().has_compiled_block(0x0600_38C4),
+            "WASM-JIT invalidate_subpage(0x0600_38C0) MUST evict block at 0x0600_38C4"
+        );
+        assert!(cpu.executor().has_compiled_block(0x0200_1000));
+        assert_eq!(cpu.executor().wasm_stats().smc_invalidations, 1);
+        cpu.set_pc(0x0600_38C4);
+        cpu.set_gpr(1, 0);
+        cpu.set_gpr(2, 8);
+        cpu.step_block(&mut b, 80);
+        assert_eq!(cpu.gpr(1), 72, "WASM-JIT must execute patched code after invalidate_subpage(0x0600_38C0)");
+    }
+
+    // --- Stage 2B Cranelift Native JIT (`Sh2NativeJitBackend`) ---
+    #[cfg(feature = "native-jit")]
+    {
+        let mut b = bus;
+        let mut cpu = CpuSh2::with_executor(Sh2NativeJitBackend::with_hot_threshold(2));
+        if cpu.executor().is_native_active() {
+            cpu.set_sr(0);
+            cpu.cache_mut().write_ccr(ccr_bit::CE | ccr_bit::CP);
+
+            assert_eq!(
+                cpu.state_mut().read_mem32(&mut b, 0x0600_8000).unwrap(),
+                0x1111_2222
+            );
+            cpu.state_mut()
+                .write_mem32(&mut b, 0x2600_8000, 0xCAFE_BABE)
+                .unwrap();
+
+            for _ in 0..3 {
+                cpu.set_pc(0x0200_1000);
+                cpu.set_gpr(1, 0);
+                cpu.set_gpr(2, 8);
+                cpu.step_block(&mut b, 80);
+                assert_eq!(cpu.gpr(1), 8);
+
+                cpu.set_pc(0x0600_38C4);
+                cpu.set_gpr(1, 0);
+                cpu.set_gpr(2, 8);
+                cpu.step_block(&mut b, 80);
+                assert_eq!(cpu.gpr(1), 16);
+            }
+            assert!(cpu.executor().has_compiled_block(0x0200_1000));
+            assert!(cpu.executor().has_compiled_block(0x0600_38C4));
+            let comps_before = cpu.executor().compilations();
+            let hits_before = cpu.executor().jit_hits();
+
+            // Execute guest `CCR.CP` purge -> data cache purged, native Cranelift blocks preserved!
+            cpu.set_pc(0x0600_5000);
+            cpu.set_gpr(10, 0xFFFF_FE92);
+            cpu.set_gpr(11, 0x0600_8000);
+            cpu.step_block(&mut b, 30);
+            assert_eq!(cpu.gpr(8), 0x1111_2222);
+            assert_eq!(cpu.gpr(9), 0xCAFE_BABE);
+            assert!(
+                cpu.executor().has_compiled_block(0x0200_1000),
+                "Native JIT must preserve clean ROM block across CCR.CP"
+            );
+            assert!(
+                cpu.executor().has_compiled_block(0x0600_38C4),
+                "Native JIT must preserve clean RAM block across CCR.CP"
+            );
+            assert_eq!(cpu.executor().native_stats().smc_invalidations, 0);
+            assert_eq!(cpu.executor().native_stats().arena_resets, 0);
+
+            // Re-execute both blocks -> MUST hit Cranelift native code with ZERO recompilations!
+            cpu.set_pc(0x0200_1000);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(cpu.gpr(1), 8);
+
+            cpu.set_pc(0x0600_38C4);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(cpu.gpr(1), 16);
+            assert_eq!(cpu.executor().compilations(), comps_before);
+            assert!(cpu.executor().jit_hits() > hits_before);
+
+            // 64-byte sub-page SMC isolation: 0x0600_3940 (and 0x2600_3940) MUST NOT evict 0x0600_38C4!
+            let hits_pre_subpage = cpu.executor().jit_hits();
+            cpu.invalidate_subpage(0x0600_3940);
+            cpu.invalidate_subpage(0x2600_3940);
+            assert!(
+                cpu.executor().has_compiled_block(0x0600_38C4),
+                "Native JIT invalidate_subpage(0x0600_3940) must NOT evict block at 0x0600_38C4"
+            );
+            assert_eq!(cpu.executor().native_stats().smc_invalidations, 0);
+            cpu.set_pc(0x0600_38C4);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(cpu.executor().compilations(), comps_before);
+            assert!(cpu.executor().jit_hits() > hits_pre_subpage);
+
+            // Overlapping sub-page 0x0600_38C0 MUST evict 0x0600_38C4 while preserving ROM 0x0200_1000!
+            b.load_code(0x0600_38C4, &[0x7109]); // patch ADD #2, R1 -> ADD #9, R1
+            cpu.invalidate_subpage(0x0600_38C0);
+            assert!(
+                !cpu.executor().has_compiled_block(0x0600_38C4),
+                "Native JIT invalidate_subpage(0x0600_38C0) MUST evict block at 0x0600_38C4"
+            );
+            assert!(cpu.executor().has_compiled_block(0x0200_1000));
+            assert_eq!(cpu.executor().native_stats().smc_invalidations, 1);
+            cpu.set_pc(0x0600_38C4);
+            cpu.set_gpr(1, 0);
+            cpu.set_gpr(2, 8);
+            cpu.step_block(&mut b, 80);
+            assert_eq!(
+                cpu.gpr(1),
+                72,
+                "Native JIT must execute patched code after invalidate_subpage(0x0600_38C0)"
+            );
+        }
+    }
+}

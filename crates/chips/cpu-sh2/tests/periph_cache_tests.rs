@@ -232,7 +232,7 @@ fn test_divu_32_and_64_bit_overflow_aliases_and_irq() {
         .write_mem32(&mut bus, 0xFFFF_FF0C, 0x45)
         .unwrap(); // VCRDIV = 0x45
     cpu.state_mut()
-        .write_mem16(&mut bus, 0xFFFF_FEE0, 0x8000)
+        .write_mem16(&mut bus, 0xFFFF_FEE2, 0x8000)
         .unwrap(); // IPRA.DIVU = 8
     cpu.state_mut()
         .write_mem32(&mut bus, 0xFFFF_FF08, 0x02)
@@ -407,7 +407,7 @@ fn test_dmac_auto_request_1_2_4_16_byte_and_external_dreq_fifo_and_scu() {
     // 1. Auto-request 16-byte burst transfer (TS=3, SM=1, DM=1, AR=1, DE=1, IE=1)
     //    TCR = 8 longwords = 32 bytes (2 × 16-byte bursts)
     cpu.state_mut()
-        .write_mem16(&mut bus, 0xFFFF_FEE0, 0x0A00)
+        .write_mem16(&mut bus, 0xFFFF_FEE2, 0x0A00)
         .unwrap(); // IPRA.DMAC = 10
     cpu.state_mut()
         .write_mem32(&mut bus, 0xFFFF_FFA0, 0x48)
@@ -580,7 +580,7 @@ fn test_frt_wdt_sci_intc_and_bsc() {
     assert_eq!(cpu.periph().wdt.wtcnt, 0);
     cpu.state_mut().write_mem16(&mut bus, 0xFFFF_FE80, 0x5AF0).unwrap(); // WTCNT = 0xF0 (16 ticks to ovf)
     cpu.state_mut().write_mem16(&mut bus, 0xFFFF_FE80, 0xA520).unwrap(); // WTCSR: TME=1, IT mode, ÷2 (32 cyc to ovf!)
-    cpu.state_mut().write_mem16(&mut bus, 0xFFFF_FEE0, 0x0070).unwrap(); // IPRA.WDT = 7
+    cpu.state_mut().write_mem16(&mut bus, 0xFFFF_FEE2, 0x0070).unwrap(); // IPRA.WDT = 7
     cpu.state_mut().write_mem16(&mut bus, 0xFFFF_FEE4, 0x52 << 8).unwrap(); // VCRWDT.ITI = 0x52
     cpu.set_sr(0x0000_0000);
     cpu.set_pc(0x1000);
@@ -598,7 +598,7 @@ fn test_frt_wdt_sci_intc_and_bsc() {
 
     // Set ICR.VECMD = 1 -> forces autovector 64 + (8 >> 1) = 68 even when bus supplies 0x42!
     cpu.state_mut()
-        .write_mem16(&mut bus, 0xFFFF_FEE2, IntcState::ICR_VECMD)
+        .write_mem16(&mut bus, 0xFFFF_FEE0, IntcState::ICR_VECMD)
         .unwrap();
     cpu.set_sr(0x0000_0000);
     cpu.set_pc(0x1000);
@@ -816,4 +816,128 @@ fn test_dual_sh2_master_slave_shared_ram_cache_coherence_and_fti_sync() {
         master.state_mut().read_mem32(&mut bus_m, 0x2600_8004).unwrap(),
         0xABCD_1235
     );
+}
+
+#[test]
+fn test_intc_icr_fee0_and_ipra_fee2_rw_and_dmac1_irq_priority() {
+    // Per Hitachi SH7604 Hardware Manual Sec 6.2:
+    //   0xFFFF_FEE0 = ICR  (NMIL[15] R, NMIE[8] R/W, VECMD[0] R/W -> writable mask 0x0101)
+    //   0xFFFF_FEE2 = IPRA (DIVU[15:12], DMAC[11:8], WDT[7:4] -> writable mask 0xFFF0)
+    let mut bus = PeriphBus::new(0x10000);
+    bus.write_u32_be(0x5000 + 31 * 4, 0x6200); // DMAC1 vector 31 -> 0x6200 (matches 32X PWM DMA)
+    bus.load_code(0x1000, &[0x0009, 0x0009]);
+    bus.load_code(0x6200, &[0xAFFE, 0x0009]);
+
+    let mut cpu = CpuSh2::new_slave();
+    cpu.set_vbr(0x5000);
+    cpu.set_pc(0x1000);
+    cpu.set_gpr(reg::SP, 0x4000);
+
+    // 1. 16-bit R/W on ICR (`0xFFFF_FEE0`) and IPRA (`0xFFFF_FEE2`)
+    cpu.state_mut()
+        .write_mem16(&mut bus, 0xFFFF_FEE0, 0xFFFF)
+        .unwrap();
+    assert_eq!(cpu.periph().intc.icr, IntcState::ICR_NMIE | IntcState::ICR_VECMD);
+    assert_eq!(cpu.periph().intc.ipra, 0x0000);
+    assert_eq!(
+        cpu.state_mut().read_mem16(&mut bus, 0xFFFF_FEE0).unwrap(),
+        0x0101
+    );
+    assert_eq!(
+        cpu.state_mut().read_mem16(&mut bus, 0xFFFF_FEE2).unwrap(),
+        0x0000
+    );
+
+    // NMIL bit 15 is read-only from external NMI pin on ICR @ 0xFFFF_FEE0
+    bus.nmi = true;
+    assert_eq!(
+        cpu.state_mut().read_mem16(&mut bus, 0xFFFF_FEE0).unwrap(),
+        0x8101
+    );
+    assert_eq!(cpu.state_mut().read_mem8(&mut bus, 0xFFFF_FEE0), 0x81);
+    assert_eq!(cpu.state_mut().read_mem8(&mut bus, 0xFFFF_FEE1), 0x01);
+    bus.nmi = false;
+
+    // 16-bit write to IPRA @ 0xFFFF_FEE2 masks reserved low nibble [3:0] and preserves ICR
+    cpu.state_mut()
+        .write_mem16(&mut bus, 0xFFFF_FEE2, 0xABCF)
+        .unwrap();
+    assert_eq!(cpu.periph().intc.ipra, 0xABC0);
+    assert_eq!(cpu.periph().intc.divu_priority(), 0xA);
+    assert_eq!(cpu.periph().intc.dmac_priority(), 0xB);
+    assert_eq!(cpu.periph().intc.wdt_priority(), 0xC);
+    assert_eq!(
+        cpu.state_mut().read_mem16(&mut bus, 0xFFFF_FEE2).unwrap(),
+        0xABC0
+    );
+    assert_eq!(
+        cpu.state_mut().read_mem16(&mut bus, 0xFFFF_FEE0).unwrap(),
+        0x0101
+    );
+
+    // 32-bit R/W at 0xFFFF_FEE0 reads/writes `(ICR << 16) | IPRA`
+    assert_eq!(
+        cpu.state_mut().read_mem32(&mut bus, 0xFFFF_FEE0).unwrap(),
+        0x0101_ABC0
+    );
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FEE0, 0x0001_0C00)
+        .unwrap();
+    assert_eq!(cpu.periph().intc.icr, 0x0001);
+    assert_eq!(cpu.periph().intc.ipra, 0x0C00);
+
+    // 8-bit R/W verification at 0xFFFF_FEE0..=0xFFFF_FEE3
+    cpu.state_mut().write_mem8(&mut bus, 0xFFFF_FEE0, 0x01); // ICR.NMIE = 1
+    cpu.state_mut().write_mem8(&mut bus, 0xFFFF_FEE1, 0x00); // ICR.VECMD = 0
+    cpu.state_mut().write_mem8(&mut bus, 0xFFFF_FEE2, 0x0C); // IPRA.DMAC = 12
+    cpu.state_mut().write_mem8(&mut bus, 0xFFFF_FEE3, 0x5F); // IPRA.WDT = 5 (low nibble masked)
+    assert_eq!(cpu.periph().intc.icr, 0x0100);
+    assert_eq!(cpu.periph().intc.ipra, 0x0C50);
+    assert_eq!(cpu.state_mut().read_mem8(&mut bus, 0xFFFF_FEE2), 0x0C);
+    assert_eq!(cpu.state_mut().read_mem8(&mut bus, 0xFFFF_FEE3), 0x50);
+
+    // 2. DMAC Channel 1 transfer-end IRQ firing with IPRA.DMAC priority (`0x0C00` -> level 12)
+    cpu.state_mut()
+        .write_mem16(&mut bus, 0xFFFF_FEE2, 0x0C00)
+        .unwrap(); // IPRA.DMAC = 12
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FFA8, 31)
+        .unwrap(); // VCRDMA1 = vector 31
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FF90, 0x2000)
+        .unwrap(); // SAR1
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FF94, 0x3000)
+        .unwrap(); // DAR1
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FF98, 2)
+        .unwrap(); // TCR1 = 2 halfwords
+    bus.write_u16_be(0x2000, 0x1234);
+    bus.write_u16_be(0x2002, 0x5678);
+    let chcr_dmac1 =
+        (1 << 14) | (1 << 12) | (1 << 10) | DmacChannel::CHCR_IE | DmacChannel::CHCR_DE; // AR=0, 16-bit, IE=1
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FF9C, chcr_dmac1)
+        .unwrap();
+    cpu.state_mut()
+        .write_mem32(&mut bus, 0xFFFF_FFB0, DmacState::DMAOR_DME)
+        .unwrap();
+
+    // Pump 2 external DREQ1 units -> completes transfer and sets TE=1
+    assert!(cpu.service_external_dma_unit(&mut bus, 1));
+    assert!(cpu.service_external_dma_unit(&mut bus, 1));
+    assert_eq!(bus.read_u16_be(0x3000), 0x1234);
+    assert_eq!(bus.read_u16_be(0x3002), 0x5678);
+    assert_ne!(cpu.periph().dmac.channels[1].chcr & DmacChannel::CHCR_TE, 0);
+
+    // Masked when IMASK == 12 (must be strictly greater than IMASK)
+    cpu.set_sr(0x0000_00C0);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0x1002);
+
+    // Delivered when IMASK == 11 -> jumps to vector 31 handler 0x6200 and raises IMASK to 12!
+    cpu.set_sr(0x0000_00B0);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc(), 0x6200);
+    assert_eq!(cpu.state().imask(), 12);
 }

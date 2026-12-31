@@ -16,7 +16,10 @@ use wasmulator_jit_native::{
     DEFAULT_HOT_THRESHOLD,
 };
 
-use crate::cache::{translate_fetch_pc, BlockExecutor, ChainPolicy, DecodedBlockCache};
+use crate::cache::{
+    normalize_phys_addr, normalize_phys_range, normalize_phys_subpage, translate_fetch_pc,
+    BlockExecutor, ChainPolicy, DecodedBlockCache,
+};
 use crate::jit_lower::{
     invalidate_ir_range, is_direct_jit_mode, is_direct_jit_pc, jit_ctx_off, lower_sh2_block_to_ir,
     pack_state_to_ctx, unpack_ctx_to_state, Sh2BusAdapter, SH2_JIT_LAYOUT,
@@ -169,11 +172,35 @@ impl Sh2NativeJitBackend {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub fn has_compiled_block(&self, pc: u32) -> bool {
+        self.native_cache
+            .as_ref()
+            .is_some_and(|cache| cache.lookup_slot(pc).is_some())
+    }
+
+    /// Invalidate Stage 1 IR and compiled Cranelift native blocks overlapping the
+    /// physical 64-byte sub-page containing `phys_addr`.
+    ///
+    /// Uses per-4 KiB-page 64-byte sub-page occupancy bitmasks (`code_lines_mask: u64`)
+    /// so writes to disjoint data sub-pages on a mixed code+data page (e.g. `0x0600_3940`)
+    /// never evict compiled JIT blocks on another sub-page (e.g. `0x0600_38C4`).
+    #[inline]
+    pub fn invalidate_subpage(&mut self, phys_addr: u32) {
+        let lo = normalize_phys_subpage(phys_addr);
+        self.ir_fallback.invalidate_subpage(lo);
+        if let Some(cache) = self.native_cache.as_mut() {
+            cache.invalidate_range(lo, lo | 63);
+        }
+    }
+
+    /// Synchronizes `last_icache_epoch` with `state.icache_epoch` without wiping
+    /// clean ROM/RAM Cranelift native blocks on routine `CCR.CP` data-cache purges.
     #[inline(always)]
     fn sync_epochs(&mut self, state: &Sh2State) {
         if state.icache_epoch != self.last_icache_epoch {
             self.last_icache_epoch = state.icache_epoch;
-            self.invalidate_all();
         }
     }
 }
@@ -475,17 +502,24 @@ impl BlockExecutor for Sh2NativeJitBackend {
 
     #[inline]
     fn invalidate_page(&mut self, phys_addr: u32) {
-        self.ir_fallback.invalidate_page(phys_addr);
+        let p = normalize_phys_addr(phys_addr);
+        self.ir_fallback.invalidate_page(p);
         if let Some(cache) = self.native_cache.as_mut() {
-            cache.invalidate_page(phys_addr);
+            cache.invalidate_page(p);
         }
     }
 
     #[inline]
+    fn invalidate_subpage(&mut self, phys_addr: u32) {
+        Sh2NativeJitBackend::invalidate_subpage(self, phys_addr);
+    }
+
+    #[inline]
     fn invalidate_range(&mut self, min: u32, max: u32) {
-        self.ir_fallback.invalidate_range(min, max);
+        let (pmin, pmax) = normalize_phys_range(min, max);
+        self.ir_fallback.invalidate_range(pmin, pmax);
         if let Some(cache) = self.native_cache.as_mut() {
-            cache.invalidate_range(min, max);
+            cache.invalidate_range(pmin, pmax);
         }
     }
 

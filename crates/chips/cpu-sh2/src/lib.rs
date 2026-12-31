@@ -49,7 +49,7 @@ pub mod wasm_jit;
 
 pub use cache::{
     decode_block_at, BlockExecutor, DecodedBlock, DecodedBlockCache, InterpreterExecutor,
-    Sh2Interpreter, MAX_BLOCK_OPS, PAGE_MASK, PAGE_SHIFT,
+    Sh2Interpreter, MAX_BLOCK_OPS, PAGE_MASK, PAGE_SHIFT, SUBPAGE_MASK, SUBPAGE_SHIFT,
 };
 #[cfg(feature = "alloc")]
 pub use disasm::disassemble;
@@ -898,6 +898,11 @@ impl<E: BlockExecutor> CpuSh2<E> {
     }
 
     #[inline]
+    pub fn invalidate_subpage(&mut self, phys_addr: u32) {
+        self.executor.invalidate_subpage(phys_addr);
+    }
+
+    #[inline]
     pub fn invalidate_range(&mut self, min: u32, max: u32) {
         self.executor.invalidate_range(min, max);
     }
@@ -907,16 +912,13 @@ impl<E: BlockExecutor> CpuSh2<E> {
         self.executor.invalidate_all();
     }
 
-    /// Execute one single instruction, maintaining SMC and `CCR.CP` cache coherence.
+    /// Execute one single instruction, maintaining exact byte-range SMC coherence.
     #[inline]
     pub fn step<B: Sh2Bus>(&mut self, bus: &mut B) -> u32 {
-        let prev_icache = self.state.icache_epoch;
         let res = self.state.step_one(bus);
         if let Some(span) = res.store {
-            self.executor.invalidate_range(span.first_paddr, span.last_paddr);
-        }
-        if self.state.icache_epoch != prev_icache {
-            self.executor.invalidate_all();
+            self.executor
+                .invalidate_range(span.first_paddr, span.last_paddr);
         }
         res.cycles
     }

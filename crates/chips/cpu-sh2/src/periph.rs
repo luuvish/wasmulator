@@ -944,7 +944,7 @@ impl SciState {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IntcState {
-    /// Priority Register A (`0xFFFF_FEE0`: DIVU[15:12], DMAC[11:8], WDT/BSC[7:4]).
+    /// Priority Register A (`0xFFFF_FEE2`: DIVU[15:12], DMAC[11:8], WDT/BSC[7:4]).
     pub ipra: u16,
     /// Priority Register B (`0xFFFF_FE60`: SCI[15:12], FRT[11:8]).
     pub iprb: u16,
@@ -958,7 +958,7 @@ pub struct IntcState {
     pub vcrd: u16,
     /// Vector Register WDT (`0xFFFF_FEE4`: WDT ITI[14:8], BSC CMI[6:0]).
     pub vcrwdt: u16,
-    /// Interrupt Control Register (`0xFFFF_FEE2`: `NMIL` bit 15, `NMIE` bit 8, `VECMD` bit 0).
+    /// Interrupt Control Register (`0xFFFF_FEE0`: `NMIL` bit 15, `NMIE` bit 8, `VECMD` bit 0).
     pub icr: u16,
 }
 

@@ -31,6 +31,44 @@ pub const PAGE_SHIFT: u32 = 12;
 /// 4 KiB page address mask (`!0xFFF`).
 pub const PAGE_MASK: u32 = !((1u32 << PAGE_SHIFT) - 1);
 
+/// Sub-page shift matching 64-byte SMC invalidation lines (`64` bytes).
+pub const SUBPAGE_SHIFT: u32 = 6;
+
+/// 64-byte sub-page address mask (`!0x3F`).
+pub const SUBPAGE_MASK: u32 = !((1u32 << SUBPAGE_SHIFT) - 1);
+
+/// Normalizes an SH-2 external cached/cache-through address (`0x0000_0000..=0x3FFF_FFFF`)
+/// to its 29-bit physical address (`0x0000_0000..=0x1FFF_FFFF`), leaving scratchpad
+/// (`0xC000_0000..`) and other regions untouched.
+#[inline(always)]
+pub(crate) const fn normalize_phys_addr(addr: u32) -> u32 {
+    if addr < 0x4000_0000 {
+        addr & 0x1FFF_FFFF
+    } else {
+        addr
+    }
+}
+
+/// Normalizes an SH-2 address to its 64-byte physical sub-page base.
+#[inline(always)]
+pub(crate) const fn normalize_phys_subpage(addr: u32) -> u32 {
+    normalize_phys_addr(addr) & SUBPAGE_MASK
+}
+
+/// Normalizes an inclusive SH-2 byte range `[min, max]` to 29-bit physical space.
+#[inline(always)]
+pub(crate) const fn normalize_phys_range(min: u32, max: u32) -> (u32, u32) {
+    if min <= max && min < 0x4000_0000 && max < 0x4000_0000 {
+        if (min ^ max) < 0x2000_0000 {
+            (min & 0x1FFF_FFFF, max & 0x1FFF_FFFF)
+        } else {
+            (1, 0)
+        }
+    } else {
+        (min, max)
+    }
+}
+
 #[cfg(feature = "alloc")]
 const CACHE_SLOTS: usize = 8192;
 #[cfg(not(feature = "alloc"))]
@@ -113,6 +151,13 @@ pub trait BlockExecutor: Default {
     /// Invalidate cached blocks residing on the physical 4 KiB page containing `phys_addr`.
     fn invalidate_page(&mut self, phys_addr: u32);
 
+    /// Invalidate cached blocks overlapping the physical 64-byte sub-page containing `phys_addr`.
+    #[inline]
+    fn invalidate_subpage(&mut self, phys_addr: u32) {
+        let lo = normalize_phys_subpage(phys_addr);
+        self.invalidate_range(lo, lo | 63);
+    }
+
     /// Invalidate cached blocks overlapping inclusive physical byte range `[min, max]`.
     #[inline]
     fn invalidate_range(&mut self, min: u32, max: u32) {
@@ -186,6 +231,9 @@ impl BlockExecutor for Sh2Interpreter {
 
     #[inline]
     fn invalidate_page(&mut self, _phys_addr: u32) {}
+
+    #[inline]
+    fn invalidate_subpage(&mut self, _phys_addr: u32) {}
 
     #[inline]
     fn invalidate_range(&mut self, _min: u32, _max: u32) {}
@@ -772,11 +820,16 @@ impl DecodedBlockCache {
         }
     }
 
+    /// Synchronizes `last_icache_epoch` with `state.icache_epoch` without wiping
+    /// clean ROM/RAM decoded blocks on routine `CCR.CP` data-cache purges.
+    ///
+    /// All self-modifying, cross-CPU, and DMA code writes already invalidate
+    /// overlapping blocks via exact byte/64-byte sub-page/page hooks, while
+    /// `Sh2Cache::write_ccr` purges the 4 KiB data cache accurately.
     #[inline(always)]
     pub(crate) fn sync_epochs(&mut self, state: &Sh2State) {
         if state.icache_epoch != self.last_icache_epoch {
             self.last_icache_epoch = state.icache_epoch;
-            self.invalidate_all();
         }
     }
 
@@ -921,7 +974,7 @@ impl DecodedBlockCache {
             let res = execute_op(state, bus, op);
             added = added.saturating_add(res.cycles);
 
-            let mut break_block = res.broke_block || state.sleeping;
+            let mut break_block = res.broke_block || state.sleeping || state.in_delay_slot;
             if let Some(span) = res.store {
                 self.invalidate_range(span.first_paddr, span.last_paddr);
                 on_store_dirty(span);
@@ -933,7 +986,6 @@ impl DecodedBlockCache {
             }
             if state.icache_epoch != self.last_icache_epoch {
                 self.sync_epochs(state);
-                break_block = true;
             }
             if res.yielded || bus.should_yield() {
                 return (added, true);
@@ -1744,7 +1796,10 @@ impl DecodedBlockCache {
                         total_added = total_added.saturating_add(res.cycles);
                         pc = state.pc;
 
-                        let mut break_chain = res.broke_block || state.sleeping || op.is_mem_op();
+                        let mut break_chain = res.broke_block
+                            || state.sleeping
+                            || state.in_delay_slot
+                            || op.is_mem_op();
                         if let Some(span) = res.store {
                             self.invalidate_range(span.first_paddr, span.last_paddr);
                             on_store_dirty(span);
@@ -1808,7 +1863,9 @@ impl DecodedBlockCache {
                     pc = state.pc;
 
                     let sr_imask_changed = (state.sr & crate::sr_bit::IMASK_MASK) != prev_imask;
-                    let mut break_chain = state.sleeping
+                    let mut break_chain = dres.broke_block
+                        || state.sleeping
+                        || state.in_delay_slot
                         || sr_imask_changed
                         || branch_op.kind == OpKind::Rte
                         || delay_op.is_mem_op();
@@ -1869,7 +1926,11 @@ impl DecodedBlockCache {
                 #[cfg(feature = "jit-wasm")]
                 ChainPolicy::SelfOnly(target_pc) => pc == target_pc,
             };
-            if !can_chain || total_added >= timer_cap || !is_external_fetch_pc(pc) {
+            if state.in_delay_slot
+                || !can_chain
+                || total_added >= timer_cap
+                || !is_external_fetch_pc(pc)
+            {
                 break 'chain;
             }
             let ns = &self.entries[fallthrough_slot];
@@ -1892,12 +1953,27 @@ impl DecodedBlockCache {
         (total_added, yielded)
     }
 
+    /// Invalidates decoded blocks overlapping the 64-byte sub-page containing `phys_addr`.
+    ///
+    /// Checks the per-4 KiB-page `code_lines_mask: u64` bitmask in O(1) so writes to
+    /// data sub-pages on a mixed code+data page incur zero false evictions.
+    #[inline]
+    pub fn invalidate_subpage(&mut self, phys_addr: u32) {
+        if self.decoded_total == 0 {
+            return;
+        }
+        let lo = normalize_phys_subpage(phys_addr);
+        let lo_off = (lo & 0xFFF) as u16;
+        self.invalidate_page_span(lo & PAGE_MASK, lo_off, lo_off | 63);
+    }
+
     /// Invalidates decoded blocks overlapping inclusive physical byte range `[min, max]`.
     #[inline]
     pub fn invalidate_range(&mut self, min: u32, max: u32) {
         if self.decoded_total == 0 {
             return;
         }
+        let (min, max) = normalize_phys_range(min, max);
         if min > max {
             self.invalidate_all();
             return;
@@ -2101,7 +2177,7 @@ impl BlockExecutor for DecodedBlockCache {
         if self.decoded_total == 0 {
             return;
         }
-        let target = phys_addr & PAGE_MASK;
+        let target = normalize_phys_addr(phys_addr) & PAGE_MASK;
         let mask = PAGE_GEN_BUCKETS - 1;
         let mut idx = Self::page_bucket(target);
         loop {
@@ -2130,6 +2206,11 @@ impl BlockExecutor for DecodedBlockCache {
             }
             idx = (idx + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn invalidate_subpage(&mut self, phys_addr: u32) {
+        DecodedBlockCache::invalidate_subpage(self, phys_addr);
     }
 
     #[inline]

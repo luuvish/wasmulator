@@ -304,14 +304,14 @@ fn read_onchip8<B: Sh2Bus>(state: &mut Sh2State, bus: &B, addr: u32) -> u8 {
         // SBYCR & CCR (`0xFFFF_FE91..=0xFFFF_FE92`)
         0x091 => state.periph.bsc.sbycr,
         0x092 => state.cache.ccr,
-        // INTC upper (`0xFFFF_FEE0..=0xFFFF_FEE5`)
-        0x0E0 => (state.periph.intc.ipra >> 8) as u8,
-        0x0E1 => state.periph.intc.ipra as u8,
-        0x0E2 => {
+        // INTC upper (`0xFFFF_FEE0` = ICR, `0xFFFF_FEE2` = IPRA, `0xFFFF_FEE4` = VCRWDT)
+        0x0E0 => {
             let icr = read_intc_icr(state, bus);
             (icr >> 8) as u8
         }
-        0x0E3 => read_intc_icr(state, bus) as u8,
+        0x0E1 => read_intc_icr(state, bus) as u8,
+        0x0E2 => (state.periph.intc.ipra >> 8) as u8,
+        0x0E3 => state.periph.intc.ipra as u8,
         0x0E4 => (state.periph.intc.vcrwdt >> 8) as u8,
         0x0E5 => state.periph.intc.vcrwdt as u8,
         // 32-bit peripheral space (`0xFFFF_FF00..=0xFFFF_FFFF`)
@@ -346,8 +346,8 @@ fn read_onchip16<B: Sh2Bus>(state: &mut Sh2State, bus: &B, addr: u32) -> u16 {
         0x068 => state.periph.intc.vcrd,
         0x080 => (u16::from(state.periph.wdt.wtcsr) << 8) | u16::from(state.periph.wdt.wtcnt),
         0x082 => 0xFF00 | u16::from(state.periph.wdt.rstcsr),
-        0x0E0 => state.periph.intc.ipra,
-        0x0E2 => read_intc_icr(state, bus),
+        0x0E0 => read_intc_icr(state, bus),
+        0x0E2 => state.periph.intc.ipra,
         0x0E4 => state.periph.intc.vcrwdt,
         0x100..=0x1FF => {
             let word = read_onchip32(state, addr & !3);
@@ -471,16 +471,16 @@ fn write_onchip8<B: Sh2Bus>(
                 state.icache_epoch = state.icache_epoch.wrapping_add(1);
             }
         }
-        // INTC upper byte-wise
-        0x0E0 => state.periph.intc.ipra = (state.periph.intc.ipra & 0x00FF) | (u16::from(val) << 8),
-        0x0E1 => state.periph.intc.ipra = (state.periph.intc.ipra & 0xFF00) | u16::from(val & 0xF0),
-        0x0E2 => {
+        // INTC upper byte-wise (`0xFFFF_FEE0` = ICR, `0xFFFF_FEE2` = IPRA, `0xFFFF_FEE4` = VCRWDT)
+        0x0E0 => {
             state.periph.intc.icr =
                 (state.periph.intc.icr & 0x0001) | (u16::from(val & 0x01) << 8);
         }
-        0x0E3 => {
+        0x0E1 => {
             state.periph.intc.icr = (state.periph.intc.icr & 0x0100) | u16::from(val & 0x01);
         }
+        0x0E2 => state.periph.intc.ipra = (state.periph.intc.ipra & 0x00FF) | (u16::from(val) << 8),
+        0x0E3 => state.periph.intc.ipra = (state.periph.intc.ipra & 0xFF00) | u16::from(val & 0xF0),
         0x0E4 => {
             state.periph.intc.vcrwdt =
                 (state.periph.intc.vcrwdt & 0x00FF) | (u16::from(val & 0x7F) << 8);
@@ -522,8 +522,8 @@ fn write_onchip16<B: Sh2Bus>(
         // WDT 16-bit password-protected registers (`0xA5`/`0x5A` in upper byte)
         0x080 => state.periph.wdt.write_wtcsr_or_wtcnt(val),
         0x082 => state.periph.wdt.write_rstcsr(val),
-        0x0E0 => state.periph.intc.ipra = val & 0xFFF0,
-        0x0E2 => state.periph.intc.icr = val & 0x0101,
+        0x0E0 => state.periph.intc.icr = val & 0x0101,
+        0x0E2 => state.periph.intc.ipra = val & 0xFFF0,
         0x0E4 => state.periph.intc.vcrwdt = val & 0x7F7F,
         0x100..=0x1FF => {
             let aligned = addr & !3;

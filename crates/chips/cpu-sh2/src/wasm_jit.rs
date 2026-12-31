@@ -19,7 +19,8 @@ use wasmulator_jit_wasm::{
 };
 
 use crate::cache::{
-    translate_fetch_pc, BlockExecutor, ChainPolicy, DecodedBlock, DecodedBlockCache,
+    normalize_phys_addr, normalize_phys_range, normalize_phys_subpage, translate_fetch_pc,
+    BlockExecutor, ChainPolicy, DecodedBlock, DecodedBlockCache,
 };
 use crate::jit_lower::{
     invalidate_ir_range, is_direct_jit_mode, is_direct_jit_pc, jit_ctx_off, lower_sh2_block_to_ir,
@@ -167,13 +168,30 @@ impl<H: WasmBlockHost> Sh2WasmJitBackend<H> {
         &self.wasm_cache
     }
 
+    #[inline]
+    pub fn has_compiled_block(&self, pc: u32) -> bool {
+        self.wasm_cache.lookup_slot(pc).is_some()
+    }
+
+    /// Invalidate Stage 1 IR and compiled Stage 2A WASM blocks overlapping the
+    /// physical 64-byte sub-page containing `phys_addr`.
+    ///
+    /// Uses per-4 KiB-page 64-byte sub-page occupancy bitmasks (`code_lines_mask: u64`)
+    /// so writes to disjoint data sub-pages on a mixed code+data page (e.g. `0x0600_3940`)
+    /// never evict compiled JIT blocks on another sub-page (e.g. `0x0600_38C4`).
+    #[inline]
+    pub fn invalidate_subpage(&mut self, phys_addr: u32) {
+        let lo = normalize_phys_subpage(phys_addr);
+        self.ir_fallback.invalidate_subpage(lo);
+        self.wasm_cache.invalidate_range(lo, lo | 63);
+    }
+
+    /// Synchronizes `last_icache_epoch` with `state.icache_epoch` without wiping
+    /// clean ROM/RAM Stage 2A WASM-JIT blocks on routine `CCR.CP` data-cache purges.
     #[inline(always)]
     fn sync_epochs(&mut self, state: &Sh2State) {
         if state.icache_epoch != self.last_icache_epoch {
             self.last_icache_epoch = state.icache_epoch;
-            self.clear_bail_backoff();
-            self.ir_fallback.invalidate_all();
-            self.wasm_cache.invalidate_all();
         }
     }
 }
@@ -462,14 +480,21 @@ impl<H: WasmBlockHost + Default> BlockExecutor for Sh2WasmJitBackend<H> {
 
     #[inline]
     fn invalidate_page(&mut self, phys_addr: u32) {
-        self.ir_fallback.invalidate_page(phys_addr);
-        self.wasm_cache.invalidate_page(phys_addr);
+        let p = normalize_phys_addr(phys_addr);
+        self.ir_fallback.invalidate_page(p);
+        self.wasm_cache.invalidate_page(p);
+    }
+
+    #[inline]
+    fn invalidate_subpage(&mut self, phys_addr: u32) {
+        Sh2WasmJitBackend::invalidate_subpage(self, phys_addr);
     }
 
     #[inline]
     fn invalidate_range(&mut self, min: u32, max: u32) {
-        self.ir_fallback.invalidate_range(min, max);
-        self.wasm_cache.invalidate_range(min, max);
+        let (pmin, pmax) = normalize_phys_range(min, max);
+        self.ir_fallback.invalidate_range(pmin, pmax);
+        self.wasm_cache.invalidate_range(pmin, pmax);
     }
 
     #[inline]
