@@ -6,11 +6,12 @@
 
 ## 1. Per-System Single-Target WASM Modules (`wasm32 + simd128`)
 
-Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **16 implemented** across Phases 1–15 (`nes`..`dc`, Wave 1 complete) plus **19 planned** across Phases 16–25 (Wave 2, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
+Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **18 implemented** across Phases 1–16 (`nes`..`saturn` + `32x`; v1 5/5 + Wave 1 11/11 + Wave 2 2/15) plus **17 planned** across Phases 17–25 (Wave 2 remaining, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
 
 - **Implemented — v1 (Phases 1–5, 5 modules)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
 - **Implemented — Post-v1 Wave 1 (Phases 6–15, 11 modules — Complete)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`, `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
-- **Planned — Post-v1 Wave 2 (Phases 16–21, 15 modules incl. promoted `32x` & `mcd`)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
+- **Implemented — Post-v1 Wave 2 (Phase 16, 2 modules)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`
+- **Planned — Post-v1 Wave 2 remaining (Phases 17–21, 13 modules incl. promoted `mcd`)**: `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
 - **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Server in Section 7)*
 
 ### Dynamic Loading Lifecycle (`CoreInstance`)
@@ -53,7 +54,8 @@ apps/web/src/renderer/
     ├── psx_3d.*             # SHADER_PSX_3D (Gouraud/textured quads, dithering, semi-transparency, VRAM texture window) [Phase 8]
     ├── n64_rdp.*            # SHADER_N64_RDP (2-cycle combiner, TMEM/fog/alpha coverage, WebGPU + WebGL2 HLE fallback) [Phase 14]
     ├── n64_rdp_lle.compute.wgsl  # WebGPU Compute parallel LLE RDP ("RDP1" RDRAM rasterizer, 1x–4x supersampling) [Phase 14]
-    └── dc_pvr2.*            # SHADER_DC_PVR2 (PowerVR2 per-pixel OIT, 2-volume modifier shadows, fog table, WebGPU + WebGL2 approx. fallback) [Phase 15]
+    ├── dc_pvr2.*            # SHADER_DC_PVR2 (PowerVR2 per-pixel OIT, 2-volume modifier shadows, fog table, WebGPU + WebGL2 approx. fallback) [Phase 15]
+    └── saturn_vdp1.*        # SHADER_SATURN_VDP1 (VDP1 distorted quads, Gouraud, mesh dither/smooth alpha, clipping windows, Virtual RTT, WebGPU + WebGL2 parity) [Phase 16]
 ```
 
 ### A. 2D Presentation, Display Calibration & Post-Processing Shaders

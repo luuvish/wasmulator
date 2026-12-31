@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 16-25 requires adding only one entry here.
+          # Adding Phases 17-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -713,6 +713,102 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "saturn",
+                  "label": "Saturn",
+                  "crate": "wasmulator-saturn",
+                  "crate_path": "crates/systems/sys-saturn",
+                  "feature": "sys-saturn",
+                  "wasm_name": "wasmulator-saturn.wasm",
+                  "wasm_artifact": "wasmulator-saturn-wasm",
+                  "max_gzip_bytes": 1677721,
+                  "suite_manifest": "tests/suites/saturn.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60000.0 / 1001.0,
+                  "min_realtime_x": 3,
+                  # External permissive Saturn suites (`libyaul`, Jo Engine) are documented for
+                  # source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/saturn.toml run offline via clean-room HLE BIOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-sh2",
+                      "wasmulator-saturn-vdp",
+                      "wasmulator-sound-scsp",
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-jit-wasm",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-sh2",
+                      "crates/chips/saturn-vdp",
+                      "crates/chips/sound-scsp",
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/cdrom-drive",
+                      "crates/core/jit-wasm",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-sh2",
+                      "wasmulator-saturn-vdp",
+                      "wasmulator-sound-scsp",
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-saturn",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "32x",
+                  "label": "Sega 32X",
+                  "crate": "wasmulator-32x",
+                  "crate_path": "crates/systems/sys-32x",
+                  "feature": "sys-32x",
+                  "wasm_name": "wasmulator-32x.wasm",
+                  "wasm_artifact": "wasmulator-32x-wasm",
+                  "max_gzip_bytes": 614400,
+                  "suite_manifest": "tests/suites/32x.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.9227,
+                  "min_realtime_x": 10,
+                  # External permissive Sega 32X suites (`marsdev` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/32x.toml run offline via clean-room HLE MARS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-sh2",
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-jit-wasm",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-sh2",
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-opn",
+                      "crates/chips/sound-sn76489",
+                      "crates/core/jit-wasm",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-sh2",
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-32x",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -724,6 +820,15 @@ jobs:
                   "apps/web/src/renderer/shaders/dc_pvr2*",
                   "apps/web/src/renderer/dc-pvr2-shaders.ts",
                   "apps/web/src/worker/dc-control.ts",
+              ),
+              "saturn": (
+                  "apps/web/src/renderer/shaders/saturn_vdp1*",
+                  "apps/web/src/renderer/saturn-vdp1-shaders.ts",
+                  "apps/web/src/worker/saturn-control.ts",
+              ),
+              "32x": (
+                  "crates/systems/sys-md/*",
+                  "apps/web/src/worker/sega32x-control.ts",
               ),
           }
 
@@ -758,6 +863,9 @@ jobs:
               "crates/systems/sys-n64/",
               "crates/chips/cpu-sh4/",
               "crates/systems/sys-dc/",
+              "crates/chips/cpu-sh2/",
+              "crates/systems/sys-saturn/",
+              "crates/systems/sys-32x/",
               "apps/web/src/server/",
           )
 
@@ -1382,7 +1490,7 @@ jobs:
         with:
           command: check licenses advisories bans sources
 
-      - name: Run Cranelift Stage 2B native JIT & PSP / N64 / Dreamcast parity tests (--release)
+      - name: Run Cranelift Stage 2B native JIT & PSP / N64 / Dreamcast / Saturn / 32X parity tests (--release)
         run: |
           cargo test -p wasmulator-jit-native --release
           cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release
@@ -1391,6 +1499,9 @@ jobs:
           cargo test -p wasmulator-n64 --features native-jit --release
           cargo test -p wasmulator-cpu-sh4 --features native-jit --release
           cargo test -p wasmulator-dc --features native-jit --release
+          cargo test -p wasmulator-cpu-sh2 --features native-jit --release
+          cargo test -p wasmulator-saturn --features native-jit --release
+          cargo test -p wasmulator-32x --features native-jit --release
 
       - name: Run Tier 3 host crate tests (native-engine, renderer-wgpu, local-server & server-napi)
         run: |
