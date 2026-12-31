@@ -235,9 +235,15 @@ impl MarsRegs {
     }
 
     pub fn reset(&mut self, hle_32x_active: bool) {
+        self.reset_boot(hle_32x_active, true);
+    }
+
+    /// Resets MARS registers with explicit initial `ADEN` and `RES` states while keeping `REN = 1`
+    /// (SH-2 reset-ready status) independent of `RES`.
+    pub fn reset_boot(&mut self, aden: bool, res: bool) {
         *self = Self::new();
-        self.aden = hle_32x_active;
-        self.res = true;
+        self.aden = aden;
+        self.res = res;
         self.ren = true;
     }
 
@@ -354,7 +360,7 @@ impl MarsRegs {
                     self.sh2_reset_strobe = true;
                 }
                 self.res = new_res;
-                self.ren = new_res;
+                // REN (`0xA15101` bit 7) is hardware reset-ready status (`1`), independent of RES.
                 // ADEN latches on once enabled (standard 32X adapter behavior, cleared on hard reset).
                 if (val & 0x0001) != 0 {
                     self.aden = true;
@@ -424,13 +430,12 @@ impl MarsRegs {
                     // High byte (`0xA15100`): bit 7 = FM
                     self.fm = (val & 0x80) != 0;
                 } else {
-                    // Low byte (`0xA15101`): bit 1 = RES, bit 0 = ADEN
+                    // Low byte (`0xA15101`): bit 1 = RES, bit 0 = ADEN (bit 7 REN stays 1)
                     let new_res = (val & 0x02) != 0;
                     if !self.res && new_res {
                         self.sh2_reset_strobe = true;
                     }
                     self.res = new_res;
-                    self.ren = new_res;
                     if (val & 0x01) != 0 {
                         self.aden = true;
                     }

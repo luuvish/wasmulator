@@ -204,12 +204,26 @@ impl Sega32xPwm {
         (self.out_l, self.out_r)
     }
 
-    /// Returns `true` when PWM `DREQ1` is asserted (`RTP == 1` and FIFO has space).
+    /// True when at least one active (`LMD`/`RMD` enabled) PWM channel FIFO has free space.
+    #[inline]
+    pub const fn active_fifo_has_space(&self) -> bool {
+        let l_on = matches!(self.lmd(), 1 | 2);
+        let r_on = matches!(self.rmd(), 1 | 2);
+        (l_on && !self.left_fifo.is_full()) || (r_on && !self.right_fifo.is_full())
+    }
+
+    /// Returns `true` when PWM `DREQ1` is asserted (`RTP == 1`, `TM` pulse pending, and at least
+    /// one active channel FIFO has space).
     #[inline]
     pub const fn dreq1_asserted(&self) -> bool {
-        self.rtp_enabled()
-            && self.dreq1_pending
-            && (!self.left_fifo.is_full() || !self.right_fifo.is_full())
+        self.rtp_enabled() && self.dreq1_pending && self.active_fifo_has_space()
+    }
+
+    /// Acknowledges a single `TM`-paced `DREQ1` DMAC transfer unit so `RTP` transfers one unit
+    /// per `TM` pulse instead of bursting or running away on single-channel configurations.
+    #[inline]
+    pub fn ack_dreq1(&mut self) {
+        self.dreq1_pending = false;
     }
 
     // ---- Register Access (`reg_off`: 0x30..=0x39 masked with & 0x0E) ----
@@ -248,20 +262,20 @@ impl Sega32xPwm {
             }
             0x04 => {
                 let _ = self.left_fifo.push(val);
-                if self.left_fifo.is_full() && self.right_fifo.is_full() {
+                if !self.active_fifo_has_space() {
                     self.dreq1_pending = false;
                 }
             }
             0x06 => {
                 let _ = self.right_fifo.push(val);
-                if self.left_fifo.is_full() && self.right_fifo.is_full() {
+                if !self.active_fifo_has_space() {
                     self.dreq1_pending = false;
                 }
             }
             0x08 => {
                 let _ = self.left_fifo.push(val);
                 let _ = self.right_fifo.push(val);
-                if self.left_fifo.is_full() && self.right_fifo.is_full() {
+                if !self.active_fifo_has_space() {
                     self.dreq1_pending = false;
                 }
             }

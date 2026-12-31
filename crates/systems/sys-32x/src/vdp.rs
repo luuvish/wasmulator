@@ -469,8 +469,13 @@ impl Sega32xVdp {
         ])
     }
 
+    /// Normal DRAM 8-bit write: per Sega 32X SuperVDP hardware, 8-bit `0x00` byte writes to
+    /// normal DRAM (`0x0400_0000..=0x0401_FFFF`) are ignored (only 16/32-bit writes store `0x00`).
     #[inline]
     pub fn write_dram8(&mut self, byte_off: u32, val: u8) {
+        if val == 0 {
+            return;
+        }
         let bank = self.back_bank();
         let off = (byte_off as usize) & VDP32X_DRAM_MASK;
         self.dram[bank][off] = val;

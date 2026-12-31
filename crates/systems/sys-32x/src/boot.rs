@@ -22,6 +22,13 @@ pub const HLE_SLAVE_INITIAL_SP: u32 = 0x0603_F800;
 pub struct MarsHeader {
     /// True if cartridge matches `"SEGA 32X"` at `$0100`, `"MARS"` at `$03C0`, or valid SH-2 entry.
     pub is_32x: bool,
+    /// True if cartridge carries the standard `ICD_MARS` 68000 boot/security protocol (`$0003F0`
+    /// entry + `$0088_0200` 68k vector jump table), distinguishing real `.32x` ROMs from synthetic
+    /// direct-boot ROMs such as `smoke_rom.rs`.
+    pub has_icd_mars: bool,
+    /// Computed 16-bit Big-Endian cartridge checksum over `0x0200..end` (matches `ROM[0x18E]` and
+    /// hardware `32x-m` `COMM8` handshake verification).
+    pub rom_checksum: u16,
     /// 16-byte MARS module name (`0x3C0..0x3D0`).
     pub module_name: [u8; 16],
     /// 32-bit version field (`0x3D0..0x3D4`).
@@ -43,11 +50,41 @@ pub struct MarsHeader {
 }
 
 #[inline]
+fn read_be16(bytes: &[u8], off: usize) -> u16 {
+    if off + 2 > bytes.len() {
+        return 0;
+    }
+    u16::from_be_bytes([bytes[off], bytes[off + 1]])
+}
+
+#[inline]
 fn read_be32(bytes: &[u8], off: usize) -> u32 {
     if off + 4 > bytes.len() {
         return 0;
     }
     u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+/// Computes the standard 16-bit Big-Endian Mega Drive / Sega 32X cartridge ROM checksum over
+/// `0x0200..end` (clamped by `ROM[0x1A4] + 1` when valid, matching `ROM[0x18E]` and hardware
+/// `32x-m` `COMM8` verification).
+pub fn compute_rom_checksum(rom: &[u8]) -> u16 {
+    if rom.len() < 0x202 {
+        return 0;
+    }
+    let header_end = read_be32(rom, 0x1A4);
+    let end = if header_end >= 0x201 {
+        (header_end as usize).saturating_add(1).min(rom.len())
+    } else {
+        rom.len()
+    };
+    let mut sum = 0u16;
+    let mut i = 0x200usize;
+    while i + 1 < end {
+        sum = sum.wrapping_add(u16::from_be_bytes([rom[i], rom[i + 1]]));
+        i += 2;
+    }
+    sum
 }
 
 #[inline]
@@ -85,9 +122,18 @@ impl MarsHeader {
         let valid_entries = is_plausible_sh2_entry(master_entry_pc);
 
         let is_32x = has_sega_32x_sig || has_mars_sig || valid_entries;
+        let reset_pc = read_be32(rom, 0x004);
+        let has_jump_table_200 = matches!(read_be16(rom, 0x200), 0x4EF9 | 0x4EB9 | 0x6000);
+        let has_icd_mars = is_32x
+            && rom.len() >= 0x800
+            && (reset_pc == 0x0000_03F0
+                || (has_jump_table_200 && rom[0x3F0..0x440].windows(4).any(|w| w == b"MARS")));
+        let rom_checksum = if is_32x { compute_rom_checksum(rom) } else { 0 };
 
         Self {
             is_32x,
+            has_icd_mars,
+            rom_checksum,
             module_name,
             version,
             sdram_src_offset,
@@ -168,6 +214,168 @@ pub fn build_hle_sh2_boot_rom(entry_pc: u32, initial_sp: u32, vbr: u32) -> Vec<u
     rom
 }
 
+/// Generates a 100% original 128-byte clean-room HLE Master SH-2 `ICD_MARS` boot ROM image
+/// (`0x0000_0000..0x0000_0080`):
+/// 1. Writes the non-zero 16-bit cartridge checksum (`rom_checksum`, or `0xFFFF` if 0) to `COMM8`
+///    (`0x2000_4028`) so 68k `ICD_MARS` (`$8807C2`) verifies `ROM[0x18E]` cleanly.
+/// 2. Spins until 68k finishes wiping VDP/DRAM/CRAM/PWM (`$880704..$8807D6`) and clears `COMM8`
+///    (`$8807D2`) to `0`, preventing SH-2 game init from racing with 68k hardware init.
+/// 3. Writes `'M_OK'` (`0x4D5F_4F4B`) to `COMM0..2` (`0x2000_4020`), sets `VBR = vbr` and
+///    `SR = 0x0000_00F0`, and jumps to `entry_pc` (or sleeps cleanly when invalid).
+pub fn build_hle_icd_mars_master_boot_rom(
+    entry_pc: u32,
+    initial_sp: u32,
+    vbr: u32,
+    rom_checksum: u16,
+) -> Vec<u8> {
+    let mut rom = vec![0u8; 128];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+    };
+    let put16 = |buf: &mut [u8], off: usize, val: u16| {
+        buf[off..off + 2].copy_from_slice(&val.to_be_bytes());
+    };
+
+    // SH-2 Power-On & Manual Reset vectors
+    put32(&mut rom, 0x00, 0x0000_0010);
+    put32(&mut rom, 0x04, initial_sp);
+    put32(&mut rom, 0x08, 0x0000_0010);
+    put32(&mut rom, 0x0C, initial_sp);
+
+    // 0x10: MOV.L @(0x40), R1  ; R1 = 0x2000_4020 (COMM0 base)
+    put16(&mut rom, 0x10, 0xD10B);
+    // 0x12: MOV.L @(0x44), R0  ; R0 = non-zero 16-bit ROM checksum
+    put16(&mut rom, 0x12, 0xD00C);
+    // 0x14: MOV.W R0, @(8, R1) ; COMM8 (0x2000_4028) = checksum
+    put16(&mut rom, 0x14, 0x8114);
+    // 0x16: MOV.W @(8, R1), R0 ; wait_comm8_clear: poll COMM8
+    put16(&mut rom, 0x16, 0x8514);
+    // 0x18: TST R0, R0         ; T = (COMM8 == 0)
+    put16(&mut rom, 0x18, 0x2008);
+    // 0x1A: BF 0x16            ; spin while COMM8 != 0 (68k clears at $8807D2)
+    put16(&mut rom, 0x1A, 0x8BFC);
+    // 0x1C: MOV.L @(0x48), R0  ; R0 = 'M_OK' (0x4D5F_4F4B)
+    put16(&mut rom, 0x1C, 0xD00A);
+    // 0x1E: MOV.L R0, @R1      ; COMM0..2 (0x2000_4020) = 'M_OK'
+    put16(&mut rom, 0x1E, 0x2102);
+    // 0x20: MOV.L @(0x4C), R0  ; R0 = master_vbr
+    put16(&mut rom, 0x20, 0xD00A);
+    // 0x22: LDC R0, VBR
+    put16(&mut rom, 0x22, 0x402E);
+    // 0x24: MOV.L @(0x50), R0  ; R0 = 0x0000_00F0 (IMASK=15)
+    put16(&mut rom, 0x24, 0xD00A);
+    // 0x26: LDC R0, SR
+    put16(&mut rom, 0x26, 0x400E);
+
+    if is_plausible_sh2_entry(entry_pc) {
+        // 0x28: MOV.L @(0x54), R2  ; R2 = master_entry_pc
+        put16(&mut rom, 0x28, 0xD20A);
+        // 0x2A: JMP @R2
+        put16(&mut rom, 0x2A, 0x422B);
+        // 0x2C: NOP
+        put16(&mut rom, 0x2C, 0x0009);
+    } else {
+        // 0x28: SLEEP; BRA 0x28; NOP
+        put16(&mut rom, 0x28, 0x001B);
+        put16(&mut rom, 0x2A, 0xAFFD);
+        put16(&mut rom, 0x2C, 0x0009);
+    }
+
+    // 4-byte aligned literal pool
+    let comm8_word = if rom_checksum != 0 {
+        rom_checksum
+    } else {
+        0xFFFF
+    };
+    put32(&mut rom, 0x40, 0x2000_4020);
+    put32(&mut rom, 0x44, u32::from(comm8_word));
+    put32(&mut rom, 0x48, 0x4D5F_4F4B); // 'M_OK'
+    put32(&mut rom, 0x4C, vbr);
+    put32(&mut rom, 0x50, 0x0000_00F0);
+    put32(&mut rom, 0x54, entry_pc);
+
+    rom
+}
+
+/// Generates a 100% original 128-byte clean-room HLE Slave SH-2 `ICD_MARS` boot ROM image
+/// (`0x0000_0000..0x0000_0080`):
+/// 1. Waits for Master SH-2 to publish the non-zero checksum in `COMM8` (`0x2000_4028`).
+/// 2. Waits for 68k `ICD_MARS` to finish wiping VDP/DRAM/CRAM/PWM (`$880704..$8807D6`) and clear
+///    `COMM8` (`$8807D2`) to `0`.
+/// 3. Writes `'S_OK'` (`0x535F_4F4B`) to `COMM4..6` (`0x2000_4024`), sets `VBR = vbr` and
+///    `SR = 0x0000_00F0`, and jumps to `entry_pc` (or sleeps cleanly when invalid).
+pub fn build_hle_icd_mars_slave_boot_rom(
+    entry_pc: u32,
+    initial_sp: u32,
+    vbr: u32,
+) -> Vec<u8> {
+    let mut rom = vec![0u8; 128];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+    };
+    let put16 = |buf: &mut [u8], off: usize, val: u16| {
+        buf[off..off + 2].copy_from_slice(&val.to_be_bytes());
+    };
+
+    // SH-2 Power-On & Manual Reset vectors
+    put32(&mut rom, 0x00, 0x0000_0010);
+    put32(&mut rom, 0x04, initial_sp);
+    put32(&mut rom, 0x08, 0x0000_0010);
+    put32(&mut rom, 0x0C, initial_sp);
+
+    // 0x10: MOV.L @(0x40), R1  ; R1 = 0x2000_4020 (COMM0 base)
+    put16(&mut rom, 0x10, 0xD10B);
+    // Phase 1: wait until Master writes non-zero checksum to COMM8
+    // 0x12: MOV.W @(8, R1), R0 ; poll COMM8
+    put16(&mut rom, 0x12, 0x8514);
+    // 0x14: TST R0, R0         ; T = (COMM8 == 0)
+    put16(&mut rom, 0x14, 0x2008);
+    // 0x16: BT 0x12            ; spin while COMM8 == 0
+    put16(&mut rom, 0x16, 0x89FC);
+    // Phase 2: wait until 68k clears COMM8 at $8807D2
+    // 0x18: MOV.W @(8, R1), R0 ; poll COMM8
+    put16(&mut rom, 0x18, 0x8514);
+    // 0x1A: TST R0, R0         ; T = (COMM8 == 0)
+    put16(&mut rom, 0x1A, 0x2008);
+    // 0x1C: BF 0x18            ; spin while COMM8 != 0
+    put16(&mut rom, 0x1C, 0x8BFC);
+    // 0x1E: MOV.L @(0x44), R0  ; R0 = 'S_OK' (0x535F_4F4B)
+    put16(&mut rom, 0x1E, 0xD009);
+    // 0x20: MOV.L R0, @(4, R1) ; COMM4..6 (0x2000_4024) = 'S_OK'
+    put16(&mut rom, 0x20, 0x1101);
+    // 0x22: MOV.L @(0x48), R0  ; R0 = slave_vbr
+    put16(&mut rom, 0x22, 0xD009);
+    // 0x24: LDC R0, VBR
+    put16(&mut rom, 0x24, 0x402E);
+    // 0x26: MOV.L @(0x4C), R0  ; R0 = 0x0000_00F0 (IMASK=15)
+    put16(&mut rom, 0x26, 0xD009);
+    // 0x28: LDC R0, SR
+    put16(&mut rom, 0x28, 0x400E);
+
+    if is_plausible_sh2_entry(entry_pc) {
+        // 0x2A: MOV.L @(0x50), R2  ; R2 = slave_entry_pc
+        put16(&mut rom, 0x2A, 0xD209);
+        // 0x2C: JMP @R2
+        put16(&mut rom, 0x2C, 0x422B);
+        // 0x2E: NOP
+        put16(&mut rom, 0x2E, 0x0009);
+    } else {
+        // 0x2A: SLEEP; BRA 0x2A; NOP
+        put16(&mut rom, 0x2A, 0x001B);
+        put16(&mut rom, 0x2C, 0xAFFD);
+        put16(&mut rom, 0x2E, 0x0009);
+    }
+
+    // 4-byte aligned literal pool
+    put32(&mut rom, 0x40, 0x2000_4020);
+    put32(&mut rom, 0x44, 0x535F_4F4B); // 'S_OK'
+    put32(&mut rom, 0x48, vbr);
+    put32(&mut rom, 0x4C, 0x0000_00F0);
+    put32(&mut rom, 0x50, entry_pc);
+
+    rom
+}
+
 /// Optional local BYO Boot ROMs (`32x-g`, `32x-m`, `32x-s`) + synthesized clean-room HLE SH-2
 /// boot stubs.
 #[derive(Clone, Debug, Default)]
@@ -178,9 +386,9 @@ pub struct BootRomSet {
     pub byo_m: Option<Vec<u8>>,
     /// Optional BYO 1 KiB Slave SH-2 boot ROM (`32x-s`).
     pub byo_s: Option<Vec<u8>>,
-    /// Clean-room HLE Master SH-2 boot trampoline (`0x0000_0000..0x0000_0040`).
+    /// Clean-room HLE Master SH-2 boot trampoline (`0x0000_0000..0x0000_0080`).
     pub hle_m: Vec<u8>,
-    /// Clean-room HLE Slave SH-2 boot trampoline (`0x0000_0000..0x0000_0040`).
+    /// Clean-room HLE Slave SH-2 boot trampoline (`0x0000_0000..0x0000_0080`).
     pub hle_s: Vec<u8>,
 }
 
@@ -197,10 +405,24 @@ impl BootRomSet {
 
     /// Rebuilds the clean-room HLE Master & Slave SH-2 boot stubs from a parsed [`MarsHeader`].
     pub fn rebuild_hle_from_header(&mut self, hdr: &MarsHeader) {
-        self.hle_m =
-            build_hle_sh2_boot_rom(hdr.master_entry_pc, HLE_MASTER_INITIAL_SP, hdr.master_vbr);
-        self.hle_s =
-            build_hle_sh2_boot_rom(hdr.slave_entry_pc, HLE_SLAVE_INITIAL_SP, hdr.slave_vbr);
+        if hdr.has_icd_mars {
+            self.hle_m = build_hle_icd_mars_master_boot_rom(
+                hdr.master_entry_pc,
+                HLE_MASTER_INITIAL_SP,
+                hdr.master_vbr,
+                hdr.rom_checksum,
+            );
+            self.hle_s = build_hle_icd_mars_slave_boot_rom(
+                hdr.slave_entry_pc,
+                HLE_SLAVE_INITIAL_SP,
+                hdr.slave_vbr,
+            );
+        } else {
+            self.hle_m =
+                build_hle_sh2_boot_rom(hdr.master_entry_pc, HLE_MASTER_INITIAL_SP, hdr.master_vbr);
+            self.hle_s =
+                build_hle_sh2_boot_rom(hdr.slave_entry_pc, HLE_SLAVE_INITIAL_SP, hdr.slave_vbr);
+        }
     }
 
     /// Mounts and strictly validates an optional local BYO boot ROM slot (`32x-g`, `32x-m`, `32x-s`).

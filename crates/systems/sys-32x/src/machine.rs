@@ -37,7 +37,8 @@ use wasmulator_runtime::{CheatEngine, SEGA32X_CHEAT_REGION_M68K_WRAM, SEGA32X_CH
 
 use crate::boot::MarsHeader;
 use crate::bus::{
-    dirty_page_base, Sega32xBus, Sega32xSh2BusView, Sega32xZ80BusView, SEGA32X_MAIN_RAM_TOTAL_BYTES,
+    dirty_page_base, Sega32xBus, Sega32xSh2BusView, Sega32xZ80BusView, BUS_WRITER_EXTERNAL,
+    BUS_WRITER_MASTER, BUS_WRITER_SLAVE, SEGA32X_MAIN_RAM_TOTAL_BYTES,
 };
 use crate::mars::MarsRegs;
 use crate::profile::{
@@ -393,40 +394,94 @@ impl Sega32xMachine {
             self.master_native_jit.invalidate_all();
             self.slave_native_jit.invalidate_all();
         }
-        self.bus.sdram_smc_pages = 0;
+        self.bus.clear_sdram_smc();
     }
 
-    /// Flushes any dirty 4 KiB SDRAM SMC pages across BOTH Master & Slave SH-2 executors
-    /// (Stage 1 IR, Stage 2A `wasm-jit`, Stage 2B `native-jit`) in O(popcount).
+    /// Invalidates a single 64-byte physical SDRAM sub-page on Master SH-2 across Stage 1 IR,
+    /// Stage 2A `wasm-jit`, and Stage 2B Cranelift `native-jit`.
     #[inline]
-    fn flush_sdram_smc(&mut self) {
-        let mut mask = self.bus.sdram_smc_pages;
-        if mask == 0 {
+    fn invalidate_master_sdram_subpage(&mut self, phys: u32) {
+        let min = phys & !63;
+        let max = min | 63;
+        self.master_sh2.invalidate_range(min, max);
+        #[cfg(feature = "wasm-jit")]
+        self.master_wasm_jit.invalidate_range(min, max);
+        #[cfg(feature = "native-jit")]
+        self.master_native_jit.invalidate_range(min, max);
+    }
+
+    /// Invalidates a single 64-byte physical SDRAM sub-page on Slave SH-2 across Stage 1 IR,
+    /// Stage 2A `wasm-jit`, and Stage 2B Cranelift `native-jit`.
+    #[inline]
+    fn invalidate_slave_sdram_subpage(&mut self, phys: u32) {
+        let min = phys & !63;
+        let max = min | 63;
+        self.slave_sh2.invalidate_range(min, max);
+        #[cfg(feature = "wasm-jit")]
+        self.slave_wasm_jit.invalidate_range(min, max);
+        #[cfg(feature = "native-jit")]
+        self.slave_native_jit.invalidate_range(min, max);
+    }
+
+    /// Flushes dirty 64-byte SDRAM sub-pages written by non-Master sources to Master SH-2 caches.
+    #[inline]
+    fn flush_sdram_smc_for_master(&mut self) {
+        let mut page_mask = self.bus.smc_master_pages;
+        if page_mask == 0 {
             return;
         }
-        self.bus.sdram_smc_pages = 0;
-        while mask != 0 {
-            let page = mask.trailing_zeros();
-            let phys = 0x0600_0000u32 | (page << PAGE_SHIFT);
-            self.master_sh2.invalidate_page(phys);
-            self.slave_sh2.invalidate_page(phys);
-            #[cfg(feature = "wasm-jit")]
-            {
-                self.master_wasm_jit.invalidate_page(phys);
-                self.slave_wasm_jit.invalidate_page(phys);
+        self.bus.smc_master_pages = 0;
+        while page_mask != 0 {
+            let page = page_mask.trailing_zeros() as usize;
+            let mut sub_mask = self.bus.smc_master_subpages[page];
+            self.bus.smc_master_subpages[page] = 0;
+            let page_phys = 0x0600_0000u32 | ((page as u32) << PAGE_SHIFT);
+            while sub_mask != 0 {
+                let sub = sub_mask.trailing_zeros();
+                self.invalidate_master_sdram_subpage(page_phys | (sub << 6));
+                sub_mask &= sub_mask - 1;
             }
-            #[cfg(feature = "native-jit")]
-            {
-                self.master_native_jit.invalidate_page(phys);
-                self.slave_native_jit.invalidate_page(phys);
+            page_mask &= page_mask - 1;
+        }
+    }
+
+    /// Flushes dirty 64-byte SDRAM sub-pages written by non-Slave sources to Slave SH-2 caches.
+    #[inline]
+    fn flush_sdram_smc_for_slave(&mut self) {
+        let mut page_mask = self.bus.smc_slave_pages;
+        if page_mask == 0 {
+            return;
+        }
+        self.bus.smc_slave_pages = 0;
+        while page_mask != 0 {
+            let page = page_mask.trailing_zeros() as usize;
+            let mut sub_mask = self.bus.smc_slave_subpages[page];
+            self.bus.smc_slave_subpages[page] = 0;
+            let page_phys = 0x0600_0000u32 | ((page as u32) << PAGE_SHIFT);
+            while sub_mask != 0 {
+                let sub = sub_mask.trailing_zeros();
+                self.invalidate_slave_sdram_subpage(page_phys | (sub << 6));
+                sub_mask &= sub_mask - 1;
             }
-            mask &= mask - 1;
+            page_mask &= page_mask - 1;
         }
     }
 
     /// Resets Master & Slave SH-2s using either mounted BYO boot ROMs (`32x-m`/`32x-s`) or
-    /// clean-room HLE MARS bootstrap.
+    /// clean-room HLE MARS bootstrap (including initial ROM -> SDRAM copy when `!byo_m`).
     fn reset_sh2_pair(&mut self) {
+        if self.bus.mars_header.is_32x && !self.bus.boot_roms.has_byo_m() {
+            let copied = self.bus.md.cart.as_ref().and_then(|cart| {
+                self.bus
+                    .mars_header
+                    .copy_initial_sdram(&cart.rom, &mut self.bus.sdram)
+            });
+            if let Some((dst, len)) = copied {
+                self.bus.active_writer = BUS_WRITER_EXTERNAL;
+                self.bus.mark_sdram_range_dirty(dst, len);
+            }
+        }
+
         self.master_sh2.reset();
         self.slave_sh2.reset();
         self.master_sh2.set_slave(false);
@@ -451,6 +506,8 @@ impl Sega32xMachine {
 
     /// Services armed external-DREQ SH-2 DMAC channels (`DREQ0` 68k→SH-2 FIFO & `DREQ1` PWM RTP).
     pub fn service_sh2_dreq(&mut self) {
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
+
         // DREQ0: 68k -> SH-2 DREQ Hardware FIFO
         if self.bus.mars.dreq0_asserted() {
             if self.master_sh2.state().dmac_channel_awaiting_dreq(0) {
@@ -483,90 +540,132 @@ impl Sega32xMachine {
             }
         }
 
-        // DREQ1: PWM RTP FIFO request
+        // DREQ1: PWM RTP FIFO request — pace 1 DMAC transfer unit per `TM` pulse (avoids both
+        // multi-sample bursts and single-channel LMD/RMD runaway).
         if self.bus.pwm.dreq1_asserted() {
+            let mut serviced = false;
             if self.master_sh2.state().dmac_channel_awaiting_dreq(1) {
-                while self.bus.pwm.dreq1_asserted()
-                    && self.master_sh2.state().dmac_channel_awaiting_dreq(1)
-                {
-                    let mut mbus = Sega32xSh2BusView {
-                        bus: &mut self.bus,
-                        is_slave: false,
-                    };
-                    if !self.master_sh2.service_external_dma_unit(&mut mbus, 1) {
-                        break;
-                    }
-                }
+                let mut mbus = Sega32xSh2BusView {
+                    bus: &mut self.bus,
+                    is_slave: false,
+                };
+                serviced = self.master_sh2.service_external_dma_unit(&mut mbus, 1);
             }
-            if self.bus.pwm.dreq1_asserted() && self.slave_sh2.state().dmac_channel_awaiting_dreq(1)
-            {
-                while self.bus.pwm.dreq1_asserted()
-                    && self.slave_sh2.state().dmac_channel_awaiting_dreq(1)
-                {
-                    let mut sbus = Sega32xSh2BusView {
-                        bus: &mut self.bus,
-                        is_slave: true,
-                    };
-                    if !self.slave_sh2.service_external_dma_unit(&mut sbus, 1) {
-                        break;
-                    }
-                }
+            if !serviced && self.slave_sh2.state().dmac_channel_awaiting_dreq(1) {
+                let mut sbus = Sega32xSh2BusView {
+                    bus: &mut self.bus,
+                    is_slave: true,
+                };
+                serviced = self.slave_sh2.service_external_dma_unit(&mut sbus, 1);
+            }
+            if serviced {
+                self.bus.pwm.ack_dreq1();
             }
         }
     }
 
     #[inline]
     fn step_master_sh2_quantum(&mut self, max_cycles: u32) -> u32 {
-        self.flush_sdram_smc();
+        self.flush_sdram_smc_for_master();
         self.bus.sync_event_flagged = false;
-        let mut mbus = Sega32xSh2BusView {
-            bus: &mut self.bus,
-            is_slave: false,
+        self.bus.active_writer = BUS_WRITER_MASTER;
+        let ran = {
+            let mut mbus = Sega32xSh2BusView {
+                bus: &mut self.bus,
+                is_slave: false,
+            };
+            #[cfg(feature = "native-jit")]
+            if self.use_native_jit {
+                self.master_sh2.step_with_executor(
+                    &mut self.master_native_jit,
+                    &mut mbus,
+                    max_cycles,
+                )
+            } else {
+                #[cfg(feature = "wasm-jit")]
+                if self.config.use_wasm_jit {
+                    self.master_sh2.step_with_executor(
+                        &mut self.master_wasm_jit,
+                        &mut mbus,
+                        max_cycles,
+                    )
+                } else {
+                    self.master_sh2.step_block(&mut mbus, max_cycles)
+                }
+                #[cfg(not(feature = "wasm-jit"))]
+                {
+                    self.master_sh2.step_block(&mut mbus, max_cycles)
+                }
+            }
+            #[cfg(all(not(feature = "native-jit"), feature = "wasm-jit"))]
+            if self.config.use_wasm_jit {
+                self.master_sh2.step_with_executor(
+                    &mut self.master_wasm_jit,
+                    &mut mbus,
+                    max_cycles,
+                )
+            } else {
+                self.master_sh2.step_block(&mut mbus, max_cycles)
+            }
+            #[cfg(all(not(feature = "native-jit"), not(feature = "wasm-jit")))]
+            {
+                self.master_sh2.step_block(&mut mbus, max_cycles)
+            }
         };
-        #[cfg(feature = "native-jit")]
-        if self.use_native_jit {
-            return self.master_sh2.step_with_executor(
-                &mut self.master_native_jit,
-                &mut mbus,
-                max_cycles,
-            );
-        }
-        #[cfg(feature = "wasm-jit")]
-        if self.config.use_wasm_jit {
-            return self.master_sh2.step_with_executor(
-                &mut self.master_wasm_jit,
-                &mut mbus,
-                max_cycles,
-            );
-        }
-        self.master_sh2.step_block(&mut mbus, max_cycles)
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
+        ran
     }
 
     #[inline]
     fn step_slave_sh2_quantum(&mut self, max_cycles: u32) -> u32 {
-        self.flush_sdram_smc();
+        self.flush_sdram_smc_for_slave();
         self.bus.sync_event_flagged = false;
-        let mut sbus = Sega32xSh2BusView {
-            bus: &mut self.bus,
-            is_slave: true,
+        self.bus.active_writer = BUS_WRITER_SLAVE;
+        let ran = {
+            let mut sbus = Sega32xSh2BusView {
+                bus: &mut self.bus,
+                is_slave: true,
+            };
+            #[cfg(feature = "native-jit")]
+            if self.use_native_jit {
+                self.slave_sh2.step_with_executor(
+                    &mut self.slave_native_jit,
+                    &mut sbus,
+                    max_cycles,
+                )
+            } else {
+                #[cfg(feature = "wasm-jit")]
+                if self.config.use_wasm_jit {
+                    self.slave_sh2.step_with_executor(
+                        &mut self.slave_wasm_jit,
+                        &mut sbus,
+                        max_cycles,
+                    )
+                } else {
+                    self.slave_sh2.step_block(&mut sbus, max_cycles)
+                }
+                #[cfg(not(feature = "wasm-jit"))]
+                {
+                    self.slave_sh2.step_block(&mut sbus, max_cycles)
+                }
+            }
+            #[cfg(all(not(feature = "native-jit"), feature = "wasm-jit"))]
+            if self.config.use_wasm_jit {
+                self.slave_sh2.step_with_executor(
+                    &mut self.slave_wasm_jit,
+                    &mut sbus,
+                    max_cycles,
+                )
+            } else {
+                self.slave_sh2.step_block(&mut sbus, max_cycles)
+            }
+            #[cfg(all(not(feature = "native-jit"), not(feature = "wasm-jit")))]
+            {
+                self.slave_sh2.step_block(&mut sbus, max_cycles)
+            }
         };
-        #[cfg(feature = "native-jit")]
-        if self.use_native_jit {
-            return self.slave_sh2.step_with_executor(
-                &mut self.slave_native_jit,
-                &mut sbus,
-                max_cycles,
-            );
-        }
-        #[cfg(feature = "wasm-jit")]
-        if self.config.use_wasm_jit {
-            return self.slave_sh2.step_with_executor(
-                &mut self.slave_wasm_jit,
-                &mut sbus,
-                max_cycles,
-            );
-        }
-        self.slave_sh2.step_block(&mut sbus, max_cycles)
+        self.bus.active_writer = BUS_WRITER_EXTERNAL;
+        ran
     }
 
     // ---- Quad-CPU + PWM + YM2612 + PSG Lockstep Execution ----
@@ -670,20 +769,29 @@ impl Sega32xMachine {
         let sh2_budget = total_sh2_num / SEGA32X_SH2_MASTER_DEN;
         self.sh2_master_accum = total_sh2_num % SEGA32X_SH2_MASTER_DEN;
 
-        if sh2_budget > 0 && self.bus.mars.sh2_running() {
-            let mut rem_sh2 = sh2_budget;
-            while rem_sh2 > 0 {
-                let q = rem_sh2.min(SH2_INTERLEAVE_QUANTUM);
-                rem_sh2 -= q;
+        if sh2_budget > 0 {
+            if self.bus.mars.sh2_running() {
+                let mut rem_sh2 = sh2_budget;
+                while rem_sh2 > 0 {
+                    let q = rem_sh2.min(SH2_INTERLEAVE_QUANTUM);
+                    rem_sh2 -= q;
 
-                self.service_sh2_dreq();
-                let _ = self.step_master_sh2_quantum(q);
-                self.service_sh2_dreq();
-                let _ = self.step_slave_sh2_quantum(q);
-                self.service_sh2_dreq();
+                    self.service_sh2_dreq();
+                    let _ = self.step_master_sh2_quantum(q);
+                    self.service_sh2_dreq();
+                    let _ = self.step_slave_sh2_quantum(q);
+                    self.service_sh2_dreq();
 
-                self.bus.vdp32x.tick_auto_fill(q);
-                if self.bus.pwm.tick(q) {
+                    self.bus.vdp32x.tick_auto_fill(q);
+                    if self.bus.pwm.tick(q) {
+                        self.bus.mars.raise_pwm_irq();
+                    }
+                }
+            } else {
+                // SuperVDP Auto-Fill and PWM clocks continue advancing at 23 MHz even while
+                // SH-2 CPUs are held in reset (`RES == 0`).
+                self.bus.vdp32x.tick_auto_fill(sh2_budget);
+                if self.bus.pwm.tick(sh2_budget) {
                     self.bus.mars.raise_pwm_irq();
                 }
             }
@@ -744,6 +852,88 @@ impl Sega32xMachine {
             PixelFormat::Rgba8888,
             wasmulator_core_api::InterlaceField::Progressive,
         );
+    }
+
+    /// Advances Z80, Master/Slave SH-2s, DREQ DMAC, SuperVDP Auto-Fill, PWM, and audio clocks in
+    /// lockstep with `m68k_cycles` (shared by `step_cycles` and `step_instruction` so interactive
+    /// GDB `s`/`c` never freezes `vdp32x.fen_busy_cycles`, PWM, Z80, or SH-2s).
+    fn advance_sub_cpus_for_m68k_cycles(&mut self, m68k_cycles: u32) {
+        if self.bus.md.z80_reset_strobe {
+            self.bus.md.z80_reset_strobe = false;
+            self.z80.reset();
+            self.z80.set_int_line(false);
+            self.z80_int_lines = 0;
+        }
+        if self.bus.mars.sh2_reset_strobe {
+            self.bus.mars.sh2_reset_strobe = false;
+            self.reset_sh2_pair();
+        }
+        if self.bus.dreq_fifo_pushed {
+            self.bus.dreq_fifo_pushed = false;
+            if self.bus.mars.sh2_running() {
+                self.service_sh2_dreq();
+            }
+        }
+
+        let master = m68k_cycles.saturating_mul(SEGA32X_M68K_CLOCK_DIV);
+
+        let total_z80 = self.z80_master_accum.saturating_add(master);
+        let z80_budget = total_z80 / SEGA32X_Z80_CLOCK_DIV;
+        self.z80_master_accum = total_z80 % SEGA32X_Z80_CLOCK_DIV;
+        if z80_budget > 0 && self.bus.md.z80_can_run() {
+            let mut zbus = Sega32xZ80BusView { bus: &mut self.bus };
+            let _ = self.z80.run_cycles(&mut zbus, z80_budget);
+        }
+
+        let total_sh2 = self
+            .sh2_master_accum
+            .saturating_add(master.saturating_mul(SEGA32X_SH2_MASTER_NUM));
+        let sh2_budget = total_sh2 / SEGA32X_SH2_MASTER_DEN;
+        self.sh2_master_accum = total_sh2 % SEGA32X_SH2_MASTER_DEN;
+        if sh2_budget > 0 {
+            if self.bus.mars.sh2_running() {
+                self.service_sh2_dreq();
+                self.flush_sdram_smc_for_master();
+                self.bus.active_writer = BUS_WRITER_MASTER;
+                {
+                    let mut mbus = Sega32xSh2BusView {
+                        bus: &mut self.bus,
+                        is_slave: false,
+                    };
+                    let mut m_ran = 0u32;
+                    while m_ran < sh2_budget {
+                        m_ran = m_ran.saturating_add(self.master_sh2.step(&mut mbus));
+                    }
+                }
+                self.bus.active_writer = BUS_WRITER_EXTERNAL;
+                self.service_sh2_dreq();
+
+                self.flush_sdram_smc_for_slave();
+                self.bus.active_writer = BUS_WRITER_SLAVE;
+                {
+                    let mut sbus = Sega32xSh2BusView {
+                        bus: &mut self.bus,
+                        is_slave: true,
+                    };
+                    let mut s_ran = 0u32;
+                    while s_ran < sh2_budget {
+                        s_ran = s_ran.saturating_add(self.slave_sh2.step(&mut sbus));
+                    }
+                }
+                self.bus.active_writer = BUS_WRITER_EXTERNAL;
+                self.service_sh2_dreq();
+            }
+            self.bus.vdp32x.tick_auto_fill(sh2_budget);
+            if self.bus.pwm.tick(sh2_budget) {
+                self.bus.mars.raise_pwm_irq();
+            }
+        }
+
+        self.bus.md.pending_audio_master_cycles = self
+            .bus
+            .md
+            .pending_audio_master_cycles
+            .saturating_add(master);
     }
 
     /// Applies active Sega 32X Big-Endian RAM cheats (`Sega32xActionReplayDecoder`, PAR, Raw RAM)
@@ -1017,51 +1207,7 @@ impl Machine for Sega32xMachine {
             cycles = cycles.saturating_add(c);
             instrs = instrs.saturating_add(1);
 
-            let master = c.saturating_mul(SEGA32X_M68K_CLOCK_DIV);
-
-            let total_z80 = self.z80_master_accum.saturating_add(master);
-            let z80_budget = total_z80 / SEGA32X_Z80_CLOCK_DIV;
-            self.z80_master_accum = total_z80 % SEGA32X_Z80_CLOCK_DIV;
-            if z80_budget > 0 && self.bus.md.z80_can_run() {
-                let mut zbus = Sega32xZ80BusView { bus: &mut self.bus };
-                let _ = self.z80.run_cycles(&mut zbus, z80_budget);
-            }
-
-            let total_sh2 = self
-                .sh2_master_accum
-                .saturating_add(master.saturating_mul(SEGA32X_SH2_MASTER_NUM));
-            let sh2_budget = total_sh2 / SEGA32X_SH2_MASTER_DEN;
-            self.sh2_master_accum = total_sh2 % SEGA32X_SH2_MASTER_DEN;
-            if sh2_budget > 0 && self.bus.mars.sh2_running() {
-                self.service_sh2_dreq();
-                let mut mbus = Sega32xSh2BusView {
-                    bus: &mut self.bus,
-                    is_slave: false,
-                };
-                let mut m_ran = 0u32;
-                while m_ran < sh2_budget {
-                    m_ran = m_ran.saturating_add(self.master_sh2.step(&mut mbus));
-                }
-                let mut sbus = Sega32xSh2BusView {
-                    bus: &mut self.bus,
-                    is_slave: true,
-                };
-                let mut s_ran = 0u32;
-                while s_ran < sh2_budget {
-                    s_ran = s_ran.saturating_add(self.slave_sh2.step(&mut sbus));
-                }
-                self.bus.vdp32x.tick_auto_fill(sh2_budget);
-                if self.bus.pwm.tick(sh2_budget) {
-                    self.bus.mars.raise_pwm_irq();
-                }
-                self.service_sh2_dreq();
-            }
-
-            self.bus.md.pending_audio_master_cycles = self
-                .bus
-                .md
-                .pending_audio_master_cycles
-                .saturating_add(master);
+            self.advance_sub_cpus_for_m68k_cycles(c);
 
             if has_mem_bp {
                 for &(cpu_id, addr, _, is_write) in &self.bus.md.step_mem_accesses {
@@ -1124,6 +1270,7 @@ impl Machine for Sega32xMachine {
         self.bus.md.step_mem_accesses.clear();
 
         let cycles = self.m68k.step(&mut self.bus);
+        self.advance_sub_cpus_for_m68k_cycles(cycles);
         self.bus.md.track_mem_access = false;
 
         if let Some(p) = probe {
@@ -1132,12 +1279,6 @@ impl Machine for Sega32xMachine {
             }
         }
 
-        let master = cycles.saturating_mul(SEGA32X_M68K_CLOCK_DIV);
-        self.bus.md.pending_audio_master_cycles = self
-            .bus
-            .md
-            .pending_audio_master_cycles
-            .saturating_add(master);
         self.bus.catch_up_audio();
         let _ = self.bus.md.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 

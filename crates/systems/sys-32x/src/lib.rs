@@ -31,11 +31,13 @@ pub mod smoke_rom;
 pub mod vdp;
 
 pub use boot::{
-    build_hle_sh2_boot_rom, BootRomSet, MarsHeader, HLE_MASTER_INITIAL_SP, HLE_SLAVE_INITIAL_SP,
+    build_hle_icd_mars_master_boot_rom, build_hle_icd_mars_slave_boot_rom, build_hle_sh2_boot_rom,
+    compute_rom_checksum, BootRomSet, MarsHeader, HLE_MASTER_INITIAL_SP, HLE_SLAVE_INITIAL_SP,
 };
 pub use bus::{
     dirty_page_base, Sega32xBus, Sega32xSh2BusView, Sega32xSh2PeekBus, Sega32xZ80BusView,
-    Sega32xZ80PeekBus, SEGA32X_MAIN_RAM_PAGES, SEGA32X_MAIN_RAM_TOTAL_BYTES,
+    Sega32xZ80PeekBus, BUS_WRITER_EXTERNAL, BUS_WRITER_MASTER, BUS_WRITER_SLAVE,
+    SEGA32X_MAIN_RAM_PAGES, SEGA32X_MAIN_RAM_TOTAL_BYTES, SEGA32X_SDRAM_PAGES,
 };
 pub use debug::SEGA32X_MEMORY_REGIONS;
 pub use machine::{Sega32xMachine, SEGA32X_SCHEMA_VERSION};

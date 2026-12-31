@@ -19,12 +19,13 @@
 use std::time::Instant;
 
 use wasmulator_32x::{
-    build_synthetic_32x_smoke_rom, firmware_ids, irq_bit, irq_level, media_slots, parse_32x_region,
-    rgb555_to_rgba, smoke_addrs, BitmapMode, MarsRegs, Sega32xConfig, Sega32xMachine, Sega32xPwm,
-    Sega32xRegion, Sega32xVdp, Sega32xVideoOptions, Wasmulator32x, SEGA32X_BOOT_G_BYTES,
-    SEGA32X_BOOT_M_BYTES, SEGA32X_BOOT_S_BYTES, SEGA32X_DISPLAY_MAX_HEIGHT,
-    SEGA32X_DISPLAY_MAX_WIDTH, SEGA32X_MEMORY_REGIONS, SEGA32X_NTSC_FPS_DEN, SEGA32X_NTSC_FPS_NUM,
-    SEGA32X_PAL_FPS_DEN, SEGA32X_PAL_FPS_NUM, SEGA32X_SCHEMA_VERSION,
+    build_synthetic_32x_smoke_rom, compute_rom_checksum, firmware_ids, irq_bit, irq_level,
+    media_slots, parse_32x_region, rgb555_to_rgba, smoke_addrs, BitmapMode, MarsHeader, MarsRegs,
+    Sega32xConfig, Sega32xMachine, Sega32xPwm, Sega32xRegion, Sega32xVdp, Sega32xVideoOptions,
+    Sh2Asm, Wasmulator32x, SEGA32X_BOOT_G_BYTES, SEGA32X_BOOT_M_BYTES, SEGA32X_BOOT_S_BYTES,
+    SEGA32X_DISPLAY_MAX_HEIGHT, SEGA32X_DISPLAY_MAX_WIDTH, SEGA32X_MEMORY_REGIONS,
+    SEGA32X_NTSC_FPS_DEN, SEGA32X_NTSC_FPS_NUM, SEGA32X_PAL_FPS_DEN, SEGA32X_PAL_FPS_NUM,
+    SEGA32X_SCHEMA_VERSION,
 };
 use wasmulator_core_api::{
     button_bits, BreakpointKind, CpuTraceRecord, DebugInspector, DebugProbe, FrameContext,
@@ -1207,4 +1208,473 @@ fn step_instruction_debug_probe_step_cycles_and_release_throughput() {
             "release native Sega 32X throughput {fps:.1} FPS below 600 FPS (10x realtime)"
         );
     }
+}
+
+#[test]
+fn icd_mars_hle_handshake_comm8_checksum_m_ok_s_ok_and_32x_g_vectors() {
+    // Synthesize a clean-room `ICD_MARS`-protocol `.32x` ROM exercising:
+    // 1. Cold start holding SH-2s in reset (`ADEN=0, RES=0, REN=1`).
+    // 2. 68k verifying `REN=1` while `RES=0`, setting `ADEN=1, RES=0`, then `RES 0->1`.
+    // 3. HLE `32x-m` copying SDRAM, writing 16-bit ROM checksum to `COMM8`, waiting for 68k to
+    //    verify `COMM8 == ROM[0x18E]` and clear `COMM8 = 0`, writing `'M_OK'` to `COMM0..2`, and
+    //    jumping to `master_entry_pc` with `VBR = master_vbr` and `SR = 0xF0`.
+    // 4. HLE `32x-s` syncing on `COMM8`, writing `'S_OK'` to `COMM4..6`, and jumping to
+    //    `slave_entry_pc` with `VBR = slave_vbr` and `SR = 0xF0`.
+    // 5. HLE `32x-g` vector table mapping `i = 2..=63` (`0x78` VBlank -> `0x0088_02AE`) cleanly!
+    const ROM_SIZE: usize = 65_536;
+    const MASTER_ENTRY: u32 = 0x0600_0100;
+    const SLAVE_ENTRY: u32 = 0x0600_0200;
+    const MASTER_VBR: u32 = 0x0600_0040;
+    const SLAVE_VBR: u32 = 0x0600_0080;
+
+    let mut rom = vec![0u8; ROM_SIZE];
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    };
+    let put32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+
+    // Vectors: SP = 0x0100_0000, Reset & all exception slots = 0x0000_03F0 (like real 32X ROMs)
+    put32(&mut rom, 0x00, 0x0100_0000);
+    for i in 1..64usize {
+        put32(&mut rom, i * 4, 0x0000_03F0);
+    }
+
+    // Standard header
+    rom[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
+    put32(&mut rom, 0x1A0, 0x0000_0000);
+    put32(&mut rom, 0x1A4, (ROM_SIZE - 1) as u32);
+    rom[0x1F0..0x1F3].copy_from_slice(b"JUE");
+
+    // 68k 6-byte jump table at 0x0200 (VBlank vector 0x78 -> 0x0088_02AE -> JMP $00880880)
+    put16(&mut rom, 0x200, 0x4EF9);
+    put32(&mut rom, 0x202, 0x0088_0800);
+    put16(&mut rom, 0x2AE, 0x4EF9);
+    put32(&mut rom, 0x2B0, 0x0088_0880);
+
+    // MARS header (`0x3C0..0x3EF`)
+    rom[0x3C0..0x3D0].copy_from_slice(b"CLEAN ICD TEST  ");
+    put32(&mut rom, 0x3D4, 0x0000_2000); // SDRAM src
+    put32(&mut rom, 0x3D8, 0x0600_0000); // SDRAM dst
+    put32(&mut rom, 0x3DC, 0x0000_0400); // SDRAM len
+    put32(&mut rom, 0x3E0, MASTER_ENTRY);
+    put32(&mut rom, 0x3E4, SLAVE_ENTRY);
+    put32(&mut rom, 0x3E8, MASTER_VBR);
+    put32(&mut rom, 0x3EC, SLAVE_VBR);
+
+    // 68k ICD_MARS entry at 0x03F0
+    let mut c3f0: Vec<u16> = Vec::new();
+    // MOVE.L #0, $00A15128 (clear COMM8..10)
+    c3f0.extend_from_slice(&[0x23FC, 0x0000, 0x0000, 0x00A1, 0x5128]);
+    // BTST #7, $00A15101; BEQ -10 (verify REN == 1 while RES == 0)
+    c3f0.extend_from_slice(&[0x0839, 0x0007, 0x00A1, 0x5101, 0x67F6]);
+    // MOVE.B #$01, $00A15101 (ADEN=1, RES=0)
+    c3f0.extend_from_slice(&[0x13FC, 0x0001, 0x00A1, 0x5101]);
+    // BTST #7, $00A15101; BEQ -10 (verify REN stays 1 after writing RES=0!)
+    c3f0.extend_from_slice(&[0x0839, 0x0007, 0x00A1, 0x5101, 0x67F6]);
+    // JMP $00880440
+    c3f0.extend_from_slice(&[0x4EF9, 0x0088, 0x0440]);
+    for (idx, &w) in c3f0.iter().enumerate() {
+        put16(&mut rom, 0x3F0 + idx * 2, w);
+    }
+
+    // 68k handshake + VBlank setup at 0x0440 (executed via $0088_0440)
+    let mut c440: Vec<u16> = Vec::new();
+    // Clear COMM0..6
+    c440.extend_from_slice(&[0x23FC, 0x0000, 0x0000, 0x00A1, 0x5120]);
+    c440.extend_from_slice(&[0x23FC, 0x0000, 0x0000, 0x00A1, 0x5124]);
+    // Release SH-2s: ADEN=1, RES=1 (`RES 0->1`)
+    c440.extend_from_slice(&[0x13FC, 0x0003, 0x00A1, 0x5101]);
+    // Load expected checksum ROM[0x18E] into D6
+    c440.extend_from_slice(&[0x3C39, 0x0088, 0x018E]);
+    // Poll COMM8 ($A15128) until non-zero
+    c440.extend_from_slice(&[0x3439, 0x00A1, 0x5128, 0x67F8]);
+    // Compare COMM8 == D6; hang if mismatch (`CMP.W D6, D2; BEQ +2; BRA -2`)
+    c440.extend_from_slice(&[0xB446, 0x6702, 0x60FE]);
+    // Clear COMM8..14 -> releases HLE 32x-m & 32x-s!
+    c440.extend_from_slice(&[0x23FC, 0x0000, 0x0000, 0x00A1, 0x5128]);
+    c440.extend_from_slice(&[0x23FC, 0x0000, 0x0000, 0x00A1, 0x512C]);
+    // Wait for COMM0..2 == 'M_OK' (`0x4D5F_4F4B`)
+    c440.extend_from_slice(&[0x0CB9, 0x4D5F, 0x4F4B, 0x00A1, 0x5120, 0x66F4]);
+    // Record M_OK marker at WRAM $FF0100
+    c440.extend_from_slice(&[0x33FC, 0x1111, 0x00FF, 0x0100]);
+    // Wait for COMM4..6 == 'S_OK' (`0x535F_4F4B`)
+    c440.extend_from_slice(&[0x0CB9, 0x535F, 0x4F4B, 0x00A1, 0x5124, 0x66F4]);
+    // Record S_OK marker at WRAM $FF0102
+    c440.extend_from_slice(&[0x33FC, 0x2222, 0x00FF, 0x0102]);
+    // Enable MD VDP VINT ($C00004 = $8164) & unmask 68k IRQs (`STOP #$2000; BRA -6`)
+    c440.extend_from_slice(&[0x33FC, 0x8164, 0x00C0, 0x0004, 0x4E72, 0x2000, 0x60FA]);
+    for (idx, &w) in c440.iter().enumerate() {
+        put16(&mut rom, 0x440 + idx * 2, w);
+    }
+
+    // 68k VBlank ISR at 0x0880 (entered via HLE 32x-g vector 0x78 -> 0x0088_02AE)
+    put16(&mut rom, 0x880, 0x5279); // ADDQ.W #1, $00FF0104
+    put32(&mut rom, 0x882, 0x00FF_0104);
+    put16(&mut rom, 0x886, 0x4E73); // RTE
+
+    // Master SH-2 code in SDRAM image (`0x2100` -> `0x0600_0100`):
+    // Records entry SR -> 0x2600_0300, entry VBR -> 0x2600_0304, sentinel -> 0x2600_0308, then SLEEP
+    let mut m_asm = Sh2Asm::new(MASTER_ENTRY);
+    m_asm.mov_l_imm(1, 0x2600_0300);
+    m_asm.w16(0x0002); // STC SR, R0
+    m_asm.mov_l_store(0, 1);
+    m_asm.w16(0x0022); // STC VBR, R0
+    m_asm.mov_l_store_disp(0, 1, 1);
+    m_asm.mov_l_imm(0, 0x4D41_5253);
+    m_asm.mov_l_store_disp(0, 2, 1);
+    let m_halt = m_asm.pc();
+    m_asm.sleep();
+    m_asm.bra_to(m_halt);
+    m_asm.nop();
+    m_asm.flush_literals();
+    rom[0x2100..0x2100 + m_asm.buf.len()].copy_from_slice(&m_asm.buf);
+
+    // Slave SH-2 code in SDRAM image (`0x2200` -> `0x0600_0200`):
+    // Records entry SR -> 0x2600_0310, entry VBR -> 0x2600_0314, sentinel -> 0x2600_0318, then SLEEP
+    let mut s_asm = Sh2Asm::new(SLAVE_ENTRY);
+    s_asm.mov_l_imm(1, 0x2600_0310);
+    s_asm.w16(0x0002); // STC SR, R0
+    s_asm.mov_l_store(0, 1);
+    s_asm.w16(0x0022); // STC VBR, R0
+    s_asm.mov_l_store_disp(0, 1, 1);
+    s_asm.mov_l_imm(0, 0x534C_5621);
+    s_asm.mov_l_store_disp(0, 2, 1);
+    let s_halt = s_asm.pc();
+    s_asm.sleep();
+    s_asm.bra_to(s_halt);
+    s_asm.nop();
+    s_asm.flush_literals();
+    rom[0x2200..0x2200 + s_asm.buf.len()].copy_from_slice(&s_asm.buf);
+
+    // Compute and write valid 16-bit ROM checksum at 0x18E
+    let csum = compute_rom_checksum(&rom);
+    assert_ne!(csum, 0);
+    put16(&mut rom, 0x18E, csum);
+
+    let hdr = MarsHeader::parse(&rom);
+    assert!(hdr.is_32x);
+    assert!(hdr.has_icd_mars, "must detect ICD_MARS protocol ROM");
+    assert_eq!(hdr.rom_checksum, csum);
+
+    let mut machine = Sega32xMachine::new();
+    machine.load_cartridge_bytes(&rom).unwrap();
+
+    // At cold reset (before 68k runs), SH-2s must be held in reset with REN=1!
+    assert!(!machine.bus().mars.aden);
+    assert!(!machine.bus().mars.res);
+    assert!(machine.bus().mars.ren);
+    assert!(!machine.bus().mars.sh2_running());
+
+    // Run 6 frames with ZERO BYO boot ROMs
+    let mut fb = make_fb();
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+    for _ in 0..6 {
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+    }
+
+    // Verify full 68k <-> Master SH-2 <-> Slave SH-2 handshake succeeded!
+    let wram = machine.bus().md.m68k_ram();
+    assert_eq!(read_be16(wram, 0x0100), 0x1111, "68k observed 'M_OK'");
+    assert_eq!(read_be16(wram, 0x0102), 0x2222, "68k observed 'S_OK'");
+    assert!(
+        read_be16(wram, 0x0104) >= 4,
+        "68k VBlank IRQ must route via HLE 32x-g vector 0x78 -> 0x0088_02AE, got {}",
+        read_be16(wram, 0x0104)
+    );
+
+    // Verify Master & Slave SH-2 entry SR == 0xF0, VBR == header VBR, and SDRAM execution!
+    let sdram = machine.bus().sdram.as_slice();
+    assert_eq!(read_be32(sdram, 0x0300) & 0xF0, 0xF0, "Master entry SR=0xF0");
+    assert_eq!(read_be32(sdram, 0x0304), MASTER_VBR, "Master entry VBR");
+    assert_eq!(read_be32(sdram, 0x0308), 0x4D41_5253, "Master ran SDRAM");
+    assert_eq!(read_be32(sdram, 0x0310) & 0xF0, 0xF0, "Slave entry SR=0xF0");
+    assert_eq!(read_be32(sdram, 0x0314), SLAVE_VBR, "Slave entry VBR");
+    assert_eq!(read_be32(sdram, 0x0318), 0x534C_5621, "Slave ran SDRAM");
+
+    // Verify HLE 32x-g vector table directly (`0x78` -> `0x0088_02AE`, `0x08` -> `0x0088_0206`)
+    let vblank_hi = machine.bus_mut().read16(0x0000_0078);
+    let vblank_lo = machine.bus_mut().read16(0x0000_007A);
+    assert_eq!(
+        (u32::from(vblank_hi) << 16) | u32::from(vblank_lo),
+        0x0088_02AE
+    );
+    let buserr_hi = machine.bus_mut().read16(0x0000_0008);
+    let buserr_lo = machine.bus_mut().read16(0x0000_000A);
+    assert_eq!(
+        (u32::from(buserr_hi) << 16) | u32::from(buserr_lo),
+        0x0088_0206
+    );
+    // When RV=1, 0x78 reverts to raw cartridge ROM (`0x0000_03F0`)
+    machine.bus_mut().write16(0x00A1_5106, 0x0001);
+    let raw_hi = machine.bus_mut().read16(0x0000_0078);
+    let raw_lo = machine.bus_mut().read16(0x0000_007A);
+    assert_eq!((u32::from(raw_hi) << 16) | u32::from(raw_lo), 0x0000_03F0);
+}
+
+#[test]
+fn mars_ren_status_is_independent_of_res() {
+    let mut mars = MarsRegs::new();
+    mars.reset_boot(false, false);
+    assert!(mars.ren, "REN starts 1 even while RES=0");
+    assert!(!mars.res);
+    assert!(!mars.sh2_running());
+    assert_ne!(mars.read_m68k16(0x00) & 0x0080, 0, "bit 7 REN == 1");
+    assert_eq!(mars.read_m68k16(0x00) & 0x0002, 0, "bit 1 RES == 0");
+
+    // Writing ADEN=1, RES=0 via both 8-bit and 16-bit accesses keeps REN=1!
+    mars.write_m68k8(0x01, 0x01);
+    assert!(mars.aden);
+    assert!(!mars.res);
+    assert!(mars.ren, "8-bit write with RES=0 must keep REN=1");
+    assert!(!mars.sh2_running());
+
+    mars.write_m68k16(0x00, 0x0001);
+    assert!(!mars.res);
+    assert!(mars.ren, "16-bit write with RES=0 must keep REN=1");
+    assert!(!mars.sh2_reset_strobe);
+
+    // Transitioning RES 0 -> 1 asserts sh2_reset_strobe and starts SH-2s!
+    mars.write_m68k8(0x01, 0x03);
+    assert!(mars.res);
+    assert!(mars.ren);
+    assert!(mars.sh2_reset_strobe);
+    assert!(mars.sh2_running());
+}
+
+#[cfg(feature = "native-jit")]
+#[test]
+fn sdram_subpage_64b_smc_isolation_prevents_same_page_data_thrash() {
+    // Mirrors Tideline GT: hot Master SH-2 code at `0x0600_38C4` (page 3, sub-page 35) while
+    // Slave SH-2 repeatedly writes per-frame sync data to `0x2600_3940` (SAME 4 KiB page 3,
+    // disjoint 64-byte sub-page 37). Must incur ZERO false Cranelift SMC invalidations!
+    // Then Slave writes directly to `0x2600_38C4` (sub-page 35) -> MUST invalidate!
+    const ROM_SIZE: usize = 65_536;
+    const CODE_ADDR: u32 = 0x0600_38C4;
+    const DATA_ADDR: u32 = 0x2600_3940;
+    const SLAVE_CODE: u32 = 0x0600_4000;
+
+    let mut rom = vec![0u8; ROM_SIZE];
+    let put16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    };
+    let put32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+
+    put32(&mut rom, 0x00, 0x00FF_FE00);
+    put32(&mut rom, 0x04, 0x0000_0400);
+    rom[0x100..0x110].copy_from_slice(b"SEGA 32X        ");
+    rom[0x3C0..0x3D0].copy_from_slice(b"SMC SUBPAGE TEST");
+    put32(&mut rom, 0x3D4, 0x0000_2000);
+    put32(&mut rom, 0x3D8, 0x0600_0000);
+    put32(&mut rom, 0x3DC, 0x0000_5000);
+    put32(&mut rom, 0x3E0, CODE_ADDR);
+    put32(&mut rom, 0x3E4, SLAVE_CODE);
+    put32(&mut rom, 0x3E8, 0x0600_0000);
+    put32(&mut rom, 0x3EC, 0x0600_0000);
+
+    // 68k: idle loop (`BRA -2`)
+    put16(&mut rom, 0x400, 0x60FE);
+
+    // Master SH-2 hot loop at 0x0600_38C4 (within sub-page 0x0600_38C0..=0x0600_38FF):
+    // Increments R5 in a tight loop and writes R5 to 0x2600_3944 (same page, disjoint sub-page 37!)
+    let mut m_asm = Sh2Asm::new(CODE_ADDR);
+    m_asm.mov_imm(5, 0);
+    m_asm.mov_l_imm(6, DATA_ADDR + 4);
+    let m_loop = m_asm.pc();
+    m_asm.add_imm(5, 1);
+    m_asm.mov_l_store(5, 6);
+    m_asm.bra_to(m_loop);
+    m_asm.nop();
+    m_asm.flush_literals();
+    assert!(
+        m_asm.pc() <= 0x0600_3900,
+        "Master code + literals must stay inside sub-page 35 (0x38C0..0x38FF)"
+    );
+    rom[0x2000 + 0x38C4..0x2000 + 0x38C4 + m_asm.buf.len()].copy_from_slice(&m_asm.buf);
+
+    // Slave SH-2 loop at 0x0600_4000: repeatedly writes a counter to DATA_ADDR (`0x2600_3940`)
+    let mut s_asm = Sh2Asm::new(SLAVE_CODE);
+    s_asm.mov_imm(2, 0);
+    s_asm.mov_l_imm(3, DATA_ADDR);
+    let s_loop = s_asm.pc();
+    s_asm.add_imm(2, 1);
+    s_asm.mov_l_store(2, 3);
+    s_asm.bra_to(s_loop);
+    s_asm.nop();
+    s_asm.flush_literals();
+    rom[0x2000 + 0x4000..0x2000 + 0x4000 + s_asm.buf.len()].copy_from_slice(&s_asm.buf);
+
+    let mut machine = Sega32xMachine::new();
+    machine.set_use_native_jit(true);
+    machine.load_cartridge_bytes(&rom).unwrap();
+
+    let mut fb = make_fb();
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+    for _ in 0..3 {
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+    }
+
+    assert!(
+        read_be32(machine.bus().sdram.as_slice(), 0x3940) > 100,
+        "Slave must hammer same-page data at 0x0600_3940"
+    );
+    assert!(
+        read_be32(machine.bus().sdram.as_slice(), 0x3944) > 100,
+        "Master must hammer same-page data at 0x0600_3944"
+    );
+
+    if machine.master_native_jit().is_native_active() {
+        let stats = machine.master_native_jit().stats();
+        assert!(stats.jit_hits > 0, "Master hot loop must compile in NJIT");
+        assert_eq!(
+            stats.native_cache.smc_invalidations, 0,
+            "disjoint 64B sub-page writes on the same 4 KiB page must cause ZERO SMC invalidations"
+        );
+
+        // Now write directly into Master's active code sub-page (0x0600_38C4) as Slave -> MUST invalidate!
+        let nop_word = 0x0009u16;
+        machine.bus_mut().sh2_write16(CODE_ADDR + 4, nop_word, true);
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        machine.run_frame(&mut ctx).unwrap();
+
+        assert!(
+            machine.master_native_jit().stats().native_cache.smc_invalidations > 0,
+            "same-64B-subpage code write MUST invalidate Master's compiled block"
+        );
+    }
+}
+
+#[test]
+fn pwm_single_channel_dreq1_paces_one_unit_per_tm_pulse() {
+    let mut machine = Sega32xMachine::new();
+    // Configure Left-only PWM (`LMD = 01`, `RMD = 00`, `RTP = 1`, `TM = 1`), PWMCYCLE = 101 (period = 100)
+    machine.bus_mut().pwm.write_reg16(0x02, 101);
+    machine.bus_mut().pwm.write_reg16(0x00, 0x0181);
+    assert!(
+        !machine.bus().pwm.dreq1_asserted(),
+        "DREQ1 not asserted before TM pulse"
+    );
+
+    // Populate 16 source samples in SDRAM at 0x0600_3400
+    for i in 0..16usize {
+        let w = (0x0100 + i * 16) as u16;
+        machine.bus_mut().sdram[0x3400 + i * 2..0x3400 + i * 2 + 2]
+            .copy_from_slice(&w.to_be_bytes());
+    }
+
+    // Arm Slave SH-2 DMAC Channel 1 (`SAR1 = 0x2600_3400`, `DAR1 = 0x2000_4034` PWMLCH,
+    // `TCR1 = 16`, 16-bit src-inc dst-fixed external DREQ1)
+    {
+        let st = machine.slave_sh2_mut().state_mut();
+        st.periph.dmac.channels[1].sar = 0x2600_3400;
+        st.periph.dmac.channels[1].dar = 0x2000_4034;
+        st.periph.dmac.channels[1].tcr = 16;
+        st.periph.dmac.channels[1].chcr = 0x1401; // SM=1 (src inc), DM=0 (dst fixed), TS=1 (16-bit), DE=1
+        st.periph.dmac.dmaor = 1;
+    }
+
+    // Tick ONE TM pulse -> DREQ1 asserts -> service_sh2_dreq transfers EXACTLY 1 word (no runaway!)
+    assert!(machine.bus_mut().pwm.tick(100));
+    assert!(machine.bus().pwm.dreq1_asserted());
+    machine.service_sh2_dreq();
+
+    assert_eq!(
+        machine.slave_sh2().periph().dmac.channels[1].tcr,
+        15,
+        "single-channel RTP must pace 1 DMAC transfer per TM pulse (not drain TCR1!)"
+    );
+    assert!(
+        !machine.bus().pwm.dreq1_asserted(),
+        "DREQ1 must clear after servicing the TM pulse"
+    );
+    assert_eq!(machine.bus().pwm.left_fifo.len(), 1);
+    assert!(machine.bus().pwm.right_fifo.is_empty());
+
+    // Also verify filling only the active Left FIFO clears DREQ1 even when Right FIFO is empty!
+    assert!(machine.bus_mut().pwm.tick(100)); // pops 1 (len 0), asserts DREQ1
+    assert!(machine.bus().pwm.dreq1_asserted());
+    machine.bus_mut().pwm.write_reg16(0x04, 0x0110);
+    machine.bus_mut().pwm.write_reg16(0x04, 0x0120);
+    machine.bus_mut().pwm.write_reg16(0x04, 0x0130); // Left FIFO now FULL (3/3)
+    assert!(
+        !machine.bus().pwm.dreq1_asserted(),
+        "DREQ1 must deassert when all active channels (LMD=01, RMD=00) are full"
+    );
+}
+
+#[test]
+fn step_instruction_advances_sh2_autofill_and_pwm() {
+    let mut machine = Sega32xMachine::new();
+    let mut fb = make_fb();
+    let mut audio = NullAudioSink::new();
+    let input = InputFrame::neutral();
+
+    // Trigger a short SuperVDP Auto-Fill (`AFLR = 3` -> `fen_busy_cycles = 7 + 3*4 = 19`) and enable PWM
+    machine.bus_mut().vdp32x.write_reg16(0x04, 3);
+    machine.bus_mut().vdp32x.write_reg16(0x06, 0x0100);
+    machine.bus_mut().vdp32x.write_reg16(0x08, 0xABCD);
+    assert!(machine.bus().vdp32x.fen_busy_cycles > 0);
+    machine.bus_mut().pwm.write_reg16(0x02, 50);
+    machine.bus_mut().pwm.write_reg16(0x00, 0x0105);
+
+    let m_cyc_before = machine.master_sh2().cycles();
+    let s_cyc_before = machine.slave_sh2().cycles();
+
+    for _ in 0..8 {
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        let st = machine.step_instruction(&mut ctx, None).unwrap();
+        assert_eq!(st.instructions_executed, 1);
+    }
+
+    assert_eq!(
+        machine.bus().vdp32x.fen_busy_cycles,
+        0,
+        "step_instruction must drain SuperVDP Auto-Fill fen_busy_cycles instead of freezing"
+    );
+    assert!(
+        machine.master_sh2().cycles() > m_cyc_before,
+        "step_instruction must advance Master SH-2"
+    );
+    assert!(
+        machine.slave_sh2().cycles() > s_cyc_before,
+        "step_instruction must advance Slave SH-2"
+    );
+}
+
+#[test]
+fn supervdp_dram_ignores_8bit_zero_writes_while_allowing_16bit_and_32bit_zero() {
+    let mut v32 = Sega32xVdp::new(false, false);
+    v32.write_dram16(0x0400, 0x1234);
+    assert_eq!(v32.read_dram16(0x0400), 0x1234);
+
+    // 8-bit 0x00 writes to normal DRAM must be ignored (per real 32X SuperVDP hardware)
+    v32.write_dram8(0x0400, 0x00);
+    v32.write_dram8(0x0401, 0x00);
+    assert_eq!(
+        v32.read_dram16(0x0400),
+        0x1234,
+        "8-bit 0x00 writes to normal DRAM must be ignored"
+    );
+
+    // Non-zero 8-bit writes still commit normally
+    v32.write_dram8(0x0400, 0x56);
+    assert_eq!(v32.read_dram16(0x0400), 0x5634);
+
+    // 16-bit and 32-bit writes DO store 0x00 into normal DRAM
+    v32.write_dram16(0x0400, 0x0000);
+    assert_eq!(v32.read_dram16(0x0400), 0x0000);
+
+    v32.write_dram32(0x0404, 0xDEAD_BEEF);
+    v32.write_dram32(0x0404, 0x0000_0000);
+    assert_eq!(v32.read_dram32(0x0404), 0x0000_0000);
 }

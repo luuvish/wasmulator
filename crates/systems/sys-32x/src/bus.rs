@@ -41,6 +41,19 @@ pub mod dirty_page_base {
     pub const Z80_RAM: usize = 144; // 2 pages (144..146)
 }
 
+/// Number of 4 KiB pages in 256 KiB 32X SDRAM (`64` pages, each containing `64 × 64 B` sub-pages).
+pub const SEGA32X_SDRAM_PAGES: usize = SEGA32X_SDRAM_BYTES / 4096;
+
+/// Bus writer identity tags for per-writer 64-byte sub-page SDRAM SMC invalidation:
+/// - `BUS_WRITER_EXTERNAL`: DMAC, HLE boot copy, debugger, cheats -> flush BOTH Master & Slave.
+/// - `BUS_WRITER_MASTER`: Master SH-2 store (Master's own executor already tracks exact byte span)
+///   -> flush Slave only.
+/// - `BUS_WRITER_SLAVE`: Slave SH-2 store (Slave's own executor already tracks exact byte span)
+///   -> flush Master only.
+pub const BUS_WRITER_EXTERNAL: u8 = 0;
+pub const BUS_WRITER_MASTER: u8 = 1;
+pub const BUS_WRITER_SLAVE: u8 = 2;
+
 /// Complete Sega 32X Quad-CPU system bus composing `MdBus` + MARS + SuperVDP + PWM + 256 KiB SDRAM.
 pub struct Sega32xBus {
     /// Reused Mega Drive bus (`68k WRAM`, `Z80 RAM`, `MdCartridge`, `MdVdp`, `MdAudio`, `MdIoController`).
@@ -60,8 +73,16 @@ pub struct Sega32xBus {
 
     /// 64-bit dirty-page bitmask for `256 KiB` SDRAM (`64` × `4 KiB` pages) for Rewind.
     pub sdram_dirty_pages: u64,
-    /// 64-bit SMC-invalidation bitmask for `256 KiB` SDRAM (flushed to Master & Slave SH-2 caches!).
-    pub sdram_smc_pages: u64,
+    /// Per-writer 64-byte sub-page SDRAM SMC bitsets for Master SH-2 (`64` pages × `64` lines/page):
+    /// `smc_master_pages` bit `p` is set iff `smc_master_subpages[p] != 0`.
+    pub smc_master_pages: u64,
+    pub smc_master_subpages: [u64; SEGA32X_SDRAM_PAGES],
+    /// Per-writer 64-byte sub-page SDRAM SMC bitsets for Slave SH-2 (`64` pages × `64` lines/page):
+    /// `smc_slave_pages` bit `p` is set iff `smc_slave_subpages[p] != 0`.
+    pub smc_slave_pages: u64,
+    pub smc_slave_subpages: [u64; SEGA32X_SDRAM_PAGES],
+    /// Active SDRAM writer tag (`BUS_WRITER_EXTERNAL`, `BUS_WRITER_MASTER`, or `BUS_WRITER_SLAVE`).
+    pub active_writer: u8,
     /// 2-bit dirty-page bitmask for `8 KiB` Z80 RAM (`2` × `4 KiB` pages) for Rewind.
     pub z80_dirty_pages: u8,
     /// Flag raised whenever 68k writes to DREQ FIFO (`0xA15112`) so scheduler pumps DMAC promptly.
@@ -87,7 +108,11 @@ impl Sega32xBus {
             boot_roms: BootRomSet::new(),
             mars_header: MarsHeader::default(),
             sdram_dirty_pages: u64::MAX,
-            sdram_smc_pages: u64::MAX,
+            smc_master_pages: 0,
+            smc_master_subpages: [0; SEGA32X_SDRAM_PAGES],
+            smc_slave_pages: 0,
+            smc_slave_subpages: [0; SEGA32X_SDRAM_PAGES],
+            active_writer: BUS_WRITER_EXTERNAL,
             z80_dirty_pages: 0x03,
             dreq_fifo_pushed: false,
             sync_event_flagged: false,
@@ -100,22 +125,34 @@ impl Sega32xBus {
         if hard {
             self.sdram.fill(0);
             self.sdram_dirty_pages = u64::MAX;
-            self.sdram_smc_pages = u64::MAX;
             self.z80_dirty_pages = 0x03;
         }
+        self.clear_sdram_smc();
+        self.active_writer = BUS_WRITER_EXTERNAL;
         self.vdp32x.reset(self.md.effective_region.is_pal());
         self.pwm.reset();
-        // In clean-room HLE mode (no BYO 32x-g), start with ADEN=1 for .32x cartridges so
-        // 68k + Master/Slave SH-2 cold-boot directly into cartridge code; with BYO 32x-g,
-        // 32x-g itself enables ADEN during its boot sequence.
-        let hle_32x_active = self.mars_header.is_32x && !self.boot_roms.has_byo_g();
-        self.mars.reset(hle_32x_active);
+        // - For real `ICD_MARS` ROMs or when BYO `32x-g` is mounted: hold SH-2s in reset at cold
+        //   start (`ADEN = 0, RES = 0, REN = 1`) so 68k `ICD_MARS` runs `$03F0..$8806F8` cleanly
+        //   before releasing `RES 0 -> 1`!
+        // - For synthetic direct-boot `.32x` ROMs (`smoke_rom.rs`, `has_icd_mars == false`) without
+        //   BYO `32x-g`: preserve direct cold-boot fallback (`ADEN = 1, RES = 1, REN = 1`).
+        if self.mars_header.has_icd_mars || self.boot_roms.has_byo_g() {
+            self.mars.reset_boot(false, false);
+        } else {
+            self.mars.reset(self.mars_header.is_32x);
+        }
         if let Some(cart) = self.md.cartridge() {
-            // Initialize MARS 68k HINT vector from cartridge's 0x70 vector slot.
-            self.mars.m68k_hint_vector = cart.read_rom32(0x70);
+            // Initialize MARS 68k HINT vector: HLE `32x-g` defaults to `0x0088_02A2` on `ICD_MARS`
+            // ROMs; synthetic / non-ICD_MARS ROMs read directly from cartridge `0x70`.
+            self.mars.m68k_hint_vector =
+                if self.mars_header.has_icd_mars && !self.boot_roms.has_byo_g() {
+                    0x0088_02A2
+                } else {
+                    cart.read_rom32(0x70)
+                };
             self.mars.m68k_hint_vector_written = false;
             self.boot_roms.rebuild_hle_from_header(&self.mars_header);
-            // If neither BYO 32x-m nor 32x-g handles SDRAM copying, perform clean-room HLE copy!
+            // If BYO `32x-m` is not mounted, perform clean-room HLE initial ROM -> SDRAM copy.
             if self.mars_header.is_32x && !self.boot_roms.has_byo_m() {
                 if let Some((dst, len)) = self
                     .mars_header
@@ -131,24 +168,54 @@ impl Sega32xBus {
     }
 
     #[inline]
+    pub fn clear_sdram_smc(&mut self) {
+        self.smc_master_pages = 0;
+        self.smc_master_subpages = [0; SEGA32X_SDRAM_PAGES];
+        self.smc_slave_pages = 0;
+        self.smc_slave_subpages = [0; SEGA32X_SDRAM_PAGES];
+    }
+
+    #[inline]
     pub fn mark_sdram_dirty(&mut self, byte_off: usize) {
-        let page = (byte_off & (SEGA32X_SDRAM_BYTES - 1)) >> 12;
-        let bit = 1u64 << page;
-        self.sdram_dirty_pages |= bit;
-        self.sdram_smc_pages |= bit;
+        let masked = byte_off & (SEGA32X_SDRAM_BYTES - 1);
+        let page = masked >> 12;
+        let sub = (masked >> 6) & 63;
+        let page_bit = 1u64 << page;
+        let sub_bit = 1u64 << sub;
+        self.sdram_dirty_pages |= page_bit;
+        if self.active_writer != BUS_WRITER_MASTER {
+            self.smc_master_pages |= page_bit;
+            self.smc_master_subpages[page] |= sub_bit;
+        }
+        if self.active_writer != BUS_WRITER_SLAVE {
+            self.smc_slave_pages |= page_bit;
+            self.smc_slave_subpages[page] |= sub_bit;
+        }
     }
 
     pub fn mark_sdram_range_dirty(&mut self, start: usize, len: usize) {
         if len == 0 {
             return;
         }
-        let first_page = (start & (SEGA32X_SDRAM_BYTES - 1)) >> 12;
-        let end = (start + len - 1).min(SEGA32X_SDRAM_BYTES - 1);
-        let last_page = end >> 12;
-        for p in first_page..=last_page {
-            let bit = 1u64 << p;
-            self.sdram_dirty_pages |= bit;
-            self.sdram_smc_pages |= bit;
+        let first_off = start & (SEGA32X_SDRAM_BYTES - 1);
+        let last_off = (first_off + len - 1).min(SEGA32X_SDRAM_BYTES - 1);
+        let first_sub = first_off >> 6;
+        let last_sub = last_off >> 6;
+        let to_master = self.active_writer != BUS_WRITER_MASTER;
+        let to_slave = self.active_writer != BUS_WRITER_SLAVE;
+        for s in first_sub..=last_sub {
+            let page = s >> 6;
+            let page_bit = 1u64 << page;
+            let sub_bit = 1u64 << (s & 63);
+            self.sdram_dirty_pages |= page_bit;
+            if to_master {
+                self.smc_master_pages |= page_bit;
+                self.smc_master_subpages[page] |= sub_bit;
+            }
+            if to_slave {
+                self.smc_slave_pages |= page_bit;
+                self.smc_slave_subpages[page] |= sub_bit;
+            }
         }
     }
 
@@ -162,6 +229,28 @@ impl Sega32xBus {
 
     // ---- 68000 Address Decoding Helpers ----
 
+    /// Clean-room HLE `32x-g` 68k exception/IRQ vector redirect table (`0x000004..=0x0000FF`).
+    ///
+    /// When `RV == 0`, `byo_g.is_none()`, and an `ICD_MARS` cartridge is mounted:
+    /// - Reset PC (`0x000004..=0x000007`) routes to `0x0000_03F0` (`ICD_MARS` entry).
+    /// - Once `ADEN == 1`, vectors `i = 2..=63` (`0x000008..=0x0000FF`, except writable `0x70`
+    ///   when already written by guest) map to `0x0088_0200 + (i - 1) * 6` (e.g., VBlank `0x78`
+    ///   -> `0x0088_02AE`, HINT `0x70` -> `0x0088_02A2`).
+    #[inline]
+    fn hle_32x_g_vector(aden: bool, has_icd_mars: bool, a: u32) -> Option<u32> {
+        if !has_icd_mars {
+            return None;
+        }
+        if (0x04..=0x07).contains(&a) {
+            return Some(0x0000_03F0);
+        }
+        if aden && (0x08..0x100).contains(&a) {
+            let vec_idx = a >> 2;
+            return Some(0x0088_0200 + (vec_idx - 1) * 6);
+        }
+        None
+    }
+
     #[inline]
     fn read_m68k_low_rom8(&self, a: u32) -> u8 {
         if !self.mars.rv && a < 0x100 {
@@ -171,6 +260,12 @@ impl Sega32xBus {
             }
             if let Some(g) = self.boot_roms.byo_g.as_deref() {
                 return g[a as usize];
+            }
+            if let Some(vec_addr) =
+                Self::hle_32x_g_vector(self.mars.aden, self.mars_header.has_icd_mars, a)
+            {
+                let shift = (3 - (a & 3)) * 8;
+                return (vec_addr >> shift) as u8;
             }
         }
         if self.mars.rv {
@@ -193,6 +288,15 @@ impl Sega32xBus {
             if let Some(g) = self.boot_roms.byo_g.as_deref() {
                 let off = a as usize;
                 return u16::from_be_bytes([g[off], g[off + 1]]);
+            }
+            if let Some(vec_addr) =
+                Self::hle_32x_g_vector(self.mars.aden, self.mars_header.has_icd_mars, a)
+            {
+                return if (a & 2) == 0 {
+                    (vec_addr >> 16) as u16
+                } else {
+                    (vec_addr & 0xFFFF) as u16
+                };
             }
         }
         if self.mars.rv {
@@ -248,6 +352,8 @@ impl Sega32xBus {
         }
         // Snapshot the small metadata needed for `read_md_vdp_dma_src16` without aliasing `&mut self.md`.
         let rv = self.mars.rv;
+        let aden = self.mars.aden;
+        let has_icd_mars = self.mars_header.has_icd_mars;
         let fm = self.mars.fm;
         let rom_bank = self.mars.rom_bank;
         let hint_written = self.mars.m68k_hint_vector_written;
@@ -273,6 +379,13 @@ impl Sega32xBus {
                         } else if let Some(g) = byo_g {
                             let off = a as usize;
                             u16::from_be_bytes([g[off], g[off + 1]])
+                        } else if let Some(vec_addr) = Self::hle_32x_g_vector(aden, has_icd_mars, a)
+                        {
+                            if (a & 2) == 0 {
+                                (vec_addr >> 16) as u16
+                            } else {
+                                (vec_addr & 0xFFFF) as u16
+                            }
                         } else {
                             self.md.cart.as_ref().map_or(0xFFFF, |c| c.read16(a))
                         }
