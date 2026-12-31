@@ -17,6 +17,7 @@ import {
   type DcRegion,
   type DcRuntimeConfig,
   type DcVideoOptions,
+  type SystemSlug,
 } from "../abi/types.js";
 import {
   MemoryBlockDevice,
@@ -329,6 +330,7 @@ export interface DcGdiMatchResult<T extends { readonly name: string }> {
 
 export type DroppedMediaSelection<T extends { readonly name: string }> =
   | { readonly kind: "dc-gdi-bundle"; readonly gdiFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "saturn-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
   | { readonly kind: "single"; readonly file: T };
 
 export interface DcGdiTrackSource {
@@ -418,11 +420,16 @@ export function matchGdiTrackFiles<T extends { readonly name: string }>(
 }
 
 /**
- * Classifies a 1-or-more file selection/drop: if any `.gdi` file is present, groups it with
- * all companion track files into a Dreamcast multi-track `.gdi` bundle.
+ * Classifies a 1-or-more file selection/drop:
+ * - If any `.gdi` file is present, groups it with all companion track files into a Dreamcast
+ *   multi-track `.gdi` bundle.
+ * - When `activeSystem === "saturn"` and any `.cue` file is present, groups it with all
+ *   companion track files (`.bin`/`.iso`/`.wav`/`.raw`) into a Sega Saturn multi-track `.cue`
+ *   bundle (and catches lone `.cue` drops so raw ASCII text is never passed to `mount_media`).
  */
 export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
   files: readonly T[],
+  activeSystem?: SystemSlug,
 ): DroppedMediaSelection<T> | null {
   if (files.length === 0) return null;
   const gdiFile = files.find((f) => f.name.toLowerCase().endsWith(".gdi"));
@@ -432,6 +439,16 @@ export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
       gdiFile,
       companionFiles: files.filter((f) => f !== gdiFile),
     };
+  }
+  if (activeSystem === "saturn") {
+    const cueFile = files.find((f) => f.name.toLowerCase().endsWith(".cue"));
+    if (cueFile) {
+      return {
+        kind: "saturn-cue-bundle",
+        cueFile,
+        companionFiles: files.filter((f) => f !== cueFile),
+      };
+    }
   }
   return { kind: "single", file: files[0]! };
 }

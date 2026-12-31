@@ -793,6 +793,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
               <option value="ram-4m">4 MiB Extended RAM Cart</option>
               <option value="bup-512k">512 KiB Backup Memory Cart</option>
               <option value="bup-4m">4 MiB Backup Memory Cart</option>
+              <option value="rom">ROM Cartridge (CS0)</option>
             </select>
           </div>
           <div class="wmul-field">

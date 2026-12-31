@@ -109,6 +109,7 @@ import {
 import {
   dispatchSaturnControlMessage,
   getSaturnRuntimeConfig,
+  mountSaturnCueBundleAsync,
   recommendedSaturnRewindStride,
   swapSaturnDiscBytes,
   swapSaturnDiscDevice,
@@ -1335,6 +1336,46 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             message: `Saturn CD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
           });
         }
+      }
+      break;
+    }
+
+    case "mount-saturn-cue": {
+      if (!core) return;
+      try {
+        const result = await mountSaturnCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        if (!result.ok) {
+          post({
+            type: result.supported ? "error" : "notice",
+            ...(result.supported ? {} : { severity: "warn" as const }),
+            message:
+              result.error ?? `Failed to mount multi-track .cue '${msg.cueName}'.`,
+          } as WorkerToMainMessage);
+          break;
+        }
+        activeMediaBacking = "memory";
+        if (!msg.swap) {
+          rewindBuffer.clear();
+        }
+        if (msg.swap) {
+          post({
+            type: "saturn-disc-swapped",
+            name: msg.cueName,
+            backing: "memory",
+            byteLength: result.totalBytes,
+          });
+        } else {
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Mounted multi-track Saturn CD-ROM '${msg.cueName}' (${result.tracksMounted} track${result.tracksMounted === 1 ? "" : "s"} · ${(result.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          });
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount multi-track .cue '${msg.cueName}': ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
       break;
     }

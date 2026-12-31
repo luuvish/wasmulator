@@ -50,7 +50,7 @@ import {
   unpackSaturnVdp1UniformSlot0,
 } from "../src/renderer/gpu-command-decoder.js";
 import { ShaderPipelineId } from "../src/renderer/types.js";
-import { WebGl2Backend } from "../src/renderer/webgl2-backend.js";
+import { flipRgbaRowsVertically, WebGl2Backend } from "../src/renderer/webgl2-backend.js";
 import { WebGpuBackend } from "../src/renderer/webgpu-backend.js";
 
 interface SaturnQuadCorner {
@@ -975,4 +975,198 @@ test("WebGpuBackend & WebGl2Backend achieve full SHADER_SATURN_VDP1 parity (48B 
   assert.equal(lp.backend, "webgl2");
   glBackend.dispose();
   assert.ok(glDeletedBuffers >= 3 && glDeletedFbos >= 5, "WebGL2 dispose must free Saturn buffers and FBOs");
+});
+
+test("Phase 16 QA P3-2: WebGL2 Saturn async Virtual RTT gl.readPixels flips rows vertically to match WebGPU top-down orientation", async () => {
+  // 1. Direct helper check (3 rows x 2 px)
+  const sample = new Uint8Array([
+    10, 11, 12, 255, 20, 21, 22, 255, // bottom row (y=0 in OpenGL)
+    30, 31, 32, 255, 40, 41, 42, 255, // middle row
+    50, 51, 52, 255, 60, 61, 62, 255, // top row (y=2 in OpenGL)
+  ]);
+  flipRgbaRowsVertically(sample, 2, 3);
+  assert.deepEqual(Array.from(sample), [
+    50, 51, 52, 255, 60, 61, 62, 255,
+    30, 31, 32, 255, 40, 41, 42, 255,
+    10, 11, 12, 255, 20, 21, 22, 255,
+  ]);
+
+  // 2. End-to-end WebGl2Backend Saturn CaptureVirtualRtt(ASYNC_CPU_READBACK) readback orientation check
+  let readPixelsCount = 0;
+  const glStub: Record<string, unknown> = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_SHORT: 0x1403,
+    UNSIGNED_INT: 0x1405,
+    FLOAT: 0x1406,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    RENDERBUFFER: 0x8d41,
+    DEPTH_COMPONENT24: 0x81a6,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    LINES: 0x0001,
+    SCISSOR_TEST: 0x0c11,
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    BLEND: 0x0be2,
+    FUNC_ADD: 0x8006,
+    ONE: 1,
+    ZERO: 0,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    CONSTANT_COLOR: 0x8001,
+    CONSTANT_ALPHA: 0x8003,
+    ONE_MINUS_CONSTANT_ALPHA: 0x8004,
+    LEQUAL: 0x0203,
+    ALWAYS: 0x0207,
+    BACK: 0x0405,
+    FRONT: 0x0404,
+    CCW: 0x0901,
+    CW: 0x0900,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: () => ({}),
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    createVertexArray: () => ({}),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribIPointer: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    createTexture: () => ({}),
+    activeTexture: () => {},
+    bindTexture: () => {},
+    deleteTexture: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    createFramebuffer: () => ({}),
+    bindFramebuffer: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    deleteFramebuffer: () => {},
+    createRenderbuffer: () => ({}),
+    bindRenderbuffer: () => {},
+    renderbufferStorage: () => {},
+    deleteRenderbuffer: () => {},
+    blitFramebuffer: () => {},
+    viewport: () => {},
+    scissor: () => {},
+    depthRange: () => {},
+    depthFunc: () => {},
+    depthMask: () => {},
+    cullFace: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    enable: () => {},
+    disable: () => {},
+    blendColor: () => {},
+    blendFunc: () => {},
+    blendFuncSeparate: () => {},
+    blendEquationSeparate: () => {},
+    useProgram: () => {},
+    uniform1i: () => {},
+    uniform1ui: () => {},
+    uniform2f: () => {},
+    uniform4f: () => {},
+    drawArrays: () => {},
+    drawElements: () => {},
+    readPixels: (
+      _x: number,
+      _y: number,
+      w: number,
+      h: number,
+      _fmt: number,
+      _type: number,
+      out: Uint8Array,
+    ) => {
+      readPixelsCount++;
+      // OpenGL bottom-up output: row 0 = bottom (red=0xAA), row h-1 = top (red=0x55)
+      for (let y = 0; y < h; y++) {
+        const tag = y === 0 ? 0xaa : y === h - 1 ? 0x55 : 0x22;
+        const rowOff = y * w * 4;
+        for (let x = 0; x < w; x++) {
+          out[rowOff + x * 4] = tag;
+          out[rowOff + x * 4 + 1] = y & 0xff;
+          out[rowOff + x * 4 + 2] = 0x11;
+          out[rowOff + x * 4 + 3] = 0xff;
+        }
+      }
+    },
+  };
+
+  const glCanvas = {
+    width: 320,
+    height: 224,
+    getContext: (kind: string) => (kind === "webgl2" ? glStub : null),
+  };
+  const glBackend = WebGl2Backend.create(glCanvas as unknown as HTMLCanvasElement);
+  assert.ok(glBackend !== null);
+
+  const b = new GpuCommandStreamBuilder(1024);
+  b.pushBeginPass(0, 3, 0xff000000, 1.0);
+  b.pushBindPipeline(ShaderPipelineId.SaturnVdp1, packSaturnVdp1BindFlags({}));
+  b.pushSetViewport(0, 0, 320, 224, 0, 1);
+  b.pushCaptureVirtualRtt(1, 0, CAPTURE_RTT_FLAG.ASYNC_CPU_READBACK, 320, 224);
+  b.pushEndPass();
+  glBackend.executeGpuCommands(b.toOwnedBytes(), 1, 10);
+
+  assert.equal(readPixelsCount, 0, "Async RTT readPixels must not block executeGpuCommands synchronously");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(readPixelsCount, 1);
+
+  const pixels = glBackend.getVirtualRttReadback(1);
+  assert.ok(pixels !== null);
+  assert.equal(pixels.byteLength, 320 * 224 * 4);
+  // After vertical flip, top-down row 0 must be OpenGL's top row (0x55), and bottom row must be 0xAA!
+  assert.equal(pixels[0], 0x55, "Top row (y=0) after flip must match top of OpenGL FBO");
+  assert.equal(
+    pixels[(224 - 1) * 320 * 4],
+    0xaa,
+    "Bottom row (y=h-1) after flip must match bottom of OpenGL FBO",
+  );
+  glBackend.dispose();
 });

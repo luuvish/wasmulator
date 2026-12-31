@@ -2,7 +2,7 @@
 // Pure Sega Saturn worker control dispatcher & >64 MiB CD-ROM disc hot-swap helper
 // shared by emulator-worker.ts and Node unit tests. Manages 1x-4x VDP1 internal resolution
 // scaling, Mesh Smooth Alpha vs hardware checkerboard dither toggle, Bob/Weave deinterlace,
-// Cartridge Slot (Auto / None / 1 MiB RAM / 4 MiB RAM / 512 KiB Backup / 4 MiB Backup),
+// Cartridge Slot (Auto / None / 1 MiB RAM / 4 MiB RAM / 512 KiB Backup / 4 MiB Backup / ROM),
 // Region (Auto / NTSC-J / NTSC-U / PAL), Control Pad vs 3D Control Pad mode, and WASM JIT toggle.
 
 import {
@@ -55,7 +55,14 @@ export const SATURN_REWIND_STRIDE_DEFAULT = 8;
 
 export function recommendedSaturnRewindStride(cartSlot?: SaturnCartSlot): number {
   if (cartSlot === "ram-4m") return 10;
-  if (cartSlot === "none" || cartSlot === "bup-512k" || cartSlot === "bup-4m") return 6;
+  if (
+    cartSlot === "none" ||
+    cartSlot === "bup-512k" ||
+    cartSlot === "bup-4m" ||
+    cartSlot === "rom"
+  ) {
+    return 6;
+  }
   return SATURN_REWIND_STRIDE_DEFAULT;
 }
 
@@ -70,7 +77,8 @@ export function normalizeSaturnCartSlot(cartSlot: unknown): SaturnCartSlot {
     cartSlot === "ram-1m" ||
     cartSlot === "ram-4m" ||
     cartSlot === "bup-512k" ||
-    cartSlot === "bup-4m"
+    cartSlot === "bup-4m" ||
+    cartSlot === "rom"
   ) {
     return cartSlot;
   }
@@ -306,4 +314,353 @@ export function swapSaturnDiscBytes(
     backing: dev.kind,
     byteLength: bytes.byteLength,
   };
+}
+
+export interface SaturnCueTrackFileEntry {
+  readonly filename: string;
+  readonly fileType: string;
+  readonly hasDataTrack: boolean;
+  readonly isAudioOnly: boolean;
+}
+
+export interface SaturnCueTrackMatch<T extends { readonly name: string }> {
+  readonly trackName: string;
+  readonly file: T;
+}
+
+export interface SaturnCueMatchResult<T extends { readonly name: string }> {
+  readonly referencedTracks: string[];
+  readonly matched: SaturnCueTrackMatch<T>[];
+  readonly missing: string[];
+  readonly missingRequired: string[];
+  readonly missingOptionalAudio: string[];
+}
+
+export interface SaturnCueTrackSource {
+  readonly name: string;
+  readonly bytes?: Uint8Array;
+  readonly file?: { arrayBuffer(): Promise<ArrayBuffer> };
+}
+
+export interface SaturnCueMountResult {
+  readonly ok: boolean;
+  readonly supported: boolean;
+  readonly cueName: string;
+  readonly tracksMounted: number;
+  readonly totalBytes: number;
+  readonly error?: string;
+}
+
+function cueBasename(pathLike: string): string {
+  const trimmed = pathLike.trim();
+  const parts = trimmed.split(/[/\\]/);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+function tokenizeCueLine(line: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    while (i < len && /\s/.test(line[i]!)) i++;
+    if (i >= len) break;
+    if (line[i] === '"') {
+      i++;
+      const start = i;
+      while (i < len && line[i] !== '"') i++;
+      tokens.push(line.slice(start, i));
+      if (i < len && line[i] === '"') i++;
+    } else {
+      const start = i;
+      while (i < len && !/\s/.test(line[i]!)) i++;
+      tokens.push(line.slice(start, i));
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Parses `FILE <filename|"quoted filename"> <type>` entries and associated `TRACK` modes
+ * from a Sega Saturn `.cue` sheet (matching `crates/chips/cdrom-drive/src/cue.rs`).
+ */
+export function parseCueTrackFiles(cueText: string): SaturnCueTrackFileEntry[] {
+  const lines = cueText
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const rawEntries: Array<{
+    filename: string;
+    fileType: string;
+    hasDataTrack: boolean;
+    hasAudioTrack: boolean;
+  }> = [];
+  for (const line of lines) {
+    const tokens = tokenizeCueLine(line);
+    if (tokens.length === 0) continue;
+    const cmd = tokens[0]!.toUpperCase();
+    if (cmd === "FILE" && tokens.length >= 2) {
+      const filename = tokens[1]!.trim();
+      if (filename.length === 0) continue;
+      rawEntries.push({
+        filename,
+        fileType: (tokens[2] ?? "BINARY").toUpperCase(),
+        hasDataTrack: false,
+        hasAudioTrack: false,
+      });
+    } else if (cmd === "TRACK" && tokens.length >= 3 && rawEntries.length > 0) {
+      const cur = rawEntries[rawEntries.length - 1]!;
+      const mode = tokens[2]!.toUpperCase();
+      if (mode === "AUDIO") {
+        cur.hasAudioTrack = true;
+      } else {
+        cur.hasDataTrack = true;
+      }
+    }
+  }
+  return rawEntries.map((e) => ({
+    filename: e.filename,
+    fileType: e.fileType,
+    hasDataTrack: e.hasDataTrack,
+    isAudioOnly: !e.hasDataTrack && (e.hasAudioTrack || e.fileType === "WAVE"),
+  }));
+}
+
+/**
+ * Returns the ordered list of track filenames referenced by `FILE` directives in a `.cue` sheet.
+ */
+export function parseCueTrackFilenames(cueText: string): string[] {
+  return parseCueTrackFiles(cueText).map((e) => e.filename);
+}
+
+/**
+ * Matches companion `.bin`/`.iso`/`.wav`/`.raw` track files dropped/selected alongside a Saturn
+ * `.cue` manifest, preferring exact filename match and falling back to case-insensitive basename.
+ * Distinguishes required data tracks from optional Red Book audio-only tracks.
+ */
+export function matchCueTrackFiles<T extends { readonly name: string }>(
+  cueText: string,
+  companionFiles: readonly T[],
+): SaturnCueMatchResult<T> {
+  const entries = parseCueTrackFiles(cueText);
+  const referencedTracks = entries.map((e) => e.filename);
+  const byExact = new Map<string, T>();
+  const byLowerBase = new Map<string, T>();
+  for (const file of companionFiles) {
+    byExact.set(file.name, file);
+    const baseLower = cueBasename(file.name).toLowerCase();
+    if (!byLowerBase.has(baseLower)) {
+      byLowerBase.set(baseLower, file);
+    }
+  }
+
+  const matched: SaturnCueTrackMatch<T>[] = [];
+  const missing: string[] = [];
+  const missingRequired: string[] = [];
+  const missingOptionalAudio: string[] = [];
+  const seenTracks = new Set<string>();
+  for (const entry of entries) {
+    const trackName = entry.filename;
+    if (seenTracks.has(trackName)) continue;
+    seenTracks.add(trackName);
+    const baseName = cueBasename(trackName);
+    const found =
+      byExact.get(trackName) ??
+      byExact.get(baseName) ??
+      byLowerBase.get(baseName.toLowerCase());
+    if (found) {
+      matched.push({ trackName, file: found });
+    } else {
+      missing.push(trackName);
+      if (entry.isAudioOnly) {
+        missingOptionalAudio.push(trackName);
+      } else {
+        missingRequired.push(trackName);
+      }
+    }
+  }
+
+  return {
+    referencedTracks,
+    matched,
+    missing,
+    missingRequired,
+    missingOptionalAudio,
+  };
+}
+
+/**
+ * Synchronously mounts a multi-track Saturn `.cue` bundle into `core` via feature-detected
+ * `mountSaturnCueTrack` (`WasmulatorSaturn.mount_cue_track`) + `loadSaturnCueManifest`
+ * (`WasmulatorSaturn.load_cue_manifest`).
+ */
+export function mountSaturnCueBundle(
+  core: CoreInstance,
+  cueName: string,
+  cueText: string,
+  tracks: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>,
+): SaturnCueMountResult {
+  if (
+    typeof core.mountSaturnCueTrack !== "function" ||
+    typeof core.loadSaturnCueManifest !== "function"
+  ) {
+    return {
+      ok: false,
+      supported: false,
+      cueName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error:
+        "Active Saturn core does not expose multi-track .cue methods (mount_cue_track / load_cue_manifest).",
+    };
+  }
+  if (tracks.length === 0) {
+    return {
+      ok: false,
+      supported: true,
+      cueName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error: `Cannot mount Saturn .cue '${cueName}' without companion track files.`,
+    };
+  }
+
+  let totalBytes = new TextEncoder().encode(cueText).byteLength;
+  let tracksMounted = 0;
+  try {
+    for (const track of tracks) {
+      const mounted = core.mountSaturnCueTrack(track.name, track.bytes);
+      if (!mounted) {
+        return {
+          ok: false,
+          supported: false,
+          cueName,
+          tracksMounted,
+          totalBytes,
+          error:
+            "Loaded Saturn WASM binary does not export mount_cue_track (rebuild with npm run build:wasm:saturn).",
+        };
+      }
+      totalBytes += track.bytes.byteLength;
+      tracksMounted++;
+    }
+    const loaded = core.loadSaturnCueManifest(cueText);
+    if (!loaded) {
+      return {
+        ok: false,
+        supported: false,
+        cueName,
+        tracksMounted,
+        totalBytes,
+        error:
+          "Loaded Saturn WASM binary does not export load_cue_manifest (rebuild with npm run build:wasm:saturn).",
+      };
+    }
+    return {
+      ok: true,
+      supported: true,
+      cueName,
+      tracksMounted,
+      totalBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      cueName,
+      tracksMounted,
+      totalBytes,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Streams companion Saturn track `File`s one-by-one into `mountSaturnCueTrack` before loading
+ * the `.cue` manifest via `loadSaturnCueManifest` so peak JS memory holds only one track at a time.
+ */
+export async function mountSaturnCueBundleAsync(
+  core: CoreInstance,
+  cueName: string,
+  cueText: string,
+  tracks: readonly SaturnCueTrackSource[],
+): Promise<SaturnCueMountResult> {
+  if (
+    typeof core.mountSaturnCueTrack !== "function" ||
+    typeof core.loadSaturnCueManifest !== "function"
+  ) {
+    return {
+      ok: false,
+      supported: false,
+      cueName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error:
+        "Active Saturn core does not expose multi-track .cue methods (mount_cue_track / load_cue_manifest).",
+    };
+  }
+  if (tracks.length === 0) {
+    return {
+      ok: false,
+      supported: true,
+      cueName,
+      tracksMounted: 0,
+      totalBytes: 0,
+      error: `Cannot mount Saturn .cue '${cueName}' without companion track files.`,
+    };
+  }
+
+  let totalBytes = new TextEncoder().encode(cueText).byteLength;
+  let tracksMounted = 0;
+  try {
+    for (const track of tracks) {
+      const bytes = track.bytes
+        ? track.bytes
+        : track.file
+          ? new Uint8Array(await track.file.arrayBuffer())
+          : new Uint8Array(0);
+      const mounted = core.mountSaturnCueTrack(track.name, bytes);
+      if (!mounted) {
+        return {
+          ok: false,
+          supported: false,
+          cueName,
+          tracksMounted,
+          totalBytes,
+          error:
+            "Loaded Saturn WASM binary does not export mount_cue_track (rebuild with npm run build:wasm:saturn).",
+        };
+      }
+      totalBytes += bytes.byteLength;
+      tracksMounted++;
+    }
+    const loaded = core.loadSaturnCueManifest(cueText);
+    if (!loaded) {
+      return {
+        ok: false,
+        supported: false,
+        cueName,
+        tracksMounted,
+        totalBytes,
+        error:
+          "Loaded Saturn WASM binary does not export load_cue_manifest (rebuild with npm run build:wasm:saturn).",
+      };
+    }
+    return {
+      ok: true,
+      supported: true,
+      cueName,
+      tracksMounted,
+      totalBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      cueName,
+      tracksMounted,
+      totalBytes,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

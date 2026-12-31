@@ -2532,6 +2532,8 @@ export class MockCore implements CoreInstance {
   private saturnTriggerL = 0;
   private saturnTriggerR = 0;
   private saturnDiscSwapCount = 0;
+  private readonly saturnCueTracks = new Map<string, Uint8Array>();
+  private saturnCueManifestText: string | null = null;
   private sega32xConfig: Sega32xRuntimeConfig = {
     ...DEFAULT_SEGA32X_RUNTIME_CONFIG,
     videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
@@ -3524,13 +3526,18 @@ export class MockCore implements CoreInstance {
       cartSlot === "ram-1m" ||
       cartSlot === "ram-4m" ||
       cartSlot === "bup-512k" ||
-      cartSlot === "bup-4m"
+      cartSlot === "bup-4m" ||
+      cartSlot === "rom"
         ? cartSlot
         : "auto";
     this.saturnConfig = { ...this.saturnConfig, cartSlot: norm };
     if (this.descriptor.slug === "saturn") {
       const nextStride =
-        norm === "ram-4m" ? 10 : norm === "none" || norm === "bup-512k" || norm === "bup-4m" ? 6 : 8;
+        norm === "ram-4m"
+          ? 10
+          : norm === "none" || norm === "bup-512k" || norm === "bup-4m" || norm === "rom"
+            ? 6
+            : 8;
       this.descriptor = {
         ...this.descriptor,
         defaultRewindStride: nextStride,
@@ -3608,6 +3615,42 @@ export class MockCore implements CoreInstance {
 
   getSaturnDiscSwapCount(): number {
     return this.saturnDiscSwapCount;
+  }
+
+  mountSaturnCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (this.descriptor.slug !== "saturn") return false;
+    this.saturnCueTracks.set(name, new Uint8Array(bytes));
+    return true;
+  }
+
+  loadSaturnCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "saturn") return false;
+    this.saturnCueManifestText = cueText;
+    const encoded = new TextEncoder().encode(cueText);
+    let totalBytes = encoded.byteLength;
+    for (const track of this.saturnCueTracks.values()) {
+      totalBytes += track.byteLength;
+    }
+    this.mediaSlots.set(SATURN_MEDIA_SLOT.DISC, {
+      name: "disc.cue",
+      bytes: encoded,
+      writable: false,
+      dirty: false,
+    });
+    let hash = 0x811c9dc5 ^ this.saturnCueTracks.size ^ totalBytes;
+    for (let i = 0; i < Math.min(encoded.byteLength, 4096); i++) {
+      hash = Math.imul(hash ^ encoded[i]!, 0x01000193) >>> 0;
+      this.mediaFingerprint[i & 31] = (this.mediaFingerprint[i & 31]! ^ encoded[i]!) & 0xff;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+    return true;
+  }
+
+  getSaturnCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
+    return {
+      manifest: this.saturnCueManifestText,
+      trackNames: Array.from(this.saturnCueTracks.keys()),
+    };
   }
 
   setSega32xRegion(region: Sega32xRegion): void {

@@ -225,6 +225,17 @@ export type MainToWorkerMessage =
       bytes?: Uint8Array;
       pinnedKey?: string;
     }
+  | {
+      type: "mount-saturn-cue";
+      cueName: string;
+      cueText: string;
+      tracks: ReadonlyArray<{
+        readonly name: string;
+        readonly file?: File;
+        readonly bytes?: Uint8Array;
+      }>;
+      swap?: boolean;
+    }
   | { type: "set-32x-config"; config: Sega32xRuntimeConfig }
   | { type: "set-32x-region"; region: Sega32xRegion }
   | { type: "set-32x-pad-mode"; mode: Sega32xPadMode }

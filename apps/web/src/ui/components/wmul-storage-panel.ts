@@ -786,6 +786,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                 <option value="ram-4m" ${saturnCartVal === "ram-4m" ? "selected" : ""}>4 MiB Extended RAM Cart</option>
                 <option value="bup-512k" ${saturnCartVal === "bup-512k" ? "selected" : ""}>512 KiB Backup Memory Cart</option>
                 <option value="bup-4m" ${saturnCartVal === "bup-4m" ? "selected" : ""}>4 MiB Backup Memory Cart</option>
+                <option value="rom" ${saturnCartVal === "rom" ? "selected" : ""}>ROM Cartridge (CS0)</option>
               </select>
             </div>
             <div class="wmul-field">
@@ -796,9 +797,9 @@ export class WmulStoragePanelElement extends HTMLElement {
               </select>
             </div>
             <div class="wmul-row wmul-mt">
-              <label class="wmul-btn wmul-btn--accent" title="Hot-swap multi-disc Saturn CD-ROM image (.cue/.chd/.iso/.bin) without resetting">
+              <label class="wmul-btn wmul-btn--accent" title="Hot-swap multi-disc Saturn CD-ROM image (.cue + companion .bin/.iso/.wav/.raw tracks, .chd, or .iso) without resetting">
                 Swap Saturn Disc (.cue/.chd/.iso)
-                <input type="file" hidden accept=".cue,.chd,.iso,.bin,.m3u" data-el="saturn-disc-swap-input" />
+                <input type="file" multiple hidden accept=".cue,.chd,.iso,.bin,.wav,.raw,.m3u" data-el="saturn-disc-swap-input" />
               </label>
             </div>
             <div class="wmul-hle-badge wmul-hle-badge--${saturnFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="saturn-hle-badge" role="status">
@@ -1027,7 +1028,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                     <div class="wmul-row">
                       <label class="wmul-btn">
                         ${loadLabel}
-                        <input type="file" hidden accept="${accept}" data-slot-upload="${slot.slotId}" />
+                        <input type="file" ${(isDc && slot.slotId === DC_MEDIA_SLOT.DISC) || (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) ? "multiple " : ""}hidden accept="${isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC ? `${accept},.wav,.raw` : accept}" data-slot-upload="${slot.slotId}" />
                       </label>
                       ${
                         canExportSlot
@@ -1493,9 +1494,10 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector<HTMLInputElement>('[data-el="saturn-disc-swap-input"]')?.addEventListener("change", (ev) => {
       const input = ev.target as HTMLInputElement;
-      const file = input.files?.[0];
+      const files = Array.from(input.files ?? []);
+      const file = files[0];
       if (!file) return;
-      this.emit("wmul:saturn-disc-swap", { file });
+      this.emit("wmul:saturn-disc-swap", { file, files });
       input.value = "";
     });
 
@@ -1532,10 +1534,11 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelectorAll<HTMLInputElement>("[data-slot-upload]").forEach((input) => {
       input.addEventListener("change", () => {
-        const file = input.files?.[0];
+        const files = Array.from(input.files ?? []);
+        const file = files[0];
         const slotId = Number(input.dataset.slotUpload);
         if (!file || Number.isNaN(slotId)) return;
-        this.emit("wmul:slot-upload", { slotId, file });
+        this.emit("wmul:slot-upload", { slotId, file, files });
         input.value = "";
       });
     });

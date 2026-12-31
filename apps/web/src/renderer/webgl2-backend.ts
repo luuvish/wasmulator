@@ -339,6 +339,26 @@ interface SaturnGl3dResources {
   rttTextures: WebGLTexture[];
 }
 
+/**
+ * Vertically flips an RGBA8888 pixel buffer in-place (row `0` <-> row `height - 1`) so
+ * OpenGL/WebGL2 bottom-up `gl.readPixels` output matches WebGPU top-down readback orientation.
+ */
+export function flipRgbaRowsVertically(buf: Uint8Array, width: number, height: number): void {
+  const rowBytes = width * 4;
+  if (rowBytes <= 0 || height <= 1 || buf.byteLength < rowBytes * height) {
+    return;
+  }
+  const tmp = new Uint8Array(rowBytes);
+  const half = height >>> 1;
+  for (let y = 0; y < half; y++) {
+    const topOff = y * rowBytes;
+    const botOff = (height - 1 - y) * rowBytes;
+    tmp.set(buf.subarray(topOff, topOff + rowBytes));
+    buf.copyWithin(topOff, botOff, botOff + rowBytes);
+    buf.set(tmp, botOff);
+  }
+}
+
 export class WebGl2Backend implements RenderBackend {
   readonly kind = "webgl2" as const;
 
@@ -4560,6 +4580,7 @@ export class WebGl2Backend implements RenderBackend {
                   gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, dstFbo);
                   gl.readPixels(0, 0, targetW, targetH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
                   gl.bindFramebuffer?.(gl.READ_FRAMEBUFFER, null);
+                  flipRgbaRowsVertically(buf, targetW, targetH);
                   return buf;
                 },
               );

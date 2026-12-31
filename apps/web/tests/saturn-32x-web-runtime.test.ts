@@ -38,6 +38,8 @@ import {
 import { createSystemDescriptor, MockCore } from "../src/abi/mock-core.js";
 import { decodeWmov, encodeWmov, RewindBuffer } from "../src/abi/rewind-and-containers.js";
 import {
+  DEFAULT_SATURN_RUNTIME_CONFIG,
+  DEFAULT_SEGA32X_RUNTIME_CONFIG,
   detectMediaSlotForFilename,
   detectSystemFromFilename,
   detectSystemFromMedia,
@@ -124,6 +126,7 @@ import {
   buildSega32xServerConfigPayload,
   buildSega32xVideoOptionsServerPatch,
   createInitialSaturnBupSlotEntries,
+  hasSaturnBackupRamUserData,
   resolveBatteryFlushFilename,
   resolveSaturnRuntimeConfig,
   resolveSega32xRuntimeConfig,
@@ -132,13 +135,22 @@ import {
   saturnInternalBupFilename,
   SEGA32X_CONFIG_STORAGE_KEY,
   sega32xBatterySaveFilename,
+  shouldAutoMountSaturnCartBackupRam,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
+  shouldPersistSaturnCartBackupRam,
 } from "../src/ui/shell-policy.js";
+import { partitionDroppedMediaFiles } from "../src/worker/dc-control.js";
 import {
   dispatchSaturnControlMessage,
   getSaturnRuntimeConfig,
+  matchCueTrackFiles,
+  mountSaturnCueBundle,
+  mountSaturnCueBundleAsync,
+  normalizeSaturnCartSlot,
   normalizeSaturnRuntimeConfig,
+  parseCueTrackFilenames,
+  parseCueTrackFiles,
   recommendedSaturnRewindStride,
   SATURN_REWIND_STRIDE_DEFAULT,
   swapSaturnDiscBytes,
@@ -739,4 +751,336 @@ test("MockCore('saturn') & MockCore('32x') end-to-end smoke (SHADER_SATURN_VDP1,
   assert.equal(dec32x.systemId, SystemId.Sega32x);
   assert.equal(dec32x.frames.length, 1);
   s32x.loadState(saved32x);
+});
+
+test("Phase 16 QA P0-2: Saturn & 32X default useWasmJit=false across defaults, normalizers, cores & shell policy (toggleable)", () => {
+  assert.equal(DEFAULT_SATURN_RUNTIME_CONFIG.useWasmJit, false);
+  assert.equal(DEFAULT_SEGA32X_RUNTIME_CONFIG.useWasmJit, false);
+  assert.equal(normalizeSaturnRuntimeConfig(null).useWasmJit, false);
+  assert.equal(normalizeSega32xRuntimeConfig(null).useWasmJit, false);
+  assert.equal(resolveSaturnRuntimeConfig(null).useWasmJit, false);
+  assert.equal(resolveSaturnRuntimeConfig({}).useWasmJit, false);
+  assert.equal(resolveSega32xRuntimeConfig(null).useWasmJit, false);
+  assert.equal(resolveSega32xRuntimeConfig({}).useWasmJit, false);
+
+  // Explicit opt-in toggle remains selectable for testing/comparison
+  assert.equal(resolveSaturnRuntimeConfig({ useWasmJit: true }).useWasmJit, true);
+  assert.equal(resolveSega32xRuntimeConfig({ useWasmJit: true }).useWasmJit, true);
+
+  const mockSat = new MockCore("saturn");
+  assert.equal(mockSat.getSaturnConfig().useWasmJit, false);
+  mockSat.setSaturnUseWasmJit(true);
+  assert.equal(mockSat.getSaturnConfig().useWasmJit, true);
+  mockSat.dispose();
+
+  const mock32x = new MockCore("32x");
+  assert.equal(mock32x.getSega32xConfig().useWasmJit, false);
+  mock32x.setSega32xUseWasmJit(true);
+  assert.equal(mock32x.getSega32xConfig().useWasmJit, true);
+  mock32x.dispose();
+
+  const mem = new WebAssembly.Memory({ initial: 16 });
+  const satHybrid = new WasmHybridCore(
+    "saturn",
+    mem,
+    makeBaseBridge("Sega Saturn", SATURN_DISPLAY_WIDTH, SATURN_DISPLAY_HEIGHT),
+  );
+  assert.equal(satHybrid.getSaturnConfig().useWasmJit, false);
+  satHybrid.dispose();
+
+  const s32xHybrid = new WasmHybridCore(
+    "32x",
+    mem,
+    makeBaseBridge("Sega 32X", SEGA32X_DISPLAY_WIDTH, SEGA32X_DISPLAY_HEIGHT),
+  );
+  assert.equal(s32xHybrid.getSega32xConfig().useWasmJit, false);
+  s32xHybrid.dispose();
+});
+
+test("Phase 16 QA P0-1: Saturn multi-file .cue + companion track bundling, lone-.cue guard, WasmHybridCore feature detection & MockCore", async () => {
+  const joCue = [
+    'FILE "game.bin" BINARY',
+    "  TRACK 01 MODE1/2048",
+    "    INDEX 01 00:00:00",
+    "  TRACK 02 AUDIO",
+    "    INDEX 01 00:10:00",
+  ].join("\r\n");
+
+  const multiFileCue = [
+    'FILE "game.iso" BINARY',
+    "  TRACK 01 MODE1/2048",
+    "    INDEX 01 00:00:00",
+    'FILE "02_TITLE.WAV" WAVE',
+    "  TRACK 02 AUDIO",
+    "    INDEX 01 00:00:00",
+    'FILE "track 03.raw" BINARY',
+    "  TRACK 03 AUDIO",
+    "    INDEX 01 00:00:00",
+  ].join("\n");
+
+  assert.deepEqual(parseCueTrackFilenames(joCue), ["game.bin"]);
+  assert.deepEqual(parseCueTrackFilenames(multiFileCue), [
+    "game.iso",
+    "02_TITLE.WAV",
+    "track 03.raw",
+  ]);
+  const parsedEntries = parseCueTrackFiles(multiFileCue);
+  assert.equal(parsedEntries[0]?.hasDataTrack, true);
+  assert.equal(parsedEntries[0]?.isAudioOnly, false);
+  assert.equal(parsedEntries[1]?.isAudioOnly, true);
+  assert.equal(parsedEntries[2]?.isAudioOnly, true);
+
+  const makeFakeFile = (name: string, fill: number) => ({
+    name,
+    size: 16,
+    async arrayBuffer() {
+      return new Uint8Array(16).fill(fill).buffer;
+    },
+  });
+
+  const cueFile = makeFakeFile("game.cue", 0);
+  const isoFile = makeFakeFile("GAME.ISO", 0x11);
+  const wavFile = makeFakeFile("02_title.wav", 0x22);
+  const rawFile = makeFakeFile("track 03.raw", 0x33);
+
+  // partitionDroppedMediaFiles groups .cue + companions ONLY when activeSystem === "saturn"
+  const satSelection = partitionDroppedMediaFiles([isoFile, cueFile, wavFile, rawFile], "saturn");
+  assert.equal(satSelection?.kind, "saturn-cue-bundle");
+  if (satSelection?.kind === "saturn-cue-bundle") {
+    assert.equal(satSelection.cueFile.name, "game.cue");
+    assert.equal(satSelection.companionFiles.length, 3);
+    const matchedAll = matchCueTrackFiles(multiFileCue, satSelection.companionFiles);
+    assert.deepEqual(matchedAll.missing, []);
+    assert.deepEqual(matchedAll.missingRequired, []);
+    assert.deepEqual(matchedAll.missingOptionalAudio, []);
+    assert.deepEqual(
+      matchedAll.matched.map((m) => m.trackName),
+      ["game.iso", "02_TITLE.WAV", "track 03.raw"],
+    );
+  }
+
+  // Non-Saturn systems (e.g. PSX) are NOT hijacked by Saturn .cue bundling
+  const psxSelection = partitionDroppedMediaFiles([cueFile, isoFile], "psx");
+  assert.equal(psxSelection?.kind, "single");
+
+  // Lone .cue dropped on Saturn is partitioned as saturn-cue-bundle with 0 companions and caught as missing required tracks
+  const loneSelection = partitionDroppedMediaFiles([cueFile], "saturn");
+  assert.equal(loneSelection?.kind, "saturn-cue-bundle");
+  const loneMatch = matchCueTrackFiles(joCue, []);
+  assert.deepEqual(loneMatch.matched, []);
+  assert.deepEqual(loneMatch.missingRequired, ["game.bin"]);
+
+  // Optional CD-DA audio tracks missing (like Disasteroids shipping game.cue + game.iso without WAVs)
+  const partialMatch = matchCueTrackFiles(multiFileCue, [isoFile]);
+  assert.deepEqual(partialMatch.matched.map((m) => m.trackName), ["game.iso"]);
+  assert.deepEqual(partialMatch.missingRequired, []);
+  assert.deepEqual(partialMatch.missingOptionalAudio, ["02_TITLE.WAV", "track 03.raw"]);
+
+  // WasmHybridCore("saturn") WITH mount_cue_track + load_cue_manifest invokes them in exact order
+  const wasmCalls: Array<readonly unknown[]> = [];
+  const memory = new WebAssembly.Memory({ initial: 16 });
+  const bridgeWithCue = makeBaseBridge("Sega Saturn", SATURN_DISPLAY_WIDTH, SATURN_DISPLAY_HEIGHT, {
+    mount_cue_track: (name: string, bytes: Uint8Array) =>
+      wasmCalls.push(["mount_cue_track", name, bytes.byteLength, bytes[0]]),
+    load_cue_manifest: (cueText: string) =>
+      wasmCalls.push(["load_cue_manifest", cueText.includes("game.iso")]),
+  });
+  const hybridWithCue = new WasmHybridCore("saturn", memory, bridgeWithCue);
+  const asyncRes = await mountSaturnCueBundleAsync(hybridWithCue, "game.cue", multiFileCue, [
+    { name: "game.iso", file: isoFile },
+    { name: "02_TITLE.WAV", file: wavFile },
+    { name: "track 03.raw", file: rawFile },
+  ]);
+  assert.equal(asyncRes.ok, true);
+  assert.equal(asyncRes.supported, true);
+  assert.equal(asyncRes.tracksMounted, 3);
+  assert.deepEqual(wasmCalls, [
+    ["mount_cue_track", "game.iso", 16, 0x11],
+    ["mount_cue_track", "02_TITLE.WAV", 16, 0x22],
+    ["mount_cue_track", "track 03.raw", 16, 0x33],
+    ["load_cue_manifest", true],
+  ]);
+
+  // Empty tracks guard rejects lone .cue at bundle mount boundary
+  const emptyRes = await mountSaturnCueBundleAsync(hybridWithCue, "game.cue", joCue, []);
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.supported, true);
+  hybridWithCue.dispose();
+
+  // Feature-detection safety: WasmHybridCore("saturn") WITHOUT mount_cue_track / load_cue_manifest
+  const hybridLegacy = new WasmHybridCore(
+    "saturn",
+    memory,
+    makeBaseBridge("Sega Saturn", SATURN_DISPLAY_WIDTH, SATURN_DISPLAY_HEIGHT),
+  );
+  const legacyRes = mountSaturnCueBundle(hybridLegacy, "game.cue", joCue, [
+    { name: "game.bin", bytes: new Uint8Array([1, 2, 3]) },
+  ]);
+  assert.equal(legacyRes.ok, false);
+  assert.equal(legacyRes.supported, false);
+  hybridLegacy.dispose();
+
+  // MockCore("saturn") supports multi-track .cue drop-in end-to-end
+  const mockSat = new MockCore("saturn");
+  const mockRes = mountSaturnCueBundle(mockSat, "game.cue", multiFileCue, [
+    { name: "game.iso", bytes: new Uint8Array(32).fill(1) },
+    { name: "02_TITLE.WAV", bytes: new Uint8Array(32).fill(2) },
+  ]);
+  assert.equal(mockRes.ok, true);
+  assert.equal(mockRes.tracksMounted, 2);
+  assert.deepEqual(mockSat.getSaturnCueState().trackNames, ["game.iso", "02_TITLE.WAV"]);
+  mockSat.dispose();
+
+  // Verify AppShell, StoragePanel & Worker wire mount-saturn-cue & multi-file Saturn disc swap cleanly
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  const workerSrc = readFileSync(resolve(process.cwd(), "src/worker/emulator-worker.ts"), "utf8");
+  const storageSrc = readFileSync(
+    resolve(process.cwd(), "src/ui/components/wmul-storage-panel.ts"),
+    "utf8",
+  );
+  assert.ok(appShellSrc.includes("handleSaturnCueBundle"));
+  assert.ok(appShellSrc.includes("mountSaturnCueBundle("));
+  assert.ok(workerSrc.includes('case "mount-saturn-cue":'));
+  assert.ok(
+    storageSrc.includes(
+      'type="file" multiple hidden accept=".cue,.chd,.iso,.bin,.wav,.raw,.m3u" data-el="saturn-disc-swap-input"',
+    ),
+  );
+});
+
+test("Phase 16 QA P2-1: saturn-bup-cart.sav OPFS auto-mount does NOT hijack cartSlot='auto' away from 4 MiB RAM Cart", () => {
+  const zeroBuf = new Uint8Array(SATURN_BUP_CART_512K_BYTES);
+  const blankFormatted = createFormattedSaturnBackupRam(SATURN_BUP_CART_512K_BYTES);
+  const userSaveBuf = createFormattedSaturnBackupRam(SATURN_BUP_CART_512K_BYTES);
+  userSaveBuf[512] = 0x80; // Non-zero user save block past 64-byte header
+
+  assert.equal(hasSaturnBackupRamUserData(null), false);
+  assert.equal(hasSaturnBackupRamUserData(zeroBuf), false);
+  assert.equal(hasSaturnBackupRamUserData(blankFormatted), false);
+  assert.equal(hasSaturnBackupRamUserData(userSaveBuf), true);
+
+  // cartSlot="auto" (and RAM/ROM/None) MUST NOT auto-mount saturn-bup-cart.sav
+  assert.equal(shouldAutoMountSaturnCartBackupRam("auto", zeroBuf), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("auto", blankFormatted), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("auto", userSaveBuf), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("ram-4m", userSaveBuf), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("ram-1m", userSaveBuf), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("none", userSaveBuf), false);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("rom", userSaveBuf), false);
+
+  // Explicit Backup Memory Cart slots auto-mount persisted OPFS saturn-bup-cart.sav
+  assert.equal(shouldAutoMountSaturnCartBackupRam("bup-512k", blankFormatted), true);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("bup-4m", userSaveBuf), true);
+  assert.equal(shouldAutoMountSaturnCartBackupRam("bup-512k", null), false);
+
+  // Blank cart BUP buffers are never persisted to OPFS while on cartSlot="auto" / RAM cart
+  assert.equal(shouldPersistSaturnCartBackupRam("auto", blankFormatted), false);
+  assert.equal(shouldPersistSaturnCartBackupRam("ram-4m", zeroBuf), false);
+  assert.equal(shouldPersistSaturnCartBackupRam("bup-512k", blankFormatted), true);
+  assert.equal(shouldPersistSaturnCartBackupRam("auto", userSaveBuf), true);
+
+  const appShellSrc = readFileSync(resolve(process.cwd(), "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("shouldAutoMountSaturnCartBackupRam("));
+  assert.ok(appShellSrc.includes("shouldPersistSaturnCartBackupRam("));
+});
+
+test("Phase 16 QA P2-2: Standard 16-button W3C Web Gamepad maps all 6 Saturn face buttons (A/B/C/X/Y/Z) + L/R + analog LT/RT", () => {
+  const satDesc = createSystemDescriptor("saturn");
+  const satInput = new InputManager(satDesc);
+
+  const make16BtnPad = (
+    pressedIndices: readonly number[],
+    opts: { axes?: readonly number[]; ltValue?: number; rtValue?: number } = {},
+  ): GamepadLike => ({
+    axes: opts.axes ?? [0, 0, 0, 0],
+    buttons: Array.from({ length: 16 }, (_, idx) => {
+      const pressed = pressedIndices.includes(idx);
+      let value = pressed ? 1 : 0;
+      if (idx === 6 && opts.ltValue !== undefined) value = opts.ltValue;
+      if (idx === 7 && opts.rtValue !== undefined) value = opts.rtValue;
+      return { pressed, value };
+    }),
+  });
+
+  // 1. R1/RB (button 5) -> Saturn C (C_RIGHT), with zero collision on R/RT
+  const cFrame = unpackInputFrame(satInput.samplePacked([make16BtnPad([5])]));
+  assert.equal(cFrame.padButtons[0], PAD_BIT.C_RIGHT);
+  assert.equal(cFrame.padAxes[0]![AXIS_INDEX.RT], 0);
+
+  // 2. L1/LB (button 4) -> Saturn Z, with zero collision on L/LT
+  const zFrame = unpackInputFrame(satInput.samplePacked([make16BtnPad([4])]));
+  assert.equal(zFrame.padButtons[0], PAD_BIT.Z);
+  assert.equal(zFrame.padAxes[0]![AXIS_INDEX.LT], 0);
+
+  // 3. L2/LT (button 6) & R2/RT (button 7) -> Saturn L/R shoulders + 3D Pad analog LT/RT without Z/C
+  const lrFrame = unpackInputFrame(
+    satInput.samplePacked([make16BtnPad([6, 7], { ltValue: 0.75, rtValue: 0.9 })]),
+  );
+  assert.equal(lrFrame.padButtons[0], (PAD_BIT.L | PAD_BIT.R) >>> 0);
+  assert.ok(lrFrame.padAxes[0]![AXIS_INDEX.LT]! > 22000);
+  assert.ok(lrFrame.padAxes[0]![AXIS_INDEX.RT]! > 28000);
+
+  // 4. All 13 Saturn digital buttons reachable simultaneously on a standard 16-button W3C pad
+  const all13Frame = unpackInputFrame(
+    satInput.samplePacked([make16BtnPad([0, 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15])]),
+  );
+  assert.equal(
+    all13Frame.padButtons[0]! >>> 0,
+    0x00c00bff,
+    "Standard 16-button W3C pad must assert exact Saturn 13-button mask 0x00C0_0BFF",
+  );
+
+  // 5. Fallback analog triggers on axes[4]/axes[5] when buttons[6..7] are absent
+  const axesTriggerPad: GamepadLike = {
+    axes: [0, 0, 0, 0, 0.8, 0.6],
+    buttons: Array.from({ length: 6 }, () => ({ pressed: false, value: 0 })),
+  };
+  const axesFrame = unpackInputFrame(satInput.samplePacked([axesTriggerPad]));
+  assert.ok((axesFrame.padButtons[0]! & PAD_BIT.L) !== 0);
+  assert.ok((axesFrame.padButtons[0]! & PAD_BIT.R) !== 0);
+  assert.ok(axesFrame.padAxes[0]![AXIS_INDEX.LT]! > 24000);
+  assert.ok(axesFrame.padAxes[0]![AXIS_INDEX.RT]! > 18000);
+});
+
+test("Phase 16 QA P2-3: Saturn 'rom' cartridge slot passes cleanly through types, worker, WasmHybridCore, MockCore, shell-policy & UI", () => {
+  assert.equal(normalizeSaturnCartSlot("rom"), "rom");
+  assert.equal(recommendedSaturnRewindStride("rom"), 6);
+  assert.equal(resolveSaturnRuntimeConfig({ cartSlot: "rom" }).cartSlot, "rom");
+  assert.equal(
+    buildSaturnServerConfigPayload(resolveSaturnRuntimeConfig({ cartSlot: "rom" })).saturnCartSlot,
+    "rom",
+  );
+
+  const satCalls: Array<readonly unknown[]> = [];
+  const mem = new WebAssembly.Memory({ initial: 16 });
+  const bridge = makeBaseBridge("Sega Saturn", SATURN_DISPLAY_WIDTH, SATURN_DISPLAY_HEIGHT, {
+    set_saturn_cart_slot: (c: string) => satCalls.push(["set_saturn_cart_slot", c]),
+    set_saturn_config: (...args: unknown[]) => satCalls.push(["set_saturn_config", ...args]),
+  });
+  const hybrid = new WasmHybridCore("saturn", mem, bridge);
+  const res = dispatchSaturnControlMessage(hybrid, {
+    type: "set-saturn-cart-slot",
+    cartSlot: "rom",
+  });
+  assert.equal(res.recommendedRewindStride, 6);
+  assert.equal(hybrid.getSaturnConfig().cartSlot, "rom");
+  assert.ok(satCalls.some((c) => c[0] === "set_saturn_cart_slot" && c[1] === "rom"));
+  hybrid.dispose();
+
+  const mockSat = new MockCore("saturn");
+  mockSat.setSaturnCartSlot("rom");
+  assert.equal(mockSat.getSaturnConfig().cartSlot, "rom");
+  assert.equal(mockSat.descriptor.defaultRewindStride, 6);
+  mockSat.dispose();
+
+  const displayPanelSrc = readFileSync(
+    resolve(process.cwd(), "src/ui/components/wmul-display-panel.ts"),
+    "utf8",
+  );
+  const storagePanelSrc = readFileSync(
+    resolve(process.cwd(), "src/ui/components/wmul-storage-panel.ts"),
+    "utf8",
+  );
+  assert.ok(displayPanelSrc.includes('<option value="rom">'));
+  assert.ok(storagePanelSrc.includes('value="rom"'));
 });

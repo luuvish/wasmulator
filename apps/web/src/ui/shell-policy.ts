@@ -627,6 +627,74 @@ export function saturnCartBupFilename(): string {
   return "saturn-bup-cart.sav";
 }
 
+const SATURN_BUP_MAGIC_BYTES = new TextEncoder().encode("BackUpRam Format");
+
+/**
+ * Returns `true` when a persisted Sega Saturn Backup RAM buffer contains non-empty user save
+ * data beyond the standard 64-byte `"BackUpRam Format"` block-0 header (all-zero or freshly
+ * formatted blank images return `false`).
+ */
+export function hasSaturnBackupRamUserData(bytes: Uint8Array | null | undefined): boolean {
+  if (!bytes || bytes.byteLength === 0) return false;
+  let anyNonZero = false;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] !== 0) {
+      anyNonZero = true;
+      break;
+    }
+  }
+  if (!anyNonZero) return false;
+
+  // Check whether bytes 0..min(64, len) match the repeated 16-byte "BackUpRam Format" header
+  // (zero-padded if shorter) and every byte after offset 64 is zero.
+  const hdrLen = Math.min(64, bytes.byteLength);
+  let matchesStandardBlankHeader = hdrLen >= SATURN_BUP_MAGIC_BYTES.length;
+  if (matchesStandardBlankHeader) {
+    for (let i = 0; i < hdrLen; i++) {
+      const expected = SATURN_BUP_MAGIC_BYTES[i % SATURN_BUP_MAGIC_BYTES.length]!;
+      if (bytes[i] !== expected && bytes[i] !== 0) {
+        matchesStandardBlankHeader = false;
+        break;
+      }
+    }
+  }
+  if (!matchesStandardBlankHeader) {
+    return true;
+  }
+  for (let i = 64; i < bytes.byteLength; i++) {
+    if (bytes[i] !== 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether persisted OPFS `saturn-bup-cart.sav` bytes should be auto-mounted into
+ * `SATURN_MEDIA_SLOT.BUP_CART` (slot 2) at Saturn boot.
+ * Only mounts when `cartSlot` is explicitly `"bup-512k"` or `"bup-4m"` so `cartSlot="auto"`
+ * (and RAM/ROM/None slots) are NEVER hijacked away from 1/4 MiB Extended RAM Cart titles!
+ */
+export function shouldAutoMountSaturnCartBackupRam(
+  cartSlot: SaturnCartSlot,
+  persistedBytes: Uint8Array | null | undefined,
+): boolean {
+  if (!persistedBytes || persistedBytes.byteLength === 0) return false;
+  return cartSlot === "bup-512k" || cartSlot === "bup-4m";
+}
+
+/**
+ * Determines whether a flushed `SATURN_MEDIA_SLOT.BUP_CART` buffer should be persisted to OPFS
+ * `saturn-bup-cart.sav`: skips writing blank/formatted buffers when the user is not explicitly
+ * on a Backup Memory Cart slot.
+ */
+export function shouldPersistSaturnCartBackupRam(
+  cartSlot: SaturnCartSlot,
+  bytes: Uint8Array | null | undefined,
+): boolean {
+  if (!bytes || bytes.byteLength === 0) return false;
+  if (cartSlot === "bup-512k" || cartSlot === "bup-4m") return true;
+  return hasSaturnBackupRamUserData(bytes);
+}
+
 export function sega32xBatterySaveFilename(mediaKey: string): string {
   return `${mediaKey}.srm`;
 }
@@ -686,7 +754,8 @@ export function resolveSaturnRuntimeConfig(
     rawCart === "ram-1m" ||
     rawCart === "ram-4m" ||
     rawCart === "bup-512k" ||
-    rawCart === "bup-4m"
+    rawCart === "bup-4m" ||
+    rawCart === "rom"
       ? rawCart
       : "auto";
   const padMode: SaturnPadMode =

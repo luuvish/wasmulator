@@ -508,6 +508,15 @@ const DEFAULT_P2_KEYS: Record<string, string> = {
 
 // Standard W3C Gamepad button index mapping (https://w3c.github.io/gamepad/#remapping)
 // plus extended slots 17..22 for Mode / Z / C-buttons when exposed by controllers.
+// Note: On Sega Saturn (`slug === "saturn"`), standard 16-button Xbox/PlayStation W3C pads
+// remap shoulders/triggers ergonomically so all 6 face buttons + L/R + analog LT/RT work
+// simultaneously without needing extended slots 18/22:
+//   - buttons[0..3] (South/East/West/North) -> A / B / X / Y
+//   - buttons[5] (R1/RB) -> C (C_RIGHT, bit 22)
+//   - buttons[4] (L1/LB) -> Z (bit 23)
+//   - buttons[6] (L2/LT) -> L shoulder (bit 8) + 3D Pad analog LT (axis 4)
+//   - buttons[7] (R2/RT) -> R shoulder (bit 9) + 3D Pad analog RT (axis 5)
+//   - buttons[9] -> START; buttons[12..15] -> D-Pad; extended buttons[18]/[22] still map Z/C.
 const GAMEPAD_STANDARD_BUTTONS: ReadonlyArray<readonly [number, string]> = [
   [0, "A"],
   [1, "B"],
@@ -1729,6 +1738,11 @@ export class InputManager {
     // W3C Standard Gamepad buttons[0] (South) -> S (Cross) and buttons[1] (East) -> E (Circle),
     // while keeping A/B/X/Y systems (NES/MSX/SNES/NDS/GBA/GB) untouched.
     const usesCompassFaceButtons = Boolean(btnSet && btnSet.includes("S") && btnSet.includes("E"));
+    // Sega Saturn 6-button + 3D Control Pad ergonomic W3C 16-button mapping:
+    //   R1/RB (5) -> C (C_RIGHT), L1/LB (4) -> Z, L2/LT (6) -> L + analog LT, R2/RT (7) -> R + analog RT.
+    // Extended 6-button USB controllers exposing buttons[18] (Z) and buttons[22] (C_RIGHT) also
+    // continue to work directly via GAMEPAD_STANDARD_BUTTONS.
+    const isSaturnGamepad = this.descriptor.slug === "saturn";
 
     let mask = 0;
     for (const [idx, defaultBtnName] of GAMEPAD_STANDARD_BUTTONS) {
@@ -1741,6 +1755,11 @@ export class InputManager {
           else if (idx === 1) btnName = "E";
           else if (idx === 2) btnName = "W";
           else if (idx === 3) btnName = "N";
+        } else if (isSaturnGamepad) {
+          if (idx === 4) btnName = "Z";
+          else if (idx === 5) btnName = "C";
+          else if (idx === 6) btnName = "L";
+          else if (idx === 7) btnName = "R";
         }
         mask |= padButtonBit(btnName, this.descriptor.slug);
       }

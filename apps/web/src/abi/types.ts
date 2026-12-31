@@ -1048,7 +1048,14 @@ export const SATURN_BUP_CART_512K_BYTES = 512 * 1024; // 512 KiB Cart Backup RAM
 export const SATURN_BUP_CART_4M_BYTES = 4 * 1024 * 1024; // 4 MiB Cart Backup RAM
 
 export type SaturnRegion = "auto" | "ntsc-j" | "ntsc-u" | "pal";
-export type SaturnCartSlot = "auto" | "none" | "ram-1m" | "ram-4m" | "bup-512k" | "bup-4m";
+export type SaturnCartSlot =
+  | "auto"
+  | "none"
+  | "ram-1m"
+  | "ram-4m"
+  | "bup-512k"
+  | "bup-4m"
+  | "rom";
 export type SaturnPadMode = "standard-6btn" | "3d-pad";
 export type SaturnDeinterlaceMode = "weave" | "bob";
 export type Saturn3dScale = 1 | 2 | 3 | 4;
@@ -1077,7 +1084,7 @@ export const DEFAULT_SATURN_RUNTIME_CONFIG: SaturnRuntimeConfig = {
   region: "auto",
   cartSlot: "auto",
   padMode: "standard-6btn",
-  useWasmJit: true,
+  useWasmJit: false,
   videoOptions: { ...DEFAULT_SATURN_VIDEO_OPTIONS },
 };
 
@@ -1121,7 +1128,7 @@ export interface Sega32xRuntimeConfig {
 export const DEFAULT_SEGA32X_RUNTIME_CONFIG: Sega32xRuntimeConfig = {
   region: "auto",
   padMode: "6button",
-  useWasmJit: true,
+  useWasmJit: false,
   videoOptions: { ...DEFAULT_SEGA32X_VIDEO_OPTIONS },
 };
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
@@ -1521,6 +1528,8 @@ export interface CoreInstance {
   getSaturnConfig?(): SaturnRuntimeConfig;
   swapSaturnDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
   swapSaturnHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  mountSaturnCueTrack?(name: string, bytes: Uint8Array): boolean;
+  loadSaturnCueManifest?(cueText: string): boolean;
   setSega32xRegion?(region: Sega32xRegion): void;
   getSega32xRegion?(): Sega32xRegion;
   setSega32xPadMode?(mode: Sega32xPadMode): void;

@@ -981,6 +981,21 @@ export class EmulatorWorkerClient {
     this.post({ type: "saturn-swap-disc", name, pinnedKey });
   }
 
+  mountSaturnCueBundle(
+    cueName: string,
+    cueText: string,
+    tracks: ReadonlyArray<{ readonly name: string; readonly file: File }>,
+    swap = false,
+  ): void {
+    this.post({
+      type: "mount-saturn-cue",
+      cueName,
+      cueText,
+      tracks: tracks.map((t) => ({ name: t.name, file: t.file })),
+      swap,
+    });
+  }
+
   setSega32xConfig(config: Sega32xRuntimeConfig): void {
     this.post({ type: "set-32x-config", config });
   }

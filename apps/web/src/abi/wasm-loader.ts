@@ -359,6 +359,8 @@ export interface WasmBridgeMachineInstance {
   swap_host_disc?(handle: number, byteLen: number): void;
   mount_gdi_track?(name: string, bytes: Uint8Array): void;
   load_gdi_manifest?(gdiText: string): void;
+  mount_cue_track?(name: string, bytes: Uint8Array): void;
+  load_cue_manifest?(cueText: string): void;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -2136,13 +2138,19 @@ export class WasmHybridCore implements CoreInstance {
       cartSlot === "ram-1m" ||
       cartSlot === "ram-4m" ||
       cartSlot === "bup-512k" ||
-      cartSlot === "bup-4m"
+      cartSlot === "bup-4m" ||
+      cartSlot === "rom"
         ? cartSlot
         : "auto";
     this.saturnConfig = { ...this.saturnConfig, cartSlot: norm };
     this.bridge.set_saturn_cart_slot?.(norm);
     if (this.descriptor.slug === "saturn") {
-      const nextStride = norm === "ram-4m" ? 10 : norm === "none" || norm === "bup-512k" || norm === "bup-4m" ? 6 : 8;
+      const nextStride =
+        norm === "ram-4m"
+          ? 10
+          : norm === "none" || norm === "bup-512k" || norm === "bup-4m" || norm === "rom"
+            ? 6
+            : 8;
       this.descriptor = {
         ...this.descriptor,
         defaultRewindStride: nextStride,
@@ -2227,6 +2235,25 @@ export class WasmHybridCore implements CoreInstance {
       return true;
     }
     return this.mountHostMedia(SATURN_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
+  mountSaturnCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (typeof this.bridge.mount_cue_track !== "function") {
+      return false;
+    }
+    this.bridge.mount_cue_track(name, bytes);
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  loadSaturnCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.load_cue_manifest !== "function") {
+      return false;
+    }
+    this.bridge.load_cue_manifest(cueText);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
   }
 
   setSega32xRegion(region: Sega32xRegion): void {

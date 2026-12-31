@@ -162,6 +162,7 @@ import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
 } from "../worker/dc-control.js";
+import { matchCueTrackFiles } from "../worker/saturn-control.js";
 import {
   hasPc98TelemetryChanged,
   readPersistedPinnedFloppyOverride,
@@ -280,9 +281,11 @@ import {
   SEGA32X_HLE_BOOT_BADGE,
   sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
+  shouldAutoMountSaturnCartBackupRam,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
+  shouldPersistSaturnCartBackupRam,
   shouldResetAfterOpfsFirmwareAutoMount,
   shouldRouteServerDisplay1ToVmuCanvas,
   shouldUpdatePrimaryMediaSession,
@@ -405,9 +408,11 @@ export {
   SEGA32X_HLE_BOOT_BADGE,
   sega32xBatterySaveFilename,
   shouldAllowPinningMediaFile,
+  shouldAutoMountSaturnCartBackupRam,
   shouldHardResetOnMediaMount,
   shouldKeepActiveSystemForSharedOpticalMedia,
   shouldLoadPerGameBatteryFileOnMediaMount,
+  shouldPersistSaturnCartBackupRam,
   shouldResetAfterOpfsFirmwareAutoMount,
   shouldRouteServerDisplay1ToVmuCanvas,
   shouldUpdatePrimaryMediaSession,
@@ -1850,7 +1855,7 @@ export class WasmulatorApp {
         <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -2916,6 +2921,31 @@ export class WasmulatorApp {
       void this.opfs.saveJson(SATURN_CONFIG_STORAGE_KEY, this.saturnConfig);
       this.workerClient?.setSaturnCartSlot(cartSlot);
       this.forwardServerConfig({ saturnCartSlot: cartSlot });
+      if (cartSlot === "bup-512k" || cartSlot === "bup-4m") {
+        void this.opfs.readBytes("saves", saturnCartBupFilename()).then((savedCart) => {
+          if (
+            this.systemSlug === "saturn" &&
+            savedCart &&
+            shouldAutoMountSaturnCartBackupRam(this.saturnConfig.cartSlot, savedCart)
+          ) {
+            this.workerClient?.mountMediaBytes(
+              SATURN_MEDIA_SLOT.BUP_CART,
+              saturnCartBupFilename(),
+              savedCart,
+              true,
+            );
+            this.mountedSlots.set(SATURN_MEDIA_SLOT.BUP_CART, {
+              slotId: SATURN_MEDIA_SLOT.BUP_CART,
+              name: saturnCartBupFilename(),
+              sizeBytes: savedCart.byteLength,
+              writable: true,
+              dirty: false,
+              opfsKey: saturnCartBupFilename(),
+            });
+            void this.refreshStoragePanel();
+          }
+        });
+      }
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         saturnConfig: this.saturnConfig,
@@ -2978,8 +3008,15 @@ export class WasmulatorApp {
       });
     });
     this.root.addEventListener("wmul:saturn-disc-swap", (ev) => {
-      const { file } = (ev as CustomEvent<{ file: File }>).detail;
-      if (!file) return;
+      const detail = (ev as CustomEvent<{ file: File; files?: File[] }>).detail;
+      const files = detail.files && detail.files.length > 0 ? detail.files : detail.file ? [detail.file] : [];
+      if (files.length === 0) return;
+      const selection = partitionDroppedMediaFiles(files, "saturn");
+      if (selection?.kind === "saturn-cue-bundle") {
+        void this.handleSaturnCueBundle(selection.cueFile, selection.companionFiles, true);
+        return;
+      }
+      const file = detail.file ?? files[0]!;
       this.currentFile = file;
       if (this.serverConnected && this.serverCore) {
         this.syncServerCanvases();
@@ -3236,7 +3273,35 @@ export class WasmulatorApp {
       void this.refreshStoragePanel();
     });
     this.root.addEventListener("wmul:slot-upload", (ev) => {
-      const { slotId, file } = (ev as CustomEvent<{ slotId: number; file: File }>).detail;
+      const { slotId, file, files } = (
+        ev as CustomEvent<{ slotId: number; file: File; files?: File[] }>
+      ).detail;
+      const allFiles = files && files.length > 0 ? files : [file];
+      const selection = partitionDroppedMediaFiles(allFiles, this.systemSlug);
+      if (
+        this.systemSlug === "dc" &&
+        slotId === DC_MEDIA_SLOT.DISC &&
+        selection?.kind === "dc-gdi-bundle"
+      ) {
+        void this.handleDcGdiBundle(
+          selection.gdiFile,
+          selection.companionFiles,
+          this.mountedSlots.has(DC_MEDIA_SLOT.DISC),
+        );
+        return;
+      }
+      if (
+        this.systemSlug === "saturn" &&
+        slotId === SATURN_MEDIA_SLOT.DISC &&
+        selection?.kind === "saturn-cue-bundle"
+      ) {
+        void this.handleSaturnCueBundle(
+          selection.cueFile,
+          selection.companionFiles,
+          this.mountedSlots.has(SATURN_MEDIA_SLOT.DISC),
+        );
+        return;
+      }
       void this.mountFileIntoSlot(slotId, file);
     });
     this.root.addEventListener("wmul:slot-eject", (ev) => {
@@ -4086,6 +4151,15 @@ export class WasmulatorApp {
       return;
     }
 
+    if (
+      this.systemSlug === "saturn" &&
+      slotId === SATURN_MEDIA_SLOT.DISC &&
+      file.name.toLowerCase().endsWith(".cue")
+    ) {
+      await this.handleSaturnCueBundle(file, [], isSaturnDiscHotSwap);
+      return;
+    }
+
     if (isSaturnDiscHotSwap) {
       this.currentFile = file;
       this.workerClient?.swapSaturnDiscFile(file);
@@ -4546,13 +4620,129 @@ export class WasmulatorApp {
   }
 
   private async handleDroppedOrSelectedFiles(files: readonly File[]): Promise<void> {
-    const selection = partitionDroppedMediaFiles(files);
+    const selection = partitionDroppedMediaFiles(files, this.systemSlug);
     if (!selection) return;
     if (selection.kind === "dc-gdi-bundle") {
       await this.handleDcGdiBundle(selection.gdiFile, selection.companionFiles, false);
       return;
     }
+    if (selection.kind === "saturn-cue-bundle") {
+      await this.handleSaturnCueBundle(selection.cueFile, selection.companionFiles, false);
+      return;
+    }
+    // Also detect multi-file Saturn .cue + companion .bin/.iso drops when another system is active.
+    if (files.length > 1) {
+      const cueFile = files.find((f) => f.name.toLowerCase().endsWith(".cue"));
+      if (cueFile) {
+        const companions = files.filter((f) => f !== cueFile);
+        for (const comp of companions) {
+          const compLower = comp.name.toLowerCase();
+          if (
+            compLower.endsWith(".bin") ||
+            compLower.endsWith(".iso") ||
+            compLower.endsWith(".raw") ||
+            compLower.endsWith(".img")
+          ) {
+            try {
+              const sliceLen = Math.min(comp.size, 40960);
+              const sample = new Uint8Array(await comp.slice(0, sliceLen).arrayBuffer());
+              if (detectSystemFromMedia(comp.name, sample) === "saturn") {
+                await this.handleSaturnCueBundle(cueFile, companions, false);
+                return;
+              }
+            } catch {
+              // Ignore header sniff errors and continue normal routing
+            }
+          }
+        }
+      }
+    }
     await this.handleDroppedOrSelectedFile(selection.file);
+  }
+
+  private async handleSaturnCueBundle(
+    cueFile: File,
+    companionFiles: readonly File[],
+    swap: boolean,
+  ): Promise<void> {
+    if (this.systemSlug !== "saturn") {
+      await this.switchSystem("saturn");
+      if ((this.systemSlug as SystemSlug) !== "saturn") {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const cueText = await cueFile.text();
+    const matchRes = matchCueTrackFiles(cueText, companionFiles);
+    if (matchRes.referencedTracks.length === 0) {
+      this.toast.show(
+        `'${cueFile.name}' does not contain valid Saturn .cue FILE entries.`,
+        "error",
+        5500,
+      );
+      return;
+    }
+    if (matchRes.missingRequired.length > 0 || matchRes.matched.length === 0) {
+      const missingList =
+        matchRes.missingRequired.length > 0 ? matchRes.missingRequired : matchRes.missing;
+      this.toast.show(
+        `Saturn .cue '${cueFile.name}' is missing companion track file(s): ${missingList.join(", ")}. Select or drop the .cue together with its companion .bin/.iso/.wav/.raw track files.`,
+        "error",
+        6500,
+      );
+      return;
+    }
+    if (matchRes.missingOptionalAudio.length > 0) {
+      this.toast.show(
+        `Saturn .cue '${cueFile.name}' is missing optional CD-DA audio track(s): ${matchRes.missingOptionalAudio.join(", ")}. Continuing with available tracks.`,
+        "warn",
+        5500,
+      );
+    }
+
+    if (this.serverConnected && this.serverCore) {
+      this.toast.show(
+        `Multi-track Saturn .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
+    if (!swap) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentMediaKey = `saturn-${cueFile.name}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+    this.currentFile = cueFile;
+    this.mountedSlots.set(SATURN_MEDIA_SLOT.DISC, {
+      slotId: SATURN_MEDIA_SLOT.DISC,
+      name: cueFile.name,
+      sizeBytes: totalSize,
+      writable: false,
+      dirty: false,
+      opfsKey: `saturn-dsk-${cueFile.name}`,
+    });
+    this.hasMountedMedia = true;
+    this.currentMediaName = cueFile.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: cueFile.name });
+    this.workerClient?.mountSaturnCueBundle(
+      cueFile.name,
+      cueText,
+      matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+      swap,
+    );
+    await this.refreshStoragePanel();
   }
 
   private async handleDcGdiBundle(
@@ -4636,6 +4826,10 @@ export class WasmulatorApp {
     const lower = file.name.toLowerCase();
     if (lower.endsWith(".gdi")) {
       await this.handleDcGdiBundle(file, [], false);
+      return;
+    }
+    if (lower.endsWith(".cue") && this.systemSlug === "saturn") {
+      await this.handleSaturnCueBundle(file, [], false);
       return;
     }
     if (lower.endsWith(".wshader.json")) {
@@ -5010,6 +5204,15 @@ export class WasmulatorApp {
         (this.systemSlug === "saturn" &&
           (slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL || slotId === SATURN_MEDIA_SLOT.BUP_CART))
       ) {
+        if (
+          this.systemSlug === "saturn" &&
+          slotId === SATURN_MEDIA_SLOT.BUP_CART &&
+          !shouldPersistSaturnCartBackupRam(this.saturnConfig.cartSlot, bytes)
+        ) {
+          info.dirty = false;
+          this.dirtyFloppySlots.delete(slotId);
+          return;
+        }
         await this.opfs.writeBytes("saves", info.opfsKey, bytes);
       } else {
         await this.opfs.writeFloppyImage(info.opfsKey, bytes);
@@ -5334,14 +5537,26 @@ export class WasmulatorApp {
     } else if (descriptor.slug === "saturn") {
       this.workerClient?.setSaturnConfig(this.saturnConfig);
       const persistedSizes = new Map<number, number>();
-      for (const [slotId, opfsKey] of [
-        [SATURN_MEDIA_SLOT.BUP_INTERNAL, saturnInternalBupFilename()],
-        [SATURN_MEDIA_SLOT.BUP_CART, saturnCartBupFilename()],
-      ] as const) {
-        const savedBup = await this.opfs.readBytes("saves", opfsKey);
-        if (savedBup) {
-          this.workerClient?.mountMediaBytes(slotId, opfsKey, savedBup, true);
-          persistedSizes.set(slotId, savedBup.byteLength);
+      const savedInt = await this.opfs.readBytes("saves", saturnInternalBupFilename());
+      if (savedInt) {
+        this.workerClient?.mountMediaBytes(
+          SATURN_MEDIA_SLOT.BUP_INTERNAL,
+          saturnInternalBupFilename(),
+          savedInt,
+          true,
+        );
+        persistedSizes.set(SATURN_MEDIA_SLOT.BUP_INTERNAL, savedInt.byteLength);
+      }
+      const savedCart = await this.opfs.readBytes("saves", saturnCartBupFilename());
+      if (savedCart) {
+        persistedSizes.set(SATURN_MEDIA_SLOT.BUP_CART, savedCart.byteLength);
+        if (shouldAutoMountSaturnCartBackupRam(this.saturnConfig.cartSlot, savedCart)) {
+          this.workerClient?.mountMediaBytes(
+            SATURN_MEDIA_SLOT.BUP_CART,
+            saturnCartBupFilename(),
+            savedCart,
+            true,
+          );
         }
       }
       for (const entry of createInitialSaturnBupSlotEntries(persistedSizes)) {
