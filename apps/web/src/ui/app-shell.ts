@@ -5,6 +5,8 @@
 import { parseCheatCode } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
+  AMIGA_MEDIA_SLOT,
+  C64_MEDIA_SLOT,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DC_VMU_LCD_HEIGHT,
@@ -38,6 +40,18 @@ import {
   VB_MEDIA_SLOT,
   WS_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
+  type AmigaAudioFilterMode,
+  type AmigaChipRamKb,
+  type AmigaCowStats,
+  type AmigaDeinterlaceMode,
+  type AmigaFastRamMb,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type AmigaSlowRamKb,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
   type CpsBoardProfile,
@@ -200,6 +214,7 @@ import {
 import { CowOverlayPersistenceStore } from "../storage/cow-overlay.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
 import {
+  amigaCowOverlayKey,
   dosCowOverlayKey,
   fmtownsCowOverlayKey,
   OpfsStore,
@@ -207,6 +222,7 @@ import {
   VirtualMemoryStickStore,
 } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
+import { hasAmigaTelemetryChanged } from "../worker/amiga-control.js";
 import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
@@ -242,6 +258,10 @@ import type {
 import type { PanelTabId, WmulToolbarElement } from "./components/wmul-toolbar.js";
 import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js";
 import {
+  AMIGA_CONFIG_STORAGE_KEY,
+  AMIGA_HLE_KICKSTART_BADGE,
+  buildAmigaServerConfigPayload,
+  buildC64ServerConfigPayload,
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
@@ -258,6 +278,9 @@ import {
   buildSega32xVideoOptionsServerPatch,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
+  C64_CONFIG_STORAGE_KEY,
+  C64_HLE_KERNAL_BADGE,
+  c64EasyFlashSaveFilename,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
@@ -276,6 +299,9 @@ import {
   FMTOWNS_CONFIG_STORAGE_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
   fmtownsCmosFilename,
+  formatAmigaCowStatsSummary,
+  formatAmigaFirmwareStatus,
+  formatC64FirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -353,6 +379,8 @@ import {
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
   resolveBatteryFlushFilename,
+  resolveAmigaRuntimeConfig,
+  resolveC64RuntimeConfig,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
   resolveDosRuntimeConfig,
@@ -417,6 +445,10 @@ import {
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
+  type AmigaFirmwareStatusSummary,
+  type AmigaServerConfigPatch,
+  type C64FirmwareStatusSummary,
+  type C64ServerConfigPatch,
   type CpsServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DcServerConfigPatch,
@@ -448,6 +480,10 @@ import {
 import { ToastManager } from "./toast.js";
 
 export {
+  AMIGA_CONFIG_STORAGE_KEY,
+  AMIGA_HLE_KICKSTART_BADGE,
+  buildAmigaServerConfigPayload,
+  buildC64ServerConfigPayload,
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
@@ -464,6 +500,9 @@ export {
   buildSega32xVideoOptionsServerPatch,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
+  C64_CONFIG_STORAGE_KEY,
+  C64_HLE_KERNAL_BADGE,
+  c64EasyFlashSaveFilename,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
@@ -482,6 +521,9 @@ export {
   FMTOWNS_CONFIG_STORAGE_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
   fmtownsCmosFilename,
+  formatAmigaCowStatsSummary,
+  formatAmigaFirmwareStatus,
+  formatC64FirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -559,6 +601,8 @@ export {
   PSX_HLE_DEFAULT_BADGE,
   psxMemoryCardFilename,
   resolveBatteryFlushFilename,
+  resolveAmigaRuntimeConfig,
+  resolveC64RuntimeConfig,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
   resolveDosRuntimeConfig,
@@ -623,6 +667,10 @@ export {
   X68K_CONFIG_STORAGE_KEY,
   X68K_HLE_DEFAULT_BADGE,
   x68kCowOverlayKey,
+  type AmigaFirmwareStatusSummary,
+  type AmigaServerConfigPatch,
+  type C64FirmwareStatusSummary,
+  type C64ServerConfigPatch,
   type CpsServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DcServerConfigPatch,
@@ -674,6 +722,7 @@ export class WasmulatorApp {
   private readonly pc98Cow: CowOverlayPersistenceStore;
   private readonly dosCow: CowOverlayPersistenceStore;
   private readonly fmtownsCow: CowOverlayPersistenceStore;
+  private readonly amigaCow: CowOverlayPersistenceStore;
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
@@ -757,6 +806,9 @@ export class WasmulatorApp {
   private fmtownsCowStats: FmTownsCowStats | null = null;
   private fmtownsJitStats: FmTownsJitStats | null = null;
   private mcdConfig: McdRuntimeConfig = resolveMcdRuntimeConfig(null);
+  private c64Config: C64RuntimeConfig = resolveC64RuntimeConfig(null);
+  private amigaConfig: AmigaRuntimeConfig = resolveAmigaRuntimeConfig(null);
+  private amigaCowStats: AmigaCowStats | null = null;
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -878,6 +930,26 @@ export class WasmulatorApp {
             info.dirty = false;
           }
           this.dirtyFloppySlots.delete(FMTOWNS_MEDIA_SLOT.HDD0);
+        },
+      },
+      2000,
+    );
+    this.amigaCow = new CowOverlayPersistenceStore(
+      this.opfs,
+      this.locks,
+      {
+        exportOverlayBytes: async (reason) => {
+          if (!this.workerClient) return null;
+          const bytes = await this.workerClient.flushMediaSlot(AMIGA_MEDIA_SLOT.HDF0, reason);
+          if (!bytes || bytes.byteLength === 0) return null;
+          return bytes;
+        },
+        onOverlayFlushed: () => {
+          const info = this.mountedSlots.get(AMIGA_MEDIA_SLOT.HDF0);
+          if (info) {
+            info.dirty = false;
+          }
+          this.dirtyFloppySlots.delete(AMIGA_MEDIA_SLOT.HDF0);
         },
       },
       2000,
@@ -1026,6 +1098,18 @@ export class WasmulatorApp {
     if (savedMcdConfig) {
       this.mcdConfig = resolveMcdRuntimeConfig(savedMcdConfig);
     }
+    const savedC64Config = await this.opfs.loadJson<C64RuntimeConfig>(
+      C64_CONFIG_STORAGE_KEY,
+    );
+    if (savedC64Config) {
+      this.c64Config = resolveC64RuntimeConfig(savedC64Config);
+    }
+    const savedAmigaConfig = await this.opfs.loadJson<AmigaRuntimeConfig>(
+      AMIGA_CONFIG_STORAGE_KEY,
+    );
+    if (savedAmigaConfig) {
+      this.amigaConfig = resolveAmigaRuntimeConfig(savedAmigaConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -1048,6 +1132,11 @@ export class WasmulatorApp {
     });
     this.fmtownsCow.onChange(() => {
       if (this.systemSlug === "fmtowns") {
+        void this.refreshStoragePanel();
+      }
+    });
+    this.amigaCow.onChange(() => {
+      if (this.systemSlug === "amiga") {
         void this.refreshStoragePanel();
       }
     });
@@ -1180,6 +1269,16 @@ export class WasmulatorApp {
         }
         if (ev.mcdConfig && this.systemSlug !== "mcd") {
           this.mcdConfig = resolveMcdRuntimeConfig(ev.mcdConfig);
+        }
+        if (ev.c64Config && this.systemSlug !== "c64") {
+          this.c64Config = resolveC64RuntimeConfig(ev.c64Config);
+        }
+        if (ev.amigaConfig && this.systemSlug !== "amiga") {
+          this.amigaConfig = resolveAmigaRuntimeConfig(ev.amigaConfig);
+        }
+        this.amigaCowStats = ev.amigaCowStats ?? null;
+        if (this.systemSlug === "amiga") {
+          this.workerClient?.setAmigaTelemetryActive(this.activePanel === "storage");
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -2445,6 +2544,217 @@ export class WasmulatorApp {
           rewindMode: this.pacer.getConfig().rewind,
         });
       },
+      onC64ConfigUpdated: (ev) => {
+        this.c64Config = resolveC64RuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onC64RegionUpdated: (ev) => {
+        this.c64Config = { ...this.c64Config, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        void this.refreshStoragePanel();
+      },
+      onC64SidUpdated: (ev) => {
+        this.c64Config = {
+          ...this.c64Config,
+          sidModel: ev.sidModel,
+          digiBoost: ev.digiBoost,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        void this.refreshStoragePanel();
+      },
+      onC64VideoOptionsUpdated: (showBorders) => {
+        this.c64Config = { ...this.c64Config, showBorders };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+      },
+      onC64JoySwapUpdated: (joySwap) => {
+        this.c64Config = { ...this.c64Config, joySwap };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        this.refreshInputPanel();
+      },
+      onC64Mouse1351Updated: (enabled) => {
+        this.c64Config = { ...this.c64Config, mouse1351: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        this.refreshInputPanel();
+      },
+      onC64TrueDrive1541Updated: (enabled) => {
+        this.c64Config = { ...this.c64Config, trueDrive1541: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        void this.refreshStoragePanel();
+      },
+      onAmigaConfigUpdated: (ev) => {
+        this.amigaConfig = resolveAmigaRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.calibration = {
+          ...this.calibration,
+          deinterlace: this.amigaConfig.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          amigaConfig: this.amigaConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onAmigaRegionUpdated: (ev) => {
+        this.amigaConfig = { ...this.amigaConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          amigaConfig: this.amigaConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onAmigaVideoOptionsUpdated: (deinterlace) => {
+        this.amigaConfig = { ...this.amigaConfig, deinterlace };
+        this.calibration = {
+          ...this.calibration,
+          deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          amigaConfig: this.amigaConfig,
+        });
+      },
+      onAmigaAudioOptionsUpdated: (ev) => {
+        this.amigaConfig = {
+          ...this.amigaConfig,
+          audioFilter: ev.audioFilter,
+          stereoSeparation: ev.stereoSeparation,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          amigaConfig: this.amigaConfig,
+        });
+      },
+      onAmigaFloppyTurboUpdated: (enabled) => {
+        this.amigaConfig = { ...this.amigaConfig, floppyTurbo: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          amigaConfig: this.amigaConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onAmigaCd32PadUpdated: (enabled) => {
+        this.amigaConfig = { ...this.amigaConfig, cd32Pad: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          amigaConfig: this.amigaConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      },
+      onAmigaCowStats: (stats) => {
+        this.amigaCowStats = stats;
+        void this.refreshStoragePanel();
+      },
       onMcdDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -2643,7 +2953,11 @@ export class WasmulatorApp {
                               ? `BYO FM Towns ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
                               : this.systemSlug === "mcd"
                                 ? `BYO Mega-CD BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
-                                : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                                : this.systemSlug === "c64"
+                                  ? `BYO Commodore 64 ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
+                                  : this.systemSlug === "amiga"
+                                    ? `BYO Amiga Kickstart ROM '${uploadedFilename}' stored — click Reset to reboot with local Kickstart.`
+                                    : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -2781,6 +3095,7 @@ export class WasmulatorApp {
       void this.pc98Cow.flushNow(reason);
       void this.dosCow.flushNow(reason);
       void this.fmtownsCow.flushNow(reason);
+      void this.amigaCow.flushNow(reason);
       if (reason === "visibility-hidden") {
         void this.audio.suspend();
       }
@@ -2863,10 +3178,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy, MS-DOS/IBM PC, FM Towns, Mega-CD/Sega CD) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy, MS-DOS/IBM PC, FM Towns, Mega-CD/Sega CD, Commodore 64, Amiga) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy,.exe,.com,.ima,.img,.vhd,.hd0,.cmos,.brm" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy,.exe,.com,.ima,.img,.vhd,.hd0,.cmos,.brm,.prg,.crt,.d64,.g64,.t64,.tap,.ef,.adf" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -2935,6 +3250,9 @@ export class WasmulatorApp {
       if (this.fmtownsCow.getActiveOverlayKey()) {
         await this.fmtownsCow.claimLock();
       }
+      if (this.amigaCow.getActiveOverlayKey()) {
+        await this.amigaCow.claimLock();
+      }
       const extraConflictKeys = new Set<string>(this.locks.getConflictingKeys());
       for (const slot of this.mountedSlots.values()) {
         if (slot.writable && slot.opfsKey && this.locks.isReadOnly(slot.opfsKey)) {
@@ -2953,6 +3271,9 @@ export class WasmulatorApp {
       const fmtownsCowLockKey = this.fmtownsCow.getActiveOverlayKey()
         ? `cow/${this.fmtownsCow.getActiveOverlayKey()}`
         : null;
+      const amigaCowLockKey = this.amigaCow.getActiveOverlayKey()
+        ? `cow/${this.amigaCow.getActiveOverlayKey()}`
+        : null;
       for (const key of extraConflictKeys) {
         if (
           key === this.currentMediaKey ||
@@ -2960,7 +3281,8 @@ export class WasmulatorApp {
           key === x68kCowLockKey ||
           key === pc98CowLockKey ||
           key === dosCowLockKey ||
-          key === fmtownsCowLockKey
+          key === fmtownsCowLockKey ||
+          key === amigaCowLockKey
         ) {
           continue;
         }
@@ -2972,7 +3294,8 @@ export class WasmulatorApp {
         !this.x68kCow.isReadOnly() &&
         !this.pc98Cow.isReadOnly() &&
         !this.dosCow.isReadOnly() &&
-        !this.fmtownsCow.isReadOnly()
+        !this.fmtownsCow.isReadOnly() &&
+        !this.amigaCow.isReadOnly()
       ) {
         this.toast.show("OPFS exclusive save lock acquired.", "info");
       } else {
@@ -3051,7 +3374,11 @@ export class WasmulatorApp {
                 ? "MS-DOS"
                 : this.systemSlug === "fmtowns"
                   ? "FM Towns"
-                  : "MSX";
+                  : this.systemSlug === "c64"
+                    ? "Commodore 64"
+                    : this.systemSlug === "amiga"
+                      ? "Amiga"
+                      : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         next
@@ -4942,6 +5269,239 @@ export class WasmulatorApp {
       }
       this.workerClient?.swapMcdDiscFile(file);
     });
+    this.root.addEventListener("wmul:c64-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: C64Region }>).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, region });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64Region(this.c64Config.region);
+      this.forwardServerConfig({ c64Region: this.c64Config.region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Commodore 64 region set to ${this.c64Config.region === "ntsc" ? "NTSC (6567R8 · 59.83 Hz)" : "PAL (6569 · 50.12 Hz)"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:c64-sid-change", (ev) => {
+      const { sidModel, digiBoost } = (
+        ev as CustomEvent<{ sidModel: C64SidModel; digiBoost: boolean }>
+      ).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, sidModel, digiBoost });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64Sid(this.c64Config.sidModel, this.c64Config.digiBoost);
+      this.forwardServerConfig({
+        c64SidModel: this.c64Config.sidModel,
+        c64DigiBoost: this.c64Config.digiBoost,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:c64-video-options-change", (ev) => {
+      const { showBorders } = (ev as CustomEvent<{ showBorders: boolean }>).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, showBorders });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64VideoOptions(this.c64Config.showBorders);
+      this.forwardServerConfig({ c64ShowBorders: this.c64Config.showBorders });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+    });
+    this.root.addEventListener("wmul:c64-joy-swap-change", (ev) => {
+      const { joySwap } = (ev as CustomEvent<{ joySwap: boolean }>).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, joySwap });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64JoySwap(this.c64Config.joySwap);
+      this.forwardServerConfig({ c64JoySwap: this.c64Config.joySwap });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+      this.refreshInputPanel();
+      this.toast.show(
+        this.c64Config.joySwap
+          ? "C64 Joystick Ports Swapped (Port 1 Primary)."
+          : "C64 Joystick Port 2 Primary (Default).",
+        "info",
+        2000,
+      );
+    });
+    this.root.addEventListener("wmul:c64-mouse-1351-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, mouse1351: enabled });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64Mouse1351(this.c64Config.mouse1351);
+      this.forwardServerConfig({ c64Mouse1351: this.c64Config.mouse1351 });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:c64-true-drive-1541-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, trueDrive1541: enabled });
+      void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+      this.workerClient?.setC64TrueDrive1541(this.c64Config.trueDrive1541);
+      this.forwardServerConfig({ c64TrueDrive1541: this.c64Config.trueDrive1541 });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        c64Config: this.c64Config,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.c64Config.trueDrive1541
+          ? "C64 True 1541 Drive Emulation enabled (cycle-synced IEC)."
+          : "C64 Fast HLE 1541 IEC Drive enabled.",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:amiga-model-change", (ev) => {
+      const { model, chipRamKb, slowRamKb, fastRamMb } = (
+        ev as CustomEvent<{
+          model: AmigaModel;
+          chipRamKb?: AmigaChipRamKb;
+          slowRamKb?: AmigaSlowRamKb;
+          fastRamMb?: AmigaFastRamMb;
+        }>
+      ).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({
+        ...this.amigaConfig,
+        model,
+        ...(chipRamKb !== undefined ? { chipRamKb } : {}),
+        ...(slowRamKb !== undefined ? { slowRamKb } : {}),
+        ...(fastRamMb !== undefined ? { fastRamMb } : {}),
+      });
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      this.workerClient?.setAmigaModel(
+        this.amigaConfig.model,
+        this.amigaConfig.chipRamKb,
+        this.amigaConfig.slowRamKb,
+        this.amigaConfig.fastRamMb,
+      );
+      this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        amigaConfig: this.amigaConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `${this.amigaConfig.model === "a1200" ? "Amiga 1200 (AGA)" : "Amiga 500 (OCS/ECS)"} · ${this.amigaConfig.chipRamKb}K Chip / ${this.amigaConfig.slowRamKb}K Slow / ${this.amigaConfig.fastRamMb}M Fast.`,
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:amiga-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: AmigaRegion }>).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({ ...this.amigaConfig, region });
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      this.workerClient?.setAmigaRegion(this.amigaConfig.region);
+      this.forwardServerConfig({ amigaRegion: this.amigaConfig.region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        amigaConfig: this.amigaConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Amiga region set to ${this.amigaConfig.region === "ntsc" ? "NTSC (59.94 Hz)" : "PAL (50.00 Hz)"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:amiga-video-options-change", (ev) => {
+      const { deinterlace } = (ev as CustomEvent<{ deinterlace: AmigaDeinterlaceMode }>).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({ ...this.amigaConfig, deinterlace });
+      this.calibration = {
+        ...this.calibration,
+        deinterlace: this.amigaConfig.deinterlace,
+      };
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setAmigaVideoOptions(this.amigaConfig.deinterlace);
+      this.workerClient?.setCalibration(this.calibration);
+      this.forwardServerConfig({ amigaDeinterlace: this.amigaConfig.deinterlace });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        amigaConfig: this.amigaConfig,
+      });
+    });
+    this.root.addEventListener("wmul:amiga-audio-options-change", (ev) => {
+      const { audioFilter, stereoSeparation } = (
+        ev as CustomEvent<{ audioFilter: AmigaAudioFilterMode; stereoSeparation: number }>
+      ).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({
+        ...this.amigaConfig,
+        audioFilter,
+        stereoSeparation,
+      });
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      this.workerClient?.setAmigaAudioOptions(
+        this.amigaConfig.audioFilter,
+        this.amigaConfig.stereoSeparation,
+      );
+      this.forwardServerConfig({
+        amigaAudioFilter: this.amigaConfig.audioFilter,
+        amigaStereoSep: this.amigaConfig.stereoSeparation,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        amigaConfig: this.amigaConfig,
+      });
+    });
+    this.root.addEventListener("wmul:amiga-floppy-turbo-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({ ...this.amigaConfig, floppyTurbo: enabled });
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      this.workerClient?.setAmigaFloppyTurbo(this.amigaConfig.floppyTurbo);
+      this.forwardServerConfig({ amigaFloppyTurbo: this.amigaConfig.floppyTurbo });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        amigaConfig: this.amigaConfig,
+      });
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:amiga-cd32-pad-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.amigaConfig = resolveAmigaRuntimeConfig({ ...this.amigaConfig, cd32Pad: enabled });
+      void this.opfs.saveJson(AMIGA_CONFIG_STORAGE_KEY, this.amigaConfig);
+      this.workerClient?.setAmigaCd32Pad(this.amigaConfig.cd32Pad);
+      this.forwardServerConfig({ amigaCd32Pad: this.amigaConfig.cd32Pad });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        amigaConfig: this.amigaConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:amiga-reset-cow-overlay", async (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      if (this.amigaCow.isReadOnly() || this.readOnlyConflict) {
+        this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
+        return;
+      }
+      const hddInfo = this.mountedSlots.get(slotId);
+      if (this.amigaCow.getActiveOverlayKey()) {
+        await this.amigaCow.resetPersistedOverlay();
+      } else if (hddInfo) {
+        await this.opfs.deleteCowOverlay(hddInfo.opfsKey);
+      }
+      if (hddInfo) {
+        hddInfo.dirty = false;
+      }
+      this.dirtyFloppySlots.delete(slotId);
+      this.workerClient?.resetAmigaCowOverlay(slotId, hddInfo?.name);
+      this.toast.show("Reset Amiga HDF0 CoW OPFS overlay back to clean base image.", "info", 2800);
+      await this.refreshStoragePanel();
+    });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
       this.toast.show(
@@ -5050,7 +5610,11 @@ export class WasmulatorApp {
                 ? "MS-DOS"
                 : this.systemSlug === "fmtowns"
                   ? "FM Towns"
-                  : "MSX";
+                  : this.systemSlug === "c64"
+                    ? "Commodore 64"
+                    : this.systemSlug === "amiga"
+                      ? "Amiga"
+                      : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         enabled
@@ -5284,6 +5848,7 @@ export class WasmulatorApp {
       void this.pc98Cow.flushNow("manual-save");
       void this.dosCow.flushNow("manual-save");
       void this.fmtownsCow.flushNow("manual-save");
+      void this.amigaCow.flushNow("manual-save");
     });
     this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
     this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
@@ -5547,6 +6112,12 @@ export class WasmulatorApp {
     await this.pc98Cow.detach("eject");
     await this.dosCow.detach("eject");
     await this.fmtownsCow.detach("eject");
+    await this.amigaCow.detach("eject");
+    for (const slot of this.mountedSlots.values()) {
+      if (slot.writable && slot.opfsKey && slot.opfsKey !== this.currentMediaKey) {
+        this.locks.release(slot.opfsKey);
+      }
+    }
     this.locks.release(this.currentMediaKey);
     for (const slotId of Array.from(this.mountedSlots.keys())) {
       this.workerClient?.ejectMedia(slotId);
@@ -5565,6 +6136,7 @@ export class WasmulatorApp {
     this.dosJitStats = null;
     this.fmtownsCowStats = null;
     this.fmtownsJitStats = null;
+    this.amigaCowStats = null;
     this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.currentFile = null;
@@ -5702,6 +6274,7 @@ export class WasmulatorApp {
     const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
     const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
     const isFmTownsCmos = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS;
+    const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
     const isMcdBram =
       this.systemSlug === "mcd" &&
       (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
@@ -5720,6 +6293,10 @@ export class WasmulatorApp {
     } else if (isFmTownsHdd) {
       await this.fmtownsCow.detach("eject");
       this.fmtownsCowStats = null;
+      this.syncReadOnlyConflictBanner();
+    } else if (isAmigaHdd) {
+      await this.amigaCow.detach("eject");
+      this.amigaCowStats = null;
       this.syncReadOnlyConflictBanner();
     } else if (
       isSnesSram ||
@@ -5766,6 +6343,10 @@ export class WasmulatorApp {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     this.workerClient?.ejectMedia(slotId);
+    if (slotInfo?.writable && slotInfo.opfsKey && slotInfo.opfsKey !== this.currentMediaKey) {
+      this.locks.release(slotInfo.opfsKey);
+      this.syncReadOnlyConflictBanner();
+    }
     this.mountedSlots.delete(slotId);
     this.dirtyFloppySlots.delete(slotId);
     this.pc88DiskInfoBySlot.delete(slotId);
@@ -5776,6 +6357,8 @@ export class WasmulatorApp {
       this.dosCowStats = null;
     } else if (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
       this.fmtownsCowStats = null;
+    } else if (this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      this.amigaCowStats = null;
     }
     this.clearDependentSlotsOnPrimaryEject(slotId);
     if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
@@ -5784,7 +6367,8 @@ export class WasmulatorApp {
     }
     if (
       (this.systemSlug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) ||
-      (this.systemSlug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE)
+      (this.systemSlug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE) ||
+      (this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.TAPE)
     ) {
       this.cassetteStatus = null;
     }
@@ -5840,6 +6424,8 @@ export class WasmulatorApp {
     const isMcdBram =
       this.systemSlug === "mcd" &&
       (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
+    const isC64EasyFlash = this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH;
+    const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       (!bytes || bytes.byteLength === 0) &&
@@ -5857,7 +6443,8 @@ export class WasmulatorApp {
         isCpsEeprom ||
         isWsSram ||
         isNgpFlash ||
-        isVbSram)
+        isVbSram ||
+        isC64EasyFlash)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
@@ -5913,13 +6500,17 @@ export class WasmulatorApp {
                                                         ? "No FM Towns 8 KiB CMOS RAM data available to export."
                                                         : isMcdBram
                                                           ? `No Mega-CD ${slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL ? "Internal 8 KiB" : "128 KiB Cart"} BRAM data available to export.`
-                                                          : "No disk image data available to export.",
+                                                          : isC64EasyFlash
+                                                            ? "No C64 EasyFlash flash save data available to export."
+                                                            : isAmigaHdd
+                                                              ? "No Amiga CoW HDF0 overlay data available to export."
+                                                              : "No disk image data available to export.",
         "warn",
       );
       return;
     }
     const baseStem = (
-      (isPc98Hdd || isDosHdd || isFmTownsHdd ? slotInfo?.name : undefined) ??
+      (isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd ? slotInfo?.name : undefined) ??
       this.currentMediaName ??
       (isNdsSave
         ? "nds-save"
@@ -5953,10 +6544,14 @@ export class WasmulatorApp {
                                     ? "dos-hdd-c"
                                     : isFmTownsHdd
                                       ? "fmtowns-hdd0"
-                                      : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy|img|ima|vhd|hd0|exe|com|cmos|brm)$/i, "");
+                                      : isC64EasyFlash
+                                        ? "c64-easyflash"
+                                        : isAmigaHdd
+                                          ? "amiga-hdf0"
+                                          : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy|img|ima|vhd|hd0|exe|com|cmos|brm|prg|crt|d64|g64|t64|tap|ef|adf|hdf)$/i, "");
     const name =
-      isPc98Hdd || isDosHdd || isFmTownsHdd
+      isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd
         ? `${baseStem}.wcov`
         : (slotInfo?.name ??
           (isSnesSram || isMdSave || is32xSave
@@ -5967,39 +6562,45 @@ export class WasmulatorApp {
                 ? `${baseStem}.eep`
                 : isNgpFlash
                   ? `${baseStem}.ngf`
-                  : isNeoGeoMemcard
-                    ? neogeoMemcardFilename()
-                    : isNeoGeoNvram
-                      ? neogeoNvramFilename()
-                      : isFmTownsCmos
-                        ? fmtownsCmosFilename()
-                        : isMcdBram
-                          ? slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
-                            ? mcdInternalBramFilename()
-                            : mcdCartBramFilename()
-                          : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save || isWsSram || isVbSram
-                            ? `${baseStem}.sav`
-                          : isN64Mempak
-                            ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
-                            : isDcVmu
-                              ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
-                              : isSaturnBup
-                                ? slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
-                                  ? saturnInternalBupFilename()
-                                  : saturnCartBupFilename()
-                                : isPsxMc
-                                  ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
-                                  : this.systemSlug === "pc88"
-                                    ? `pc88-drive${slotId + 1}.d88`
-                                    : this.systemSlug === "pc98"
-                                      ? `pc98-fdd${slotId}.fdi`
-                                      : this.systemSlug === "x68k"
-                                        ? `x68k-fdd${slotId}.xdf`
-                                        : this.systemSlug === "dos"
-                                          ? `dos-fdd${slotId}.img`
-                                          : this.systemSlug === "fmtowns"
-                                            ? `fmtowns-fdd${Math.max(0, slotId - 1)}.fdi`
-                                            : `msx-slot${slotId}.dsk`));
+                  : isC64EasyFlash
+                    ? `${baseStem}.ef`
+                    : isNeoGeoMemcard
+                      ? neogeoMemcardFilename()
+                      : isNeoGeoNvram
+                        ? neogeoNvramFilename()
+                        : isFmTownsCmos
+                          ? fmtownsCmosFilename()
+                          : isMcdBram
+                            ? slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+                              ? mcdInternalBramFilename()
+                              : mcdCartBramFilename()
+                            : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save || isWsSram || isVbSram
+                              ? `${baseStem}.sav`
+                            : isN64Mempak
+                              ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
+                              : isDcVmu
+                                ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
+                                : isSaturnBup
+                                  ? slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+                                    ? saturnInternalBupFilename()
+                                    : saturnCartBupFilename()
+                                  : isPsxMc
+                                    ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+                                    : this.systemSlug === "pc88"
+                                      ? `pc88-drive${slotId + 1}.d88`
+                                      : this.systemSlug === "pc98"
+                                        ? `pc98-fdd${slotId}.fdi`
+                                        : this.systemSlug === "x68k"
+                                          ? `x68k-fdd${slotId}.xdf`
+                                          : this.systemSlug === "dos"
+                                            ? `dos-fdd${slotId}.img`
+                                            : this.systemSlug === "fmtowns"
+                                              ? `fmtowns-fdd${Math.max(0, slotId - 1)}.fdi`
+                                              : this.systemSlug === "c64"
+                                                ? `c64-disk8.d64`
+                                                : this.systemSlug === "amiga"
+                                                  ? `amiga-df${slotId}.adf`
+                                                  : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -6013,6 +6614,12 @@ export class WasmulatorApp {
     await this.pc98Cow.detach("eject");
     await this.dosCow.detach("eject");
     await this.fmtownsCow.detach("eject");
+    await this.amigaCow.detach("eject");
+    for (const slot of this.mountedSlots.values()) {
+      if (slot.writable && slot.opfsKey && slot.opfsKey !== this.currentMediaKey) {
+        this.locks.release(slot.opfsKey);
+      }
+    }
     this.utilityModalEl.clear();
     if (this.activeGlobalSaveLockKey) {
       this.locks.release(this.activeGlobalSaveLockKey);
@@ -6038,6 +6645,7 @@ export class WasmulatorApp {
     this.dosJitStats = null;
     this.fmtownsCowStats = null;
     this.fmtownsJitStats = null;
+    this.amigaCowStats = null;
     this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
@@ -6094,6 +6702,12 @@ export class WasmulatorApp {
         } else if (slug === "mcd") {
           await this.syncServerOpfsFirmware("mcd");
           this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
+        } else if (slug === "c64") {
+          await this.syncServerOpfsFirmware("c64");
+          this.forwardServerConfig(buildC64ServerConfigPayload(this.c64Config));
+        } else if (slug === "amiga") {
+          await this.syncServerOpfsFirmware("amiga");
+          this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
         }
         this.syncServerDisplayCalibration();
         this.pacer.resetClock();
@@ -6165,6 +6779,8 @@ export class WasmulatorApp {
     const isX68kHdd = this.systemSlug === "x68k" && targetSlot === X68K_MEDIA_SLOT.HDD0;
     const isDosHdd = this.systemSlug === "dos" && targetSlot === DOS_MEDIA_SLOT.HDD_C;
     const isFmTownsHdd = this.systemSlug === "fmtowns" && targetSlot === FMTOWNS_MEDIA_SLOT.HDD0;
+    const isAmigaHdd = this.systemSlug === "amiga" && targetSlot === AMIGA_MEDIA_SLOT.HDF0;
+    const isC64EasyFlash = this.systemSlug === "c64" && targetSlot === C64_MEDIA_SLOT.EASYFLASH;
     const opfsKey = isPc98Hdd
       ? pc98CowOverlayKey(name)
       : isX68kHdd
@@ -6173,18 +6789,27 @@ export class WasmulatorApp {
           ? dosCowOverlayKey(name)
           : isFmTownsHdd
             ? fmtownsCowOverlayKey(name)
-            : `${this.systemSlug}-dsk-${name}`;
-    const persistedFloppy = await readPersistedPinnedFloppyOverride(
-      this.opfs,
-      opfsKey,
-      isWritable,
-      isPc98Hdd || isX68kHdd || isDosHdd || isFmTownsHdd,
-    );
+            : isAmigaHdd
+              ? amigaCowOverlayKey(name)
+              : isC64EasyFlash
+                ? c64EasyFlashSaveFilename(name)
+                : `${this.systemSlug}-dsk-${name}`;
+    const persistedFloppy = isC64EasyFlash
+      ? await this.opfs.readBytes("saves", opfsKey)
+      : await readPersistedPinnedFloppyOverride(
+          this.opfs,
+          opfsKey,
+          isWritable,
+          isPc98Hdd || isX68kHdd || isDosHdd || isFmTownsHdd || isAmigaHdd,
+        );
+    if (isWritable && !isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd && !isAmigaHdd && opfsKey !== this.currentMediaKey) {
+      await this.acquireSaveLock(opfsKey);
+    }
     this.mountedSlots.set(targetSlot, {
       slotId: targetSlot,
       name,
       sizeBytes: persistedFloppy ? persistedFloppy.byteLength : sizeBytes,
-      writable: isX68kHdd || isPc98Hdd || isDosHdd || isFmTownsHdd ? true : isWritable,
+      writable: isX68kHdd || isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd ? true : isWritable,
       dirty: false,
       opfsKey,
     });
@@ -6215,6 +6840,15 @@ export class WasmulatorApp {
         this.setReadOnlyConflict(
           true,
           lockState.reason ?? "FM Towns CoW HDD overlay locked by another tab.",
+        );
+      }
+      this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
+    } else if (isAmigaHdd) {
+      const { lockState } = await this.amigaCow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "Amiga CoW HDF0 overlay locked by another tab.",
         );
       }
       this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
@@ -6318,6 +6952,12 @@ export class WasmulatorApp {
       } else if (this.systemSlug === "mcd") {
         await this.syncServerOpfsFirmware("mcd");
         this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
+      } else if (this.systemSlug === "c64") {
+        await this.syncServerOpfsFirmware("c64");
+        this.forwardServerConfig(buildC64ServerConfigPayload(this.c64Config));
+      } else if (this.systemSlug === "amiga") {
+        await this.syncServerOpfsFirmware("amiga");
+        this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
@@ -6805,11 +7445,21 @@ export class WasmulatorApp {
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
     const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
-    const isCowHddSlot = isPc98Hdd || isDosHdd || isFmTownsHdd;
+    const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
+    const isC64EasyFlash = this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH;
+    const isCowHddSlot = isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd;
     // Flush existing dirty floppy in this slot before hot-swapping (CoW HDD slots are flushed via *.attach)
     const prevSlot = this.mountedSlots.get(slotId);
     if (!isCowHddSlot && prevSlot?.writable && prevSlot.dirty) {
       await this.flushSingleFloppySlot(slotId, "eject");
+    }
+    if (
+      !isCowHddSlot &&
+      prevSlot?.writable &&
+      prevSlot.opfsKey &&
+      prevSlot.opfsKey !== this.currentMediaKey
+    ) {
+      this.locks.release(prevSlot.opfsKey);
     }
 
     if (updatesPrimarySession || (isPceDisc && !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD))) {
@@ -6829,14 +7479,26 @@ export class WasmulatorApp {
         ? dosCowOverlayKey(file.name)
         : isFmTownsHdd
           ? fmtownsCowOverlayKey(file.name)
-          : `${this.systemSlug}-dsk-${file.name}`;
-    if (isPc98Hdd || isDosHdd || isFmTownsHdd) {
-      const cowStore = isPc98Hdd ? this.pc98Cow : isDosHdd ? this.dosCow : this.fmtownsCow;
+          : isAmigaHdd
+            ? amigaCowOverlayKey(file.name)
+            : isC64EasyFlash
+              ? c64EasyFlashSaveFilename(file.name)
+              : `${this.systemSlug}-dsk-${file.name}`;
+    if (isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd) {
+      const cowStore = isPc98Hdd
+        ? this.pc98Cow
+        : isDosHdd
+          ? this.dosCow
+          : isFmTownsHdd
+            ? this.fmtownsCow
+            : this.amigaCow;
       const conflictLabel = isPc98Hdd
         ? "PC-98 CoW HDD overlay locked by another tab."
         : isDosHdd
           ? "MS-DOS CoW IDE HDD overlay locked by another tab."
-          : "FM Towns CoW SCSI HDD overlay locked by another tab.";
+          : isFmTownsHdd
+            ? "FM Towns CoW SCSI HDD overlay locked by another tab."
+            : "Amiga CoW HDF0 overlay locked by another tab.";
       // Acquire dedicated CoW lock and flush any previous HDD overlay
       const { lockState } = await cowStore.attach(opfsKey);
       if (lockState.status === "read-only-conflict") {
@@ -6858,8 +7520,13 @@ export class WasmulatorApp {
         opfsKey,
       });
     } else if (isWritable) {
-      // Restore previously persisted writable .dsk/.d88/.fdi image from OPFS if present
-      const persisted = await this.opfs.readFloppyImage(opfsKey);
+      if (opfsKey !== this.currentMediaKey) {
+        await this.acquireSaveLock(opfsKey);
+      }
+      // Restore previously persisted writable disk/EasyFlash image from OPFS if present
+      const persisted = isC64EasyFlash
+        ? await this.opfs.readBytes("saves", opfsKey)
+        : await this.opfs.readFloppyImage(opfsKey);
       const bytes = persisted ?? new Uint8Array(await file.arrayBuffer());
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (autoBootReset) {
@@ -6867,7 +7534,13 @@ export class WasmulatorApp {
         this.workerClient?.reset("hard");
       }
       if (persisted) {
-        this.toast.show(`Restored persisted writable disk '${file.name}' from OPFS.`, "info", 3200);
+        this.toast.show(
+          isC64EasyFlash
+            ? `Restored persisted C64 EasyFlash save '${file.name}' from OPFS.`
+            : `Restored persisted writable disk '${file.name}' from OPFS.`,
+          "info",
+          3200,
+        );
       }
       this.mountedSlots.set(slotId, {
         slotId,
@@ -7837,7 +8510,11 @@ export class WasmulatorApp {
       lower.endsWith(".cps") ||
       lower.endsWith(".cps1") ||
       lower.endsWith(".cps2") ||
-      lower.endsWith(".rom")
+      lower.endsWith(".rom") ||
+      lower.endsWith(".hdf") ||
+      lower.endsWith(".crt") ||
+      lower.endsWith(".t64") ||
+      lower.endsWith(".tap")
     ) {
       try {
         const sliceLen = Math.min(file.size, 40960);
@@ -7870,6 +8547,7 @@ export class WasmulatorApp {
       file.name,
       new Set(this.mountedSlots.keys()),
       file.size,
+      headerSample,
     );
     if (this.serverConnected && this.serverCore) {
       await this.mountServerFileIntoSlot(targetSlot, file);
@@ -8125,6 +8803,13 @@ export class WasmulatorApp {
             saveInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
+        } else if (this.systemSlug === "c64") {
+          const saveInfo = this.mountedSlots.get(C64_MEDIA_SLOT.EASYFLASH);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(C64_MEDIA_SLOT.EASYFLASH);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -8160,13 +8845,15 @@ export class WasmulatorApp {
     if (!this.workerClient || this.readOnlyConflict) return;
     const info = this.mountedSlots.get(slotId);
     if (!info || !info.writable) return;
+    if (this.locks.isReadOnly(info.opfsKey)) return;
     const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
     if (!bytes || bytes.byteLength === 0) return;
     try {
       if (
         (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
         (this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-        (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+        (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+        (this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
       ) {
         await this.opfs.writeCowOverlay(info.opfsKey, bytes);
         info.dirty = false;
@@ -8223,6 +8910,7 @@ export class WasmulatorApp {
       saturnConfig: this.saturnConfig,
       cpsConfig: this.cpsConfig,
       mcdConfig: this.mcdConfig,
+      amigaConfig: this.amigaConfig,
     });
     if (slug === "nds") {
       this.input.setLidClosed(this.ndsConfig.lidClosed);
@@ -8279,6 +8967,8 @@ export class WasmulatorApp {
       dosConfig: this.dosConfig,
       fmtownsConfig: this.fmtownsConfig,
       mcdConfig: this.mcdConfig,
+      c64Config: this.c64Config,
+      amigaConfig: this.amigaConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -8659,6 +9349,20 @@ export class WasmulatorApp {
         });
       }
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "c64") {
+      this.workerClient?.setC64Config(this.c64Config);
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "amiga") {
+      this.workerClient?.setAmigaConfig(this.amigaConfig);
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -8707,6 +9411,7 @@ export class WasmulatorApp {
       void this.pc98Cow.flushNow("pause");
       void this.dosCow.flushNow("pause");
       void this.fmtownsCow.flushNow("pause");
+      void this.amigaCow.flushNow("pause");
     }
   }
 
@@ -8738,6 +9443,8 @@ export class WasmulatorApp {
       this.workerClient?.setDosTelemetryActive(this.activePanel === "storage");
     } else if (this.systemSlug === "fmtowns") {
       this.workerClient?.setFmTownsTelemetryActive(this.activePanel === "storage");
+    } else if (this.systemSlug === "amiga") {
+      this.workerClient?.setAmigaTelemetryActive(this.activePanel === "storage");
     }
     if (this.activePanel === "storage") {
       void this.refreshStoragePanel();
@@ -8757,6 +9464,7 @@ export class WasmulatorApp {
       x68kJoypadMode: this.x68kConfig.joypadMode,
       neogeoMachineMode: this.neogeoConfig.machineMode,
       mcdPadMode: this.mcdConfig.padMode,
+      amigaCd32Pad: this.amigaConfig.cd32Pad,
       wsVertical:
         this.wsConfig.orientation === "vertical" ||
         (this.wsConfig.orientation === "auto" && this.wsActiveVertical),
@@ -8812,6 +9520,8 @@ export class WasmulatorApp {
       dosConfig: this.dosConfig,
       fmtownsConfig: this.fmtownsConfig,
       mcdConfig: this.mcdConfig,
+      c64Config: this.c64Config,
+      amigaConfig: this.amigaConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.syncServerCanvases();
@@ -8849,6 +9559,9 @@ export class WasmulatorApp {
         wsOrientation: this.wsConfig.orientation,
         wsAutoRotateControls: this.wsConfig.autoRotateControls,
         mcdPadMode: this.mcdConfig.padMode,
+        c64JoySwap: this.c64Config.joySwap,
+        c64Mouse1351: this.c64Config.mouse1351,
+        amigaCd32Pad: this.amigaConfig.cd32Pad,
       },
     );
   }
@@ -8957,6 +9670,10 @@ export class WasmulatorApp {
       fmtownsCowReadOnly: this.systemSlug === "fmtowns" ? this.fmtownsCow.isReadOnly() : false,
       fmtownsJitStats: this.systemSlug === "fmtowns" ? this.fmtownsJitStats : null,
       mcdConfig: this.systemSlug === "mcd" ? this.mcdConfig : null,
+      c64Config: this.systemSlug === "c64" ? this.c64Config : null,
+      amigaConfig: this.systemSlug === "amiga" ? this.amigaConfig : null,
+      amigaCowStats: this.systemSlug === "amiga" ? this.amigaCowStats : null,
+      amigaCowReadOnly: this.systemSlug === "amiga" ? this.amigaCow.isReadOnly() : false,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -9000,7 +9717,11 @@ export class WasmulatorApp {
                 ? ["fmtowns-sys", "fmtowns-dos", "fmtowns-f20", "fmtowns-fnt"]
                 : slug === "mcd"
                   ? ["mcd-bios-jp", "mcd-bios-us", "mcd-bios-eu"]
-                  : [];
+                  : slug === "c64"
+                    ? ["c64-kernal", "c64-basic", "c64-chargen", "c64-1541"]
+                    : slug === "amiga"
+                      ? ["amiga-kickstart"]
+                      : [];
     if (slotKeys.length === 0) return;
     for (const slotKey of slotKeys) {
       const bytes =
@@ -9138,6 +9859,17 @@ export class WasmulatorApp {
       ) {
         void this.refreshStoragePanel();
       }
+    } else if (this.systemSlug === "amiga") {
+      const prevCow = this.amigaCowStats;
+      if (ev.amigaCowStats !== undefined) {
+        this.amigaCowStats = ev.amigaCowStats;
+      }
+      if (
+        this.activePanel === "storage" &&
+        hasAmigaTelemetryChanged(prevCow, this.amigaCowStats)
+      ) {
+        void this.refreshStoragePanel();
+      }
     }
     if (ev.x68kCowStats) {
       const prevBlocks = this.x68kCowStats?.dirtyBlockCount ?? -1;
@@ -9182,6 +9914,14 @@ export class WasmulatorApp {
             const info = this.mountedSlots.get(slotId);
             if (info) info.dirty = true;
             this.fmtownsCow.markDirty();
+          }
+          continue;
+        }
+        if (this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+          if (!this.amigaCow.isReadOnly() && !this.readOnlyConflict) {
+            const info = this.mountedSlots.get(slotId);
+            if (info) info.dirty = true;
+            this.amigaCow.markDirty();
           }
           continue;
         }
@@ -9302,6 +10042,12 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "mcd") {
           promptEl.textContent =
             "Drop a .cue / .bin / .chd / .iso / .m3u Mega-CD disc image here or click Open ROM";
+        } else if (this.systemSlug === "c64") {
+          promptEl.textContent =
+            "Drop a .prg / .crt / .d64 / .g64 / .t64 / .tap C64 image here or click Open ROM";
+        } else if (this.systemSlug === "amiga") {
+          promptEl.textContent =
+            "Drop an .adf floppy or .hdf hard disk image here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -9440,7 +10186,9 @@ export class WasmulatorApp {
       CpsServerConfigPatch &
       DosServerConfigPatch &
       FmTownsServerConfigPatch &
-      McdServerConfigPatch,
+      McdServerConfigPatch &
+      C64ServerConfigPatch &
+      AmigaServerConfigPatch,
   ): void {
     if (!this.serverConnected || !this.serverCore) return;
     const patch = sanitizeLocalServerConfigPatch(rawPatch);
@@ -9533,6 +10281,12 @@ export class WasmulatorApp {
       } else if (desc.slug === "mcd") {
         await this.syncServerOpfsFirmware("mcd");
         this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
+      } else if (desc.slug === "c64") {
+        await this.syncServerOpfsFirmware("c64");
+        this.forwardServerConfig(buildC64ServerConfigPayload(this.c64Config));
+      } else if (desc.slug === "amiga") {
+        await this.syncServerOpfsFirmware("amiga");
+        this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({
@@ -9587,10 +10341,30 @@ export class WasmulatorApp {
         this.input.hasKeyboardMatrix(),
         this.input.isKeyboardCaptured(),
         this.systemSlug,
+        ev.altKey,
       );
       if (!action) return;
 
-      if (action === "toggle-pause" && !ev.repeat) {
+      if (action === "c64-joy-swap" && !ev.repeat) {
+        ev.preventDefault();
+        const joySwap = !this.c64Config.joySwap;
+        this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, joySwap });
+        void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+        this.workerClient?.setC64JoySwap(this.c64Config.joySwap);
+        this.forwardServerConfig({ c64JoySwap: this.c64Config.joySwap });
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          c64Config: this.c64Config,
+        });
+        this.refreshInputPanel();
+        this.toast.show(
+          this.c64Config.joySwap
+            ? "C64 Joystick Ports Swapped (Port 1 Primary · Alt+J)."
+            : "C64 Joystick Port 2 Primary (Default · Alt+J).",
+          "info",
+          2000,
+        );
+      } else if (action === "toggle-pause" && !ev.repeat) {
         ev.preventDefault();
         this.togglePause();
       } else if (action === "quick-save") {
@@ -9694,6 +10468,7 @@ export class WasmulatorApp {
     this.pc98Cow.dispose();
     this.dosCow.dispose();
     this.fmtownsCow.dispose();
+    this.amigaCow.dispose();
     if (this.activeGlobalSaveLockKey) {
       this.locks.release(this.activeGlobalSaveLockKey);
       this.activeGlobalSaveLockKey = null;

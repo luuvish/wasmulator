@@ -26,6 +26,8 @@ export const enum SystemId {
   Vb = 22,
   Dos = 23,
   FmTowns = 24,
+  C64 = 25,
+  Amiga = 26,
   Sega32x = 30,
   Mcd = 31,
 }
@@ -56,7 +58,9 @@ export type SystemSlug =
   | "vb"
   | "dos"
   | "fmtowns"
-  | "mcd";
+  | "mcd"
+  | "c64"
+  | "amiga";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1586,6 +1590,180 @@ export const DEFAULT_MCD_RUNTIME_CONFIG: McdRuntimeConfig = {
   bramCartEnabled: true,
   videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
 };
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore 64 (SystemId = 25, slug "c64")
+// ---------------------------------------------------------------------------
+
+export const C64_DISPLAY_ACTIVE_WIDTH = 320;
+export const C64_DISPLAY_ACTIVE_HEIGHT = 200;
+export const C64_DISPLAY_PAL_BORDERS_WIDTH = 384;
+export const C64_DISPLAY_PAL_BORDERS_HEIGHT = 272;
+export const C64_DISPLAY_NTSC_BORDERS_WIDTH = 384;
+export const C64_DISPLAY_NTSC_BORDERS_HEIGHT = 242;
+export const C64_DISPLAY_WIDTH = C64_DISPLAY_PAL_BORDERS_WIDTH;
+export const C64_DISPLAY_HEIGHT = C64_DISPLAY_PAL_BORDERS_HEIGHT;
+export const C64_DISPLAY_MAX_WIDTH = 384;
+export const C64_DISPLAY_MAX_HEIGHT = 272;
+
+/** Commodore 64 PAL (6569 VIC-II): `985248 / (63 * 312) ≈ 50.1245 Hz`. */
+export const C64_PAL_FPS = {
+  num: 985248,
+  den: 19656,
+} as const;
+
+/** Commodore 64 NTSC (6567R8 VIC-II): `1022727 / (65 * 263) ≈ 59.8261 Hz`. */
+export const C64_NTSC_FPS = {
+  num: 1022727,
+  den: 17095,
+} as const;
+
+export const C64_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  DISK8: 1,
+  TAPE: 2,
+  PRG: 3,
+  EASYFLASH: 4,
+} as const;
+
+export const C64_FIRMWARE_KEYS = [
+  "c64-kernal",
+  "c64-basic",
+  "c64-chargen",
+  "c64-1541",
+] as const;
+
+export const C64_FIRMWARE_SIZES = {
+  KERNAL: 8192, // 8 KiB
+  BASIC: 8192, // 8 KiB
+  CHARGEN: 4096, // 4 KiB
+  DRIVE_1541: 16384, // 16 KiB
+} as const;
+
+export type C64Region = "pal" | "ntsc";
+export type C64SidModel = "6581" | "8580";
+
+export interface C64RuntimeConfig {
+  readonly region: C64Region;
+  readonly sidModel: C64SidModel;
+  readonly digiBoost: boolean;
+  readonly showBorders: boolean;
+  readonly joySwap: boolean;
+  readonly mouse1351: boolean;
+  readonly trueDrive1541: boolean;
+}
+
+export const DEFAULT_C64_RUNTIME_CONFIG: C64RuntimeConfig = {
+  region: "pal",
+  sidModel: "6581",
+  digiBoost: false,
+  showBorders: true,
+  joySwap: false,
+  mouse1351: false,
+  trueDrive1541: false,
+};
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore Amiga 500 / 1200 (SystemId = 26, slug "amiga")
+// ---------------------------------------------------------------------------
+
+export const AMIGA_DISPLAY_WIDTH = 320;
+export const AMIGA_DISPLAY_HEIGHT = 256;
+export const AMIGA_DISPLAY_NTSC_HEIGHT = 200;
+export const AMIGA_DISPLAY_MAX_WIDTH = 640;
+export const AMIGA_DISPLAY_MAX_HEIGHT = 512;
+
+/** Commodore Amiga PAL refresh rate: `50.00 Hz` (`312`/`313` lines). */
+export const AMIGA_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
+
+/** Commodore Amiga NTSC refresh rate: `59.94 Hz` (`60000 / 1001`). */
+export const AMIGA_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+export const AMIGA_MEDIA_SLOT = {
+  DF0: 0,
+  DF1: 1,
+  DF2: 2,
+  DF3: 3,
+  HDF0: 4,
+} as const;
+
+export const AMIGA_FIRMWARE_KEYS = ["amiga-kickstart"] as const;
+
+export const AMIGA_FIRMWARE_SIZES = {
+  KICKSTART_256K: 262144, // 256 KiB (Kickstart 1.x)
+  KICKSTART_512K: 524288, // 512 KiB (Kickstart 2.x / 3.x)
+} as const;
+
+export const AMIGA_ADF_DD_SIZE_BYTES = 901120; // 880 KiB (80 tracks * 2 heads * 11 sectors * 512 B)
+export const AMIGA_ADF_HD_SIZE_BYTES = 1802240; // 1.76 MiB (80 tracks * 2 heads * 22 sectors * 512 B)
+
+export type AmigaModel = "a500" | "a1200";
+export type AmigaRegion = "pal" | "ntsc";
+export type AmigaChipRamKb = 512 | 1024 | 2048;
+export type AmigaSlowRamKb = 0 | 512;
+export type AmigaFastRamMb = 0 | 2 | 4 | 8;
+export type AmigaDeinterlaceMode = "weave" | "bob";
+export type AmigaAudioFilterMode = "auto" | "on" | "off";
+
+export const AMIGA_CHIP_RAM_OPTIONS_KB = [512, 1024, 2048] as const;
+export const AMIGA_SLOW_RAM_OPTIONS_KB = [0, 512] as const;
+export const AMIGA_FAST_RAM_OPTIONS_MB = [0, 2, 4, 8] as const;
+
+export interface AmigaRuntimeConfig {
+  readonly model: AmigaModel;
+  readonly region: AmigaRegion;
+  readonly chipRamKb: AmigaChipRamKb;
+  readonly slowRamKb: AmigaSlowRamKb;
+  readonly fastRamMb: AmigaFastRamMb;
+  readonly deinterlace: AmigaDeinterlaceMode;
+  readonly audioFilter: AmigaAudioFilterMode;
+  readonly stereoSeparation: number;
+  readonly floppyTurbo: boolean;
+  readonly cd32Pad: boolean;
+}
+
+export const DEFAULT_AMIGA_A500_CONFIG: AmigaRuntimeConfig = {
+  model: "a500",
+  region: "pal",
+  chipRamKb: 512,
+  slowRamKb: 512,
+  fastRamMb: 0,
+  deinterlace: "weave",
+  audioFilter: "auto",
+  stereoSeparation: 70,
+  floppyTurbo: false,
+  cd32Pad: false,
+};
+
+export const DEFAULT_AMIGA_A1200_CONFIG: AmigaRuntimeConfig = {
+  model: "a1200",
+  region: "pal",
+  chipRamKb: 2048,
+  slowRamKb: 0,
+  fastRamMb: 4,
+  deinterlace: "weave",
+  audioFilter: "auto",
+  stereoSeparation: 70,
+  floppyTurbo: false,
+  cd32Pad: false,
+};
+
+export const DEFAULT_AMIGA_RUNTIME_CONFIG: AmigaRuntimeConfig = {
+  ...DEFAULT_AMIGA_A500_CONFIG,
+};
+
+export interface AmigaCowStats {
+  readonly mounted: boolean;
+  readonly dirtyBlocks: number;
+  readonly totalOverlayBytes: number;
+  readonly baseSizeBytes: number;
+}
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -2063,6 +2241,28 @@ export interface CoreInstance {
   mountMcdCueTrack?(name: string, bytes: Uint8Array): boolean;
   loadMcdCueManifest?(cueText: string): boolean;
   swapMcdCueManifest?(cueText: string): boolean;
+  setC64Config?(config: C64RuntimeConfig): void;
+  getC64Config?(): C64RuntimeConfig;
+  setC64Region?(region: C64Region): void;
+  setC64Sid?(sidModel: C64SidModel, digiBoost: boolean): void;
+  setC64VideoOptions?(showBorders: boolean): void;
+  setC64JoySwap?(joySwap: boolean): void;
+  setC64Mouse1351?(enabled: boolean): void;
+  setC64TrueDrive1541?(enabled: boolean): void;
+  setAmigaConfig?(config: AmigaRuntimeConfig): void;
+  getAmigaConfig?(): AmigaRuntimeConfig;
+  setAmigaModel?(
+    model: AmigaModel,
+    chipRamKb?: AmigaChipRamKb,
+    slowRamKb?: AmigaSlowRamKb,
+    fastRamMb?: AmigaFastRamMb,
+  ): void;
+  setAmigaRegion?(region: AmigaRegion): void;
+  setAmigaVideoOptions?(deinterlace: AmigaDeinterlaceMode): void;
+  setAmigaAudioOptions?(audioFilter: AmigaAudioFilterMode, stereoSeparation: number): void;
+  setAmigaFloppyTurbo?(enabled: boolean): void;
+  setAmigaCd32Pad?(enabled: boolean): void;
+  getAmigaCowStats?(): AmigaCowStats | null;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -2124,6 +2324,8 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "dos",
   "fmtowns",
   "mcd",
+  "c64",
+  "amiga",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -2176,6 +2378,10 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "dos";
     case SystemId.FmTowns:
       return "fmtowns";
+    case SystemId.C64:
+      return "c64";
+    case SystemId.Amiga:
+      return "amiga";
     case SystemId.Sega32x:
       return "32x";
     case SystemId.Mcd:
@@ -2233,6 +2439,10 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Dos;
     case "fmtowns":
       return SystemId.FmTowns;
+    case "c64":
+      return SystemId.C64;
+    case "amiga":
+      return SystemId.Amiga;
     case "32x":
       return SystemId.Sega32x;
     case "mcd":
@@ -2469,6 +2679,39 @@ export function detectSystemFromMedia(
     if (lower.endsWith(".exe") && headerBytes[0] === 0x4d && headerBytes[1] === 0x5a) {
       return "dos";
     }
+    // Commodore 64 cartridge (.crt), GCR disk (.g64), raw tape (.tap), and T64 container magics
+    if (
+      asciiMatchAt(headerBytes, 0, "C64 CARTRIDGE   ") ||
+      asciiMatchAt(headerBytes, 0, "GCR-1541") ||
+      asciiMatchAt(headerBytes, 0, "C64-TAPE-RAW") ||
+      asciiMatchAt(headerBytes, 0, "C64 tape image file") ||
+      asciiMatchAt(headerBytes, 0, "C64S tape image file")
+    ) {
+      return "c64";
+    }
+    // Sharp X68000 SASI/SCSI HDD header ("X68SCSI1") takes explicit priority over Amiga .hdf
+    if (asciiMatchAt(headerBytes, 0, "X68SCSI1")) {
+      return "x68k";
+    }
+    // Commodore Amiga Rigid Disk Block ("RDSK" in blocks 0..15) or OFS/FFS/SFS/PFS volume
+    // header ("DOS\0".."DOS\7", "SFS\0", "PFS\1", "PFS\3", "PDS\3") cleanly disambiguates
+    // Amiga .hdf / .adf images from Sharp X68000 .hdf images.
+    if (
+      (asciiMatchAt(headerBytes, 0, "DOS") && (headerBytes[3] ?? 0xff) <= 7) ||
+      (asciiMatchAt(headerBytes, 0, "SFS") && headerBytes[3] === 0) ||
+      (asciiMatchAt(headerBytes, 0, "PFS") &&
+        (headerBytes[3] === 1 || headerBytes[3] === 3)) ||
+      (asciiMatchAt(headerBytes, 0, "PDS") && headerBytes[3] === 3)
+    ) {
+      return "amiga";
+    }
+    for (let blk = 0; blk < 16; blk++) {
+      const off = blk * 512;
+      if (off + 4 > headerBytes.byteLength) break;
+      if (asciiMatchAt(headerBytes, off, "RDSK")) {
+        return "amiga";
+      }
+    }
   }
 
   if (lower.endsWith(".cso")) return "psp";
@@ -2586,7 +2829,89 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   if (lower.endsWith(".hd0")) {
     return "fmtowns";
   }
+  if (
+    lower.endsWith(".prg") ||
+    lower.endsWith(".crt") ||
+    lower.endsWith(".d64") ||
+    lower.endsWith(".g64") ||
+    lower.endsWith(".t64") ||
+    lower.endsWith(".tap")
+  ) {
+    return "c64";
+  }
+  if (lower.endsWith(".adf")) {
+    return "amiga";
+  }
   return null;
+}
+
+/**
+ * Header-aware media slot router for Commodore 64 (`c64`) distinguishing EasyFlash `.crt`
+ * cartridges (CRT hardware type `32` = `0x0020` big-endian at offset `0x16..0x17`) from
+ * standard read-only cartridges, writable 1541 disks (`.d64`/`.g64`), tapes (`.t64`/`.tap`),
+ * and instant `.prg` binaries.
+ */
+export function detectC64MediaSlot(
+  filename: string,
+  headerBytes?: Uint8Array,
+): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".d64") || lower.endsWith(".g64")) {
+    return C64_MEDIA_SLOT.DISK8;
+  }
+  if (lower.endsWith(".t64") || lower.endsWith(".tap")) {
+    return C64_MEDIA_SLOT.TAPE;
+  }
+  if (lower.endsWith(".prg")) {
+    return C64_MEDIA_SLOT.PRG;
+  }
+  if (lower.endsWith(".ef") || lower.endsWith(".sav")) {
+    return C64_MEDIA_SLOT.EASYFLASH;
+  }
+  if (lower.endsWith(".crt")) {
+    if (
+      headerBytes &&
+      headerBytes.byteLength >= 0x18 &&
+      asciiMatchAt(headerBytes, 0, "C64 CARTRIDGE   ") &&
+      ((headerBytes[0x16]! << 8) | headerBytes[0x17]!) === 32
+    ) {
+      return C64_MEDIA_SLOT.EASYFLASH;
+    }
+    if (/(?:^|[._-])(?:easyflash|ef)(?:[._-]|$)/.test(lower)) {
+      return C64_MEDIA_SLOT.EASYFLASH;
+    }
+    return C64_MEDIA_SLOT.CARTRIDGE;
+  }
+  return C64_MEDIA_SLOT.PRG;
+}
+
+/**
+ * Multi-drive media slot router for Commodore Amiga (`amiga`):
+ * - `.hdf` -> `HDF0` (slot 4, CoW OPFS HDD overlay)
+ * - `.adf` -> explicit `df0`–`df3` / `disk1`–`disk4` hint or first unoccupied `DF0:`–`DF3:` slot.
+ */
+export function detectAmigaMediaSlot(
+  filename: string,
+  occupiedSlots?: ReadonlySet<number>,
+): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".hdf")) {
+    return AMIGA_MEDIA_SLOT.HDF0;
+  }
+  if (/(?:^|[._-])(?:df3|disk4|d4)(?:[._-]|$)/.test(lower)) return AMIGA_MEDIA_SLOT.DF3;
+  if (/(?:^|[._-])(?:df2|disk3|d3)(?:[._-]|$)/.test(lower)) return AMIGA_MEDIA_SLOT.DF2;
+  if (/(?:^|[._-])(?:df1|disk2|d2)(?:[._-]|$)/.test(lower)) return AMIGA_MEDIA_SLOT.DF1;
+  if (/(?:^|[._-])(?:df0|disk1|d1)(?:[._-]|$)/.test(lower)) return AMIGA_MEDIA_SLOT.DF0;
+  const floppySlots = [
+    AMIGA_MEDIA_SLOT.DF0,
+    AMIGA_MEDIA_SLOT.DF1,
+    AMIGA_MEDIA_SLOT.DF2,
+    AMIGA_MEDIA_SLOT.DF3,
+  ];
+  for (const s of floppySlots) {
+    if (!occupiedSlots?.has(s)) return s;
+  }
+  return AMIGA_MEDIA_SLOT.DF0;
 }
 
 /**
@@ -2683,6 +3008,7 @@ export function detectMediaSlotForFilename(
   filename: string,
   occupiedSlots?: ReadonlySet<number>,
   fileSizeBytes?: number,
+  headerBytes?: Uint8Array,
 ): number {
   const lower = filename.toLowerCase();
   if (slug === "msx") {
@@ -2989,6 +3315,12 @@ export function detectMediaSlotForFilename(
       return MCD_MEDIA_SLOT.BRAM_INTERNAL;
     }
     return MCD_MEDIA_SLOT.DISC;
+  }
+  if (slug === "c64") {
+    return detectC64MediaSlot(filename, headerBytes);
+  }
+  if (slug === "amiga") {
+    return detectAmigaMediaSlot(filename, occupiedSlots);
   }
   return 0;
 }

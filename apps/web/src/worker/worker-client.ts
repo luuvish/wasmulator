@@ -4,6 +4,18 @@
 
 import {
   createZeroRumbleState,
+  type AmigaAudioFilterMode,
+  type AmigaChipRamKb,
+  type AmigaCowStats,
+  type AmigaDeinterlaceMode,
+  type AmigaFastRamMb,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type AmigaSlowRamKb,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
   type CpsBoardProfile,
@@ -170,6 +182,7 @@ export interface TelemetryFrameEvent {
   readonly dosJitStats?: DosJitStats | null;
   readonly fmtownsCowStats?: FmTownsCowStats | null;
   readonly fmtownsJitStats?: FmTownsJitStats | null;
+  readonly amigaCowStats?: AmigaCowStats | null;
 }
 
 export interface WorkerReadyEvent {
@@ -214,6 +227,9 @@ export interface WorkerReadyEvent {
   readonly fmtownsCowStats?: FmTownsCowStats | null;
   readonly fmtownsJitStats?: FmTownsJitStats | null;
   readonly mcdConfig?: McdRuntimeConfig;
+  readonly c64Config?: C64RuntimeConfig;
+  readonly amigaConfig?: AmigaRuntimeConfig;
+  readonly amigaCowStats?: AmigaCowStats | null;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -454,6 +470,38 @@ export interface McdDiscSwappedEvent {
   readonly byteLength: number;
 }
 
+export interface C64ConfigUpdatedEvent {
+  readonly config: C64RuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface C64RegionUpdatedEvent {
+  readonly region: C64Region;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface AmigaConfigUpdatedEvent {
+  readonly config: AmigaRuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface AmigaRegionUpdatedEvent {
+  readonly region: AmigaRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -592,6 +640,23 @@ export interface WorkerClientCallbacks {
     readonly rewindStats?: RewindStats;
   }): void;
   onMcdDiscSwapped?(ev: McdDiscSwappedEvent): void;
+  onC64ConfigUpdated?(ev: C64ConfigUpdatedEvent): void;
+  onC64RegionUpdated?(ev: C64RegionUpdatedEvent): void;
+  onC64SidUpdated?(ev: { readonly sidModel: C64SidModel; readonly digiBoost: boolean }): void;
+  onC64VideoOptionsUpdated?(showBorders: boolean): void;
+  onC64JoySwapUpdated?(joySwap: boolean): void;
+  onC64Mouse1351Updated?(enabled: boolean): void;
+  onC64TrueDrive1541Updated?(enabled: boolean): void;
+  onAmigaConfigUpdated?(ev: AmigaConfigUpdatedEvent): void;
+  onAmigaRegionUpdated?(ev: AmigaRegionUpdatedEvent): void;
+  onAmigaVideoOptionsUpdated?(deinterlace: AmigaDeinterlaceMode): void;
+  onAmigaAudioOptionsUpdated?(ev: {
+    readonly audioFilter: AmigaAudioFilterMode;
+    readonly stereoSeparation: number;
+  }): void;
+  onAmigaFloppyTurboUpdated?(enabled: boolean): void;
+  onAmigaCd32PadUpdated?(enabled: boolean): void;
+  onAmigaCowStats?(stats: AmigaCowStats): void;
   onRewindStatsUpdated?(stats: RewindStats): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
@@ -1510,6 +1575,83 @@ export class EmulatorWorkerClient {
     });
   }
 
+  setC64Config(config: C64RuntimeConfig): void {
+    this.post({ type: "set-c64-config", config });
+  }
+
+  setC64Region(region: C64Region): void {
+    this.post({ type: "set-c64-region", region });
+  }
+
+  setC64Sid(sidModel: C64SidModel, digiBoost: boolean): void {
+    this.post({ type: "set-c64-sid", sidModel, digiBoost });
+  }
+
+  setC64VideoOptions(showBorders: boolean): void {
+    this.post({ type: "set-c64-video-options", showBorders });
+  }
+
+  setC64JoySwap(joySwap: boolean): void {
+    this.post({ type: "set-c64-joy-swap", joySwap });
+  }
+
+  setC64Mouse1351(enabled: boolean): void {
+    this.post({ type: "set-c64-mouse-1351", enabled });
+  }
+
+  setC64TrueDrive1541(enabled: boolean): void {
+    this.post({ type: "set-c64-true-drive-1541", enabled });
+  }
+
+  setAmigaConfig(config: AmigaRuntimeConfig): void {
+    this.post({ type: "set-amiga-config", config });
+  }
+
+  setAmigaModel(
+    model: AmigaModel,
+    chipRamKb?: AmigaChipRamKb,
+    slowRamKb?: AmigaSlowRamKb,
+    fastRamMb?: AmigaFastRamMb,
+  ): void {
+    this.post({ type: "set-amiga-model", model, chipRamKb, slowRamKb, fastRamMb });
+  }
+
+  setAmigaRegion(region: AmigaRegion): void {
+    this.post({ type: "set-amiga-region", region });
+  }
+
+  setAmigaVideoOptions(deinterlace: AmigaDeinterlaceMode): void {
+    this.post({ type: "set-amiga-video-options", deinterlace });
+  }
+
+  setAmigaAudioOptions(audioFilter: AmigaAudioFilterMode, stereoSeparation: number): void {
+    this.post({ type: "set-amiga-audio-options", audioFilter, stereoSeparation });
+  }
+
+  setAmigaFloppyTurbo(enabled: boolean): void {
+    this.post({ type: "set-amiga-floppy-turbo", enabled });
+  }
+
+  setAmigaCd32Pad(enabled: boolean): void {
+    this.post({ type: "set-amiga-cd32-pad", enabled });
+  }
+
+  setAmigaTelemetryActive(active: boolean): void {
+    this.post({ type: "set-amiga-telemetry-active", active });
+  }
+
+  importAmigaCowOverlay(slotId: number, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "amiga-import-cow-overlay", slotId, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  resetAmigaCowOverlay(slotId: number, imageName?: string): void {
+    this.post({ type: "amiga-reset-cow-overlay", slotId, imageName });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1813,6 +1955,9 @@ export class EmulatorWorkerClient {
           fmtownsCowStats: msg.fmtownsCowStats,
           fmtownsJitStats: msg.fmtownsJitStats,
           mcdConfig: msg.mcdConfig,
+          c64Config: msg.c64Config,
+          amigaConfig: msg.amigaConfig,
+          amigaCowStats: msg.amigaCowStats,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1884,6 +2029,7 @@ export class EmulatorWorkerClient {
           dosJitStats: msg.dosJitStats,
           fmtownsCowStats: msg.fmtownsCowStats,
           fmtownsJitStats: msg.fmtownsJitStats,
+          amigaCowStats: msg.amigaCowStats,
         });
         break;
       }
@@ -2686,6 +2832,120 @@ export class EmulatorWorkerClient {
           backing: msg.backing,
           byteLength: msg.byteLength,
         });
+        break;
+      }
+
+      case "c64-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64ConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "c64-region-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64RegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "c64-sid-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64SidUpdated?.({
+          sidModel: msg.sidModel,
+          digiBoost: msg.digiBoost,
+        });
+        break;
+      }
+
+      case "c64-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64VideoOptionsUpdated?.(msg.showBorders);
+        break;
+      }
+
+      case "c64-joy-swap-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64JoySwapUpdated?.(msg.joySwap);
+        break;
+      }
+
+      case "c64-mouse-1351-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64Mouse1351Updated?.(msg.enabled);
+        break;
+      }
+
+      case "c64-true-drive-1541-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onC64TrueDrive1541Updated?.(msg.enabled);
+        break;
+      }
+
+      case "amiga-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "amiga-region-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "amiga-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaVideoOptionsUpdated?.(msg.deinterlace);
+        break;
+      }
+
+      case "amiga-audio-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaAudioOptionsUpdated?.({
+          audioFilter: msg.audioFilter,
+          stereoSeparation: msg.stereoSeparation,
+        });
+        break;
+      }
+
+      case "amiga-floppy-turbo-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaFloppyTurboUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "amiga-cd32-pad-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaCd32PadUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "amiga-cow-stats": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAmigaCowStats?.(msg.stats);
         break;
       }
 

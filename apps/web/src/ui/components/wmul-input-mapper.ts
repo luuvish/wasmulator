@@ -29,6 +29,10 @@ import {
   type X68kJoypadMode,
 } from "../../abi/types.js";
 import {
+  getAmigaLayoutDisplayName,
+  getAmigaLayoutHint,
+  getC64LayoutDisplayName,
+  getC64LayoutHint,
   getDosLayoutDisplayName,
   getDosLayoutHint,
   getFmTownsLayoutDisplayName,
@@ -69,6 +73,9 @@ export interface InputMapperExtraState {
   readonly wsOrientation?: WsOrientation;
   readonly wsAutoRotateControls?: boolean;
   readonly mcdPadMode?: McdPadMode;
+  readonly c64JoySwap?: boolean;
+  readonly c64Mouse1351?: boolean;
+  readonly amigaCd32Pad?: boolean;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -102,6 +109,9 @@ export class WmulInputMapperElement extends HTMLElement {
   private wsOrientation: WsOrientation = "auto";
   private wsAutoRotateControls = true;
   private mcdPadMode: McdPadMode = "6button";
+  private c64JoySwap = false;
+  private c64Mouse1351 = false;
+  private amigaCd32Pad = false;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -160,6 +170,15 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.mcdPadMode !== undefined) {
         this.mcdPadMode = extra.mcdPadMode;
+      }
+      if (extra.c64JoySwap !== undefined) {
+        this.c64JoySwap = extra.c64JoySwap;
+      }
+      if (extra.c64Mouse1351 !== undefined) {
+        this.c64Mouse1351 = extra.c64Mouse1351;
+      }
+      if (extra.amigaCd32Pad !== undefined) {
+        this.amigaCd32Pad = extra.amigaCd32Pad;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -270,42 +289,56 @@ export class WmulInputMapperElement extends HTMLElement {
     const isX68k = this.descriptor?.slug === "x68k";
     const isDos = this.descriptor?.slug === "dos";
     const isFmTowns = this.descriptor?.slug === "fmtowns";
+    const isC64 = this.descriptor?.slug === "c64";
+    const isAmiga = this.descriptor?.slug === "amiga";
     const layoutDisplayName = (layout: KeyboardLayoutId): string =>
-      isDos
-        ? getDosLayoutDisplayName(layout)
-        : isFmTowns
-          ? getFmTownsLayoutDisplayName(layout)
-          : isPc98
-            ? getPc98LayoutDisplayName(layout)
-            : isPc88
-              ? getPc88LayoutDisplayName(layout)
-              : isX68k
-                ? getX68kLayoutDisplayName(layout)
-                : getMsxLayoutDisplayName(layout);
-    const layoutHint = isDos
-      ? getDosLayoutHint(this.keyboardLayout)
-      : isFmTowns
-        ? getFmTownsLayoutHint(this.keyboardLayout)
-        : isPc98
-          ? getPc98LayoutHint(this.keyboardLayout)
-          : isPc88
-            ? getPc88LayoutHint(this.keyboardLayout)
-            : isX68k
-              ? getX68kLayoutHint(this.keyboardLayout)
-              : getMsxLayoutHint(this.keyboardLayout);
-    const kbdPassthroughHint = isDos
-      ? "Space, Enter, Arrows, Ctrl/Alt, Esc, and F1–F5 work in MS-DOS immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 128-key XT/AT typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-      : isFmTowns
-        ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in FM Towns immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full JIS/Intl typing (PF1–PF20, Kana/Kanji/Break) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-        : isPc98
-          ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-          : isPc88
-            ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-            : isX68k
-              ? "Space, Enter, Arrows, Numpad, Esc, OPT.1/OPT.2 (Alt), and Function keys work in X68000 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into X68000."
-              : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+      isC64
+        ? getC64LayoutDisplayName(layout)
+        : isAmiga
+          ? getAmigaLayoutDisplayName(layout)
+          : isDos
+            ? getDosLayoutDisplayName(layout)
+            : isFmTowns
+              ? getFmTownsLayoutDisplayName(layout)
+              : isPc98
+                ? getPc98LayoutDisplayName(layout)
+                : isPc88
+                  ? getPc88LayoutDisplayName(layout)
+                  : isX68k
+                    ? getX68kLayoutDisplayName(layout)
+                    : getMsxLayoutDisplayName(layout);
+    const layoutHint = isC64
+      ? getC64LayoutHint(this.keyboardLayout)
+      : isAmiga
+        ? getAmigaLayoutHint(this.keyboardLayout)
+        : isDos
+          ? getDosLayoutHint(this.keyboardLayout)
+          : isFmTowns
+            ? getFmTownsLayoutHint(this.keyboardLayout)
+            : isPc98
+              ? getPc98LayoutHint(this.keyboardLayout)
+              : isPc88
+                ? getPc88LayoutHint(this.keyboardLayout)
+                : isX68k
+                  ? getX68kLayoutHint(this.keyboardLayout)
+                  : getMsxLayoutHint(this.keyboardLayout);
+    const kbdPassthroughHint = isC64
+      ? "Space, Return, RUN/STOP (Esc), Cursor Keys, F1–F4, and RESTORE (PageUp NMI) work in C64 immediately (press P to Pause, F6 to Quick-Save, Alt+J to swap Joy Ports 1/2). Enable Capture for full 8×8 CIA1 typing (press Shift+Esc or Ctrl+Shift+K to release)."
+      : isAmiga
+        ? "Space, Return, Esc, Arrows, Numpad, Del, Help (PageDown/Insert), Left/Right Amiga, and F1–F5 work in Amiga immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full CIAA keyboard matrix typing (press Shift+Esc or Ctrl+Shift+K to release)."
+        : isDos
+          ? "Space, Enter, Arrows, Ctrl/Alt, Esc, and F1–F5 work in MS-DOS immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 128-key XT/AT typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+          : isFmTowns
+            ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in FM Towns immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full JIS/Intl typing (PF1–PF20, Kana/Kanji/Break) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+            : isPc98
+              ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+              : isPc88
+                ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+                : isX68k
+                  ? "Space, Enter, Arrows, Numpad, Esc, OPT.1/OPT.2 (Alt), and Function keys work in X68000 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into X68000."
+                  : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
     const kbdCaptureOnLabel =
-      isPc88 || isPc98 || isDos || isFmTowns
+      isPc88 || isPc98 || isDos || isFmTowns || isC64 || isAmiga
         ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
         : "Keyboard Capture: ON (Esc to release)";
 
@@ -685,6 +718,42 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const c64ControlsHtml = isC64
+      ? `
+          <div class="wmul-port-card" data-el="c64-controls-card">
+            <h4>Commodore 64 Control Ports 1/2 &amp; 1351 Mouse</h4>
+            <div class="wmul-row">
+              <button
+                type="button"
+                class="wmul-btn ${this.c64JoySwap ? "wmul-btn--accent is-active" : ""}"
+                data-el="c64-joy-swap-btn"
+                title="Swap C64 Control Ports 1 and 2 (Alt+J)"
+              >
+                ${this.c64JoySwap ? "Joystick Ports Swapped (Port 1 Primary · Alt+J)" : "Swap Joystick Ports 1/2 (Port 2 Primary · Alt+J)"}
+              </button>
+            </div>
+            <label class="wmul-check wmul-mt">
+              <input type="checkbox" data-el="c64-input-mouse-1351" ${this.c64Mouse1351 ? "checked" : ""} />
+              <span>Commodore 1351 Proportional Mouse (SID POTX/POTY)</span>
+            </label>
+            <p class="wmul-hint">Most C64 games use Control Port 2 by default. Press <strong>Alt+J</strong> anytime to toggle Port 1/2 swap without opening settings. RESTORE NMI is mapped to <code>PageUp</code>.</p>
+          </div>
+        `
+      : "";
+
+    const amigaControlsHtml = isAmiga
+      ? `
+          <div class="wmul-port-card" data-el="amiga-controls-card">
+            <h4>Amiga Bus Mouse (Port 0), 2P Joysticks &amp; CD32 Pad (Port 1)</h4>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="amiga-input-cd32-pad" ${this.amigaCd32Pad ? "checked" : ""} />
+              <span>CD32 7-Button Pad Mode (Red/Blue/Green/Yellow, Play, Rew, Fwd)</span>
+            </label>
+            <p class="wmul-hint">Port 0 streams 2-button quadrature Bus Mouse via Pointer Lock; Port 1 maps primary joystick or CD32 7-button pad. Switching CD32 mode updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -758,6 +827,8 @@ export class WmulInputMapperElement extends HTMLElement {
         ${dosControlsHtml}
         ${fmtownsControlsHtml}
         ${mcdControlsHtml}
+        ${c64ControlsHtml}
+        ${amigaControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -875,6 +946,24 @@ export class WmulInputMapperElement extends HTMLElement {
       const mode = (ev.target as HTMLSelectElement).value as McdPadMode;
       this.mcdPadMode = mode;
       this.emit("wmul:mcd-pad-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="c64-joy-swap-btn"]')?.addEventListener("click", () => {
+      const joySwap = !this.c64JoySwap;
+      this.c64JoySwap = joySwap;
+      this.emit("wmul:c64-joy-swap-change", { joySwap });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-input-mouse-1351"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.c64Mouse1351 = enabled;
+      this.emit("wmul:c64-mouse-1351-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="amiga-input-cd32-pad"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.amigaCd32Pad = enabled;
+      this.emit("wmul:amiga-cd32-pad-change", { enabled });
     });
 
     this.querySelector<HTMLSelectElement>('[data-el="cps-input-players"]')?.addEventListener("change", (ev) => {

@@ -3,6 +3,10 @@
 // shared by UI components and storage validation (zero proprietary ROMs shipped).
 
 import {
+  AMIGA_FIRMWARE_KEYS,
+  AMIGA_FIRMWARE_SIZES,
+  C64_FIRMWARE_KEYS,
+  C64_FIRMWARE_SIZES,
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
@@ -32,6 +36,8 @@ import {
 } from "../abi/types.js";
 import {
   classifyFirmwareSlotStatus,
+  getAmigaFirmwareSlotHint,
+  getC64FirmwareSlotHint,
   getDcFirmwareSlotHint,
   getDosFirmwareSlotHint,
   getFmTownsFirmwareSlotHint,
@@ -43,6 +49,8 @@ import {
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
   getWsFirmwareSlotHint,
+  validateAmigaFirmwareBytes,
+  validateC64FirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
@@ -57,6 +65,10 @@ import {
 } from "../storage/opfs-store.js";
 
 export {
+  AMIGA_FIRMWARE_KEYS,
+  AMIGA_FIRMWARE_SIZES,
+  C64_FIRMWARE_KEYS,
+  C64_FIRMWARE_SIZES,
   classifyFirmwareSlotStatus,
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
@@ -65,6 +77,8 @@ export {
   DOS_FIRMWARE_SIZES,
   FMTOWNS_FIRMWARE_KEYS,
   FMTOWNS_FIRMWARE_SIZES,
+  getAmigaFirmwareSlotHint,
+  getC64FirmwareSlotHint,
   getDcFirmwareSlotHint,
   getDosFirmwareSlotHint,
   getFmTownsFirmwareSlotHint,
@@ -90,6 +104,8 @@ export {
   SEGA32X_BOOT_M_SIZE_BYTES,
   SEGA32X_BOOT_S_SIZE_BYTES,
   SEGA32X_FIRMWARE_KEYS,
+  validateAmigaFirmwareBytes,
+  validateC64FirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
@@ -200,6 +216,12 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "mcd") {
     return getMcdFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "c64") {
+    return getC64FirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "amiga") {
+    return getAmigaFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -783,6 +805,138 @@ export function formatMcdFirmwareStatus(
     badgeText: `BYO Mega-CD BIOS Loaded (${loadedKeys.length}/${MCD_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for other regions`,
     noticeText:
       "Optional local BYO Mega-CD BIOS images auto-select by disc region or profile while unpopulated regions continue running Clean-Room HLE Boot Stub.",
+    loadedKeys,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore 64 & Commodore Amiga BYO Firmware Registries
+// ---------------------------------------------------------------------------
+
+export const C64_HLE_KERNAL_BADGE =
+  "Clean-Room HLE Kernal / BASIC & Embedded PETSCII Font Active";
+
+export interface C64FirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getC64FirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "c64-kernal",
+      label: "C64 Kernal ROM (8 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: C64_FIRMWARE_SIZES.KERNAL,
+      category: "bios",
+    },
+    {
+      slotId: 1,
+      key: "c64-basic",
+      label: "C64 BASIC v2 ROM (8 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: C64_FIRMWARE_SIZES.BASIC,
+      category: "bios",
+    },
+    {
+      slotId: 2,
+      key: "c64-chargen",
+      label: "C64 Character Generator ROM (4 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: C64_FIRMWARE_SIZES.CHARGEN,
+      category: "extension",
+    },
+    {
+      slotId: 3,
+      key: "c64-1541",
+      label: "Commodore 1541 Drive ROM (16 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: C64_FIRMWARE_SIZES.DRIVE_1541,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatC64FirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): C64FirmwareStatusSummary {
+  const loadedKeys = C64_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: C64_HLE_KERNAL_BADGE,
+      noticeText:
+        "Clean-Room HLE Kernal / BASIC + embedded permissive PETSCII font run .prg, .crt, .t64, and standard .d64 software out of the box with zero proprietary ROMs. Optional local BYO c64-kernal, c64-basic, c64-chargen, and c64-1541 stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === C64_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO C64 ROMs Loaded (${loadedKeys.length}/${C64_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO C64 Kernal, BASIC, Character, and 1541 Drive ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE Kernal / BASIC.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO C64 ROMs Loaded (${loadedKeys.length}/${C64_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
+    noticeText:
+      "Optional local BYO C64 ROMs override HLE cleanly per slot while unpopulated slots continue running Clean-Room HLE Kernal / BASIC & PETSCII font.",
+    loadedKeys,
+  };
+}
+
+export const AMIGA_HLE_KICKSTART_BADGE =
+  "Clean-Room HLE Kickstart Boot Stub Active (DF0: Bootblock / Autoconfig)";
+
+export interface AmigaFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getAmigaFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "amiga-kickstart",
+      label: "Amiga Kickstart ROM (256 KiB / 512 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: AMIGA_FIRMWARE_SIZES.KICKSTART_512K,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatAmigaFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): AmigaFirmwareStatusSummary {
+  const loadedKeys = AMIGA_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Amiga Kickstart ROM Loaded (amiga-kickstart)",
+      noticeText:
+        "Local BYO Amiga Kickstart ROM (256 KiB or 512 KiB) is active in OPFS (strictly local, never uploaded) for full Kickstart 1.3 / 3.x OS & Workbench compatibility. Clear amiga-kickstart below to return to Clean-Room HLE Boot Stub.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: AMIGA_HLE_KICKSTART_BADGE,
+    noticeText:
+      "Clean-Room HLE Kickstart boot stub handles cold reset, Autoconfig RAM, and DF0: bootblock execution for open homebrew & NDOS trackloaders with zero proprietary ROMs. Optional local BYO amiga-kickstart (256 KiB / 512 KiB) stays strictly in OPFS.",
     loadedKeys,
   };
 }

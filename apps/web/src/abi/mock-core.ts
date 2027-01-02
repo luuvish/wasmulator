@@ -11,6 +11,9 @@ import {
   ggCram12ToRgb888,
   mdCram9ToRgb888,
   pceVceGrb333ToRgb888,
+  resolveAmigaNativeFps,
+  resolveC64DisplayDimensions,
+  resolveC64NativeFps,
   resolveCpsDisplayDimensions,
   resolveGbDmgPalette,
   resolveMcdNativeFps,
@@ -36,6 +39,8 @@ import {
   createFormattedSaturnBackupRam,
   createFormattedVbSram,
   createFormattedWsSram,
+  inspectAmigaMediaHeader,
+  inspectC64MediaHeader,
   inspectCpsMediaHeader,
   inspectDosMediaHeader,
   inspectFmTownsMediaHeader,
@@ -52,6 +57,8 @@ import {
   packGbBatteryAndRtc,
   PC98_COW_BLOCK_SIZE,
   unpackGbBatteryAndRtc,
+  validateAmigaFirmwareBytes,
+  validateC64FirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
@@ -173,6 +180,21 @@ import { rotateCpsDpadBits } from "../worker/cps-control.js";
 import { resolveWsEffectiveVertical, rotateWsInputBits } from "../worker/ws-control.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
+  AMIGA_DISPLAY_HEIGHT,
+  AMIGA_DISPLAY_MAX_HEIGHT,
+  AMIGA_DISPLAY_MAX_WIDTH,
+  AMIGA_DISPLAY_NTSC_HEIGHT,
+  AMIGA_DISPLAY_WIDTH,
+  AMIGA_FIRMWARE_SIZES,
+  AMIGA_MEDIA_SLOT,
+  AMIGA_PAL_FPS,
+  C64_DISPLAY_HEIGHT,
+  C64_DISPLAY_MAX_HEIGHT,
+  C64_DISPLAY_MAX_WIDTH,
+  C64_DISPLAY_WIDTH,
+  C64_FIRMWARE_SIZES,
+  C64_MEDIA_SLOT,
+  C64_PAL_FPS,
   CPS_DISPLAY_HEIGHT,
   CPS_DISPLAY_MAX_HEIGHT,
   CPS_DISPLAY_MAX_WIDTH,
@@ -192,6 +214,10 @@ import {
   DC_VMU_LCD_HEIGHT,
   DC_VMU_LCD_WIDTH,
   DC_VMU_SIZE_BYTES,
+  DEFAULT_AMIGA_A1200_CONFIG,
+  DEFAULT_AMIGA_A500_CONFIG,
+  DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_C64_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
@@ -374,6 +400,18 @@ import {
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
   X68K_SCSI_ROM_SIZE_BYTES,
+  type AmigaAudioFilterMode,
+  type AmigaChipRamKb,
+  type AmigaCowStats,
+  type AmigaDeinterlaceMode,
+  type AmigaFastRamMb,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type AmigaSlowRamKb,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
@@ -602,6 +640,17 @@ export function fmtownsProfileDisplayName(profile: FmTownsMachineProfile): strin
     default:
       return "FM Towns II (33 MHz 386DX)";
   }
+}
+
+export function c64ProfileDisplayName(region: C64Region, sidModel: C64SidModel): string {
+  const regLabel = region === "ntsc" ? "NTSC 6567R8" : "PAL 6569";
+  return `Commodore 64 (${regLabel} · SID ${sidModel})`;
+}
+
+export function amigaProfileDisplayName(model: AmigaModel): string {
+  return model === "a1200"
+    ? "Commodore Amiga 1200 (AGA · 68020)"
+    : "Commodore Amiga 500 (OCS/ECS · 68000)";
 }
 
 /** Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images. */
@@ -3359,6 +3408,270 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         defaultRewindStride: 2,
       };
     }
+    case "c64": {
+      const c64JoyButtons = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"];
+      return {
+        id: SystemId.C64,
+        slug: "c64",
+        displayName: c64ProfileDisplayName(
+          DEFAULT_C64_RUNTIME_CONFIG.region,
+          DEFAULT_C64_RUNTIME_CONFIG.sidModel,
+        ),
+        nativeFpsNum: C64_PAL_FPS.num,
+        nativeFpsDen: C64_PAL_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "VIC-II (6569 / 6567R8)",
+            maxWidth: C64_DISPLAY_MAX_WIDTH,
+            maxHeight: C64_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Joystick Port 2 (Primary)",
+            device: { kind: "gamepad", buttons: c64JoyButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Joystick Port 1 (Secondary)",
+            device: { kind: "gamepad", buttons: c64JoyButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "C64 Keyboard (8×8 + RESTORE)",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 8,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 3,
+            label: "Commodore 1351 Proportional Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: C64_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge (.crt)",
+            extensions: [".crt"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: C64_MEDIA_SLOT.DISK8,
+            label: "1541 Disk Drive #8 (.d64/.g64)",
+            extensions: [".d64", ".g64"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: C64_MEDIA_SLOT.TAPE,
+            label: "Datasette Tape (.t64/.tap)",
+            extensions: [".t64", ".tap"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: C64_MEDIA_SLOT.PRG,
+            label: "Instant Program (.prg)",
+            extensions: [".prg"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: C64_MEDIA_SLOT.EASYFLASH,
+            label: "EasyFlash Cartridge (Writable OPFS)",
+            extensions: [".crt", ".ef", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "c64-kernal",
+            label: "C64 Kernal ROM (Optional BYO · 8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: C64_FIRMWARE_SIZES.KERNAL,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "c64-basic",
+            label: "C64 BASIC v2 ROM (Optional BYO · 8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: C64_FIRMWARE_SIZES.BASIC,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "c64-chargen",
+            label: "C64 Character Generator ROM (Optional BYO · 4 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: C64_FIRMWARE_SIZES.CHARGEN,
+            category: "extension",
+          },
+          {
+            slotId: 3,
+            key: "c64-1541",
+            label: "Commodore 1541 Drive ROM (Optional BYO · 16 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: C64_FIRMWARE_SIZES.DRIVE_1541,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "amiga": {
+      const amigaButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "X",
+        "Y",
+        "L",
+        "R",
+        "START",
+      ];
+      return {
+        id: SystemId.Amiga,
+        slug: "amiga",
+        displayName: amigaProfileDisplayName(DEFAULT_AMIGA_RUNTIME_CONFIG.model),
+        nativeFpsNum: AMIGA_PAL_FPS.num,
+        nativeFpsDen: AMIGA_PAL_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "Denise / Lisa (OCS / ECS / AGA)",
+            maxWidth: AMIGA_DISPLAY_MAX_WIDTH,
+            maxHeight: AMIGA_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Port 1 Joystick / CD32 7-Button Pad",
+            device: { kind: "gamepad", buttons: amigaButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Port 0 / Player 2 Joystick",
+            device: { kind: "gamepad", buttons: amigaButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Amiga CIAA Keyboard",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 13,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 3,
+            label: "Amiga 2-Button Quadrature Bus Mouse (Port 0)",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: AMIGA_MEDIA_SLOT.DF0,
+            label: "Floppy Drive DF0: (.adf)",
+            extensions: [".adf"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: AMIGA_MEDIA_SLOT.DF1,
+            label: "Floppy Drive DF1: (.adf)",
+            extensions: [".adf"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: AMIGA_MEDIA_SLOT.DF2,
+            label: "Floppy Drive DF2: (.adf)",
+            extensions: [".adf"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: AMIGA_MEDIA_SLOT.DF3,
+            label: "Floppy Drive DF3: (.adf)",
+            extensions: [".adf"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: AMIGA_MEDIA_SLOT.HDF0,
+            label: "Hard Disk HDF0: (.hdf CoW WCOV)",
+            extensions: [".hdf"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "amiga-kickstart",
+            label: "Amiga Kickstart ROM (Optional BYO · 256/512 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: AMIGA_FIRMWARE_SIZES.KICKSTART_512K,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
   }
 }
 
@@ -3524,6 +3837,13 @@ export class MockCore implements CoreInstance {
   private mcdDiscSwapCount = 0;
   private readonly mcdCueTracks = new Map<string, Uint8Array>();
   private mcdCueManifestText: string | null = null;
+  private c64Config: C64RuntimeConfig = { ...DEFAULT_C64_RUNTIME_CONFIG };
+  private amigaConfig: AmigaRuntimeConfig = { ...DEFAULT_AMIGA_RUNTIME_CONFIG };
+  private amigaHddMounted = false;
+  private amigaHddBaseSize = 0;
+  private amigaHddBaseBytes: Uint8Array | null = null;
+  private readonly amigaCowBlocks = new Map<number, Uint8Array>();
+  private amigaCowDirty = false;
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -3731,6 +4051,12 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (slug === "c64") {
+      this.width = C64_DISPLAY_WIDTH;
+      this.height = C64_DISPLAY_HEIGHT;
+    } else if (slug === "amiga") {
+      this.width = AMIGA_DISPLAY_WIDTH;
+      this.height = AMIGA_DISPLAY_HEIGHT;
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -3892,6 +4218,22 @@ export class MockCore implements CoreInstance {
           nativeFpsDen: MCD_PAL_FPS.den,
         };
       }
+    } else if (this.descriptor.slug === "c64" && slotId === C64_MEDIA_SLOT.TAPE) {
+      this.cassetteBlocks = copy.byteLength > 0 ? [0] : [];
+      this.cassetteBlockIndex = 0;
+      this.cassetteMotorOn = false;
+      void inspectC64MediaHeader(name, copy);
+    } else if (this.descriptor.slug === "c64") {
+      void inspectC64MediaHeader(name, copy);
+    } else if (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      this.amigaHddMounted = true;
+      this.amigaHddBaseSize = totalSize ?? copy.byteLength;
+      this.amigaHddBaseBytes = copy;
+      this.amigaCowBlocks.clear();
+      this.amigaCowDirty = false;
+      void inspectAmigaMediaHeader(name, copy, this.amigaHddBaseSize);
+    } else if (this.descriptor.slug === "amiga") {
+      void inspectAmigaMediaHeader(name, copy, totalSize ?? copy.byteLength);
     }
 
     if (
@@ -4114,7 +4456,9 @@ export class MockCore implements CoreInstance {
         this.descriptor.slug !== "pc98" &&
         this.descriptor.slug !== "x68k" &&
         this.descriptor.slug !== "dos" &&
-        this.descriptor.slug !== "fmtowns"
+        this.descriptor.slug !== "fmtowns" &&
+        this.descriptor.slug !== "c64" &&
+        this.descriptor.slug !== "amiga"
       ) {
         this.reset("hard");
       } else if (
@@ -4122,7 +4466,12 @@ export class MockCore implements CoreInstance {
         (this.descriptor.slug === "dos" &&
           (slotId === DOS_MEDIA_SLOT.HDD_C || slotId === DOS_MEDIA_SLOT.EXEC)) ||
         (this.descriptor.slug === "fmtowns" &&
-          (slotId === FMTOWNS_MEDIA_SLOT.CDROM || slotId === FMTOWNS_MEDIA_SLOT.HDD0))
+          (slotId === FMTOWNS_MEDIA_SLOT.CDROM || slotId === FMTOWNS_MEDIA_SLOT.HDD0)) ||
+        (this.descriptor.slug === "c64" &&
+          (slotId === C64_MEDIA_SLOT.CARTRIDGE ||
+            slotId === C64_MEDIA_SLOT.PRG ||
+            slotId === C64_MEDIA_SLOT.EASYFLASH)) ||
+        (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
       ) {
         this.reset("hard");
       }
@@ -4134,7 +4483,8 @@ export class MockCore implements CoreInstance {
     this.mediaSlots.delete(slotId);
     if (
       (this.descriptor.slug === "msx" && slotId === MSX_MEDIA_SLOT.CASSETTE) ||
-      (this.descriptor.slug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE)
+      (this.descriptor.slug === "pc88" && slotId === PC88_MEDIA_SLOT.CASSETTE) ||
+      (this.descriptor.slug === "c64" && slotId === C64_MEDIA_SLOT.TAPE)
     ) {
       this.cassetteBlocks = [];
       this.cassetteBlockIndex = 0;
@@ -4173,6 +4523,13 @@ export class MockCore implements CoreInstance {
       this.fmtownsHddBaseBytes = null;
       this.fmtownsCowBlocks.clear();
       this.fmtownsCowDirty = false;
+    }
+    if (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      this.amigaHddMounted = false;
+      this.amigaHddBaseSize = 0;
+      this.amigaHddBaseBytes = null;
+      this.amigaCowBlocks.clear();
+      this.amigaCowDirty = false;
     }
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
       this.pceBram = createFormattedPceBram();
@@ -4214,7 +4571,8 @@ export class MockCore implements CoreInstance {
         this.descriptor.slug !== "pc98" &&
         this.descriptor.slug !== "x68k" &&
         this.descriptor.slug !== "dos" &&
-        this.descriptor.slug !== "fmtowns") ||
+        this.descriptor.slug !== "fmtowns" &&
+        this.descriptor.slug !== "amiga") ||
       !slotDesc?.hotSwappable
     ) {
       this.mediaFingerprint.fill(0);
@@ -4303,6 +4661,16 @@ export class MockCore implements CoreInstance {
       const check = validateMcdFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Mega-CD firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "c64") {
+      const check = validateC64FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Commodore 64 firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "amiga") {
+      const check = validateAmigaFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Amiga firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -5705,6 +6073,196 @@ export class MockCore implements CoreInstance {
     };
   }
 
+  setC64Region(region: C64Region): void {
+    const norm: C64Region = region === "ntsc" ? "ntsc" : "pal";
+    this.c64Config = { ...this.c64Config, region: norm };
+    if (this.descriptor.slug === "c64") {
+      const fps = resolveC64NativeFps(norm);
+      const dims = resolveC64DisplayDimensions(norm, this.c64Config.showBorders);
+      this.width = Math.min(this.maxWidth, dims.width);
+      this.height = Math.min(this.maxHeight, dims.height);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: c64ProfileDisplayName(norm, this.c64Config.sidModel),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  setC64Sid(sidModel: C64SidModel, digiBoost: boolean): void {
+    const normSid: C64SidModel = sidModel === "8580" ? "8580" : "6581";
+    this.c64Config = { ...this.c64Config, sidModel: normSid, digiBoost: Boolean(digiBoost) };
+    if (this.descriptor.slug === "c64") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: c64ProfileDisplayName(this.c64Config.region, normSid),
+      };
+    }
+  }
+
+  setC64VideoOptions(showBorders: boolean): void {
+    const norm = Boolean(showBorders);
+    this.c64Config = { ...this.c64Config, showBorders: norm };
+    if (this.descriptor.slug === "c64") {
+      const dims = resolveC64DisplayDimensions(this.c64Config.region, norm);
+      this.width = Math.min(this.maxWidth, dims.width);
+      this.height = Math.min(this.maxHeight, dims.height);
+    }
+  }
+
+  setC64JoySwap(joySwap: boolean): void {
+    this.c64Config = { ...this.c64Config, joySwap: Boolean(joySwap) };
+  }
+
+  setC64Mouse1351(enabled: boolean): void {
+    this.c64Config = { ...this.c64Config, mouse1351: Boolean(enabled) };
+  }
+
+  setC64TrueDrive1541(enabled: boolean): void {
+    this.c64Config = { ...this.c64Config, trueDrive1541: Boolean(enabled) };
+  }
+
+  setC64Config(config: C64RuntimeConfig): void {
+    this.setC64Region(config.region);
+    this.setC64Sid(config.sidModel, config.digiBoost);
+    this.setC64VideoOptions(config.showBorders);
+    this.setC64JoySwap(config.joySwap);
+    this.setC64Mouse1351(config.mouse1351);
+    this.setC64TrueDrive1541(config.trueDrive1541);
+  }
+
+  getC64Config(): C64RuntimeConfig {
+    return { ...this.c64Config };
+  }
+
+  setAmigaModel(
+    model: AmigaModel,
+    chipRamKb?: AmigaChipRamKb,
+    slowRamKb?: AmigaSlowRamKb,
+    fastRamMb?: AmigaFastRamMb,
+  ): void {
+    const normModel: AmigaModel = model === "a1200" ? "a1200" : "a500";
+    const defaults =
+      normModel === "a1200" ? DEFAULT_AMIGA_A1200_CONFIG : DEFAULT_AMIGA_A500_CONFIG;
+    const normChip: AmigaChipRamKb =
+      normModel === "a1200"
+        ? 2048
+        : chipRamKb === 512 || chipRamKb === 1024 || chipRamKb === 2048
+          ? chipRamKb
+          : defaults.chipRamKb;
+    const normSlow: AmigaSlowRamKb =
+      normModel === "a1200"
+        ? 0
+        : slowRamKb === 0 || slowRamKb === 512
+          ? slowRamKb
+          : defaults.slowRamKb;
+    const normFast: AmigaFastRamMb =
+      fastRamMb === 0 || fastRamMb === 2 || fastRamMb === 4 || fastRamMb === 8
+        ? fastRamMb
+        : defaults.fastRamMb;
+    this.amigaConfig = {
+      ...this.amigaConfig,
+      model: normModel,
+      chipRamKb: normChip,
+      slowRamKb: normSlow,
+      fastRamMb: normFast,
+    };
+    if (this.descriptor.slug === "amiga") {
+      const totalMb = (normChip + normSlow) / 1024 + normFast;
+      const stride =
+        normModel === "a1200"
+          ? totalMb >= 8
+            ? 6
+            : totalMb >= 4
+              ? 5
+              : 4
+          : totalMb >= 6
+            ? 4
+            : totalMb >= 3
+              ? 3
+              : totalMb > 1
+                ? 2
+                : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: amigaProfileDisplayName(normModel),
+        defaultRewindStride: stride,
+      };
+    }
+  }
+
+  setAmigaRegion(region: AmigaRegion): void {
+    const norm: AmigaRegion = region === "ntsc" ? "ntsc" : "pal";
+    this.amigaConfig = { ...this.amigaConfig, region: norm };
+    if (this.descriptor.slug === "amiga") {
+      const fps = resolveAmigaNativeFps(norm);
+      this.width = AMIGA_DISPLAY_WIDTH;
+      this.height = norm === "ntsc" ? AMIGA_DISPLAY_NTSC_HEIGHT : AMIGA_DISPLAY_HEIGHT;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  setAmigaVideoOptions(deinterlace: AmigaDeinterlaceMode): void {
+    this.amigaConfig = {
+      ...this.amigaConfig,
+      deinterlace: deinterlace === "bob" ? "bob" : "weave",
+    };
+  }
+
+  setAmigaAudioOptions(audioFilter: AmigaAudioFilterMode, stereoSeparation: number): void {
+    const normFilter: AmigaAudioFilterMode =
+      audioFilter === "on" || audioFilter === "off" ? audioFilter : "auto";
+    const normSep = Number.isFinite(stereoSeparation)
+      ? Math.max(0, Math.min(100, Math.round(stereoSeparation)))
+      : DEFAULT_AMIGA_RUNTIME_CONFIG.stereoSeparation;
+    this.amigaConfig = {
+      ...this.amigaConfig,
+      audioFilter: normFilter,
+      stereoSeparation: normSep,
+    };
+  }
+
+  setAmigaFloppyTurbo(enabled: boolean): void {
+    this.amigaConfig = { ...this.amigaConfig, floppyTurbo: Boolean(enabled) };
+  }
+
+  setAmigaCd32Pad(enabled: boolean): void {
+    this.amigaConfig = { ...this.amigaConfig, cd32Pad: Boolean(enabled) };
+  }
+
+  setAmigaConfig(config: AmigaRuntimeConfig): void {
+    this.setAmigaModel(config.model, config.chipRamKb, config.slowRamKb, config.fastRamMb);
+    this.setAmigaRegion(config.region);
+    this.setAmigaVideoOptions(config.deinterlace);
+    this.setAmigaAudioOptions(config.audioFilter, config.stereoSeparation);
+    this.setAmigaFloppyTurbo(config.floppyTurbo);
+    this.setAmigaCd32Pad(config.cd32Pad);
+  }
+
+  getAmigaConfig(): AmigaRuntimeConfig {
+    return { ...this.amigaConfig };
+  }
+
+  getAmigaCowStats(): AmigaCowStats | null {
+    if (this.descriptor.slug !== "amiga") return null;
+    const dirtyBlocks = this.amigaCowBlocks.size;
+    let payloadBytes = 0;
+    for (const block of this.amigaCowBlocks.values()) {
+      payloadBytes += WCOV_ENTRY_HEADER_BYTES + block.byteLength;
+    }
+    return {
+      mounted: this.amigaHddMounted,
+      dirtyBlocks,
+      totalOverlayBytes: dirtyBlocks > 0 ? WCOV_HEADER_BYTES + payloadBytes : 0,
+      baseSizeBytes: this.amigaHddBaseSize,
+    };
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -5883,24 +6441,30 @@ export class MockCore implements CoreInstance {
     const isPc98 = this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     const isDos = this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
     const isFmTowns = this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
-    if (!isPc98 && !isDos && !isFmTowns) return;
+    const isAmiga = this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
+    if (!isPc98 && !isDos && !isFmTowns && !isAmiga) return;
 
     const blocksMap = isPc98
       ? this.pc98CowBlocks
       : isDos
         ? this.dosCowBlocks
-        : this.fmtownsCowBlocks;
+        : isFmTowns
+          ? this.fmtownsCowBlocks
+          : this.amigaCowBlocks;
     const baseSize = isPc98
       ? this.pc98HddBaseSize
       : isDos
         ? this.dosHddBaseSize
-        : this.fmtownsHddBaseSize;
+        : isFmTowns
+          ? this.fmtownsHddBaseSize
+          : this.amigaHddBaseSize;
 
     if (overlayBytes.byteLength === 0) {
       blocksMap.clear();
       if (isPc98) this.pc98CowDirty = false;
       else if (isDos) this.dosCowDirty = false;
-      else this.fmtownsCowDirty = false;
+      else if (isFmTowns) this.fmtownsCowDirty = false;
+      else this.amigaCowDirty = false;
       return;
     }
     const decoded = decodeWcovOverlay(overlayBytes);
@@ -5924,7 +6488,8 @@ export class MockCore implements CoreInstance {
     }
     if (isPc98) this.pc98CowDirty = false;
     else if (isDos) this.dosCowDirty = false;
-    else this.fmtownsCowDirty = false;
+    else if (isFmTowns) this.fmtownsCowDirty = false;
+    else this.amigaCowDirty = false;
   }
 
   exportCowOverlay(slotId: number): Uint8Array | null {
@@ -5950,6 +6515,14 @@ export class MockCore implements CoreInstance {
         blockSizeBytes: PC98_COW_BLOCK_SIZE,
         baseByteLength: this.fmtownsHddBaseSize,
         blocks: this.fmtownsCowBlocks,
+      });
+    }
+    if (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      if (!this.amigaHddMounted || this.amigaCowBlocks.size === 0) return null;
+      return encodeWcovOverlay({
+        blockSizeBytes: PC98_COW_BLOCK_SIZE,
+        baseByteLength: this.amigaHddBaseSize,
+        blocks: this.amigaCowBlocks,
       });
     }
     return null;
@@ -6343,12 +6916,20 @@ export class MockCore implements CoreInstance {
       this.fmtownsCowBlocks.clear();
       this.fmtownsCowDirty = false;
       this.reset("hard");
+    } else if (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      this.amigaHddMounted = true;
+      this.amigaHddBaseSize = Math.max(0, Math.floor(totalSize));
+      this.amigaHddBaseBytes = null;
+      this.amigaCowBlocks.clear();
+      this.amigaCowDirty = false;
+      this.reset("hard");
     }
     if (
       slotId === 0 &&
       this.descriptor.slug !== "x68k" &&
       this.descriptor.slug !== "dos" &&
-      this.descriptor.slug !== "fmtowns"
+      this.descriptor.slug !== "fmtowns" &&
+      this.descriptor.slug !== "amiga"
     ) {
       this.mediaColorSeed = (totalSize >>> 16) & 0x3f;
       this.reset("hard");
@@ -6367,7 +6948,8 @@ export class MockCore implements CoreInstance {
     if (
       (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
       (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+      (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
     ) {
       return this.exportCowOverlay(slotId);
     }
@@ -6472,6 +7054,29 @@ export class MockCore implements CoreInstance {
       this.fmtownsCowDirty = true;
       return true;
     }
+    if (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      if (!this.amigaHddMounted || offset < 0 || offset >= this.amigaHddBaseSize) {
+        return false;
+      }
+      const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+      const inBlock = offset % PC98_COW_BLOCK_SIZE;
+      let block = this.amigaCowBlocks.get(blockIdx);
+      if (!block) {
+        const blockBase = blockIdx * PC98_COW_BLOCK_SIZE;
+        const blockLen = Math.min(PC98_COW_BLOCK_SIZE, this.amigaHddBaseSize - blockBase);
+        block = new Uint8Array(blockLen);
+        if (this.amigaHddBaseBytes) {
+          const sliceEnd = Math.min(this.amigaHddBaseBytes.byteLength, blockBase + blockLen);
+          if (blockBase < sliceEnd) {
+            block.set(this.amigaHddBaseBytes.subarray(blockBase, sliceEnd), 0);
+          }
+        }
+        this.amigaCowBlocks.set(blockIdx, block);
+      }
+      block[inBlock] = value & 0xff;
+      this.amigaCowDirty = true;
+      return true;
+    }
     const slot = this.mediaSlots.get(slotId);
     if (!slot || !slot.writable || offset < 0 || offset >= slot.bytes.byteLength) {
       return false;
@@ -6488,6 +7093,7 @@ export class MockCore implements CoreInstance {
         (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
         (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
         (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+        (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) ||
         (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0)
       ) {
         continue;
@@ -6508,6 +7114,10 @@ export class MockCore implements CoreInstance {
     if (this.descriptor.slug === "fmtowns" && this.fmtownsCowDirty) {
       this.fmtownsCowDirty = false;
       dirty.push(FMTOWNS_MEDIA_SLOT.HDD0);
+    }
+    if (this.descriptor.slug === "amiga" && this.amigaCowDirty) {
+      this.amigaCowDirty = false;
+      dirty.push(AMIGA_MEDIA_SLOT.HDF0);
     }
     return dirty;
   }
@@ -6531,7 +7141,11 @@ export class MockCore implements CoreInstance {
 
   getCassetteStatus(): CassetteStatus {
     const casSlotId =
-      this.descriptor.slug === "pc88" ? PC88_MEDIA_SLOT.CASSETTE : MSX_MEDIA_SLOT.CASSETTE;
+      this.descriptor.slug === "pc88"
+        ? PC88_MEDIA_SLOT.CASSETTE
+        : this.descriptor.slug === "c64"
+          ? C64_MEDIA_SLOT.TAPE
+          : MSX_MEDIA_SLOT.CASSETTE;
     const cas = this.mediaSlots.get(casSlotId);
     if (!cas) {
       return {
@@ -6668,6 +7282,11 @@ export class MockCore implements CoreInstance {
       const bramInt = this.mediaSlots.get(MCD_MEDIA_SLOT.BRAM_INTERNAL);
       if (bramInt) {
         return new Uint8Array(bramInt.bytes);
+      }
+    } else if (this.descriptor.slug === "c64") {
+      const ef = this.mediaSlots.get(C64_MEDIA_SLOT.EASYFLASH);
+      if (ef) {
+        return new Uint8Array(ef.bytes);
       }
     }
     return new Uint8Array(this.batteryRam);
@@ -6826,6 +7445,13 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "c64" && bytes.byteLength > 0) {
+      this.mediaSlots.set(C64_MEDIA_SLOT.EASYFLASH, {
+        name: "c64-easyflash.crt",
+        bytes: new Uint8Array(bytes),
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -6893,7 +7519,10 @@ export class MockCore implements CoreInstance {
         } else if (this.descriptor.slug === "mcd" && base >= 0x000000 && base <= 0x07ffff) {
           base = base % this.wram.length;
         } else if (
-          (this.descriptor.slug === "dos" || this.descriptor.slug === "fmtowns") &&
+          (this.descriptor.slug === "dos" ||
+            this.descriptor.slug === "fmtowns" ||
+            this.descriptor.slug === "c64" ||
+            this.descriptor.slug === "amiga") &&
           base >= this.wram.length
         ) {
           base = base % this.wram.length;
@@ -7571,6 +8200,10 @@ export class MockCore implements CoreInstance {
           this.mcdLastEffectiveButtons[2],
           this.mcdLastEffectiveButtons[3],
         );
+      } else if (this.descriptor.slug === "c64") {
+        this.renderC64Screen(p1, p2);
+      } else if (this.descriptor.slug === "amiga") {
+        this.renderAmigaScreen(p1, p2);
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -7778,6 +8411,10 @@ export class MockCore implements CoreInstance {
         this.mcdLastEffectiveButtons[2],
         this.mcdLastEffectiveButtons[3],
       );
+    } else if (this.descriptor.slug === "c64") {
+      this.renderC64Screen(p1, p2);
+    } else if (this.descriptor.slug === "amiga") {
+      this.renderAmigaScreen(p1, p2);
     } else {
       this.renderTestPattern(p1, p2);
       if (this.descriptor.slug === "nds") {
@@ -10929,6 +11566,150 @@ export class MockCore implements CoreInstance {
     for (let i = 0; i < mcdBtns.length; i++) {
       const pressed = (p1 & mcdBtns[i]!) !== 0;
       this.drawRectRgb(12 + i * 18, h - 14, 12, 8, pressed ? [80, 224, 255] : [36, 42, 60]);
+    }
+  }
+
+  /**
+   * Renders a clean-room Commodore 64 VIC-II test pattern (`320x200` borderless or
+   * `384x272` PAL / `384x242` NTSC with classic light-blue border & 16-color VIC-II palette bar).
+   */
+  private renderC64Screen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const hasBorder = this.c64Config.showBorders && w > 320;
+    const bx = hasBorder ? Math.floor((w - 320) / 2) : 0;
+    const by = hasBorder ? Math.floor((h - 200) / 2) : 0;
+    const palette: readonly (readonly [number, number, number])[] = [
+      [0, 0, 0],
+      [255, 255, 255],
+      [136, 57, 50],
+      [103, 182, 189],
+      [139, 63, 150],
+      [85, 160, 73],
+      [64, 49, 141],
+      [191, 206, 114],
+      [139, 84, 41],
+      [87, 66, 0],
+      [184, 105, 98],
+      [80, 80, 80],
+      [120, 120, 120],
+      [148, 224, 137],
+      [120, 105, 196],
+      [159, 159, 159],
+    ];
+    const borderRgb = palette[14]!;
+    const bgRgb = palette[6]!;
+    const scroll = this.frameIndex & 31;
+
+    for (let y = 0; y < h; y++) {
+      const inInnerY = y >= by && y < by + 200;
+      for (let x = 0; x < w; x++) {
+        const inInner = inInnerY && x >= bx && x < bx + 320;
+        if (!inInner) {
+          this.setPixelRgb(x, y, borderRgb[0], borderRgb[1], borderRgb[2]);
+        } else {
+          const ix = x - bx;
+          const iy = y - by;
+          if (iy >= 8 && iy < 28) {
+            const col = palette[(Math.floor(ix / 20) + this.mediaColorSeed) & 15]!;
+            this.setPixelRgb(x, y, col[0], col[1], col[2]);
+          } else {
+            const grid = ((ix + scroll) & 15) === 0 || (iy & 15) === 0;
+            this.setPixelRgb(
+              x,
+              y,
+              grid ? borderRgb[0] : bgRgb[0],
+              grid ? borderRgb[1] : bgRgb[1],
+              grid ? borderRgb[2] : bgRgb[2],
+            );
+          }
+        }
+      }
+    }
+
+    const effP1 = this.c64Config.joySwap ? p2 : p1;
+    const effP2 = this.c64Config.joySwap ? p1 : p2;
+    this.drawRectRgb(
+      this.p1X - 5,
+      this.p1Y - 5,
+      10,
+      10,
+      (effP1 & PAD_BIT.A) !== 0 ? palette[7]! : palette[3]!,
+      palette[1]!,
+    );
+    this.drawRectRgb(
+      this.p2X - 5,
+      this.p2Y - 5,
+      10,
+      10,
+      (effP2 & PAD_BIT.A) !== 0 ? palette[13]! : palette[10]!,
+      palette[1]!,
+    );
+    if (
+      this.c64Config.mouse1351 ||
+      this.mouseButtons !== 0 ||
+      (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0
+    ) {
+      this.drawRectRgb(this.mouseX - 3, this.mouseY - 3, 7, 7, palette[1]!, palette[0]!);
+    }
+  }
+
+  /**
+   * Renders a clean-room Commodore Amiga 500/1200 Copper-bar + Blitter test pattern
+   * (`320x256` PAL / `320x200` NTSC up to `640x512` AGA).
+   */
+  private renderAmigaScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const isA1200 = this.amigaConfig.model === "a1200";
+    const scroll = (this.frameIndex * 2) & 63;
+
+    for (let y = 0; y < h; y++) {
+      // Copper raster gradient band across the top 48 scanlines
+      if (y < 48) {
+        const t = ((y + scroll) & 63) / 63;
+        const r = Math.round((isA1200 ? 64 : 32) + Math.sin(t * Math.PI) * 192);
+        const g = Math.round(40 + Math.sin((t + 0.33) * Math.PI) * 160);
+        const b = Math.round(96 + Math.sin((t + 0.66) * Math.PI) * 150);
+        for (let x = 0; x < w; x++) {
+          this.setPixelRgb(x, y, r, g, b);
+        }
+        continue;
+      }
+      for (let x = 0; x < w; x++) {
+        const checker = (((x + scroll) >> 4) ^ (y >> 4)) & 1;
+        if (isA1200) {
+          this.setPixelRgb(x, y, checker ? 28 : 16, checker ? 36 : 22, checker ? 74 : 44);
+        } else {
+          this.setPixelRgb(x, y, checker ? 22 : 12, checker ? 48 : 28, checker ? 92 : 56);
+        }
+      }
+    }
+
+    this.drawRectRgb(
+      this.p1X - 5,
+      this.p1Y - 5,
+      10,
+      10,
+      (p1 & PAD_BIT.A) !== 0 ? [255, 136, 48] : [255, 224, 96],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 5,
+      this.p2Y - 5,
+      10,
+      10,
+      (p2 & PAD_BIT.A) !== 0 ? [96, 255, 160] : [80, 192, 255],
+      [255, 255, 255],
+    );
+    if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
+      const rgb: readonly [number, number, number] =
+        (this.mouseButtons & 1) !== 0
+          ? [255, 100, 48]
+          : (this.mouseButtons & 2) !== 0
+            ? [100, 220, 255]
+            : [255, 255, 255];
+      this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, rgb, [0, 0, 0]);
     }
   }
 }

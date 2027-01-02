@@ -27,6 +27,7 @@ export interface VirtualPadOptions {
   readonly x68kJoypadMode?: X68kJoypadMode;
   readonly neogeoMachineMode?: NeoGeoMachineMode;
   readonly wsVertical?: boolean;
+  readonly amigaCd32Pad?: boolean;
 }
 
 export interface VirtualPadHitRect {
@@ -313,6 +314,58 @@ export function deriveVirtualPadLayout(
         { id: "C", label: "C", cx: 130, cy: 108, r: 20 },
       ],
       centerButtons: ["SELECT", "RUN"],
+    };
+  }
+
+  if (descriptor.slug === "c64") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "B", label: "2", cx: 50, cy: 98, r: 24 },
+        { id: "A", label: "FIRE", cx: 114, cy: 66, r: 30 },
+      ],
+      centerButtons: [],
+    };
+  }
+
+  if (descriptor.slug === "amiga") {
+    if (options?.amigaCd32Pad) {
+      return {
+        systemName: descriptor.displayName,
+        hasShoulders: true,
+        hasL2R2: false,
+        shoulderLeftId: "L",
+        shoulderRightId: "R",
+        hasAnalogStick: false,
+        hasRightAnalogStick: false,
+        actionButtons: [
+          { id: "Y", label: "YEL", cx: 80, cy: 36, r: 22 },
+          { id: "A", label: "RED", cx: 80, cy: 124, r: 22 },
+          { id: "X", label: "GRN", cx: 36, cy: 80, r: 22 },
+          { id: "B", label: "BLU", cx: 124, cy: 80, r: 22 },
+        ],
+        centerButtons: ["START"],
+      };
+    }
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "B", label: "2", cx: 52, cy: 96, r: 26 },
+        { id: "A", label: "FIRE", cx: 116, cy: 66, r: 28 },
+      ],
+      centerButtons: ["START"],
     };
   }
 

@@ -4,6 +4,11 @@
 // NES overscan crop, user .pal upload, and Auto-Frameskip controls.
 
 import {
+  AMIGA_CHIP_RAM_OPTIONS_KB,
+  AMIGA_FAST_RAM_OPTIONS_MB,
+  AMIGA_SLOW_RAM_OPTIONS_KB,
+  DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_C64_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
@@ -39,6 +44,17 @@ import {
   DOS_RAM_SIZES_MB,
   FMTOWNS_RAM_SIZES_MB,
   X68K_RAM_SIZES_MB,
+  type AmigaAudioFilterMode,
+  type AmigaChipRamKb,
+  type AmigaDeinterlaceMode,
+  type AmigaFastRamMb,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type AmigaSlowRamKb,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -170,6 +186,8 @@ export interface DisplayPanelState {
   dosConfig?: DosRuntimeConfig;
   fmtownsConfig?: FmTownsRuntimeConfig;
   mcdConfig?: McdRuntimeConfig;
+  c64Config?: C64RuntimeConfig;
+  amigaConfig?: AmigaRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -247,6 +265,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
       ...DEFAULT_MCD_RUNTIME_CONFIG,
       videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
     },
+    c64Config: { ...DEFAULT_C64_RUNTIME_CONFIG },
+    amigaConfig: { ...DEFAULT_AMIGA_RUNTIME_CONFIG },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -1250,6 +1270,109 @@ export class WmulDisplayPanelElement extends HTMLElement {
           <p class="wmul-hint">Dual 68000 + ASIC affine scaling/rotation + RF5C164 8-ch PCM + CD-DA audio at 4:3 DAR.</p>
         </div>
 
+        <div class="wmul-port-card" data-el="c64-video-card" hidden>
+          <h4>Commodore 64 VIC-II, SID &amp; 1541 Drive (4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-c64-region">VIC-II Video Standard</label>
+            <select id="wmul-c64-region" class="wmul-select" data-el="c64-region">
+              <option value="pal">PAL (6569 · 50.12 Hz · 384×272)</option>
+              <option value="ntsc">NTSC (6567R8 · 59.83 Hz · 384×242)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-c64-sid-model">SID Synthesizer Chip</label>
+            <select id="wmul-c64-sid-model" class="wmul-select" data-el="c64-sid-model">
+              <option value="6581">MOS 6581 (Classic Filter &amp; Warmth)</option>
+              <option value="8580">MOS 8580 (Clean Linear Filter)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="c64-digi-boost" />
+            <span>8580 Digi-Boost (Restore 6581 Volume-Register Sample Playback)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="c64-show-borders" />
+            <span>Show VIC-II Borders (384×272 PAL / 384×242 NTSC; off = 320×200)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="c64-joy-swap" />
+            <span>Swap Joystick Ports 1 / 2 (Alt+J; default Port 2 Primary)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="c64-mouse-1351" />
+            <span>Commodore 1351 Proportional Mouse (SID POTX/POTY)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="c64-true-drive-1541" />
+            <span>True 1541 Drive Emulation (Cycle-Synced 6502/VIA IEC vs Fast HLE)</span>
+          </label>
+          <p class="wmul-hint">MOS 6510 + VIC-II (sprites, FLI/AFLI, opened borders) + 6581/8580 SID + 1541 IEC floppy &amp; EasyFlash.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="amiga-video-card" hidden>
+          <h4>Commodore Amiga 500 / 1200 OCS/ECS/AGA, RAM &amp; Paula Audio</h4>
+          <div class="wmul-field">
+            <label for="wmul-amiga-model">Amiga Hardware Model</label>
+            <select id="wmul-amiga-model" class="wmul-select" data-el="amiga-model">
+              <option value="a500">Amiga 500 (68000 · OCS/ECS · 512K Chip + 512K Slow)</option>
+              <option value="a1200">Amiga 1200 (68EC020 · AGA 24-bit · 2M Chip + 4M Fast)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-region">Video Standard</label>
+            <select id="wmul-amiga-region" class="wmul-select" data-el="amiga-region">
+              <option value="pal">PAL (50.00 Hz · 256/512 lines)</option>
+              <option value="ntsc">NTSC (59.94 Hz · 200/400 lines)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-chip-ram">Chip RAM</label>
+            <select id="wmul-amiga-chip-ram" class="wmul-select" data-el="amiga-chip-ram">
+              ${AMIGA_CHIP_RAM_OPTIONS_KB.map((kb) => `<option value="${kb}">${kb >= 1024 ? `${kb / 1024} MiB` : `${kb} KiB`} Chip RAM</option>`).join("")}
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-slow-ram">Slow / Ranger RAM ($C00000)</label>
+            <select id="wmul-amiga-slow-ram" class="wmul-select" data-el="amiga-slow-ram">
+              ${AMIGA_SLOW_RAM_OPTIONS_KB.map((kb) => `<option value="${kb}">${kb === 0 ? "None (0 KiB)" : `${kb} KiB Slow RAM`}</option>`).join("")}
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-fast-ram">Fast RAM (Zorro II Autoconfig)</label>
+            <select id="wmul-amiga-fast-ram" class="wmul-select" data-el="amiga-fast-ram">
+              ${AMIGA_FAST_RAM_OPTIONS_MB.map((mb) => `<option value="${mb}">${mb === 0 ? "None (0 MiB)" : `${mb} MiB Fast RAM`}</option>`).join("")}
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-deinterlace">Interlace Deinterlacer (LACE 640×512i / 640×400i)</label>
+            <select id="wmul-amiga-deinterlace" class="wmul-select" data-el="amiga-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-audio-filter">Paula LED Low-Pass Audio Filter</label>
+            <select id="wmul-amiga-audio-filter" class="wmul-select" data-el="amiga-audio-filter">
+              <option value="auto">Auto (CIA-A Power LED Controlled)</option>
+              <option value="on">Always On (3.3 kHz Warm Filter)</option>
+              <option value="off">Always Off (Crisp Unfiltered)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-amiga-stereo-sep">Paula Stereo Separation: <strong data-el="amiga-stereo-sep-val">70%</strong></label>
+            <input id="wmul-amiga-stereo-sep" type="range" min="0" max="100" step="5" value="70" data-el="amiga-stereo-sep" />
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="amiga-floppy-turbo" />
+            <span>Floppy Turbo Speed (Fast ADF Track Load vs 300 RPM)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="amiga-cd32-pad" />
+            <span>CD32 7-Button Pad Mode (Port 1)</span>
+          </label>
+          <p class="wmul-hint">Copper/Blitter/HAM6/HAM8/EHB/DPF + 4-ch Paula DMA stereo audio + 4× ADF drives &amp; HDF0 CoW.</p>
+        </div>
+
         <label class="wmul-check" data-el="overscan-wrap">
           <input type="checkbox" data-el="overscan" />
           <span data-el="overscan-label">NES Overscan Crop (8px top &amp; bottom)</span>
@@ -2240,6 +2363,161 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:mcd-bram-cart-change", { enabled });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="c64-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as C64Region;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, region };
+      this.emit("wmul:c64-region-change", { region });
+    });
+
+    const emitC64Sid = (): void => {
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.emit("wmul:c64-sid-change", { sidModel: cur.sidModel, digiBoost: cur.digiBoost });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="c64-sid-model"]')?.addEventListener("change", (ev) => {
+      const sidModel = (ev.target as HTMLSelectElement).value as C64SidModel;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, sidModel };
+      emitC64Sid();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-digi-boost"]')?.addEventListener("change", (ev) => {
+      const digiBoost = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, digiBoost };
+      emitC64Sid();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-show-borders"]')?.addEventListener("change", (ev) => {
+      const showBorders = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, showBorders };
+      this.emit("wmul:c64-video-options-change", { showBorders });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-joy-swap"]')?.addEventListener("change", (ev) => {
+      const joySwap = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, joySwap };
+      this.emit("wmul:c64-joy-swap-change", { joySwap });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-mouse-1351"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, mouse1351: enabled };
+      this.emit("wmul:c64-mouse-1351-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-true-drive-1541"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      this.state.c64Config = { ...cur, trueDrive1541: enabled };
+      this.emit("wmul:c64-true-drive-1541-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as AmigaModel;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      const chipRamKb: AmigaChipRamKb = model === "a1200" ? 2048 : 512;
+      const slowRamKb: AmigaSlowRamKb = model === "a1200" ? 0 : 512;
+      const fastRamMb: AmigaFastRamMb = model === "a1200" ? 4 : 0;
+      this.state.amigaConfig = { ...cur, model, chipRamKb, slowRamKb, fastRamMb };
+      this.emit("wmul:amiga-model-change", { model, chipRamKb, slowRamKb, fastRamMb });
+      this.sync();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as AmigaRegion;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, region };
+      this.emit("wmul:amiga-region-change", { region });
+    });
+
+    const emitAmigaRamChange = (): void => {
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.emit("wmul:amiga-model-change", {
+        model: cur.model,
+        chipRamKb: cur.chipRamKb,
+        slowRamKb: cur.slowRamKb,
+        fastRamMb: cur.fastRamMb,
+      });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-chip-ram"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const chipRamKb: AmigaChipRamKb = raw === 2048 ? 2048 : raw === 1024 ? 1024 : 512;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, chipRamKb };
+      emitAmigaRamChange();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-slow-ram"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const slowRamKb: AmigaSlowRamKb = raw === 512 ? 512 : 0;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, slowRamKb };
+      emitAmigaRamChange();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-fast-ram"]')?.addEventListener("change", (ev) => {
+      const raw = Number((ev.target as HTMLSelectElement).value);
+      const fastRamMb: AmigaFastRamMb =
+        raw === 8 ? 8 : raw === 4 ? 4 : raw === 2 ? 2 : 0;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, fastRamMb };
+      emitAmigaRamChange();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as AmigaDeinterlaceMode;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, deinterlace };
+      this.state.calibration.deinterlace = deinterlace;
+      this.emit("wmul:amiga-video-options-change", { deinterlace });
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-audio-filter"]')?.addEventListener("change", (ev) => {
+      const audioFilter = (ev.target as HTMLSelectElement).value as AmigaAudioFilterMode;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, audioFilter };
+      this.emit("wmul:amiga-audio-options-change", {
+        audioFilter,
+        stereoSeparation: cur.stereoSeparation,
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="amiga-stereo-sep"]')?.addEventListener("input", (ev) => {
+      const stereoSeparation = Math.max(
+        0,
+        Math.min(100, Math.round(Number((ev.target as HTMLInputElement).value) || 0)),
+      );
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, stereoSeparation };
+      const lbl = this.querySelector<HTMLElement>('[data-el="amiga-stereo-sep-val"]');
+      if (lbl) lbl.textContent = `${stereoSeparation}%`;
+      this.emit("wmul:amiga-audio-options-change", {
+        audioFilter: cur.audioFilter,
+        stereoSeparation,
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="amiga-floppy-turbo"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, floppyTurbo: enabled };
+      this.emit("wmul:amiga-floppy-turbo-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="amiga-cd32-pad"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      this.state.amigaConfig = { ...cur, cd32Pad: enabled };
+      this.emit("wmul:amiga-cd32-pad-change", { enabled });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -2315,6 +2593,8 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isDos = this.state.systemSlug === "dos";
     const isFmTowns = this.state.systemSlug === "fmtowns";
     const isMcd = this.state.systemSlug === "mcd";
+    const isC64 = this.state.systemSlug === "c64";
+    const isAmiga = this.state.systemSlug === "amiga";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -2766,6 +3046,54 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (cart) cart.checked = cfg.bramCartEnabled;
     }
 
+    const c64Card = this.querySelector<HTMLElement>('[data-el="c64-video-card"]');
+    if (c64Card) c64Card.hidden = !isC64;
+    if (isC64) {
+      const cfg = this.state.c64Config ?? DEFAULT_C64_RUNTIME_CONFIG;
+      const reg = this.querySelector<HTMLSelectElement>('[data-el="c64-region"]');
+      if (reg) reg.value = cfg.region;
+      const sid = this.querySelector<HTMLSelectElement>('[data-el="c64-sid-model"]');
+      if (sid) sid.value = cfg.sidModel;
+      const digi = this.querySelector<HTMLInputElement>('[data-el="c64-digi-boost"]');
+      if (digi) digi.checked = cfg.digiBoost;
+      const borders = this.querySelector<HTMLInputElement>('[data-el="c64-show-borders"]');
+      if (borders) borders.checked = cfg.showBorders;
+      const joy = this.querySelector<HTMLInputElement>('[data-el="c64-joy-swap"]');
+      if (joy) joy.checked = cfg.joySwap;
+      const m1351 = this.querySelector<HTMLInputElement>('[data-el="c64-mouse-1351"]');
+      if (m1351) m1351.checked = cfg.mouse1351;
+      const td = this.querySelector<HTMLInputElement>('[data-el="c64-true-drive-1541"]');
+      if (td) td.checked = cfg.trueDrive1541;
+    }
+
+    const amigaCard = this.querySelector<HTMLElement>('[data-el="amiga-video-card"]');
+    if (amigaCard) amigaCard.hidden = !isAmiga;
+    if (isAmiga) {
+      const cfg = this.state.amigaConfig ?? DEFAULT_AMIGA_RUNTIME_CONFIG;
+      const mod = this.querySelector<HTMLSelectElement>('[data-el="amiga-model"]');
+      if (mod) mod.value = cfg.model;
+      const reg = this.querySelector<HTMLSelectElement>('[data-el="amiga-region"]');
+      if (reg) reg.value = cfg.region;
+      const chip = this.querySelector<HTMLSelectElement>('[data-el="amiga-chip-ram"]');
+      if (chip) chip.value = String(cfg.chipRamKb);
+      const slow = this.querySelector<HTMLSelectElement>('[data-el="amiga-slow-ram"]');
+      if (slow) slow.value = String(cfg.slowRamKb);
+      const fast = this.querySelector<HTMLSelectElement>('[data-el="amiga-fast-ram"]');
+      if (fast) fast.value = String(cfg.fastRamMb);
+      const deint = this.querySelector<HTMLSelectElement>('[data-el="amiga-deinterlace"]');
+      if (deint) deint.value = cfg.deinterlace;
+      const flt = this.querySelector<HTMLSelectElement>('[data-el="amiga-audio-filter"]');
+      if (flt) flt.value = cfg.audioFilter;
+      const sep = this.querySelector<HTMLInputElement>('[data-el="amiga-stereo-sep"]');
+      if (sep) sep.value = String(cfg.stereoSeparation);
+      const sepVal = this.querySelector<HTMLElement>('[data-el="amiga-stereo-sep-val"]');
+      if (sepVal) sepVal.textContent = `${cfg.stereoSeparation}%`;
+      const turbo = this.querySelector<HTMLInputElement>('[data-el="amiga-floppy-turbo"]');
+      if (turbo) turbo.checked = cfg.floppyTurbo;
+      const cd32 = this.querySelector<HTMLInputElement>('[data-el="amiga-cd32-pad"]');
+      if (cd32) cd32.checked = cfg.cd32Pad;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
     if (lcdGammaWrap) {
       lcdGammaWrap.hidden =
@@ -2788,7 +3116,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
         isVb ||
         isDos ||
         isFmTowns ||
-        isMcd;
+        isMcd ||
+        isC64 ||
+        isAmiga;
     }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');

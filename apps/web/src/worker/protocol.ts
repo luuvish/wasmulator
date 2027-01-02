@@ -2,6 +2,18 @@
 // Typed Main <-> Emulator Worker RPC message protocol.
 
 import type {
+  AmigaAudioFilterMode,
+  AmigaChipRamKb,
+  AmigaCowStats,
+  AmigaDeinterlaceMode,
+  AmigaFastRamMb,
+  AmigaModel,
+  AmigaRegion,
+  AmigaRuntimeConfig,
+  AmigaSlowRamKb,
+  C64Region,
+  C64RuntimeConfig,
+  C64SidModel,
   CassetteStatus,
   CheatEntry,
   CpsBoardProfile,
@@ -376,6 +388,33 @@ export type MainToWorkerMessage =
       }>;
       swap?: boolean;
     }
+  | { type: "set-c64-config"; config: C64RuntimeConfig }
+  | { type: "set-c64-region"; region: C64Region }
+  | { type: "set-c64-sid"; sidModel: C64SidModel; digiBoost: boolean }
+  | { type: "set-c64-video-options"; showBorders: boolean }
+  | { type: "set-c64-joy-swap"; joySwap: boolean }
+  | { type: "set-c64-mouse-1351"; enabled: boolean }
+  | { type: "set-c64-true-drive-1541"; enabled: boolean }
+  | { type: "set-amiga-config"; config: AmigaRuntimeConfig }
+  | {
+      type: "set-amiga-model";
+      model: AmigaModel;
+      chipRamKb?: AmigaChipRamKb;
+      slowRamKb?: AmigaSlowRamKb;
+      fastRamMb?: AmigaFastRamMb;
+    }
+  | { type: "set-amiga-region"; region: AmigaRegion }
+  | { type: "set-amiga-video-options"; deinterlace: AmigaDeinterlaceMode }
+  | {
+      type: "set-amiga-audio-options";
+      audioFilter: AmigaAudioFilterMode;
+      stereoSeparation: number;
+    }
+  | { type: "set-amiga-floppy-turbo"; enabled: boolean }
+  | { type: "set-amiga-cd32-pad"; enabled: boolean }
+  | { type: "amiga-import-cow-overlay"; slotId: number; bytes: Uint8Array }
+  | { type: "amiga-reset-cow-overlay"; slotId: number; imageName?: string }
+  | { type: "set-amiga-telemetry-active"; active: boolean }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -466,6 +505,9 @@ export type WorkerToMainMessage =
       fmtownsCowStats?: FmTownsCowStats | null;
       fmtownsJitStats?: FmTownsJitStats | null;
       mcdConfig?: McdRuntimeConfig;
+      c64Config?: C64RuntimeConfig;
+      amigaConfig?: AmigaRuntimeConfig;
+      amigaCowStats?: AmigaCowStats | null;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -510,6 +552,7 @@ export type WorkerToMainMessage =
       dosJitStats?: DosJitStats | null;
       fmtownsCowStats?: FmTownsCowStats | null;
       fmtownsJitStats?: FmTownsJitStats | null;
+      amigaCowStats?: AmigaCowStats | null;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -1050,6 +1093,90 @@ export type WorkerToMainMessage =
       name: string;
       backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
       byteLength: number;
+    }
+  | {
+      type: "c64-config-updated";
+      config: C64RuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-region-updated";
+      region: C64Region;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-sid-updated";
+      sidModel: C64SidModel;
+      digiBoost: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-video-options-updated";
+      showBorders: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-joy-swap-updated";
+      joySwap: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-mouse-1351-updated";
+      enabled: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "c64-true-drive-1541-updated";
+      enabled: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-config-updated";
+      config: AmigaRuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-region-updated";
+      region: AmigaRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-video-options-updated";
+      deinterlace: AmigaDeinterlaceMode;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-audio-options-updated";
+      audioFilter: AmigaAudioFilterMode;
+      stereoSeparation: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-floppy-turbo-updated";
+      enabled: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-cd32-pad-updated";
+      enabled: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "amiga-cow-stats";
+      stats: AmigaCowStats;
+      rewindStats?: RewindStats;
     }
   | {
       type: "psp-utility-dialog";

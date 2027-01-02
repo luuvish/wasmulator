@@ -4,6 +4,10 @@
 // with quota inspection and one-click eviction.
 
 import {
+  AMIGA_ADF_DD_SIZE_BYTES,
+  AMIGA_ADF_HD_SIZE_BYTES,
+  AMIGA_FIRMWARE_SIZES,
+  C64_FIRMWARE_SIZES,
   CPS_EEPROM_SIZE_BYTES,
   DC_BIOS_SIZE_BYTES,
   DC_FLASH_SIZE_BYTES,
@@ -2808,4 +2812,215 @@ export function inspectMcdMediaHeader(
     return { format: "cdrom", hasSegaDiscHeader, regionHint };
   }
   return { format: "unknown", hasSegaDiscHeader, regionHint };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore 64 & Commodore Amiga OPFS / Firmware / Media Helpers
+// ---------------------------------------------------------------------------
+
+/** Deterministic OPFS key for a Commodore Amiga sparse IDE/Autoconfig HDD CoW (`WCOV`) overlay. */
+export function amigaCowOverlayKey(imageName: string): string {
+  return `amiga-hdf0-${sanitizeSegment(imageName)}.wcov`;
+}
+
+/** Returns a concise clean-room size hint for Commodore 64 optional BYO ROM slots. */
+export function getC64FirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "c64-kernal":
+      return "8 KiB (C64 Kernal ROM, optional BYO override for HLE Kernal)";
+    case "c64-basic":
+      return "8 KiB (C64 BASIC v2 ROM, optional BYO override for HLE BASIC)";
+    case "c64-chargen":
+      return "4 KiB (C64 Character Generator ROM, optional BYO override for PETSCII font)";
+    case "c64-1541":
+      return "16 KiB (Commodore 1541 DOS ROM, optional BYO for cycle-synced true 1541 drive)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO Commodore 64 ROM slot byte sizes:
+ * - `c64-kernal`: 8 KiB (`8,192` B)
+ * - `c64-basic`: 8 KiB (`8,192` B)
+ * - `c64-chargen`: 4 KiB (`4,096` B)
+ * - `c64-1541`: 16 KiB (`16,384` B)
+ */
+export function validateC64FirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  if (slotKey === "c64-kernal" && len !== C64_FIRMWARE_SIZES.KERNAL) {
+    return {
+      ok: false,
+      error: `Invalid C64 Kernal ROM size (${len} B). Expected exactly ${C64_FIRMWARE_SIZES.KERNAL} B (8 KiB).`,
+    };
+  }
+  if (slotKey === "c64-basic" && len !== C64_FIRMWARE_SIZES.BASIC) {
+    return {
+      ok: false,
+      error: `Invalid C64 BASIC ROM size (${len} B). Expected exactly ${C64_FIRMWARE_SIZES.BASIC} B (8 KiB).`,
+    };
+  }
+  if (slotKey === "c64-chargen" && len !== C64_FIRMWARE_SIZES.CHARGEN) {
+    return {
+      ok: false,
+      error: `Invalid C64 Character ROM size (${len} B). Expected exactly ${C64_FIRMWARE_SIZES.CHARGEN} B (4 KiB).`,
+    };
+  }
+  if (slotKey === "c64-1541" && len !== C64_FIRMWARE_SIZES.DRIVE_1541) {
+    return {
+      ok: false,
+      error: `Invalid Commodore 1541 Drive ROM size (${len} B). Expected exactly ${C64_FIRMWARE_SIZES.DRIVE_1541} B (16 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for Commodore Amiga optional BYO Kickstart slot. */
+export function getAmigaFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "amiga-kickstart") {
+    return "256 KiB (Kickstart 1.x) or 512 KiB (Kickstart 2.x/3.x), optional BYO override for HLE Boot Stub";
+  }
+  return undefined;
+}
+
+/**
+ * Validates optional local BYO Commodore Amiga Kickstart ROM byte sizes:
+ * - `amiga-kickstart`: 256 KiB (`262,144` B) or 512 KiB (`524,288` B)
+ */
+export function validateAmigaFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "amiga-kickstart") {
+    const len = bytes.byteLength;
+    if (
+      len !== AMIGA_FIRMWARE_SIZES.KICKSTART_256K &&
+      len !== AMIGA_FIRMWARE_SIZES.KICKSTART_512K
+    ) {
+      return {
+        ok: false,
+        error: `Invalid Amiga Kickstart ROM size (${len} B). Expected ${AMIGA_FIRMWARE_SIZES.KICKSTART_256K} B (256 KiB) or ${AMIGA_FIRMWARE_SIZES.KICKSTART_512K} B (512 KiB).`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export interface C64MediaHeaderInspection {
+  readonly format: "crt" | "easyflash" | "d64" | "g64" | "t64" | "tap" | "prg" | "unknown";
+  readonly crtHardwareType?: number;
+  readonly isEasyFlash: boolean;
+  readonly prgLoadAddress?: number;
+}
+
+export function inspectC64MediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): C64MediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (off: number, ascii: string): boolean => {
+    if (off + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[off + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  if (matchAscii(0, "C64 CARTRIDGE   ") && bytes.byteLength >= 0x18) {
+    const hwType = ((bytes[0x16]! << 8) | bytes[0x17]!) >>> 0;
+    const isEasyFlash = hwType === 32;
+    return {
+      format: isEasyFlash ? "easyflash" : "crt",
+      crtHardwareType: hwType,
+      isEasyFlash,
+    };
+  }
+  if (lower.endsWith(".ef") || (lower.endsWith(".crt") && /(?:^|[._-])(?:easyflash|ef)(?:[._-]|$)/.test(lower))) {
+    return { format: "easyflash", isEasyFlash: true };
+  }
+  if (lower.endsWith(".crt")) {
+    return { format: "crt", isEasyFlash: false };
+  }
+  if (matchAscii(0, "GCR-1541") || lower.endsWith(".g64")) {
+    return { format: "g64", isEasyFlash: false };
+  }
+  if (lower.endsWith(".d64")) {
+    return { format: "d64", isEasyFlash: false };
+  }
+  if (matchAscii(0, "C64-TAPE-RAW") || lower.endsWith(".tap")) {
+    return { format: "tap", isEasyFlash: false };
+  }
+  if (
+    matchAscii(0, "C64 tape image file") ||
+    matchAscii(0, "C64S tape image file") ||
+    lower.endsWith(".t64")
+  ) {
+    return { format: "t64", isEasyFlash: false };
+  }
+  if (lower.endsWith(".prg")) {
+    const prgLoadAddress =
+      bytes.byteLength >= 2 ? (bytes[0]! | (bytes[1]! << 8)) >>> 0 : undefined;
+    return { format: "prg", isEasyFlash: false, prgLoadAddress };
+  }
+  return { format: "unknown", isEasyFlash: false };
+}
+
+export interface AmigaMediaHeaderInspection {
+  readonly format: "adf-dd" | "adf-hd" | "hdf-rdb" | "hdf-ofs-ffs" | "hdf" | "unknown";
+  readonly hasDosSignature: boolean;
+  readonly hasRdbSignature: boolean;
+  readonly isBootableDos: boolean;
+}
+
+export function inspectAmigaMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+  totalSize = bytes.byteLength,
+): AmigaMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (off: number, ascii: string): boolean => {
+    if (off + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[off + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  const hasDosSignature =
+    bytes.byteLength >= 4 &&
+    matchAscii(0, "DOS") &&
+    (bytes[3] ?? 0xff) <= 7;
+  let hasRdbSignature = false;
+  for (let blk = 0; blk < 16; blk++) {
+    const off = blk * 512;
+    if (off + 4 > bytes.byteLength) break;
+    if (matchAscii(off, "RDSK")) {
+      hasRdbSignature = true;
+      break;
+    }
+  }
+  if (lower.endsWith(".adf")) {
+    const isHd = totalSize >= AMIGA_ADF_HD_SIZE_BYTES;
+    return {
+      format: isHd ? "adf-hd" : "adf-dd",
+      hasDosSignature,
+      hasRdbSignature,
+      isBootableDos: hasDosSignature && totalSize >= AMIGA_ADF_DD_SIZE_BYTES,
+    };
+  }
+  if (lower.endsWith(".hdf") || hasRdbSignature) {
+    return {
+      format: hasRdbSignature ? "hdf-rdb" : hasDosSignature ? "hdf-ofs-ffs" : "hdf",
+      hasDosSignature,
+      hasRdbSignature,
+      isBootableDos: hasDosSignature,
+    };
+  }
+  return {
+    format: "unknown",
+    hasDosSignature,
+    hasRdbSignature,
+    isBootableDos: false,
+  };
 }

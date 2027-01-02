@@ -5,6 +5,8 @@
 // Pin to OPFS Library / eviction, and local BYO Firmware / BIOS / DSP / OPL4 wavebank management.
 
 import {
+  AMIGA_MEDIA_SLOT,
+  C64_MEDIA_SLOT,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DEFAULT_MSX_EXPANSION_AUDIO,
@@ -33,6 +35,13 @@ import {
   WS_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   X68K_RAM_SIZES_MB,
+  type AmigaCowStats,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CassetteStatus,
   type CpsBoardProfile,
   type CpsRegion,
@@ -107,6 +116,9 @@ import {
 } from "../../storage/opfs-store.js";
 import { getFirmwareSlotSizeHint } from "../firmware-registry.js";
 import {
+  formatAmigaCowStatsSummary,
+  formatAmigaFirmwareStatus,
+  formatC64FirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -197,6 +209,10 @@ export interface StoragePanelState {
   fmtownsCowReadOnly?: boolean;
   fmtownsJitStats?: FmTownsJitStats | null;
   mcdConfig?: McdRuntimeConfig | null;
+  c64Config?: C64RuntimeConfig | null;
+  amigaConfig?: AmigaRuntimeConfig | null;
+  amigaCowStats?: AmigaCowStats | null;
+  amigaCowReadOnly?: boolean;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -301,6 +317,8 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isDos = this.state.systemSlug === "dos";
     const isFmTowns = this.state.systemSlug === "fmtowns";
     const isMcd = this.state.systemSlug === "mcd";
+    const isC64 = this.state.systemSlug === "c64";
+    const isAmiga = this.state.systemSlug === "amiga";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -363,6 +381,12 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const mcdFwStatus = isMcd
       ? formatMcdFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const c64FwStatus = isC64
+      ? formatC64FirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const amigaFwStatus = isAmiga
+      ? formatAmigaFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -1218,6 +1242,76 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const c64RegionVal = this.state.c64Config?.region ?? "pal";
+    const c64SidVal = this.state.c64Config?.sidModel ?? "6581";
+    const c64TrueDriveVal = this.state.c64Config?.trueDrive1541 ?? false;
+    const c64ConfigHtml =
+      isC64 && c64FwStatus
+        ? `
+          <div class="wmul-port-card" data-el="c64-config-card">
+            <h4>Commodore 64 Media, 1541 Drive &amp; EasyFlash</h4>
+            <div class="wmul-field">
+              <label for="wmul-c64-storage-region">VIC-II Video Standard</label>
+              <select id="wmul-c64-storage-region" class="wmul-select" data-el="c64-storage-region">
+                <option value="pal" ${c64RegionVal === "pal" ? "selected" : ""}>PAL (6569 · 50.12 Hz)</option>
+                <option value="ntsc" ${c64RegionVal === "ntsc" ? "selected" : ""}>NTSC (6567R8 · 59.83 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-c64-storage-sid">SID Synthesizer</label>
+              <select id="wmul-c64-storage-sid" class="wmul-select" data-el="c64-storage-sid">
+                <option value="6581" ${c64SidVal === "6581" ? "selected" : ""}>MOS 6581</option>
+                <option value="8580" ${c64SidVal === "8580" ? "selected" : ""}>MOS 8580</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="c64-storage-true-drive" ${c64TrueDriveVal ? "checked" : ""} />
+              <span>True 1541 Drive Emulation (Cycle-Synced IEC vs Fast HLE)</span>
+            </label>
+            <div class="wmul-hle-badge wmul-hle-badge--${c64FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="c64-hle-badge" role="status">
+              ${escapeHtml(c64FwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(c64FwStatus.noticeText)}</p>
+            <p class="wmul-hint">1541 Drive 8 (<code>.d64</code>/<code>.g64</code>) and EasyFlash flash saves persist to OPFS with multi-tab lock protection &amp; 2s debounced flush. Instant <code>.prg</code> inject boots straight to BASIC RUN.</p>
+          </div>
+        `
+        : "";
+
+    const amigaModelVal = this.state.amigaConfig?.model ?? "a500";
+    const amigaRegionVal = this.state.amigaConfig?.region ?? "pal";
+    const amigaTurboVal = this.state.amigaConfig?.floppyTurbo ?? false;
+    const amigaConfigHtml =
+      isAmiga && amigaFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="amiga-config-card">
+            <h4>Amiga 500 / 1200 Floppies (DF0–DF3) &amp; HDF0 CoW</h4>
+            <div class="wmul-field">
+              <label for="wmul-amiga-storage-model">Hardware Model</label>
+              <select id="wmul-amiga-storage-model" class="wmul-select" data-el="amiga-storage-model">
+                <option value="a500" ${amigaModelVal === "a500" ? "selected" : ""}>Amiga 500 (OCS/ECS · 68000)</option>
+                <option value="a1200" ${amigaModelVal === "a1200" ? "selected" : ""}>Amiga 1200 (AGA · 68EC020)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-amiga-storage-region">Video Region</label>
+              <select id="wmul-amiga-storage-region" class="wmul-select" data-el="amiga-storage-region">
+                <option value="pal" ${amigaRegionVal === "pal" ? "selected" : ""}>PAL (50.00 Hz)</option>
+                <option value="ntsc" ${amigaRegionVal === "ntsc" ? "selected" : ""}>NTSC (59.94 Hz)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="amiga-storage-floppy-turbo" ${amigaTurboVal ? "checked" : ""} />
+              <span>Floppy Turbo Speed (Fast ADF Track Load)</span>
+            </label>
+            <div class="wmul-hle-badge wmul-hle-badge--${amigaFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="amiga-hle-badge" role="status">
+              ${escapeHtml(amigaFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(amigaFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Up to 4 writable <code>.adf</code> floppy drives (DF0–DF3) plus <code>.hdf</code> hard disk with sparse Copy-on-Write (<code>WCOV</code>) OPFS overlay &amp; multi-tab lock protection.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -1230,8 +1324,9 @@ export class WmulStoragePanelElement extends HTMLElement {
               const isPc98HddSlot = isPc98 && slot.slotId === PC98_MEDIA_SLOT.HDD0;
               const isDosHddSlot = isDos && slot.slotId === DOS_MEDIA_SLOT.HDD_C;
               const isFmTownsHddSlot = isFmTowns && slot.slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+              const isAmigaHddSlot = isAmiga && slot.slotId === AMIGA_MEDIA_SLOT.HDF0;
               const exportExt =
-                isPc98HddSlot || isDosHddSlot || isFmTownsHddSlot
+                isPc98HddSlot || isDosHddSlot || isFmTownsHddSlot || isAmigaHddSlot
                   ? ".wcov"
                   : (slot.extensions[0] ?? ".bin");
               const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
@@ -1269,7 +1364,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isFmTowns && slot.slotId === FMTOWNS_MEDIA_SLOT.CMOS) ||
                   (isMcd &&
                     (slot.slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL ||
-                      slot.slotId === MCD_MEDIA_SLOT.BRAM_CART)));
+                      slot.slotId === MCD_MEDIA_SLOT.BRAM_CART)) ||
+                  (isC64 && slot.slotId === C64_MEDIA_SLOT.EASYFLASH && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -1345,6 +1441,10 @@ export class WmulStoragePanelElement extends HTMLElement {
                                                               : isMcd &&
                                                                   slot.slotId === MCD_MEDIA_SLOT.BRAM_CART
                                                                 ? `Auto OPFS 128 KiB BRAM Cart (mcd-bram-cart.brm)`
+                                                                : isC64 &&
+                                                                    slot.slotId === C64_MEDIA_SLOT.EASYFLASH &&
+                                                                    this.state.mediaName
+                                                                  ? `Auto OPFS EasyFlash Flash Save (.ef/.sav)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1358,7 +1458,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   : "";
               const isCassetteSlot =
                 (isMsx && slot.slotId === MSX_MEDIA_SLOT.CASSETTE) ||
-                (isPc88 && slot.slotId === PC88_MEDIA_SLOT.CASSETTE);
+                (isPc88 && slot.slotId === PC88_MEDIA_SLOT.CASSETTE) ||
+                (isC64 && slot.slotId === C64_MEDIA_SLOT.TAPE);
               const casControls =
                 isCassetteSlot && casStatus?.loaded
                   ? `
@@ -1482,6 +1583,24 @@ export class WmulStoragePanelElement extends HTMLElement {
                   `
                   : "";
 
+              const amigaCowBar =
+                isAmigaHddSlot && mounted
+                  ? `
+                    <div class="wmul-cas-bar" data-el="amiga-cow-bar">
+                      <span class="wmul-hint" data-el="amiga-cow-summary">
+                        CoW Overlay: <strong>${escapeHtml(formatAmigaCowStatsSummary(this.state.amigaCowStats))}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        class="wmul-btn wmul-btn--danger"
+                        data-el="amiga-reset-cow-overlay"
+                        title="Discard sparse CoW OPFS overlay and revert Amiga HDF0 to clean base image"
+                        ${this.state.readOnlyConflict || this.state.amigaCowReadOnly ? "disabled" : ""}
+                      >Reset CoW Overlay</button>
+                    </div>
+                  `
+                  : "";
+
               const isCueBundleSlot =
                 (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) ||
                 (isDos && slot.slotId === DOS_MEDIA_SLOT.CDROM) ||
@@ -1517,6 +1636,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                   ${pc98CowBar}
                   ${dosCowBar}
                   ${fmtownsCowBar}
+                  ${amigaCowBar}
                   ${casControls}
                 </div>
               `;
@@ -1759,6 +1879,26 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const c64FwNoticeHtml =
+      isC64 && c64FwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${c64FwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="c64-fw-hle-notice" role="status">
+            ${escapeHtml(c64FwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(c64FwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const amigaFwNoticeHtml =
+      isAmiga && amigaFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${amigaFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="amiga-fw-hle-notice" role="status">
+            ${escapeHtml(amigaFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(amigaFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1823,6 +1963,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${dosConfigHtml}
         ${fmtownsConfigHtml}
         ${mcdConfigHtml}
+        ${c64ConfigHtml}
+        ${amigaConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1873,6 +2015,8 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${dosFwNoticeHtml}
         ${fmtownsFwNoticeHtml}
         ${mcdFwNoticeHtml}
+        ${c64FwNoticeHtml}
+        ${amigaFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -2183,6 +2327,42 @@ export class WmulStoragePanelElement extends HTMLElement {
       input.value = "";
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="c64-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as C64Region;
+      this.emit("wmul:c64-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="c64-storage-sid"]')?.addEventListener("change", (ev) => {
+      const sidModel = (ev.target as HTMLSelectElement).value as C64SidModel;
+      const digiBoost = this.state.c64Config?.digiBoost ?? false;
+      this.emit("wmul:c64-sid-change", { sidModel, digiBoost });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="c64-storage-true-drive"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:c64-true-drive-1541-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-storage-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as AmigaModel;
+      this.emit("wmul:amiga-model-change", {
+        model,
+        chipRamKb: model === "a1200" ? 2048 : 512,
+        slowRamKb: model === "a1200" ? 0 : 512,
+        fastRamMb: model === "a1200" ? 4 : 0,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="amiga-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as AmigaRegion;
+      this.emit("wmul:amiga-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="amiga-storage-floppy-turbo"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:amiga-floppy-turbo-change", { enabled });
+    });
+
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");
     });
@@ -2262,6 +2442,10 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector<HTMLButtonElement>('[data-el="fmtowns-reset-cow-overlay"]')?.addEventListener("click", () => {
       this.emit("wmul:fmtowns-reset-cow-overlay", { slotId: FMTOWNS_MEDIA_SLOT.HDD0 });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="amiga-reset-cow-overlay"]')?.addEventListener("click", () => {
+      this.emit("wmul:amiga-reset-cow-overlay", { slotId: AMIGA_MEDIA_SLOT.HDF0 });
     });
 
     this.querySelectorAll<HTMLButtonElement>("[data-cas-action]").forEach((btn) => {

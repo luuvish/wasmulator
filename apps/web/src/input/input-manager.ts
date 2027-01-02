@@ -62,6 +62,21 @@ import {
   normalizeFmTownsKeyboardLayout,
   writePressedCodesToFmTownsMatrix,
 } from "./fmtowns-keyboard.js";
+import {
+  C64_GAMEPLAY_PASSTHROUGH_CODES,
+  C64_RESTORE_MATRIX_COL,
+  C64_RESTORE_MATRIX_ROW,
+  C64_SYSTEM_FLAG_RESTORE_NMI,
+  isC64MatrixKeyCode,
+  normalizeC64KeyboardMode,
+  writePressedCodesToC64Matrix,
+} from "./c64-keyboard.js";
+import {
+  AMIGA_GAMEPLAY_PASSTHROUGH_CODES,
+  isAmigaMatrixKeyCode,
+  normalizeAmigaKeyboardLayout,
+  writePressedCodesToAmigaMatrix,
+} from "./amiga-keyboard.js";
 
 export {
   getMsxLayoutDisplayName,
@@ -135,6 +150,43 @@ export {
   type DosKeyboardLayoutId,
   type DosMatrixCoord,
 } from "./dos-keyboard.js";
+
+export {
+  C64_GAMEPLAY_PASSTHROUGH_CODES,
+  C64_KEY,
+  C64_KEYBOARD_COLS,
+  C64_KEYBOARD_ROWS,
+  C64_LAYOUT_TABLES,
+  C64_RESTORE_MATRIX_COL,
+  C64_RESTORE_MATRIX_ROW,
+  C64_SYSTEM_FLAG_RESTORE_NMI,
+  getC64LayoutDisplayName,
+  getC64LayoutHint,
+  isC64MatrixKeyCode,
+  mapKeyboardCodeToC64Matrix,
+  normalizeC64KeyboardMode,
+  writePressedCodesToC64Matrix,
+  type C64KeyboardMode,
+  type C64MatrixCoord,
+} from "./c64-keyboard.js";
+
+export {
+  AMIGA_GAMEPLAY_PASSTHROUGH_CODES,
+  AMIGA_KEYBOARD_COLS,
+  AMIGA_KEYBOARD_ROWS,
+  AMIGA_LAYOUT_TABLES,
+  AMIGA_SCAN_CODE,
+  amigaMatrixToScanCode,
+  amigaScanCodeToMatrix,
+  getAmigaLayoutDisplayName,
+  getAmigaLayoutHint,
+  isAmigaMatrixKeyCode,
+  mapKeyboardCodeToAmigaMatrix,
+  normalizeAmigaKeyboardLayout,
+  writePressedCodesToAmigaMatrix,
+  type AmigaKeyboardLayoutId,
+  type AmigaMatrixCoord,
+} from "./amiga-keyboard.js";
 
 export {
   FMTOWNS_KEYBOARD_COLS,
@@ -1262,6 +1314,11 @@ export class InputManager {
       this.keyboardLayout = normalizeDosKeyboardLayout(this.keyboardLayout);
     } else if (descriptor.slug === "fmtowns") {
       this.keyboardLayout = normalizeFmTownsKeyboardLayout(this.keyboardLayout);
+    } else if (descriptor.slug === "c64") {
+      this.keyboardLayout =
+        normalizeC64KeyboardMode(this.keyboardLayout) === "symbolic" ? "jis" : "intl";
+    } else if (descriptor.slug === "amiga") {
+      this.keyboardLayout = normalizeAmigaKeyboardLayout(this.keyboardLayout);
     }
     if (!this.hasRelativePointer()) {
       this.mouseLocked = false;
@@ -1483,7 +1540,9 @@ export class InputManager {
           this.descriptor.slug === "pc88" ||
           this.descriptor.slug === "pc98" ||
           this.descriptor.slug === "dos" ||
-          this.descriptor.slug === "fmtowns"
+          this.descriptor.slug === "fmtowns" ||
+          this.descriptor.slug === "c64" ||
+          this.descriptor.slug === "amiga"
         ) {
           if (ev.code === "Escape" && ev.shiftKey) {
             ev.preventDefault();
@@ -1506,7 +1565,11 @@ export class InputManager {
                   ? isDosMatrixKeyCode(ev.code, this.keyboardLayout)
                   : this.descriptor.slug === "fmtowns"
                     ? isFmTownsMatrixKeyCode(ev.code, this.keyboardLayout)
-                    : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
+                    : this.descriptor.slug === "c64"
+                      ? isC64MatrixKeyCode(ev.code, this.keyboardLayout)
+                      : this.descriptor.slug === "amiga"
+                        ? isAmigaMatrixKeyCode(ev.code, this.keyboardLayout)
+                        : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
         if (isMatrixCode) {
           ev.preventDefault();
         }
@@ -1525,7 +1588,11 @@ export class InputManager {
                 ? DOS_GAMEPLAY_PASSTHROUGH_CODES
                 : this.descriptor.slug === "fmtowns"
                   ? FMTOWNS_GAMEPLAY_PASSTHROUGH_CODES
-                  : MSX_GAMEPLAY_PASSTHROUGH_CODES;
+                  : this.descriptor.slug === "c64"
+                    ? C64_GAMEPLAY_PASSTHROUGH_CODES
+                    : this.descriptor.slug === "amiga"
+                      ? AMIGA_GAMEPLAY_PASSTHROUGH_CODES
+                      : MSX_GAMEPLAY_PASSTHROUGH_CODES;
       if (
         this.isBoundCode(ev.code) ||
         (this.hasKeyboardMatrix() && passthroughCodes.has(ev.code))
@@ -2053,6 +2120,42 @@ export class InputManager {
           }
         }
       }
+    } else if (this.descriptor.slug === "c64") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToC64Matrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        for (const code of this.pressedKeys) {
+          if (C64_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToC64Matrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.descriptor.slug === "amiga") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToAmigaMatrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        for (const code of this.pressedKeys) {
+          if (AMIGA_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToAmigaMatrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
     } else if (this.isKeyboardCaptured()) {
       writePressedCodesToMsxMatrix(
         this.pressedKeys,
@@ -2076,7 +2179,12 @@ export class InputManager {
     this.frameState.reserved0 = 0;
     this.frameState.micLevel = this.micLevel;
     this.frameState.micFlags = this.micFlags;
-    this.frameState.systemFlags = 0;
+    const c64RestoreHeld =
+      this.descriptor.slug === "c64" &&
+      ((this.frameState.keyboardMatrix[C64_RESTORE_MATRIX_ROW] ?? 0) &
+        (1 << C64_RESTORE_MATRIX_COL)) !==
+        0;
+    this.frameState.systemFlags = c64RestoreHeld ? C64_SYSTEM_FLAG_RESTORE_NMI : 0;
     void (++this.frameSeq);
 
     packInputFrame(this.frameState, this.packedBuffer, 0);

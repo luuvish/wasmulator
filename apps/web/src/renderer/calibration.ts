@@ -4,6 +4,16 @@
 // clean-room mathematical NTSC YIQ 64-color palette, and user .pal file parser.
 
 import {
+  AMIGA_NTSC_FPS,
+  AMIGA_PAL_FPS,
+  C64_DISPLAY_ACTIVE_HEIGHT,
+  C64_DISPLAY_ACTIVE_WIDTH,
+  C64_DISPLAY_NTSC_BORDERS_HEIGHT,
+  C64_DISPLAY_NTSC_BORDERS_WIDTH,
+  C64_DISPLAY_PAL_BORDERS_HEIGHT,
+  C64_DISPLAY_PAL_BORDERS_WIDTH,
+  C64_NTSC_FPS,
+  C64_PAL_FPS,
   CPS_DISPLAY_HEIGHT,
   CPS_DISPLAY_WIDTH,
   CPS_FPS,
@@ -43,6 +53,11 @@ import {
   WS_TATE_DISPLAY_WIDTH,
   X68K_FPS_15KHZ,
   X68K_FPS_31KHZ,
+  type AmigaDeinterlaceMode,
+  type AmigaModel,
+  type AmigaRegion,
+  type C64Region,
+  type C64SidModel,
   type CpsBoardProfile,
   type CpsRotation,
   type DcCableKind,
@@ -373,6 +388,23 @@ export function createCalibrationForSystem(
         deinterlace: "weave",
         ...overrides,
       };
+    case "c64":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "amiga":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
+        ...overrides,
+      };
     case "nes":
     default:
       return { ...base, ...overrides };
@@ -407,19 +439,27 @@ export function resolveLogicalDisplaySize(
     slug === "fmtowns" ||
     slug === "pc88" ||
     slug === "pc98" ||
-    slug === "x68k";
+    slug === "x68k" ||
+    slug === "c64" ||
+    slug === "amiga";
 
   // 15 kHz retro console hi-res modes (MSX 512x212/512x424, SNES 512x224/512x448, PCE 512x242,
   // PSX 512x480) cap at 480 lines; progressive PC CRTC modes (FM Towns 512x240/512x480, DOS,
-  // X68000 512x512) keep their native horizontal width intact.
+  // X68000 512x512, C64 320x200/384x242/384x272, Amiga 320x256..640x512) keep their native width.
   const isHiRes = !isProgressiveComputer && sw === 512 && sh <= 480;
 
   const matchesInterlaceGeometry =
     sh >= 400 && sh <= 480 && (sw === 256 || sw === 320 || sw === 512);
   let isInterlacedHeight = false;
-  if (matchesInterlaceGeometry) {
-    if (slug === "dos") {
-      // MS-DOS VGA Mode X (320x400 / 320x480) and SVGA modes are progressive.
+  if (slug === "amiga") {
+    // Amiga LoRes Interlaced (320x400i NTSC / 320x512i PAL) halves logical height ONLY when
+    // emitting explicit interlaced fields; progressive modes (320x200/320x256/640x200/640x256)
+    // and HiRes Interlaced (640x400i/640x512i where both axes are 2x) preserve native dimensions.
+    isInterlacedHeight =
+      sw <= 384 && sh >= 400 && sh <= 512 && (field === "even" || field === "odd");
+  } else if (matchesInterlaceGeometry) {
+    if (slug === "dos" || slug === "c64") {
+      // MS-DOS VGA Mode X (320x400 / 320x480) and C64 VIC-II are progressive.
       isInterlacedHeight = false;
     } else if (isProgressiveComputer) {
       // FM Towns / PC-88 / PC-98 / X68000 only halve when explicitly emitting interlaced fields.
@@ -1889,6 +1929,144 @@ export function describeMcdDisplayMode(
     region,
     deinterlace,
     compositeBlend,
+    interlaced,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore 64 & Commodore Amiga 500/1200 Display Calibration Helpers
+// ---------------------------------------------------------------------------
+
+export interface C64DisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly region: C64Region;
+  readonly sidModel: C64SidModel;
+  readonly showBorders: boolean;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves Commodore 64 VIC-II native refresh rate: PAL 6569 (`50.1245 Hz`) / NTSC 6567R8 (`59.8261 Hz`). */
+export function resolveC64NativeFps(
+  region: C64Region,
+): { readonly num: number; readonly den: number } {
+  return region === "ntsc" ? C64_NTSC_FPS : C64_PAL_FPS;
+}
+
+/** Resolves Commodore 64 active pixel geometry (`320x200` borderless, `384x272` PAL borders, `384x242` NTSC borders). */
+export function resolveC64DisplayDimensions(
+  region: C64Region,
+  showBorders: boolean,
+): { readonly width: number; readonly height: number } {
+  if (!showBorders) {
+    return {
+      width: C64_DISPLAY_ACTIVE_WIDTH,
+      height: C64_DISPLAY_ACTIVE_HEIGHT,
+    };
+  }
+  return region === "ntsc"
+    ? {
+        width: C64_DISPLAY_NTSC_BORDERS_WIDTH,
+        height: C64_DISPLAY_NTSC_BORDERS_HEIGHT,
+      }
+    : {
+        width: C64_DISPLAY_PAL_BORDERS_WIDTH,
+        height: C64_DISPLAY_PAL_BORDERS_HEIGHT,
+      };
+}
+
+export function describeC64DisplayMode(options?: {
+  readonly region?: C64Region;
+  readonly sidModel?: C64SidModel;
+  readonly showBorders?: boolean;
+}): C64DisplayModeInfo {
+  const region: C64Region = options?.region === "ntsc" ? "ntsc" : "pal";
+  const sidModel: C64SidModel = options?.sidModel === "8580" ? "8580" : "6581";
+  const showBorders = options?.showBorders ?? true;
+  const dims = resolveC64DisplayDimensions(region, showBorders);
+  const fps = resolveC64NativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    region === "ntsc" ? "NTSC 6567R8" : "PAL 6569",
+    `SID ${sidModel}`,
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (showBorders) flags.push("Borders");
+  return {
+    width: dims.width,
+    height: dims.height,
+    region,
+    sidModel,
+    showBorders,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface AmigaDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly model: AmigaModel;
+  readonly region: AmigaRegion;
+  readonly deinterlace: AmigaDeinterlaceMode;
+  readonly isHiRes: boolean;
+  readonly interlaced: boolean;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves Commodore Amiga native refresh rate: PAL `50.00 Hz` / NTSC `59.94 Hz`. */
+export function resolveAmigaNativeFps(
+  region: AmigaRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "ntsc" ? AMIGA_NTSC_FPS : AMIGA_PAL_FPS;
+}
+
+export function describeAmigaDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly model?: AmigaModel;
+    readonly region?: AmigaRegion;
+    readonly deinterlace?: AmigaDeinterlaceMode;
+  },
+): AmigaDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const model: AmigaModel = options?.model === "a1200" ? "a1200" : "a500";
+  const region: AmigaRegion = options?.region === "ntsc" ? "ntsc" : "pal";
+  const deinterlace: AmigaDeinterlaceMode = options?.deinterlace === "bob" ? "bob" : "weave";
+  const isHiRes = w >= 640;
+  const interlaced = h >= 400;
+  const fps = resolveAmigaNativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    model === "a1200" ? "A1200 AGA" : "A500 OCS/ECS",
+    region === "ntsc" ? "NTSC" : "PAL",
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (isHiRes) flags.push("HiRes");
+  if (interlaced) flags.push(deinterlace === "bob" ? "Bob" : "Weave");
+  return {
+    width: w,
+    height: h,
+    model,
+    region,
+    deinterlace,
+    isHiRes,
     interlaced,
     aspectLabel: "4:3",
     nativeFpsNum: fps.num,

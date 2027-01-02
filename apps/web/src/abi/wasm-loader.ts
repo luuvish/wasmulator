@@ -8,6 +8,8 @@
 import {
   cloneGbDmgPalette,
   packGbDmgPaletteRgb12,
+  resolveAmigaNativeFps,
+  resolveC64NativeFps,
   resolveDcNativeFps,
   resolveGbDmgPalette,
   resolveMcdNativeFps,
@@ -16,6 +18,8 @@ import {
   resolveSega32xNativeFps,
 } from "../renderer/calibration.js";
 import {
+  validateAmigaFirmwareBytes,
+  validateC64FirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
@@ -35,6 +39,8 @@ import {
 } from "../storage/opfs-store.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
+  amigaProfileDisplayName,
+  c64ProfileDisplayName,
   createSystemDescriptor,
   dosProfileDisplayName,
   fmtownsProfileDisplayName,
@@ -46,9 +52,15 @@ import {
   x68kProfileDisplayName,
 } from "./mock-core.js";
 import {
+  AMIGA_MEDIA_SLOT,
+  C64_MEDIA_SLOT,
   createZeroRumbleState,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
+  DEFAULT_AMIGA_A1200_CONFIG,
+  DEFAULT_AMIGA_A500_CONFIG,
+  DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_C64_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
@@ -129,6 +141,18 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
+  type AmigaAudioFilterMode,
+  type AmigaChipRamKb,
+  type AmigaCowStats,
+  type AmigaDeinterlaceMode,
+  type AmigaFastRamMb,
+  type AmigaModel,
+  type AmigaRegion,
+  type AmigaRuntimeConfig,
+  type AmigaSlowRamKb,
+  type C64Region,
+  type C64RuntimeConfig,
+  type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
   type CoreInstance,
@@ -503,6 +527,47 @@ export interface WasmBridgeMachineInstance {
   ): void;
   set_mcd_video_options?(deinterlaceBob: boolean, compositeBlend: boolean): void;
   set_mcd_bram_cart_enabled?(enabled: boolean): void;
+  set_c64_config?(
+    region: string,
+    sidModel: string,
+    digiBoost: boolean,
+    showBorders: boolean,
+    joySwap: boolean,
+    mouse1351: boolean,
+    trueDrive1541: boolean,
+  ): void;
+  set_c64_region?(region: string): void;
+  set_c64_sid?(sidModel: string, digiBoost: boolean): void;
+  set_c64_video_options?(showBorders: boolean): void;
+  set_c64_joy_swap?(joySwap: boolean): void;
+  set_c64_mouse_1351?(enabled: boolean): void;
+  set_c64_true_drive_1541?(enabled: boolean): void;
+  c64_media_slot_dirty?(slotId: number): boolean;
+  set_amiga_config?(
+    model: string,
+    region: string,
+    chipRamKb: number,
+    slowRamKb: number,
+    fastRamMb: number,
+    deinterlaceBob: boolean,
+    audioFilter: string,
+    stereoSeparation: number,
+    floppyTurbo: boolean,
+    cd32Pad: boolean,
+  ): void;
+  set_amiga_model?(
+    model: string,
+    chipRamKb: number,
+    slowRamKb: number,
+    fastRamMb: number,
+  ): void;
+  set_amiga_region?(region: string): void;
+  set_amiga_video_options?(deinterlaceBob: boolean): void;
+  set_amiga_audio_options?(audioFilter: string, stereoSeparation: number): void;
+  set_amiga_floppy_turbo?(enabled: boolean): void;
+  set_amiga_cd32_pad?(enabled: boolean): void;
+  amiga_media_slot_dirty?(slotId: number): boolean;
+  amiga_cow_stats_json?(): string;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -650,7 +715,11 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "fmtowns-dos" ||
     key === "mcd-bios-jp" ||
     key === "mcd-bios-us" ||
-    key === "mcd-bios-eu"
+    key === "mcd-bios-eu" ||
+    key === "c64-kernal" ||
+    key === "c64-basic" ||
+    key === "c64-1541" ||
+    key === "amiga-kickstart"
   ) {
     return "bios";
   }
@@ -893,6 +962,8 @@ export class WasmHybridCore implements CoreInstance {
     ...DEFAULT_MCD_RUNTIME_CONFIG,
     videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
   };
+  private c64Config: C64RuntimeConfig = { ...DEFAULT_C64_RUNTIME_CONFIG };
+  private amigaConfig: AmigaRuntimeConfig = { ...DEFAULT_AMIGA_RUNTIME_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -1181,12 +1252,13 @@ export class WasmHybridCore implements CoreInstance {
     const isPc98Hdd = this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     const isDosHdd = this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
     const isFmTownsHdd = this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+    const isAmigaHdd = this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
     if (isX68kHdd) {
       this.x68kHddName = name || "hdd0.hdf";
     }
     if (isWritable) {
       this.activeWritableSlotIds.add(slotId);
-      if (!isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd) {
+      if (!isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd && !isAmigaHdd) {
         this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
       }
     }
@@ -1285,6 +1357,16 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateMcdFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Mega-CD firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "c64") {
+      const check = validateC64FirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Commodore 64 firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "amiga") {
+      const check = validateAmigaFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Amiga firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -3650,6 +3732,405 @@ export class WasmHybridCore implements CoreInstance {
     return this.loadMcdCueManifest(cueText);
   }
 
+  setC64Region(region: C64Region): void {
+    const norm: C64Region = region === "ntsc" ? "ntsc" : "pal";
+    this.c64Config = { ...this.c64Config, region: norm };
+    if (typeof this.bridge.set_c64_region === "function") {
+      this.bridge.set_c64_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    if (this.descriptor.slug === "c64") {
+      const fps = resolveC64NativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: c64ProfileDisplayName(norm, this.c64Config.sidModel),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setC64Sid(sidModel: C64SidModel, digiBoost: boolean): void {
+    const normSid: C64SidModel = sidModel === "8580" ? "8580" : "6581";
+    const normBoost = Boolean(digiBoost);
+    this.c64Config = { ...this.c64Config, sidModel: normSid, digiBoost: normBoost };
+    this.bridge.set_c64_sid?.(normSid, normBoost);
+    if (this.descriptor.slug === "c64") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: c64ProfileDisplayName(this.c64Config.region, normSid),
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setC64VideoOptions(showBorders: boolean): void {
+    const norm = Boolean(showBorders);
+    this.c64Config = { ...this.c64Config, showBorders: norm };
+    if (typeof this.bridge.set_c64_video_options === "function") {
+      this.bridge.set_c64_video_options(norm);
+    } else {
+      this.bridge.set_video_options?.(norm);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setC64JoySwap(joySwap: boolean): void {
+    const norm = Boolean(joySwap);
+    this.c64Config = { ...this.c64Config, joySwap: norm };
+    this.bridge.set_c64_joy_swap?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setC64Mouse1351(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.c64Config = { ...this.c64Config, mouse1351: norm };
+    this.bridge.set_c64_mouse_1351?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setC64TrueDrive1541(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.c64Config = { ...this.c64Config, trueDrive1541: norm };
+    this.bridge.set_c64_true_drive_1541?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setC64Config(config: C64RuntimeConfig): void {
+    const region: C64Region = config.region === "ntsc" ? "ntsc" : "pal";
+    const sidModel: C64SidModel = config.sidModel === "8580" ? "8580" : "6581";
+    const digiBoost = Boolean(config.digiBoost);
+    const showBorders = Boolean(config.showBorders);
+    const joySwap = Boolean(config.joySwap);
+    const mouse1351 = Boolean(config.mouse1351);
+    const trueDrive1541 = Boolean(config.trueDrive1541);
+    this.c64Config = {
+      region,
+      sidModel,
+      digiBoost,
+      showBorders,
+      joySwap,
+      mouse1351,
+      trueDrive1541,
+    };
+    if (typeof this.bridge.set_c64_config === "function") {
+      this.bridge.set_c64_config(
+        region,
+        sidModel,
+        digiBoost,
+        showBorders,
+        joySwap,
+        mouse1351,
+        trueDrive1541,
+      );
+    } else {
+      if (typeof this.bridge.set_c64_region === "function") {
+        this.bridge.set_c64_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      this.bridge.set_c64_sid?.(sidModel, digiBoost);
+      if (typeof this.bridge.set_c64_video_options === "function") {
+        this.bridge.set_c64_video_options(showBorders);
+      } else {
+        this.bridge.set_video_options?.(showBorders);
+      }
+      this.bridge.set_c64_joy_swap?.(joySwap);
+      this.bridge.set_c64_mouse_1351?.(mouse1351);
+      this.bridge.set_c64_true_drive_1541?.(trueDrive1541);
+    }
+    if (this.descriptor.slug === "c64") {
+      const fps = resolveC64NativeFps(region);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: c64ProfileDisplayName(region, sidModel),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: 1,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getC64Config(): C64RuntimeConfig {
+    return { ...this.c64Config };
+  }
+
+  setAmigaModel(
+    model: AmigaModel,
+    chipRamKb?: AmigaChipRamKb,
+    slowRamKb?: AmigaSlowRamKb,
+    fastRamMb?: AmigaFastRamMb,
+  ): void {
+    const prev = this.amigaConfig;
+    const normModel: AmigaModel = model === "a1200" ? "a1200" : "a500";
+    const defaults =
+      normModel === "a1200" ? DEFAULT_AMIGA_A1200_CONFIG : DEFAULT_AMIGA_A500_CONFIG;
+    const normChip: AmigaChipRamKb =
+      normModel === "a1200"
+        ? 2048
+        : chipRamKb === 512 || chipRamKb === 1024 || chipRamKb === 2048
+          ? chipRamKb
+          : defaults.chipRamKb;
+    const normSlow: AmigaSlowRamKb =
+      normModel === "a1200"
+        ? 0
+        : slowRamKb === 0 || slowRamKb === 512
+          ? slowRamKb
+          : defaults.slowRamKb;
+    const normFast: AmigaFastRamMb =
+      fastRamMb === 0 || fastRamMb === 2 || fastRamMb === 4 || fastRamMb === 8
+        ? fastRamMb
+        : defaults.fastRamMb;
+    this.amigaConfig = {
+      ...this.amigaConfig,
+      model: normModel,
+      chipRamKb: normChip,
+      slowRamKb: normSlow,
+      fastRamMb: normFast,
+    };
+    this.bridge.set_amiga_model?.(normModel, normChip, normSlow, normFast);
+    if (this.descriptor.slug === "amiga") {
+      const totalMb = (normChip + normSlow) / 1024 + normFast;
+      const nextStride =
+        normModel === "a1200"
+          ? totalMb >= 8
+            ? 6
+            : totalMb >= 4
+              ? 5
+              : 4
+          : totalMb >= 6
+            ? 4
+            : totalMb >= 3
+              ? 3
+              : totalMb > 1
+                ? 2
+                : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: amigaProfileDisplayName(normModel),
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (
+      prev.model !== normModel ||
+      prev.chipRamKb !== normChip ||
+      prev.slowRamKb !== normSlow ||
+      prev.fastRamMb !== normFast
+    ) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAmigaRegion(region: AmigaRegion): void {
+    const norm: AmigaRegion = region === "ntsc" ? "ntsc" : "pal";
+    this.amigaConfig = { ...this.amigaConfig, region: norm };
+    if (typeof this.bridge.set_amiga_region === "function") {
+      this.bridge.set_amiga_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    if (this.descriptor.slug === "amiga") {
+      const fps = resolveAmigaNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAmigaVideoOptions(deinterlace: AmigaDeinterlaceMode): void {
+    const norm: AmigaDeinterlaceMode = deinterlace === "bob" ? "bob" : "weave";
+    this.amigaConfig = { ...this.amigaConfig, deinterlace: norm };
+    if (typeof this.bridge.set_amiga_video_options === "function") {
+      this.bridge.set_amiga_video_options(norm === "bob");
+    } else {
+      this.bridge.set_video_options?.(norm === "bob");
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAmigaAudioOptions(audioFilter: AmigaAudioFilterMode, stereoSeparation: number): void {
+    const normFilter: AmigaAudioFilterMode =
+      audioFilter === "on" || audioFilter === "off" ? audioFilter : "auto";
+    const normSep = Number.isFinite(stereoSeparation)
+      ? Math.max(0, Math.min(100, Math.round(stereoSeparation)))
+      : DEFAULT_AMIGA_RUNTIME_CONFIG.stereoSeparation;
+    this.amigaConfig = {
+      ...this.amigaConfig,
+      audioFilter: normFilter,
+      stereoSeparation: normSep,
+    };
+    this.bridge.set_amiga_audio_options?.(normFilter, normSep);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAmigaFloppyTurbo(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.amigaConfig = { ...this.amigaConfig, floppyTurbo: norm };
+    this.bridge.set_amiga_floppy_turbo?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAmigaCd32Pad(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.amigaConfig = { ...this.amigaConfig, cd32Pad: norm };
+    this.bridge.set_amiga_cd32_pad?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAmigaConfig(config: AmigaRuntimeConfig): void {
+    const prev = this.amigaConfig;
+    const model: AmigaModel = config.model === "a1200" ? "a1200" : "a500";
+    const defaults = model === "a1200" ? DEFAULT_AMIGA_A1200_CONFIG : DEFAULT_AMIGA_A500_CONFIG;
+    const region: AmigaRegion = config.region === "ntsc" ? "ntsc" : "pal";
+    const chipRamKb: AmigaChipRamKb =
+      model === "a1200"
+        ? 2048
+        : config.chipRamKb === 512 || config.chipRamKb === 1024 || config.chipRamKb === 2048
+          ? config.chipRamKb
+          : defaults.chipRamKb;
+    const slowRamKb: AmigaSlowRamKb =
+      model === "a1200"
+        ? 0
+        : config.slowRamKb === 0 || config.slowRamKb === 512
+          ? config.slowRamKb
+          : defaults.slowRamKb;
+    const fastRamMb: AmigaFastRamMb =
+      config.fastRamMb === 0 ||
+      config.fastRamMb === 2 ||
+      config.fastRamMb === 4 ||
+      config.fastRamMb === 8
+        ? config.fastRamMb
+        : defaults.fastRamMb;
+    const deinterlace: AmigaDeinterlaceMode = config.deinterlace === "bob" ? "bob" : "weave";
+    const audioFilter: AmigaAudioFilterMode =
+      config.audioFilter === "on" || config.audioFilter === "off" ? config.audioFilter : "auto";
+    const stereoSeparation = Number.isFinite(config.stereoSeparation)
+      ? Math.max(0, Math.min(100, Math.round(config.stereoSeparation)))
+      : defaults.stereoSeparation;
+    const floppyTurbo = Boolean(config.floppyTurbo);
+    const cd32Pad = Boolean(config.cd32Pad);
+
+    this.amigaConfig = {
+      model,
+      region,
+      chipRamKb,
+      slowRamKb,
+      fastRamMb,
+      deinterlace,
+      audioFilter,
+      stereoSeparation,
+      floppyTurbo,
+      cd32Pad,
+    };
+    if (typeof this.bridge.set_amiga_config === "function") {
+      this.bridge.set_amiga_config(
+        model,
+        region,
+        chipRamKb,
+        slowRamKb,
+        fastRamMb,
+        deinterlace === "bob",
+        audioFilter,
+        stereoSeparation,
+        floppyTurbo,
+        cd32Pad,
+      );
+    } else {
+      this.bridge.set_amiga_model?.(model, chipRamKb, slowRamKb, fastRamMb);
+      if (typeof this.bridge.set_amiga_region === "function") {
+        this.bridge.set_amiga_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      if (typeof this.bridge.set_amiga_video_options === "function") {
+        this.bridge.set_amiga_video_options(deinterlace === "bob");
+      } else {
+        this.bridge.set_video_options?.(deinterlace === "bob");
+      }
+      this.bridge.set_amiga_audio_options?.(audioFilter, stereoSeparation);
+      this.bridge.set_amiga_floppy_turbo?.(floppyTurbo);
+      this.bridge.set_amiga_cd32_pad?.(cd32Pad);
+    }
+    if (this.descriptor.slug === "amiga") {
+      const fps = resolveAmigaNativeFps(region);
+      const totalMb = (chipRamKb + slowRamKb) / 1024 + fastRamMb;
+      const nextStride =
+        model === "a1200"
+          ? totalMb >= 8
+            ? 6
+            : totalMb >= 4
+              ? 5
+              : 4
+          : totalMb >= 6
+            ? 4
+            : totalMb >= 3
+              ? 3
+              : totalMb > 1
+                ? 2
+                : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: amigaProfileDisplayName(model),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (
+      prev.model !== model ||
+      prev.region !== region ||
+      prev.chipRamKb !== chipRamKb ||
+      prev.slowRamKb !== slowRamKb ||
+      prev.fastRamMb !== fastRamMb
+    ) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getAmigaConfig(): AmigaRuntimeConfig {
+    return { ...this.amigaConfig };
+  }
+
+  getAmigaCowStats(): AmigaCowStats | null {
+    if (this.descriptor.slug !== "amiga") return null;
+    if (typeof this.bridge.amiga_cow_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.amiga_cow_stats_json()) as Record<string, unknown>;
+      return {
+        mounted: Boolean(raw.mounted),
+        dirtyBlocks: Number(raw.dirtyBlocks ?? raw.dirty_blocks ?? 0) || 0,
+        totalOverlayBytes: Number(raw.totalOverlayBytes ?? raw.total_overlay_bytes ?? 0) || 0,
+        baseSizeBytes: Number(raw.baseSizeBytes ?? raw.base_size_bytes ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -3677,7 +4158,8 @@ export class WasmHybridCore implements CoreInstance {
       this.x68kHddName = name || "hdd0.hdf";
     } else if (
       (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+      (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
     ) {
       this.activeWritableSlotIds.add(slotId);
     }
@@ -3707,7 +4189,8 @@ export class WasmHybridCore implements CoreInstance {
     if (
       (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
       (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+      (this.descriptor.slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
     ) {
       return this.exportCowOverlay(slotId);
     }
@@ -3738,6 +4221,24 @@ export class WasmHybridCore implements CoreInstance {
       const dirtySlots: number[] = [];
       for (const slotId of slotIds) {
         if (this.bridge.dos_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.c64_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.c64_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.amiga_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.amiga_media_slot_dirty(slotId)) {
           dirtySlots.push(slotId);
         }
       }
@@ -4090,6 +4591,9 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "mcd") {
       return this.getMediaBytes(MCD_MEDIA_SLOT.BRAM_INTERNAL);
     }
+    if (this.descriptor.slug === "c64") {
+      return this.getMediaBytes(C64_MEDIA_SLOT.EASYFLASH);
+    }
     return null;
   }
 
@@ -4191,6 +4695,11 @@ export class WasmHybridCore implements CoreInstance {
       this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_INTERNAL);
       this.mountedWritableSlots.set(MCD_MEDIA_SLOT.BRAM_INTERNAL, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "c64" && bytes.byteLength > 0) {
+      this.bridge.mount_media(C64_MEDIA_SLOT.EASYFLASH, bytes, true);
+      this.activeWritableSlotIds.add(C64_MEDIA_SLOT.EASYFLASH);
+      this.mountedWritableSlots.set(C64_MEDIA_SLOT.EASYFLASH, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
     }
   }
 
@@ -4243,7 +4752,9 @@ export class WasmHybridCore implements CoreInstance {
                   ? 8 * 1024 * 1024
                   : this.descriptor.slug === "saturn"
                     ? 6 * 1024 * 1024
-                    : 1024 * 1024;
+                    : this.descriptor.slug === "amiga"
+                      ? 2 * 1024 * 1024
+                      : 1024 * 1024;
         this.ramRegionSize = Math.min(regions[0].size, cap);
       }
     } catch {
@@ -4287,6 +4798,8 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   dos: "WasmulatorDos",
   fmtowns: "WasmulatorFmTowns",
   mcd: "WasmulatorMcd",
+  c64: "WasmulatorC64",
+  amiga: "WasmulatorAmiga",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

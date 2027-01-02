@@ -15,6 +15,7 @@ import {
   type WmovMovie,
 } from "../abi/rewind-and-containers.js";
 import {
+  AMIGA_MEDIA_SLOT,
   createZeroRumbleState,
   DOS_MEDIA_SLOT,
   FMTOWNS_MEDIA_SLOT,
@@ -178,6 +179,19 @@ import {
   swapMcdDiscBytes,
   swapMcdDiscDevice,
 } from "./mcd-control.js";
+import {
+  dispatchC64ControlMessage,
+  getC64RuntimeConfig,
+  recommendedC64RewindStride,
+} from "./c64-control.js";
+import {
+  dispatchAmigaControlMessage,
+  getAmigaRuntimeConfig,
+  queryAmigaCowStats,
+  recommendedAmigaRewindStride,
+  restoreAmigaCowOverlayFromOpfs,
+  shouldPollAmigaFrameTelemetry,
+} from "./amiga-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -215,6 +229,8 @@ let dosTelemetryActive = false;
 let dosTelemetryStepCounter = 0;
 let fmtownsTelemetryActive = false;
 let fmtownsTelemetryStepCounter = 0;
+let amigaTelemetryActive = false;
+let amigaTelemetryStepCounter = 0;
 let movieMode: "idle" | "recording" | "playing" = "idle";
 let recordedFrames: Uint8Array[] = [];
 let recordedInitialState: Uint8Array = new Uint8Array(0);
@@ -348,6 +364,47 @@ async function restoreFmTownsHddCowOverlay(
   }
 }
 
+async function restoreAmigaHddCowOverlay(
+  activeCore: CoreInstance,
+  imageName: string,
+  slotId: number,
+): Promise<string> {
+  if (activeCore.descriptor.slug !== "amiga" || slotId !== AMIGA_MEDIA_SLOT.HDF0) {
+    return "";
+  }
+  try {
+    const cowRes = await restoreAmigaCowOverlayFromOpfs(activeCore, opfsStore, imageName, slotId);
+    if (cowRes.stats) {
+      post({ type: "amiga-cow-stats", stats: cowRes.stats, rewindStats: getRewindStats() });
+    }
+    if (cowRes.warning) {
+      post({ type: "notice", severity: "warn", message: cowRes.warning });
+      return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+    }
+    if (cowRes.restored) {
+      return ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
+    }
+    return "";
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    try {
+      activeCore.importCowOverlay?.(slotId, new Uint8Array(0));
+    } catch {
+      // Base HDD remains mounted cleanly
+    }
+    const stats = queryAmigaCowStats(activeCore);
+    if (stats) {
+      post({ type: "amiga-cow-stats", stats, rewindStats: getRewindStats() });
+    }
+    post({
+      type: "notice",
+      severity: "warn",
+      message: `Ignored Amiga CoW overlay for '${imageName}' (${detail}); falling back to a fresh overlay.`,
+    });
+    return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+  }
+}
+
 function getRewindStats() {
   if (core?.handlesNativeRewind && core.getRewindStats) {
     return core.getRewindStats();
@@ -380,6 +437,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   pc98TelemetryStepCounter = 0;
   dosTelemetryStepCounter = 0;
   fmtownsTelemetryStepCounter = 0;
+  amigaTelemetryStepCounter = 0;
   movieMode = "idle";
   recordedFrames = [];
   playbackMovie = null;
@@ -468,6 +526,20 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   } else if (core.descriptor.slug === "mcd") {
     const curCfg = getMcdRuntimeConfig(core);
     rewindBuffer.setStride(recommendedMcdRewindStride(curCfg?.bramCartEnabled ?? true));
+  } else if (core.descriptor.slug === "c64") {
+    rewindBuffer.setStride(recommendedC64RewindStride());
+  } else if (core.descriptor.slug === "amiga") {
+    const curCfg = getAmigaRuntimeConfig(core);
+    rewindBuffer.setStride(
+      curCfg
+        ? recommendedAmigaRewindStride(
+            curCfg.model,
+            curCfg.chipRamKb,
+            curCfg.slowRamKb,
+            curCfg.fastRamMb,
+          )
+        : core.descriptor.defaultRewindStride,
+    );
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -515,6 +587,9 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     fmtownsCowStats: queryFmTownsCowStats(core),
     fmtownsJitStats: queryFmTownsJitStats(core),
     mcdConfig: getMcdRuntimeConfig(core),
+    c64Config: getC64RuntimeConfig(core),
+    amigaConfig: getAmigaRuntimeConfig(core),
+    amigaCowStats: queryAmigaCowStats(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -754,7 +829,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               const cowNotice =
                 (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
                 (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
-                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
+                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreAmigaHddCowOverlay(core, msg.name, msg.slotId));
               post({
                 type: "notice",
                 severity: "info",
@@ -792,7 +868,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               const cowNotice =
                 (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
                 (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
-                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
+                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreAmigaHddCowOverlay(core, msg.name, msg.slotId));
               post({
                 type: "notice",
                 severity: "info",
@@ -869,7 +946,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const cowNotice =
             (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
             (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
-            (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
+            (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId)) ||
+            (await restoreAmigaHddCowOverlay(core, msg.name, msg.slotId));
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           const isX68kHdd =
             core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
@@ -905,6 +983,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
           await restoreDosHddCowOverlay(core, msg.name, msg.slotId);
           await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId);
+          await restoreAmigaHddCowOverlay(core, msg.name, msg.slotId);
         }
       } catch (err) {
         post({
@@ -2281,6 +2360,107 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-c64-config":
+    case "set-c64-region":
+    case "set-c64-sid":
+    case "set-c64-video-options":
+    case "set-c64-joy-swap":
+    case "set-c64-mouse-1351":
+    case "set-c64-true-drive-1541": {
+      if (!core) return;
+      const result = dispatchC64ControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        if (
+          result.response.type === "c64-config-updated" ||
+          result.response.type === "c64-region-updated" ||
+          result.response.type === "c64-sid-updated" ||
+          result.response.type === "c64-video-options-updated" ||
+          result.response.type === "c64-joy-swap-updated" ||
+          result.response.type === "c64-mouse-1351-updated" ||
+          result.response.type === "c64-true-drive-1541-updated"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
+      }
+      break;
+    }
+
+    case "set-amiga-config":
+    case "set-amiga-model":
+    case "set-amiga-region":
+    case "set-amiga-video-options":
+    case "set-amiga-audio-options":
+    case "set-amiga-floppy-turbo":
+    case "set-amiga-cd32-pad":
+    case "amiga-import-cow-overlay":
+    case "amiga-reset-cow-overlay": {
+      if (!core) return;
+      const result = dispatchAmigaControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        if (
+          result.response.type === "amiga-config-updated" ||
+          result.response.type === "amiga-region-updated" ||
+          result.response.type === "amiga-video-options-updated" ||
+          result.response.type === "amiga-audio-options-updated" ||
+          result.response.type === "amiga-floppy-turbo-updated" ||
+          result.response.type === "amiga-cd32-pad-updated" ||
+          result.response.type === "amiga-cow-stats"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
+      }
+      break;
+    }
+
+    case "set-amiga-telemetry-active": {
+      amigaTelemetryActive = Boolean(msg.active);
+      if (amigaTelemetryActive && core?.descriptor.slug === "amiga") {
+        const cowStats = queryAmigaCowStats(core);
+        if (cowStats) {
+          post({ type: "amiga-cow-stats", stats: cowStats, rewindStats: getRewindStats() });
+        }
+      }
+      break;
+    }
+
     case "set-x68k-profile":
     case "set-x68k-ram-mb":
     case "set-x68k-video-options":
@@ -2324,7 +2504,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       const isCowHdd =
         (core?.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
         (core?.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
-        (core?.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
+        (core?.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+        (core?.descriptor.slug === "amiga" && msg.slotId === AMIGA_MEDIA_SLOT.HDF0);
       let bytes: Uint8Array | null;
       if (isCowHdd) {
         // Never duplicate immutable base HDD image into OPFS; export sparse WCOV overlay only.
@@ -2449,6 +2630,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       let dosJitStats = undefined;
       let fmtownsCowStats = undefined;
       let fmtownsJitStats = undefined;
+      let amigaCowStats = undefined;
       if (core.descriptor.slug === "pc98") {
         pc98TelemetryStepCounter++;
         const { pollCow, pollJit } = shouldPollPc98FrameTelemetry(
@@ -2487,6 +2669,16 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         }
         if (pollJit) {
           fmtownsJitStats = queryFmTownsJitStats(core);
+        }
+      } else if (core.descriptor.slug === "amiga") {
+        amigaTelemetryStepCounter++;
+        const { pollCow } = shouldPollAmigaFrameTelemetry(
+          amigaTelemetryStepCounter,
+          dirtyMediaSlots.includes(AMIGA_MEDIA_SLOT.HDF0),
+          amigaTelemetryActive,
+        );
+        if (pollCow) {
+          amigaCowStats = queryAmigaCowStats(core);
         }
       }
       post(
@@ -2529,6 +2721,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           dosJitStats,
           fmtownsCowStats,
           fmtownsJitStats,
+          amigaCowStats,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );

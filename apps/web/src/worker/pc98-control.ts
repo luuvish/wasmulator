@@ -3,6 +3,8 @@
 // persistence helpers shared by emulator-worker.ts and Node unit tests.
 
 import {
+  AMIGA_MEDIA_SLOT,
+  C64_MEDIA_SLOT,
   DEFAULT_PC98_RUNTIME_CONFIG,
   DOS_MEDIA_SLOT,
   FMTOWNS_MEDIA_SLOT,
@@ -103,7 +105,8 @@ export function shouldOpenPinnedBlockDeviceWritable(
     (systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
     (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
     (systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-    (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+    (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
   ) {
     return false;
   }
@@ -133,7 +136,17 @@ export function resolveActiveMediaBackingAfterEject(
     (systemSlug === "fmtowns" &&
       (ejectedSlotId === FMTOWNS_MEDIA_SLOT.CDROM ||
         ejectedSlotId === FMTOWNS_MEDIA_SLOT.HDD0)) ||
-    (systemSlug === "mcd" && ejectedSlotId === MCD_MEDIA_SLOT.DISC);
+    (systemSlug === "mcd" && ejectedSlotId === MCD_MEDIA_SLOT.DISC) ||
+    (systemSlug === "c64" &&
+      (ejectedSlotId === C64_MEDIA_SLOT.DISK8 ||
+        ejectedSlotId === C64_MEDIA_SLOT.TAPE ||
+        ejectedSlotId === C64_MEDIA_SLOT.PRG ||
+        ejectedSlotId === C64_MEDIA_SLOT.EASYFLASH)) ||
+    (systemSlug === "amiga" &&
+      (ejectedSlotId === AMIGA_MEDIA_SLOT.DF1 ||
+        ejectedSlotId === AMIGA_MEDIA_SLOT.DF2 ||
+        ejectedSlotId === AMIGA_MEDIA_SLOT.DF3 ||
+        ejectedSlotId === AMIGA_MEDIA_SLOT.HDF0));
   if (!affectsPrimaryBacking) {
     return currentBacking;
   }
@@ -169,6 +182,22 @@ export function resolveActiveMediaBackingAfterEject(
   }
   if (systemSlug === "mcd") {
     return blockStorage.get(MCD_MEDIA_SLOT.DISC)?.kind;
+  }
+  if (systemSlug === "c64") {
+    return (
+      blockStorage.get(C64_MEDIA_SLOT.PRG)?.kind ??
+      blockStorage.get(C64_MEDIA_SLOT.DISK8)?.kind ??
+      blockStorage.get(C64_MEDIA_SLOT.EASYFLASH)?.kind ??
+      blockStorage.get(C64_MEDIA_SLOT.TAPE)?.kind
+    );
+  }
+  if (systemSlug === "amiga") {
+    return (
+      blockStorage.get(AMIGA_MEDIA_SLOT.HDF0)?.kind ??
+      blockStorage.get(AMIGA_MEDIA_SLOT.DF1)?.kind ??
+      blockStorage.get(AMIGA_MEDIA_SLOT.DF2)?.kind ??
+      blockStorage.get(AMIGA_MEDIA_SLOT.DF3)?.kind
+    );
   }
   return undefined;
 }

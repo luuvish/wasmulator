@@ -1255,6 +1255,10 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports FM Towns 386DX Linear Physical Raw RAM cheats ($00000000–$01FFFFFF, up to 32 MiB): ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], RAM:ADDR:VAL[=CMP], 0:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
     case "mcd":
       return "Supports Mega-CD Action Replay (10/00/30 bus, 11/01/31 PRG, 12/02/32 Word, D0–D3/E0–E1 conditionals), PAR (AAAAAA:VVVV / AAAAAA:VV), and Raw RAM across Main 68k WRAM (MAIN:/WRAM: $FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG: $000000–$07FFFF), and Shared Word RAM (WORD: $200000–$23FFFF / $080000–$0DFFFF).";
+    case "c64":
+      return "Supports Commodore 64 Raw RAM ($0000–$FFFF): POKE <dec_addr>,<dec_val> (e.g. POKE 53280,0), Action Replay (AAAAVV / AAAA:VV), RAM:AAAA:VV, 0:AAAA:SIZE:VV[=CMP], AAAA=VV, AAAA-VV, and AAAA:VV:CMP.";
+    case "amiga":
+      return "Supports Amiga 24-bit Action Replay (AAAAAA:VVVV / AAAAAA:VV) and multi-region Raw RAM across Chip RAM (CHIP:/0: $000000–$1FFFFF), Fast RAM (FAST:/1: $200000–$9FFFFF), and Slow RAM (SLOW:/2: $C00000–$D7FFFF): ADDR:VAL[=CMP], ADDR:SIZE:VAL[=CMP], ADDR=VAL, ADDR-VAL.";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1311,6 +1315,10 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 00010000:FF, RAM:00010000:2:03E7, 00010000:4:0000FFFF, 00100=99)";
     case "mcd":
       return "Code (e.g. FF1234:0099, 006010:4E71, 10FF0020 03E7, PRG:001000:FF, WORD:000100:2:03E7)";
+    case "c64":
+      return "Code (e.g. POKE 53280,0, 0400:41, 0810FF, RAM:C000:FF, 0:0400:2:03E7)";
+    case "amiga":
+      return "Code (e.g. 001000:0099, 200100:4E71, C00100:FF, CHIP:001000:2:03E7, FAST:000100:FF)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1364,6 +1372,13 @@ export function parseCheatCode(
   }
   if (systemSlug === "mcd") {
     return McdCheatDecoder.decode(rawCode, name);
+  }
+  // Phase 20 explicit modes (Commodore 64, Commodore Amiga 500/1200)
+  if (systemSlug === "c64") {
+    return C64CheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "amiga") {
+    return AmigaCheatDecoder.decode(rawCode, name);
   }
 
   // PSP CWCheat format: `_L 0x0AAAAAAA 0x000000VV` (type 0=8-bit, 1=16-bit, 2=32-bit RAM write)
@@ -4373,3 +4388,466 @@ export class McdCheatDecoder {
 }
 
 export const McdActionReplayDecoder = McdCheatDecoder;
+
+// ---------------------------------------------------------------------------
+// Phase 20: Commodore 64 & Commodore Amiga 500/1200 Cheat Decoders
+// ---------------------------------------------------------------------------
+
+export const C64_CHEAT_REGION_RAM = 0 as const;
+export const C64_RAM_MAX_ADDR = 0xffff;
+
+export const AMIGA_CHEAT_REGION_CHIP_RAM = 0 as const;
+export const AMIGA_CHEAT_REGION_FAST_RAM = 1 as const;
+export const AMIGA_CHEAT_REGION_SLOW_RAM = 2 as const;
+
+export const AMIGA_CHIP_RAM_MAX_ADDR = 0x1fffff;
+export const AMIGA_FAST_RAM_BASE = 0x200000;
+export const AMIGA_FAST_RAM_END = 0x9fffff;
+export const AMIGA_FAST_RAM_MAX_OFFSET = 0x7fffff;
+export const AMIGA_SLOW_RAM_BASE = 0xc00000;
+export const AMIGA_SLOW_RAM_END = 0xd7ffff;
+export const AMIGA_SLOW_RAM_MAX_OFFSET = 0x17ffff;
+
+/**
+ * Clean-room Commodore 64 cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p20.rs::C64CheatDecoder` 1:1:
+ * - Region 0 (`C64_CHEAT_REGION_RAM = 0`): 64 KiB Main RAM (`0x0000..=0xFFFF`).
+ * - Accepts `POKE <dec_addr>,<dec_val>` (`0..=65535`, `0..=255`), Action Replay 6-hex `AAAAVV`,
+ *   and Raw RAM (`RAM:AAAA:VV`, `0:AAAA:SIZE:VV[=CMP]`, `AAAA:VV`, `AAAA=VV`, `AAAA-VV`,
+ *   `AAAA:VV:CMP`, `AAAA:VV=CMP`, `AAAA:SIZE:VAL[=CMP]`).
+ */
+export class C64CheatDecoder {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a <= C64_RAM_MAX_ADDR) {
+      return { regionId: C64_CHEAT_REGION_RAM, addr: a };
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("C64 cheat code cannot be empty");
+    }
+
+    // Classic C64 BASIC `POKE <dec_addr>,<dec_val>` (0..=65535, 0..=255)
+    if (/^poke\b/i.test(trimmed)) {
+      const pokeMatch = /^poke\s+(\d+)\s*,\s*(\d+)$/i.exec(trimmed);
+      if (!pokeMatch) {
+        throw new Error(
+          `Invalid C64 POKE syntax '${rawCode}' (expected 'POKE <0..65535>,<0..255>')`,
+        );
+      }
+      const addr = Number.parseInt(pokeMatch[1]!, 10);
+      const value = Number.parseInt(pokeMatch[2]!, 10);
+      if (!Number.isInteger(addr) || addr < 0 || addr > C64_RAM_MAX_ADDR) {
+        throw new Error(
+          `C64 POKE address ${pokeMatch[1]} out of 64 KiB RAM range (0..=65535)`,
+        );
+      }
+      if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+        throw new Error(`C64 POKE value ${pokeMatch[2]} out of byte range (0..=255)`);
+      }
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `C64 POKE ${addr},${value}`,
+        code: `POKE ${addr},${value}`,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size: 1,
+        value: value >>> 0,
+        bank: C64_CHEAT_REGION_RAM,
+      };
+    }
+
+    // Contiguous 6-hex C64 Action Replay `AAAAVV` (16-bit addr + 8-bit value)
+    if (/^[0-9A-Fa-f]{6}$/.test(trimmed)) {
+      const raw = Number.parseInt(trimmed, 16) >>> 0;
+      const addr = (raw >>> 8) & 0xffff;
+      const value = raw & 0xff;
+      return {
+        id: makeCheatId(),
+        name: name?.trim() || `C64 RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+        code: trimmed.toUpperCase(),
+        kind: "ram-write",
+        enabled: true,
+        addr,
+        size: 1,
+        value,
+        bank: C64_CHEAT_REGION_RAM,
+      };
+    }
+
+    // Reject contiguous 8-hex (not a valid 16-bit C64 Action Replay code; use 6-hex `AAAAVV`)
+    if (!trimmed.includes(":") && !trimmed.includes("=") && !trimmed.includes("-")) {
+      throw new Error(
+        `Unsupported C64 cheat format '${rawCode}' (expected POKE <addr>,<val>, 6-hex AAAAVV, AAAA:VV, AAAA=VV, AAAA-VV, RAM:AAAA:VV, or 0:AAAA:SIZE:VV[=CMP])`,
+      );
+    }
+
+    // Handle 3-part `0:AAAA:VV[=CMP]` (matching Rust C64CheatDecoder 1:1) when the middle token
+    // is an address rather than an explicit width (`1`/`2`/`4`/`8`/`16`/`32`/`u8`/`u16`/`u32`).
+    if (trimmed.includes(":")) {
+      let mainPart = trimmed;
+      let eqCompare: { readonly value: number; readonly len: number } | null = null;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx >= 0) {
+        mainPart = trimmed.slice(0, eqIdx);
+        const rhs = trimmed.slice(eqIdx + 1);
+        if (rhs.includes("=") || rhs.includes(":")) {
+          throw new Error(`Invalid compare suffix in C64 cheat '${rawCode}'`);
+        }
+        eqCompare = parseM68kZ80Hex(rhs);
+      }
+      const parts = mainPart.split(":").map((p) => p.trim());
+      if (parts.length === 3 && parts[0] === "0" && parseExplicitM68kWidth(parts[1]!) === null) {
+        const addr = parseM68kZ80Hex(parts[1]!).value >>> 0;
+        if (addr > C64_RAM_MAX_ADDR) {
+          throw new Error(
+            `C64 RAM address 0x${addr.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0xFFFF)`,
+          );
+        }
+        const v = parseM68kZ80Hex(parts[2]!);
+        const size =
+          eqCompare !== null
+            ? inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len))
+            : inferM68kWidthFromHexLen(v.len);
+        return {
+          id: makeCheatId(),
+          name: name?.trim() || `C64 RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+          code: trimmed.toUpperCase(),
+          kind: "ram-write",
+          enabled: true,
+          addr,
+          size,
+          value: v.value >>> 0,
+          bank: C64_CHEAT_REGION_RAM,
+          ...(eqCompare !== null ? { compare: eqCompare.value >>> 0 } : {}),
+        };
+      }
+    }
+
+    return decodeSingleRegionRawCheat(
+      rawCode,
+      name,
+      "C64",
+      C64_CHEAT_REGION_RAM,
+      C64_RAM_MAX_ADDR,
+      "0x0000..=0xFFFF (64 KiB Main RAM)",
+    );
+  }
+}
+
+/**
+ * Clean-room Commodore Amiga 500 / 1200 cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p20.rs::AmigaCheatDecoder` 1:1:
+ * - Region 0 (`CHIP:` / `0:`): Chip RAM (`0x000000..=0x1FFFFF`, up to 2 MiB)
+ * - Region 1 (`FAST:` / `1:`): Fast RAM (`0x200000..=0x9FFFFF` physical or `0x000000..=0x7FFFFF` offset)
+ * - Region 2 (`SLOW:` / `2:`): Slow/Ranger RAM (`0xC00000..=0xD7FFFF` physical or `0x000000..=0x17FFFF` offset)
+ * - Supports `CHIP:`/`FAST:`/`SLOW:`/`RAM:`/`0:`/`1:`/`2:` tags, `ADDR:VAL[=CMP]`,
+ *   `ADDR:SIZE:VAL[=CMP]`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, 8-hex `AAAAAAVV`, and
+ *   24-bit Action Replay `AAAAAA:VVVV` / `AAAAAA:VV` auto-routed by physical bus address.
+ */
+export class AmigaCheatDecoder {
+  static resolveChipRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    return a <= AMIGA_CHIP_RAM_MAX_ADDR ? a : null;
+  }
+
+  static resolveFastRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= AMIGA_FAST_RAM_BASE && a <= AMIGA_FAST_RAM_END) {
+      return (a - AMIGA_FAST_RAM_BASE) >>> 0;
+    }
+    if (a <= AMIGA_CHIP_RAM_MAX_ADDR) {
+      return a;
+    }
+    return null;
+  }
+
+  static resolveSlowRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= AMIGA_SLOW_RAM_BASE && a <= AMIGA_SLOW_RAM_END) {
+      return (a - AMIGA_SLOW_RAM_BASE) >>> 0;
+    }
+    if (a <= AMIGA_SLOW_RAM_MAX_OFFSET) {
+      return a;
+    }
+    return null;
+  }
+
+  static resolveRamAddress(
+    rawAddr: number,
+  ): { readonly regionId: 0 | 1 | 2; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a <= AMIGA_CHIP_RAM_MAX_ADDR) {
+      return { regionId: AMIGA_CHEAT_REGION_CHIP_RAM, addr: a };
+    }
+    if (a >= AMIGA_FAST_RAM_BASE && a <= AMIGA_FAST_RAM_END) {
+      return { regionId: AMIGA_CHEAT_REGION_FAST_RAM, addr: (a - AMIGA_FAST_RAM_BASE) >>> 0 };
+    }
+    if (a >= AMIGA_SLOW_RAM_BASE && a <= AMIGA_SLOW_RAM_END) {
+      return { regionId: AMIGA_CHEAT_REGION_SLOW_RAM, addr: (a - AMIGA_SLOW_RAM_BASE) >>> 0 };
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("Amiga cheat code cannot be empty");
+    }
+    const canonicalCode = trimmed.toUpperCase();
+
+    const makeEntry = (
+      regionId: 0 | 1 | 2,
+      addr: number,
+      size: 1 | 2 | 4,
+      value: number,
+      compare?: number,
+    ): CheatEntry => {
+      const tag = regionId === 0 ? "CHIP" : regionId === 1 ? "FAST" : "SLOW";
+      return {
+        id: makeCheatId(),
+        name:
+          name?.trim() || `Amiga ${tag} $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+        code: canonicalCode,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size,
+        value: value >>> 0,
+        bank: regionId,
+        ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+      };
+    };
+
+    const resolveBusOrThrow = (
+      rawAddr: number,
+    ): { readonly regionId: 0 | 1 | 2; readonly addr: number } => {
+      const resolved = AmigaCheatDecoder.resolveRamAddress(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `Amiga RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of Chip (0x000000..=0x1FFFFF), Fast (0x200000..=0x9FFFFF), and Slow (0xC00000..=0xD7FFFF) RAM ranges`,
+        );
+      }
+      return resolved;
+    };
+
+    const resolveRegionOrThrow = (
+      tag: string,
+      rawAddr: number,
+    ): { readonly regionId: 0 | 1 | 2; readonly addr: number } => {
+      const upper = tag.toUpperCase();
+      if (upper === "RAM") {
+        return resolveBusOrThrow(rawAddr);
+      }
+      if (upper === "CHIP" || upper === "0") {
+        const addr = AmigaCheatDecoder.resolveChipRamAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Amiga Chip RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x000000..=0x1FFFFF)`,
+          );
+        }
+        return { regionId: AMIGA_CHEAT_REGION_CHIP_RAM, addr };
+      }
+      if (upper === "FAST" || upper === "1") {
+        const addr = AmigaCheatDecoder.resolveFastRamAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Amiga Fast RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x200000..=0x9FFFFF or 0x000000..=0x7FFFFF)`,
+          );
+        }
+        return { regionId: AMIGA_CHEAT_REGION_FAST_RAM, addr };
+      }
+      if (upper === "SLOW" || upper === "2") {
+        const addr = AmigaCheatDecoder.resolveSlowRamAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Amiga Slow RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0xC00000..=0xD7FFFF or 0x000000..=0x17FFFF)`,
+          );
+        }
+        return { regionId: AMIGA_CHEAT_REGION_SLOW_RAM, addr };
+      }
+      throw new Error(
+        `Unsupported Amiga cheat region '${tag}' (expected CHIP/0, FAST/1, SLOW/2, or RAM)`,
+      );
+    };
+
+    // Colon-less forms: ADDR=VAL, ADDR-VAL, or contiguous 8-hex AAAAAAVV
+    if (!trimmed.includes(":")) {
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx >= 0) {
+        const lhs = trimmed.slice(0, eqIdx);
+        const rhs = trimmed.slice(eqIdx + 1);
+        if (rhs.includes("=")) {
+          throw new Error(`Invalid Amiga cheat '${rawCode}': unexpected multiple '=' separators`);
+        }
+        const resolved = resolveBusOrThrow(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeEntry(resolved.regionId, resolved.addr, size, v.value);
+      }
+
+      const dashIdx = trimmed.indexOf("-");
+      if (dashIdx >= 0) {
+        const lhs = trimmed.slice(0, dashIdx);
+        const rhs = trimmed.slice(dashIdx + 1);
+        if (rhs.includes("-")) {
+          throw new Error(`Invalid Amiga cheat '${rawCode}': unexpected multiple '-' separators`);
+        }
+        const resolved = resolveBusOrThrow(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeEntry(resolved.regionId, resolved.addr, size, v.value);
+      }
+
+      if (/^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+        const raw = Number.parseInt(trimmed, 16) >>> 0;
+        const resolved = resolveBusOrThrow((raw >>> 8) & 0x00ffffff);
+        return makeEntry(resolved.regionId, resolved.addr, 1, raw & 0xff);
+      }
+
+      throw new Error(
+        `Invalid Amiga cheat syntax '${rawCode}' (expected AAAAAA:VVVV, AAAAAA:VV, ADDR=VAL, ADDR-VAL, CHIP:/FAST:/SLOW:/RAM:ADDR:VAL[=CMP], or REGION:ADDR:SIZE:VAL[=CMP])`,
+      );
+    }
+
+    // Colon-separated forms (with optional `=CMP` suffix)
+    let mainPart = trimmed;
+    let eqCompare: { readonly value: number; readonly len: number } | null = null;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      mainPart = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=") || rhs.includes(":")) {
+        throw new Error(`Invalid compare suffix in Amiga cheat '${rawCode}'`);
+      }
+      eqCompare = parseM68kZ80Hex(rhs);
+    }
+
+    const decodeMidLast = (
+      regionId: 0 | 1 | 2,
+      addr: number,
+      mid: string,
+      last: string,
+    ): CheatEntry => {
+      const explicit = parseExplicitM68kWidth(mid);
+      if (explicit !== null) {
+        const { value } = parseM68kZ80Hex(last);
+        validateM68kValueForWidth(value, explicit, "value");
+        let compare: number | undefined;
+        if (eqCompare !== null) {
+          validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+          compare = eqCompare.value;
+        }
+        return makeEntry(regionId, addr, explicit, value, compare);
+      }
+      if (eqCompare === null) {
+        const v = parseM68kZ80Hex(mid);
+        const c = parseM68kZ80Hex(last);
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+        return makeEntry(regionId, addr, size, v.value, c.value);
+      }
+      throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+    };
+
+    const parts = mainPart.split(":").map((p) => p.trim());
+    const firstUpper = parts[0]?.toUpperCase() ?? "";
+    const isNamedTag =
+      firstUpper === "CHIP" ||
+      firstUpper === "FAST" ||
+      firstUpper === "SLOW" ||
+      firstUpper === "RAM";
+    const isNumericRegionTag =
+      parts[0] === "0" || parts[0] === "1" || parts[0] === "2";
+
+    if (parts.length === 2 && (isNamedTag || isNumericRegionTag)) {
+      if (eqCompare === null) {
+        if (isNamedTag) {
+          throw new Error(`Missing value in Amiga ${parts[0]} cheat '${rawCode}'`);
+        }
+        // Unprefixed `0:FF` / `1:FF` / `2:FF` -> Chip RAM offset 0/1/2
+        const resolved = resolveBusOrThrow(parseM68kZ80Hex(parts[0]!).value);
+        const v = parseM68kZ80Hex(parts[1]!);
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeEntry(resolved.regionId, resolved.addr, size, v.value);
+      }
+      if (isNamedTag) {
+        const { regionId, addr } = resolveRegionOrThrow(
+          parts[0]!,
+          parseM68kZ80Hex(parts[1]!).value,
+        );
+        const size = inferM68kWidthFromHexLen(eqCompare.len);
+        return makeEntry(regionId, addr, size, eqCompare.value);
+      }
+    }
+
+    if (parts.length === 3 && isNamedTag) {
+      const { regionId, addr } = resolveRegionOrThrow(
+        parts[0]!,
+        parseM68kZ80Hex(parts[1]!).value,
+      );
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeEntry(regionId, addr, size, v.value, eqCompare.value);
+      }
+      const size = inferM68kWidthFromHexLen(v.len);
+      return makeEntry(regionId, addr, size, v.value);
+    }
+
+    if (parts.length === 4 && isNamedTag) {
+      const { regionId, addr } = resolveRegionOrThrow(
+        parts[0]!,
+        parseM68kZ80Hex(parts[1]!).value,
+      );
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    if (parts.length === 2) {
+      const resolved = resolveBusOrThrow(parseM68kZ80Hex(parts[0]!).value);
+      const v = parseM68kZ80Hex(parts[1]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeEntry(resolved.regionId, resolved.addr, size, v.value, eqCompare.value);
+      }
+      const size = inferM68kWidthFromHexLen(v.len);
+      return makeEntry(resolved.regionId, resolved.addr, size, v.value);
+    }
+
+    if (parts.length === 3) {
+      // Support `0:ADDR:VAL[=CMP]`, `1:ADDR:VAL[=CMP]`, `2:ADDR:VAL[=CMP]` cleanly when the
+      // middle token is an address rather than an explicit width (`1`/`2`/`4`/`8`/`16`/`32`).
+      if (isNumericRegionTag && parseExplicitM68kWidth(parts[1]!) === null) {
+        const { regionId, addr } = resolveRegionOrThrow(
+          parts[0]!,
+          parseM68kZ80Hex(parts[1]!).value,
+        );
+        const v = parseM68kZ80Hex(parts[2]!);
+        if (eqCompare !== null) {
+          const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+          return makeEntry(regionId, addr, size, v.value, eqCompare.value);
+        }
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeEntry(regionId, addr, size, v.value);
+      }
+      const resolved = resolveBusOrThrow(parseM68kZ80Hex(parts[0]!).value);
+      return decodeMidLast(resolved.regionId, resolved.addr, parts[1]!, parts[2]!);
+    }
+
+    if (parts.length === 4) {
+      const regVal = parseM68kZ80Hex(parts[0]!).value;
+      if (regVal > 0xff) {
+        throw new Error("region_id must fit in u8");
+      }
+      const rawAddr = parseM68kZ80Hex(parts[1]!).value;
+      const { regionId, addr } = resolveRegionOrThrow(String(regVal), rawAddr);
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    throw new Error(`Invalid Amiga cheat syntax '${rawCode}'`);
+  }
+}

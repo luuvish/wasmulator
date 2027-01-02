@@ -90,7 +90,11 @@ export class WmulCheatPanelElement extends HTMLElement {
                                       ? "Run a search to inspect live FM Towns 2–32 MiB Main RAM ($000000–$1FFFFFF; mock core stores P1 X/Y at $000000/$000001)."
                                       : this.systemSlug === "mcd"
                                         ? "Run a search to inspect live Mega-CD Main 68k WRAM ($FF0000–$FFFFFF / MAIN:/WRAM:), Sub 68k PRG-RAM (PRG:000000), & Shared Word RAM (WORD:000000)."
-                                        : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                                        : this.systemSlug === "c64"
+                                          ? "Run a search to inspect live C64 64 KiB Main RAM ($0000–$FFFF; supports RAM:AAAA:VV & POKE <addr>,<val>; mock core stores P1 X/Y at $0000/$0001)."
+                                          : this.systemSlug === "amiga"
+                                            ? "Run a search to inspect live Amiga Chip ($000000–$1FFFFF), Fast ($200000–$9FFFFF), & Slow ($C00000–$D7FFFF) RAM (CHIP:/FAST:/SLOW:/24-bit AR; mock core stores P1 X/Y at $000000/$000001)."
+                                            : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
       this.systemSlug === "x68k" ||
@@ -99,7 +103,8 @@ export class WmulCheatPanelElement extends HTMLElement {
       this.systemSlug === "saturn" ||
       this.systemSlug === "dos" ||
       this.systemSlug === "fmtowns" ||
-      this.systemSlug === "mcd"
+      this.systemSlug === "mcd" ||
+      this.systemSlug === "amiga"
         ? 6
         : this.systemSlug === "pc98"
           ? 5
@@ -211,7 +216,8 @@ export class WmulCheatPanelElement extends HTMLElement {
                 this.systemSlug === "saturn" ||
                 this.systemSlug === "dos" ||
                 this.systemSlug === "fmtowns" ||
-                this.systemSlug === "mcd"
+                this.systemSlug === "mcd" ||
+                this.systemSlug === "amiga"
               ? 6
               : 4;
         const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");

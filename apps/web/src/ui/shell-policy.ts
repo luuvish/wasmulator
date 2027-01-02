@@ -3,10 +3,14 @@
 // kept free of browser/Vite-only imports so Node unit tests exercise them directly.
 
 import {
+  AMIGA_MEDIA_SLOT,
+  C64_MEDIA_SLOT,
   CPS_EEPROM_SIZE_BYTES,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DC_VMU_SIZE_BYTES,
+  DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_C64_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
@@ -88,6 +92,9 @@ import {
   X68K_MEDIA_SLOT,
   X68K_RAM_MAX_MB,
   X68K_RAM_MIN_MB,
+  type AmigaCowStats,
+  type AmigaRuntimeConfig,
+  type C64RuntimeConfig,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -194,9 +201,13 @@ import {
   type CalibrationConfig,
 } from "../renderer/calibration.js";
 import {
+  AMIGA_HLE_KICKSTART_BADGE,
+  C64_HLE_KERNAL_BADGE,
   DC_HLE_BIOS_BADGE,
   DOS_HLE_BIOS_BADGE,
   FMTOWNS_HLE_BIOS_BADGE,
+  formatAmigaFirmwareStatus,
+  formatC64FirmwareStatus,
   formatDcFirmwareStatus,
   formatDosFirmwareStatus,
   formatFmTownsFirmwareStatus,
@@ -214,6 +225,8 @@ import {
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
   WS_DIRECT_BOOT_BADGE,
+  type AmigaFirmwareStatusSummary,
+  type C64FirmwareStatusSummary,
   type DcFirmwareStatusSummary,
   type DosFirmwareStatusSummary,
   type FmTownsFirmwareStatusSummary,
@@ -253,19 +266,35 @@ import {
   buildWsServerConfigPayload,
   type WsServerConfigPatch,
 } from "../worker/ws-control.js";
+import {
+  buildC64ServerConfigPayload,
+  normalizeC64RuntimeConfig,
+  type C64ServerConfigPatch,
+} from "../worker/c64-control.js";
+import {
+  buildAmigaServerConfigPayload,
+  normalizeAmigaRuntimeConfig,
+  type AmigaServerConfigPatch,
+} from "../worker/amiga-control.js";
 
 export {
+  AMIGA_HLE_KICKSTART_BADGE,
+  buildAmigaServerConfigPayload,
+  buildC64ServerConfigPayload,
   buildDosServerConfigPayload,
   buildFmTownsServerConfigPayload,
   buildMcdServerConfigPayload,
   buildNgpServerConfigPayload,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
+  C64_HLE_KERNAL_BADGE,
   DC_HLE_BIOS_BADGE,
   DOS_HLE_BIOS_BADGE,
   FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
   MCD_BRAM_LOCK_KEY,
+  formatAmigaFirmwareStatus,
+  formatC64FirmwareStatus,
   formatDcFirmwareStatus,
   formatDosFirmwareStatus,
   formatFmTownsFirmwareStatus,
@@ -283,6 +312,10 @@ export {
   SATURN_HLE_BIOS_BADGE,
   SEGA32X_HLE_BOOT_BADGE,
   WS_DIRECT_BOOT_BADGE,
+  type AmigaFirmwareStatusSummary,
+  type AmigaServerConfigPatch,
+  type C64FirmwareStatusSummary,
+  type C64ServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DosFirmwareStatusSummary,
   type DosServerConfigPatch,
@@ -764,6 +797,7 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "vb") return vbSramFilename(mediaKey);
   if (systemSlug === "fmtowns") return fmtownsCmosFilename();
   if (systemSlug === "mcd") return mcdInternalBramFilename();
+  if (systemSlug === "c64") return c64EasyFlashSaveFilename(mediaKey);
   return `${mediaKey}.sav`;
 }
 
@@ -782,7 +816,9 @@ export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug)
     systemSlug !== "neogeo" &&
     systemSlug !== "dos" &&
     systemSlug !== "fmtowns" &&
-    systemSlug !== "mcd"
+    systemSlug !== "mcd" &&
+    systemSlug !== "c64" &&
+    systemSlug !== "amiga"
   );
 }
 
@@ -1293,8 +1329,35 @@ export const VB_CONFIG_STORAGE_KEY = "wasmulator.vb.config.v1";
 export const DOS_CONFIG_STORAGE_KEY = "wasmulator.dos.config.v1";
 export const FMTOWNS_CONFIG_STORAGE_KEY = "wasmulator.fmtowns.config.v1";
 export const MCD_CONFIG_STORAGE_KEY = "wasmulator.mcd.config.v1";
+export const C64_CONFIG_STORAGE_KEY = "wasmulator.c64.config.v1";
+export const AMIGA_CONFIG_STORAGE_KEY = "wasmulator.amiga.config.v1";
 export const VB_DIRECT_BOOT_BADGE =
   "Direct Cartridge Boot Active (No BIOS Required)";
+
+export function c64EasyFlashSaveFilename(mediaKey: string): string {
+  return `${mediaKey}.ef`;
+}
+
+export function resolveC64RuntimeConfig(
+  persisted: Partial<C64RuntimeConfig> | null | undefined,
+): C64RuntimeConfig {
+  return normalizeC64RuntimeConfig(persisted ?? DEFAULT_C64_RUNTIME_CONFIG);
+}
+
+export function resolveAmigaRuntimeConfig(
+  persisted: Partial<AmigaRuntimeConfig> | null | undefined,
+): AmigaRuntimeConfig {
+  return normalizeAmigaRuntimeConfig(persisted ?? DEFAULT_AMIGA_RUNTIME_CONFIG);
+}
+
+export function formatAmigaCowStatsSummary(stats: AmigaCowStats | null | undefined): string {
+  if (!stats || !stats.mounted) {
+    return "No HDF0: HDD mounted";
+  }
+  const kb = (stats.totalOverlayBytes / 1024).toFixed(1);
+  const baseMb = (stats.baseSizeBytes / (1024 * 1024)).toFixed(1);
+  return `${stats.dirtyBlocks} dirty blk · ${kb} KiB overlay (base ${baseMb} MiB)`;
+}
 
 export function fmtownsCmosFilename(): string {
   return "fmtowns-cmos.sav";
@@ -1778,7 +1841,9 @@ export function shouldResetAfterOpfsFirmwareAutoMount(
     (systemSlug === "pc88" ||
       systemSlug === "pc98" ||
       systemSlug === "dos" ||
-      systemSlug === "fmtowns") &&
+      systemSlug === "fmtowns" ||
+      systemSlug === "c64" ||
+      systemSlug === "amiga") &&
     mountedByoFirmwareCount > 0
   );
 }
@@ -1790,7 +1855,9 @@ export function getKeyboardCaptureReleaseHint(systemSlug: SystemSlug): string {
   return systemSlug === "pc88" ||
     systemSlug === "pc98" ||
     systemSlug === "dos" ||
-    systemSlug === "fmtowns"
+    systemSlug === "fmtowns" ||
+    systemSlug === "c64" ||
+    systemSlug === "amiga"
     ? "Shift+Esc or Ctrl+Shift+K"
     : "Esc";
 }
@@ -2460,43 +2527,45 @@ export type GlobalShortcutAction =
   | "quick-save"
   | "quick-load"
   | "rewind"
-  | "fast-forward";
+  | "fast-forward"
+  | "c64-joy-swap";
 
 /**
  * Resolves a host global emulator shortcut key (`keydown`).
  *
- * - On systems with a KeyboardMatrix (e.g. MSX / PC-8801), `Space` is NEVER hijacked for Pause
- *   because Space is a primary action/start key; `KeyP` pauses/resumes while Capture is OFF.
- * - On PC-8801 (`systemSlug === "pc88"`), `F5` is a gameplay passthrough key (`PC-88 F5`) and
- *   NEVER triggers Quick-Save Slot 1 simultaneously; `F6` triggers Quick-Save Slot 1 instead.
+ * - On systems with a KeyboardMatrix (e.g. MSX / PC-8801 / C64 / Amiga), `Space` is NEVER hijacked
+ *   for Pause because Space is a primary action/start key; `KeyP` pauses/resumes while Capture is OFF.
+ * - On PC-8801/PC-98/DOS/FM Towns/C64/Amiga, `F5` is a hardware/gameplay key and NEVER triggers
+ *   Quick-Save Slot 1 simultaneously; `F6` triggers Quick-Save Slot 1 instead.
+ * - On Commodore 64, `Alt+J` triggers instant Joystick Port 1/2 Swap (`"c64-joy-swap"`).
  */
 export function resolveGlobalShortcut(
   code: string,
   hasKeyboardMatrix: boolean,
   keyboardCaptured: boolean,
   systemSlug?: SystemSlug,
+  altKey = false,
 ): GlobalShortcutAction | null {
+  if (systemSlug === "c64" && altKey && code === "KeyJ") {
+    return "c64-joy-swap";
+  }
   if (keyboardCaptured) return null;
   if (hasKeyboardMatrix) {
     if (code === "KeyP") return "toggle-pause";
   } else if (code === "Space") {
     return "toggle-pause";
   }
+  const usesF6QuickSave =
+    systemSlug === "pc88" ||
+    systemSlug === "pc98" ||
+    systemSlug === "dos" ||
+    systemSlug === "fmtowns" ||
+    systemSlug === "c64" ||
+    systemSlug === "amiga";
   if (code === "F5") {
-    return systemSlug === "pc88" ||
-      systemSlug === "pc98" ||
-      systemSlug === "dos" ||
-      systemSlug === "fmtowns"
-      ? null
-      : "quick-save";
+    return usesF6QuickSave ? null : "quick-save";
   }
-  if (
-    code === "F6" &&
-    (systemSlug === "pc88" ||
-      systemSlug === "pc98" ||
-      systemSlug === "dos" ||
-      systemSlug === "fmtowns")
-  ) {
+  if (code === "F6" && usesF6QuickSave) {
     return "quick-save";
   }
   if (code === "F7") return "quick-load";
@@ -2555,6 +2624,9 @@ export function shouldAllowPinningMediaFile(
   if (systemSlug === "mcd" && slotId === MCD_MEDIA_SLOT.DISC) {
     return true;
   }
+  if (systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) {
+    return true;
+  }
   return false;
 }
 
@@ -2563,6 +2635,37 @@ export function shouldHardResetOnMediaMount(
   slotId: number,
   occupiedSlotsBeforeMount: ReadonlySet<number>,
 ): boolean {
+  if (systemSlug === "c64") {
+    if (
+      slotId === C64_MEDIA_SLOT.CARTRIDGE ||
+      slotId === C64_MEDIA_SLOT.PRG ||
+      slotId === C64_MEDIA_SLOT.EASYFLASH
+    ) {
+      return true;
+    }
+    if (slotId === C64_MEDIA_SLOT.DISK8) {
+      return (
+        !occupiedSlotsBeforeMount.has(C64_MEDIA_SLOT.DISK8) &&
+        !occupiedSlotsBeforeMount.has(C64_MEDIA_SLOT.CARTRIDGE) &&
+        !occupiedSlotsBeforeMount.has(C64_MEDIA_SLOT.PRG) &&
+        !occupiedSlotsBeforeMount.has(C64_MEDIA_SLOT.EASYFLASH)
+      );
+    }
+    if (slotId === C64_MEDIA_SLOT.TAPE) {
+      return occupiedSlotsBeforeMount.size === 0;
+    }
+    return false;
+  }
+  if (systemSlug === "amiga") {
+    if (slotId === AMIGA_MEDIA_SLOT.HDF0) {
+      return true;
+    }
+    return (
+      slotId === AMIGA_MEDIA_SLOT.DF0 &&
+      !occupiedSlotsBeforeMount.has(AMIGA_MEDIA_SLOT.DF0) &&
+      !occupiedSlotsBeforeMount.has(AMIGA_MEDIA_SLOT.HDF0)
+    );
+  }
   if (systemSlug === "pc88") {
     return (
       slotId === PC88_MEDIA_SLOT.DRIVE_1 &&
@@ -2967,6 +3070,17 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     }
     return false;
   }
+  if (activeSlug === "amiga") {
+    // Keep unformatted/headerless .hdf hard disk drops on active Amiga unless an explicit
+    // Sharp X68000 SASI/SCSI header ("X68SCSI1") is detected.
+    if (detectedSlug === "x68k" && lower.endsWith(".hdf")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "X68SCSI1")) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
   if (activeSlug !== "pce" || detectedSlug !== "psx") return false;
   if (!lower.endsWith(".cue") && !lower.endsWith(".bin") && !lower.endsWith(".chd")) {
     return false;
@@ -3015,6 +3129,7 @@ export interface SystemCalibrationRuntimeInputs {
   readonly saturnConfig: SaturnRuntimeConfig;
   readonly cpsConfig: CpsRuntimeConfig;
   readonly mcdConfig?: McdRuntimeConfig;
+  readonly amigaConfig?: AmigaRuntimeConfig;
 }
 
 /**
@@ -3108,9 +3223,18 @@ export function resolveSystemCalibrationConfig(
       widescreen16x9: undefined,
       tateRotation: undefined,
     };
-  } else if (slug === "dos" || slug === "fmtowns") {
+  } else if (slug === "dos" || slug === "fmtowns" || slug === "c64") {
     calibration = {
       ...calibration,
+      lcdColorCorrection: false,
+      widescreen16x9: undefined,
+      tateRotation: undefined,
+    };
+  } else if (slug === "amiga") {
+    calibration = {
+      ...calibration,
+      deinterlace:
+        configs.amigaConfig?.deinterlace ?? DEFAULT_AMIGA_RUNTIME_CONFIG.deinterlace,
       lcdColorCorrection: false,
       widescreen16x9: undefined,
       tateRotation: undefined,
@@ -3183,7 +3307,8 @@ export function shouldFlushMediaSlotInBatteryPass(
     !(slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
     !(slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) &&
     !(slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) &&
-    !(slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+    !(slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) &&
+    !(slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
   );
 }
 
@@ -3210,7 +3335,8 @@ export function isDedicatedSaveNamespaceMediaSlot(slug: SystemSlug, slotId: numb
     (slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) ||
     (slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS) ||
     (slug === "mcd" &&
-      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART))
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART)) ||
+    (slug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH)
   );
 }
 
@@ -3271,6 +3397,22 @@ export function hasPrimaryMountedMedia(
         mountedSlots.has(DOS_MEDIA_SLOT.HDD_C) ||
         mountedSlots.has(DOS_MEDIA_SLOT.CDROM) ||
         mountedSlots.has(DOS_MEDIA_SLOT.EXEC)
+      );
+    case "c64":
+      return (
+        mountedSlots.has(C64_MEDIA_SLOT.CARTRIDGE) ||
+        mountedSlots.has(C64_MEDIA_SLOT.DISK8) ||
+        mountedSlots.has(C64_MEDIA_SLOT.TAPE) ||
+        mountedSlots.has(C64_MEDIA_SLOT.PRG) ||
+        mountedSlots.has(C64_MEDIA_SLOT.EASYFLASH)
+      );
+    case "amiga":
+      return (
+        mountedSlots.has(AMIGA_MEDIA_SLOT.DF0) ||
+        mountedSlots.has(AMIGA_MEDIA_SLOT.DF1) ||
+        mountedSlots.has(AMIGA_MEDIA_SLOT.DF2) ||
+        mountedSlots.has(AMIGA_MEDIA_SLOT.DF3) ||
+        mountedSlots.has(AMIGA_MEDIA_SLOT.HDF0)
       );
     default:
       return mountedSlots.size > 0;
