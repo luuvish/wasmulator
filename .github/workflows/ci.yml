@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 19-25 requires adding only one entry here.
+          # Adding Phases 20-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -995,6 +995,150 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "dos",
+                  "label": "IBM PC / MS-DOS",
+                  "crate": "wasmulator-dos",
+                  "crate_path": "crates/systems/sys-dos",
+                  "feature": "sys-dos",
+                  "wasm_name": "wasmulator-dos.wasm",
+                  "wasm_artifact": "wasmulator-dos-wasm",
+                  "max_gzip_bytes": 1468006,
+                  "suite_manifest": "tests/suites/dos.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 70.086,
+                  "min_realtime_x": 5,
+                  # External permissive IBM PC / MS-DOS suites (`nasm` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/dos.toml run offline via clean-room HLE BIOS/DOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-sound-opl4",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-cdrom-drive",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-x86",
+                      "crates/core/jit-wasm",
+                      "crates/chips/sound-opl4",
+                      "crates/chips/fdc-disk",
+                      "crates/chips/cdrom-drive",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-sound-opl4",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-dos",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "fmtowns",
+                  "label": "FM Towns",
+                  "crate": "wasmulator-fmtowns",
+                  "crate_path": "crates/systems/sys-fmtowns",
+                  "feature": "sys-fmtowns",
+                  "wasm_name": "wasmulator-fmtowns.wasm",
+                  "wasm_artifact": "wasmulator-fmtowns-wasm",
+                  "max_gzip_bytes": 1782579,
+                  "suite_manifest": "tests/suites/fmtowns.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60000.0 / 1001.0,
+                  "min_realtime_x": 5,
+                  # External permissive FM Towns suites (`FreeTOWNSOS` / `nasm` clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/fmtowns.toml run offline via clean-room HLE Towns BIOS boot.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-sound-rf5c68",
+                      "wasmulator-sound-opn",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-x86",
+                      "crates/core/jit-wasm",
+                      "crates/chips/sound-rf5c68",
+                      "crates/chips/sound-opn",
+                      "crates/chips/cdrom-drive",
+                      "crates/chips/fdc-disk",
+                      "crates/chips/jis-font",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-x86",
+                      "wasmulator-jit-wasm",
+                      "wasmulator-sound-rf5c68",
+                      "wasmulator-sound-opn",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-fdc-disk",
+                      "wasmulator-jis-font",
+                      "wasmulator-fmtowns",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "mcd",
+                  "label": "Sega Mega-CD",
+                  "crate": "wasmulator-mcd",
+                  "crate_path": "crates/systems/sys-mcd",
+                  "feature": "sys-mcd",
+                  "wasm_name": "wasmulator-mcd.wasm",
+                  "wasm_artifact": "wasmulator-mcd-wasm",
+                  "max_gzip_bytes": 665600,
+                  "suite_manifest": "tests/suites/mcd.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 59.9227,
+                  "min_realtime_x": 10,
+                  # External permissive Sega Mega-CD suites (`megadev` / `SGDK` / clean-room tests) are
+                  # documented for source builds in tests/fetch-suites.toml; required Tier 2
+                  # cases in tests/suites/mcd.toml run offline via clean-room HLE CD boot stub.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-sound-rf5c68",
+                      "wasmulator-cdrom-drive",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-m68k",
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-opn",
+                      "crates/chips/sound-sn76489",
+                      "crates/chips/sound-rf5c68",
+                      "crates/chips/cdrom-drive",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-opn",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-sound-rf5c68",
+                      "wasmulator-cdrom-drive",
+                      "wasmulator-mcd",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -1030,6 +1174,16 @@ jobs:
               ),
               "vb": (
                   "apps/web/src/worker/vb-control.ts",
+              ),
+              "dos": (
+                  "apps/web/src/worker/dos-control.ts",
+              ),
+              "fmtowns": (
+                  "apps/web/src/worker/fmtowns-control.ts",
+              ),
+              "mcd": (
+                  "crates/systems/sys-md/*",
+                  "apps/web/src/worker/mcd-control.ts",
               ),
           }
 
@@ -1067,6 +1221,9 @@ jobs:
               "crates/chips/cpu-sh2/",
               "crates/systems/sys-saturn/",
               "crates/systems/sys-32x/",
+              "crates/chips/cpu-x86/",
+              "crates/systems/sys-dos/",
+              "crates/systems/sys-fmtowns/",
               "apps/web/src/server/",
           )
 
@@ -1691,7 +1848,7 @@ jobs:
         with:
           command: check licenses advisories bans sources
 
-      - name: Run Cranelift Stage 2B native JIT & PSP / N64 / Dreamcast / Saturn / 32X parity tests (--release)
+      - name: Run Cranelift Stage 2B native JIT & PSP / N64 / Dreamcast / Saturn / 32X / DOS / FM Towns parity tests (--release)
         run: |
           cargo test -p wasmulator-jit-native --release
           cargo test -p wasmulator-cpu-mips-allegrex --features native-jit --release
@@ -1703,6 +1860,9 @@ jobs:
           cargo test -p wasmulator-cpu-sh2 --features native-jit --release
           cargo test -p wasmulator-saturn --features native-jit --release
           cargo test -p wasmulator-32x --features native-jit --release
+          cargo test -p wasmulator-cpu-x86 --features native-jit --release
+          cargo test -p wasmulator-dos --features native-jit --release
+          cargo test -p wasmulator-fmtowns --features native-jit --release
 
       - name: Run Tier 3 host crate tests (native-engine, renderer-wgpu, local-server & server-napi)
         run: |

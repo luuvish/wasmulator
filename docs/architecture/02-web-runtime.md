@@ -6,12 +6,12 @@
 
 ## 1. Per-System Single-Target WASM Modules (`wasm32 + simd128`)
 
-Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **23 implemented** across Phases 1–18 (`nes`..`vb` + `32x`; v1 5/5 + Wave 1 11/11 + Wave 2 7/15) plus **12 planned** across Phases 19–25 (Wave 2 remaining, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
+Each system compiles to a **single** optimized `wasm32-unknown-unknown` binary with `+simd128` enabled (`wasm-opt -O3 --enable-simd --strip-debug`) — **26 implemented** across Phases 1–19 (`nes`..`fmtowns` + `32x` + `mcd`; v1 5/5 + Wave 1 11/11 + Wave 2 10/15) plus **9 planned** across Phases 20–25 (Wave 2 remaining, Wave 3) = **35 `.wasm` modules total** (no dual scalar/SIMD build matrix):
 
 - **Implemented — v1 (Phases 1–5, 5 modules)**: `wasmulator-nes.wasm`, `wasmulator-msx.wasm`, `wasmulator-snes.wasm`, `wasmulator-nds.wasm`, `wasmulator-psp.wasm`
 - **Implemented — Post-v1 Wave 1 (Phases 6–15, 11 modules — Complete)**: `wasmulator-gba.wasm`, `wasmulator-gb.wasm`, `wasmulator-psx.wasm`, `wasmulator-pce.wasm`, `wasmulator-pc88.wasm`, `wasmulator-md.wasm`, `wasmulator-sms.wasm`, `wasmulator-x68k.wasm`, `wasmulator-pc98.wasm`, `wasmulator-n64.wasm`, `wasmulator-dc.wasm`
-- **Implemented — Post-v1 Wave 2 (Phases 16–18, 7 modules)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`
-- **Planned — Post-v1 Wave 2 remaining (Phases 19–21, 8 modules incl. promoted `mcd`)**: `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`, `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
+- **Implemented — Post-v1 Wave 2 (Phases 16–19, 10 modules)**: `wasmulator-saturn.wasm`, `wasmulator-32x.wasm`, `wasmulator-neogeo.wasm`, `wasmulator-cps.wasm`, `wasmulator-ws.wasm`, `wasmulator-ngp.wasm`, `wasmulator-vb.wasm`, `wasmulator-dos.wasm`, `wasmulator-fmtowns.wasm`, `wasmulator-mcd.wasm`
+- **Planned — Post-v1 Wave 2 remaining (Phases 20–21, 5 modules)**: `wasmulator-c64.wasm`, `wasmulator-amiga.wasm`, `wasmulator-coleco.wasm`, `wasmulator-atari.wasm`, `wasmulator-lynx.wasm`
 - **Planned — Post-v1 Wave 3 Next-Gen 3D (Phases 22–25, 4 modules)**: `wasmulator-3ds.wasm`, `wasmulator-gc.wasm`, `wasmulator-ps2.wasm`, `wasmulator-vita.wasm` *(all 4 build for `wasm32 + simd128` for best-effort deterministic browser play, and achieve strict 60fps `≤ 14.0 ms` when paired with the Optional Local Native Server in Section 7)*
 
 ### Dynamic Loading Lifecycle (`CoreInstance`)
