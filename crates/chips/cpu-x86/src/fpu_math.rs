@@ -1147,8 +1147,17 @@ impl Ext80 {
         (exp_val, sig_val)
     }
 
-    /// Partial remainder (`FPREM` when `ieee == false`, `FPREM1` when `ieee == true`).
-    /// Returns `(remainder, low_3_bits_of_quotient, complete)`.
+    /// Exact 80-bit extended-precision partial remainder (`FPREM` when `ieee == false`,
+    /// `FPREM1` when `ieee == true`) using iterative `u128` long division with zero `f64`
+    /// precision loss across the full 64-bit significand and 15-bit exponent range.
+    ///
+    /// Returns `(remainder, low_3_bits_of_quotient, complete)`:
+    /// - When `exp_diff >= 64`, performs an incomplete 60-bit exponent reduction (within the
+    ///   80387's `32..=63` step specification while keeping the subtracted multiple a multiple of
+    ///   16 so final `Q2:Q1:Q0` and `FPREM1` ties-to-even remain exact across partial iterations)
+    ///   and returns `complete == false` (`C2 = 1`) unless the remainder reaches exact zero.
+    /// - When `exp_diff < 64`, returns the exact final remainder, exact `|Q| & 7`, and
+    ///   `complete == true` (`C2 = 0`).
     pub fn partial_rem(self, modulus: Self, ieee: bool) -> (Self, u8, bool) {
         if self.is_nan() || modulus.is_nan() {
             return (propagate_nan(self, modulus), 0, true);
@@ -1160,24 +1169,113 @@ impl Ext80 {
             return (self, 0, true);
         }
 
-        let a = self.to_f64(FpuRound::NearestEven);
-        let b = modulus.to_f64(FpuRound::NearestEven).abs();
-        if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        let (exp_a, sig_a) = self.normalize_finite();
+        let (exp_b, sig_b) = modulus.normalize_finite();
+        let exp_diff = exp_a - exp_b;
+
+        if exp_diff < 0 {
+            // |self| < |modulus|: truncated quotient is 0 (even).
+            // For IEEE FPREM1, round up to |q| = 1 only when strictly |self| > |modulus| / 2.
+            if ieee && exp_diff == -1 && sig_a > sig_b {
+                let diff_sig = ((u128::from(sig_b) << 1) - u128::from(sig_a)) as u64;
+                let rem = Self::pack(
+                    !self.sign,
+                    exp_b - 1,
+                    diff_sig,
+                    0,
+                    FpuRound::NearestEven,
+                    FpuPrec::Extended64,
+                );
+                return (rem, 1, true);
+            }
             return (self, 0, true);
         }
-        let q_f = a / b;
-        let q_int = if ieee {
-            f64_round_even(q_f)
-        } else {
-            f64_trunc(q_f)
-        };
-        let rem = a - q_int * b;
-        let q_bits = (q_int.abs() as u64 & 7) as u8;
-        let mut res = Self::from_f64(rem);
-        if res.is_zero() {
-            res.sign = self.sign;
+
+        let div = u128::from(sig_b);
+        if exp_diff >= 64 {
+            // Incomplete 80387 partial reduction by N = 60 steps (within 32..=63).
+            // Since exp_diff - 60 >= 4, the subtracted multiple of |modulus| is a multiple of 16,
+            // preserving exact low-3 quotient bits and IEEE ties-to-even on the final step.
+            const PARTIAL_STEPS: u32 = 60;
+            let mut rem = u128::from(sig_a);
+            for step in 0..=PARTIAL_STEPS {
+                if rem >= div {
+                    rem -= div;
+                }
+                if step < PARTIAL_STEPS {
+                    rem <<= 1;
+                }
+            }
+            if rem == 0 {
+                return (
+                    Self {
+                        sig: 0,
+                        exp: 0,
+                        sign: self.sign,
+                    },
+                    0,
+                    true,
+                );
+            }
+            let partial = Self::pack(
+                self.sign,
+                exp_a - (PARTIAL_STEPS as i32),
+                rem as u64,
+                0,
+                FpuRound::NearestEven,
+                FpuPrec::Extended64,
+            );
+            return (partial, 0, false);
         }
-        (res, q_bits, true)
+
+        // Complete reduction: 0 <= exp_diff <= 63 -> exact (exp_diff + 1) binary division steps.
+        let steps = exp_diff as u32;
+        let mut rem = u128::from(sig_a);
+        let mut q_low = 0u8;
+        for step in 0..=steps {
+            let bit = if rem >= div {
+                rem -= div;
+                1u8
+            } else {
+                0u8
+            };
+            q_low = ((q_low << 1) | bit) & 7;
+            if step < steps {
+                rem <<= 1;
+            }
+        }
+
+        let mut res_sign = self.sign;
+        if ieee && rem != 0 {
+            let double_rem = rem << 1;
+            if double_rem > div || (double_rem == div && (q_low & 1) != 0) {
+                q_low = q_low.wrapping_add(1) & 7;
+                rem = div - rem;
+                res_sign = !self.sign;
+            }
+        }
+
+        if rem == 0 {
+            return (
+                Self {
+                    sig: 0,
+                    exp: 0,
+                    sign: self.sign,
+                },
+                q_low,
+                true,
+            );
+        }
+
+        let res = Self::pack(
+            res_sign,
+            exp_b,
+            rem as u64,
+            0,
+            FpuRound::NearestEven,
+            FpuPrec::Extended64,
+        );
+        (res, q_low, true)
     }
 }
 

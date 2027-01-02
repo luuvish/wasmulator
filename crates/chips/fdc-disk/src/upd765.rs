@@ -120,6 +120,8 @@ pub const GEOM_DOS_1440K: DiskGeometry = DiskGeometry::DOS_1440K;
 pub const GEOM_DOS_2880K: DiskGeometry = DiskGeometry::DOS_2880K;
 /// Standard Fujitsu FM Towns 1.23 MiB `.bin` 2HD geometry (`77 × 2 × 8 × 1024` = 1,261,568 B).
 pub const GEOM_FMTOWNS_1230K: DiskGeometry = DiskGeometry::FMTOWNS_1230K;
+/// Standard Fujitsu FM Towns 1.18 MiB `.bin` 2HD geometry (`77 × 2 × 15 × 512` = 1,182,720 B).
+pub const GEOM_FMTOWNS_1180K: DiskGeometry = DiskGeometry::FMTOWNS_1180K;
 /// Standard Fujitsu FM Towns 1.44 MiB `.bin` 2HD geometry (`80 × 2 × 18 × 512` = 1,474,560 B).
 pub const GEOM_FMTOWNS_1440K: DiskGeometry = DiskGeometry::FMTOWNS_1440K;
 
@@ -1395,6 +1397,26 @@ impl Upd765 {
         self.drives.get(drive).is_some_and(Upd765Drive::is_dirty)
     }
 
+    /// Alias for [`Self::is_drive_dirty`]: returns `true` if `drive` has unflushed writes.
+    #[inline]
+    pub fn drive_dirty(&self, drive: usize) -> bool {
+        self.is_drive_dirty(drive)
+    }
+
+    /// Clears dirty state on `drive`, flushing buffered writes to its backing [`BlockStorage`].
+    pub fn clear_drive_dirty(&mut self, drive: usize) {
+        if let Some(slot) = self.drives.get_mut(drive) {
+            let _ = slot.flush();
+            match slot.media.as_mut() {
+                Some(DriveMedia::D88 { image, .. }) => image.mark_clean(),
+                Some(DriveMedia::Dim { image, .. }) => image.mark_clean(),
+                Some(DriveMedia::Xdf { image, .. }) => image.mark_clean(),
+                Some(DriveMedia::Raw(raw)) => raw.dirty = false,
+                None => {}
+            }
+        }
+    }
+
     /// Flushes all modified drives back to their backing [`BlockStorage`].
     pub fn flush(&mut self) -> Result<(), Upd765Error> {
         for drv in &mut self.drives {
@@ -1410,6 +1432,247 @@ impl Upd765 {
             .get_mut(drive)
             .ok_or(Upd765Error::InvalidDrive(drive))?;
         slot.flush()
+    }
+
+    /// Exports the complete live disk image bytes for `drive` (`.img`/`.ima`/`.bin`/`.fdi`/`.d88`/
+    /// `.dim`/`.xdf`), reflecting all hardware FDC DMA/PIO writes and direct [`Self::write_drive_chs`]
+    /// mutations. Returns `None` if `drive` is invalid or unmounted.
+    pub fn export_drive_image(&mut self, drive: usize) -> Option<Vec<u8>> {
+        let slot = self.drives.get_mut(drive)?;
+        match slot.media.as_mut()? {
+            DriveMedia::D88 { image, .. } => Some(image.to_bytes()),
+            DriveMedia::Dim { image, .. } => Some(image.to_bytes()),
+            DriveMedia::Xdf { image, .. } => Some(image.to_bytes()),
+            DriveMedia::Raw(raw) => raw.storage.read_all().ok(),
+        }
+    }
+
+    /// Borrows the live backing [`BlockStorage`] attached to `drive`, if any.
+    #[inline]
+    pub fn drive_storage(&self, drive: usize) -> Option<&dyn BlockStorage> {
+        match self.drives.get(drive)?.media.as_ref()? {
+            DriveMedia::D88 { storage, .. }
+            | DriveMedia::Dim { storage, .. }
+            | DriveMedia::Xdf { storage, .. } => storage.as_deref(),
+            DriveMedia::Raw(raw) => Some(raw.storage.as_ref()),
+        }
+    }
+
+    /// Mutably borrows the live backing [`BlockStorage`] attached to `drive`, if any.
+    #[inline]
+    pub fn drive_storage_mut(&mut self, drive: usize) -> Option<&mut (dyn BlockStorage + 'static)> {
+        match self.drives.get_mut(drive)?.media.as_mut()? {
+            DriveMedia::D88 { storage, .. }
+            | DriveMedia::Dim { storage, .. }
+            | DriveMedia::Xdf { storage, .. } => storage.as_deref_mut(),
+            DriveMedia::Raw(raw) => Some(raw.storage.as_mut()),
+        }
+    }
+
+    /// Directly reads a single sector at CHS `(cylinder, head, sector)` (`sector` is `1`-based)
+    /// from the live media mounted in `drive` without altering FDC hardware phase or head state.
+    ///
+    /// Shares the single live backing storage with hardware FDC DMA/PIO transfers (and handles
+    /// `.fdi` 4096-byte headers, `.d88`, `.dim`, `.xdf`, and raw `.img`/`.ima`/`.bin` seamlessly).
+    pub fn read_drive_chs(
+        &mut self,
+        drive: usize,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        out: &mut [u8],
+    ) -> Result<usize, Upd765Error> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(Upd765Error::InvalidDrive(drive))?;
+        let rnf = || {
+            Upd765Error::Disk(DiskError::SectorNotFound {
+                cylinder,
+                head,
+                sector,
+            })
+        };
+        match slot.media.as_mut() {
+            Some(DriveMedia::Raw(raw)) => {
+                let geom = raw.geometry;
+                let sec_size = usize::from(geom.sector_size);
+                let rel_offset = geom.chs_to_offset(cylinder, head, sector).ok_or_else(rnf)?;
+                if out.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: out.len(),
+                        expected: sec_size,
+                    }));
+                }
+                let offset = raw.data_offset.saturating_add(rel_offset);
+                raw.storage.read_exact_at(offset, &mut out[..sec_size])?;
+                Ok(sec_size)
+            }
+            Some(DriveMedia::D88 { image, .. }) => {
+                let tidx = D88Disk::track_index(cylinder, head);
+                let track = image.active_disk().track(tidx).ok_or_else(rnf)?;
+                let sec = track
+                    .sectors
+                    .iter()
+                    .find(|s| s.c == cylinder && s.h == head && s.r == sector)
+                    .ok_or_else(rnf)?;
+                let sec_size = sec.data.len();
+                if out.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: out.len(),
+                        expected: sec_size,
+                    }));
+                }
+                out[..sec_size].copy_from_slice(&sec.data);
+                Ok(sec_size)
+            }
+            Some(DriveMedia::Dim { image, .. }) => {
+                let media = image.media_type();
+                let tidx = DimImage::track_index(cylinder, head);
+                let slot_idx = media.slot_for_sector_id(tidx, sector).ok_or_else(rnf)?;
+                let sec_data = image
+                    .read_sector_by_slot(cylinder, head, slot_idx)
+                    .map_err(|_| rnf())?;
+                let sec_size = sec_data.len();
+                if out.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: out.len(),
+                        expected: sec_size,
+                    }));
+                }
+                out[..sec_size].copy_from_slice(sec_data);
+                Ok(sec_size)
+            }
+            Some(DriveMedia::Xdf { image, .. }) => {
+                let sec_data = image
+                    .read_sector(cylinder, head, sector)
+                    .map_err(|_| rnf())?;
+                let sec_size = sec_data.len();
+                if out.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: out.len(),
+                        expected: sec_size,
+                    }));
+                }
+                out[..sec_size].copy_from_slice(sec_data);
+                Ok(sec_size)
+            }
+            None => Err(rnf()),
+        }
+    }
+
+    /// Directly writes a single sector at CHS `(cylinder, head, sector)` (`sector` is `1`-based)
+    /// into the live media mounted in `drive` without altering FDC hardware phase or replacing
+    /// the underlying [`BlockStorage`].
+    ///
+    /// Honors write-protection and marks `drive` dirty so subsequent hardware FDC reads,
+    /// [`Self::export_drive_image`], and [`Self::flush_drive`] all observe the exact same data.
+    pub fn write_drive_chs(
+        &mut self,
+        drive: usize,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        data: &[u8],
+    ) -> Result<usize, Upd765Error> {
+        if drive >= MAX_UPD765_DRIVES {
+            return Err(Upd765Error::InvalidDrive(drive));
+        }
+        if self.is_write_protected(drive) {
+            return Err(Upd765Error::Disk(DiskError::WriteProtected));
+        }
+        let slot = &mut self.drives[drive];
+        let rnf = || {
+            Upd765Error::Disk(DiskError::SectorNotFound {
+                cylinder,
+                head,
+                sector,
+            })
+        };
+        match slot.media.as_mut() {
+            Some(DriveMedia::Raw(raw)) => {
+                let geom = raw.geometry;
+                let sec_size = usize::from(geom.sector_size);
+                let rel_offset = geom.chs_to_offset(cylinder, head, sector).ok_or_else(rnf)?;
+                if data.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: data.len(),
+                        expected: sec_size,
+                    }));
+                }
+                let offset = raw.data_offset.saturating_add(rel_offset);
+                write_exact_raw(raw.storage.as_mut(), offset, &data[..sec_size])?;
+                raw.dirty = true;
+                Upd765Drive::raw_set_deleted(
+                    geom,
+                    &mut raw.deleted_marks,
+                    cylinder,
+                    head,
+                    sector,
+                    false,
+                );
+                Ok(sec_size)
+            }
+            Some(DriveMedia::D88 { image, .. }) => {
+                let tidx = D88Disk::track_index(cylinder, head);
+                let (sidx, sec_size) = {
+                    let track = image.active_disk().track(tidx).ok_or_else(rnf)?;
+                    track
+                        .sectors
+                        .iter()
+                        .enumerate()
+                        .find(|(_, s)| s.c == cylinder && s.h == head && s.r == sector)
+                        .map(|(i, s)| (i, s.data.len()))
+                        .ok_or_else(rnf)?
+                };
+                if data.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: data.len(),
+                        expected: sec_size,
+                    }));
+                }
+                image.write_sector_by_index(tidx, sidx, &data[..sec_size], false)?;
+                Ok(sec_size)
+            }
+            Some(DriveMedia::Dim {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let media = image.media_type();
+                let sec_size = usize::from(media.sector_size());
+                let tidx = DimImage::track_index(cylinder, head);
+                let slot_idx = media.slot_for_sector_id(tidx, sector).ok_or_else(rnf)?;
+                if data.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: data.len(),
+                        expected: sec_size,
+                    }));
+                }
+                image.write_sector_by_slot(cylinder, head, slot_idx, &data[..sec_size])?;
+                let mark_idx = tidx * usize::from(media.sectors_per_track()) + slot_idx;
+                Upd765Drive::bitset_set(deleted_marks, mark_idx, false);
+                Ok(sec_size)
+            }
+            Some(DriveMedia::Xdf {
+                image,
+                deleted_marks,
+                ..
+            }) => {
+                let geom = XDF_GEOMETRY;
+                let sec_size = usize::from(geom.sector_size);
+                if data.len() < sec_size {
+                    return Err(Upd765Error::Disk(DiskError::InvalidSectorLength {
+                        actual: data.len(),
+                        expected: sec_size,
+                    }));
+                }
+                image.write_sector(cylinder, head, sector, &data[..sec_size])?;
+                Upd765Drive::raw_set_deleted(geom, deleted_marks, cylinder, head, sector, false);
+                Ok(sec_size)
+            }
+            None => Err(rnf()),
+        }
     }
 
     // ---- Direct Hardware Register & DMA Bus Interface ----

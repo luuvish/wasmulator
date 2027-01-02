@@ -4,7 +4,8 @@
 use wasmulator_sound_opl4::tables::eval_opl3_waveform;
 use wasmulator_sound_opl4::{
     Opl4, Opl4FmEgState, Opl4SampleFormat, Opl4WaveEgState, Opl4WaveHeader, WavebankStatus,
-    CLOCKS_PER_SAMPLE, STATUS_IRQ, STATUS_TIMER1, STATUS_TIMER2, YMF278B_DEVICE_ID,
+    CLOCKS_PER_SAMPLE, PC_OPL3_CLOCKS_PER_SAMPLE, PC_OPL3_MASTER_CLOCK_HZ, PC_OPL3_SAMPLE_RATE_HZ,
+    SAMPLE_RATE_HZ, STATUS_IRQ, STATUS_TIMER1, STATUS_TIMER2, YMF278B_DEVICE_ID,
 };
 
 /// Build a synthetic clean-room OPL4 wavebank fixture (pure mathematical waveforms, zero external assets).
@@ -824,4 +825,117 @@ fn wave_pitch_octave_tl_ramp_pseudo_reverb_lfo_and_fm_quad_mix() {
             assert!(!all6.fm().is_4op_secondary(bank, ch));
         }
     }
+}
+
+#[test]
+fn pc_opl3_49716hz_pitch_and_timer_accuracy_while_keeping_msx_44100hz_default() {
+    // 1. Default MSX OPL4 constructor stays strictly 44,100 Hz.
+    let msx = Opl4::new();
+    assert_eq!(msx.sample_rate_hz(), SAMPLE_RATE_HZ);
+    assert_eq!(SAMPLE_RATE_HZ, 44_100);
+    assert_eq!(PC_OPL3_MASTER_CLOCK_HZ, 14_318_180);
+    assert_eq!(PC_OPL3_CLOCKS_PER_SAMPLE, 288);
+    assert_eq!(PC_OPL3_SAMPLE_RATE_HZ, 49_716);
+
+    // 2. IBM PC OPL2/OPL3 at 49,716 Hz: A4 = 440 Hz (fnum=580, block=4, mult=1).
+    let mut pc = Opl4::new_pc_opl3();
+    assert_eq!(pc.sample_rate_hz(), PC_OPL3_SAMPLE_RATE_HZ);
+    // Pure carrier sine on Bank 0 Ch 0 (modulator muted TL=63, carrier TL=0, AR=15, DR=0, SL=0, EGT=1, MULT=1).
+    pc.write_fm_register(0, 0x20, 0x21); // mod: EGT=1, MULT=1
+    pc.write_fm_register(0, 0x40, 0x3F); // mod: TL=63 (silent modulator -> pure carrier sine)
+    pc.write_fm_register(0, 0x60, 0xF0);
+    pc.write_fm_register(0, 0x80, 0x00);
+    pc.write_fm_register(0, 0x23, 0x21); // car: EGT=1, MULT=1
+    pc.write_fm_register(0, 0x43, 0x00); // car: TL=0 (full amplitude)
+    pc.write_fm_register(0, 0x63, 0xF0); // instant attack, no decay
+    pc.write_fm_register(0, 0x83, 0x00);
+    pc.write_fm_register(0, 0xC0, 0x30); // FM mode, L+R
+                                         // fnum = 580 (0x244), block = 4 -> B0 = key_on (0x20) | (4 << 2) | (0x244 >> 8) = 0x32
+    pc.write_fm_register(0, 0xA0, 0x44);
+    pc.write_fm_register(0, 0xB0, 0x32);
+
+    // Measure 1.000 second (49,716 samples) and count positive-going zero crossings.
+    let mut prev = 0i16;
+    let mut crossings = 0u32;
+    for _ in 0..PC_OPL3_SAMPLE_RATE_HZ {
+        let (l, r) = pc.clock_sample();
+        assert_eq!(l, r);
+        if prev <= 0 && l > 0 {
+            crossings += 1;
+        }
+        prev = l;
+    }
+    assert!(
+        (438..=442).contains(&crossings),
+        "A4 (fnum=580, block=4, mult=1) at 49,716 Hz must yield 440 Hz +/- 2 Hz, got {crossings} Hz"
+    );
+
+    // 3. Timer 1 (80 us = 12,500 Hz) & Timer 2 (320 us = 3,125 Hz) accuracy at 49,716 Hz.
+    let mut tchip = Opl4::new_pc_opl3();
+    tchip.write_fm_register(0, 0x04, 0x80); // IRQ reset
+    tchip.write_fm_register(0, 0x02, 0xFF); // Timer 1: 1 tick (80 us)
+    tchip.write_fm_register(0, 0x03, 0xFF); // Timer 2: 1 tick (320 us)
+    tchip.write_fm_register(0, 0x04, 0x03); // Start T1 + T2, both unmasked
+
+    let mut t1_sample = None;
+    let mut t2_sample = None;
+    for s in 1..=32u32 {
+        tchip.clock_sample();
+        let st = tchip.read_status();
+        if t1_sample.is_none() && (st & STATUS_TIMER1) != 0 {
+            t1_sample = Some(s);
+        }
+        if t2_sample.is_none() && (st & STATUS_TIMER2) != 0 {
+            t2_sample = Some(s);
+        }
+    }
+    // 1 tick at 49,716 Hz: ceil(49,716 / 12,500) = 4 samples (80.46 us);
+    //                      ceil(49,716 / 3,125)  = 16 samples (321.83 us).
+    assert_eq!(
+        t1_sample,
+        Some(4),
+        "Timer 1 (80 us) must fire at sample 4 @ 49,716 Hz"
+    );
+    assert_eq!(
+        t2_sample,
+        Some(16),
+        "Timer 2 (320 us) must fire at sample 16 @ 49,716 Hz"
+    );
+    assert_eq!(
+        tchip.read_status(),
+        STATUS_IRQ | STATUS_TIMER1 | STATUS_TIMER2
+    );
+
+    // Verify long 256-tick Timer 1 (20.48 ms) & Timer 2 (81.92 ms) via clock_sample_at_pc_rate()
+    // and step_pc_cycles() + SaveState preservation of sample_rate_hz.
+    tchip.reset();
+    assert_eq!(
+        tchip.sample_rate_hz(),
+        PC_OPL3_SAMPLE_RATE_HZ,
+        "reset() must preserve configured PC sample rate"
+    );
+    tchip.write_fm_register(0, 0x02, 0x00); // 256 ticks = 20.48 ms
+    tchip.write_fm_register(0, 0x04, 0x21); // mask T2, start T1
+    let mut fired_at = None;
+    for s in 1..=1100u32 {
+        tchip.clock_sample_at_pc_rate();
+        if (tchip.read_status() & STATUS_TIMER1) != 0 {
+            fired_at = Some(s);
+            break;
+        }
+    }
+    // ceil(256 * 49,716 / 12,500) = 1019 samples -> 20.496 ms
+    assert_eq!(fired_at, Some(1019));
+
+    let snap = tchip.save_state();
+    assert_eq!(snap.sample_rate_hz, PC_OPL3_SAMPLE_RATE_HZ);
+    let mut restored = Opl4::new();
+    restored.load_state(&snap);
+    assert_eq!(restored.sample_rate_hz(), PC_OPL3_SAMPLE_RATE_HZ);
+
+    // step_pc_cycles(14_318_180) advances 49,715 samples (remainder 260 clocks < 288).
+    let mut cyc_chip = Opl4::new_pc_opl3();
+    assert_eq!(cyc_chip.step_pc_cycles(PC_OPL3_MASTER_CLOCK_HZ), 49_715);
+    cyc_chip.set_sample_rate_hz(SAMPLE_RATE_HZ);
+    assert_eq!(cyc_chip.sample_rate_hz(), SAMPLE_RATE_HZ);
 }

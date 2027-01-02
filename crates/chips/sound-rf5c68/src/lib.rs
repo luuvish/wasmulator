@@ -392,6 +392,13 @@ pub struct Rf5c68Snapshot {
     pub bresenham_accum: u64,
     pub total_samples: u64,
     pub last_stereo_i32: (i32, i32),
+    /// Per-channel latched loop/end/bank-wrap event mask (bits `0..=7`), drained via
+    /// [`Rf5c68::take_loop_event_mask`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loop_event_mask: u8,
+    /// Per-channel one-shot `$FF` stop-parked mask preventing repeated IRQ storms while parked.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loop_parked_mask: u8,
     /// Full `64 KiB` (`65,536` bytes) Wave RAM contents.
     #[cfg_attr(feature = "serde", serde(with = "crate::serde_helpers::byte_vec"))]
     pub wave_ram: Vec<u8>,
@@ -425,6 +432,12 @@ pub struct Rf5c68 {
     total_samples: u64,
     /// Most recently generated unclipped stereo `(left, right)` sample.
     last_stereo_i32: (i32, i32),
+    /// Per-channel latched loop/end/4 KiB bank-wrap event mask (bit `i` = channel `i`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    loop_event_mask: u8,
+    /// Per-channel one-shot `$FF` stop-parked latch so parked channels emit one edge event.
+    #[cfg_attr(feature = "serde", serde(default))]
+    loop_parked_mask: u8,
     /// `64 KiB` (`65,536` bytes) Wave RAM.
     wave_ram: WaveRam,
 }
@@ -456,6 +469,8 @@ impl Rf5c68 {
             bresenham_accum: 0,
             total_samples: 0,
             last_stereo_i32: (0, 0),
+            loop_event_mask: 0,
+            loop_parked_mask: 0,
             wave_ram: WaveRam::new_zeroed(),
         }
     }
@@ -502,6 +517,8 @@ impl Rf5c68 {
         self.bresenham_accum = 0;
         self.total_samples = 0;
         self.last_stereo_i32 = (0, 0);
+        self.loop_event_mask = 0;
+        self.loop_parked_mask = 0;
     }
 
     /// Return the configured silicon variant ([`Rf5c68Variant::Rf5c68`] or [`Rf5c68Variant::Rf5c164`]).
@@ -628,6 +645,26 @@ impl Rf5c68 {
         self.total_samples
     }
 
+    /// Return and clear the per-channel loop/end/4 KiB bank-wrap event mask (`bit i = ch i`).
+    ///
+    /// A channel's bit is set whenever playback triggers a `$FF` loop/stop sentinel (emitted
+    /// once on transition into a one-shot `$FF` park and re-armed on streaming refill or
+    /// `ON/OFF` toggle) or when advancing `addr` by `FD` crosses a 4 KiB Wave RAM bank
+    /// boundary (including `0xFFFF -> 0x0000` wrap). Used by Fujitsu FM Towns PCM IRQ
+    /// (`$04EB`/`$04EC` -> `$04E9` bit 1 -> `IRQ13`).
+    #[inline]
+    pub fn take_loop_event_mask(&mut self) -> u8 {
+        let mask = self.loop_event_mask;
+        self.loop_event_mask = 0;
+        mask
+    }
+
+    /// Inspect the pending per-channel loop/end/4 KiB bank-wrap event mask without clearing it.
+    #[inline]
+    pub const fn peek_loop_event_mask(&self) -> u8 {
+        self.loop_event_mask
+    }
+
     // -------------------------------------------------------------------------
     // Register I/O ($00..=$08 write, $10..=$1F read) & Unified 13-bit Bus
     // -------------------------------------------------------------------------
@@ -692,10 +729,12 @@ impl Rf5c68 {
                     if now_enabled && !c.enabled {
                         // OFF -> ON key-on: load start page (ST << 8) with 0 fractional bits.
                         c.addr = c.start_addr_fixed();
+                        self.loop_parked_mask &= !(1u8 << i);
                     } else if !now_enabled {
                         c.last_left = 0;
                         c.last_right = 0;
                         c.addr = c.start_addr_fixed();
+                        self.loop_parked_mask &= !(1u8 << i);
                     }
                     c.enabled = now_enabled;
                 }
@@ -889,30 +928,43 @@ impl Rf5c68 {
         let mut acc_l = 0i32;
         let mut acc_r = 0i32;
 
-        for ch in &mut self.channels {
+        for (ch_idx, ch) in self.channels.iter_mut().enumerate() {
             if !ch.enabled {
                 ch.last_left = 0;
                 ch.last_right = 0;
                 continue;
             }
 
+            let bit = 1u8 << ch_idx;
             let byte_addr = ((ch.addr >> RF5C68_ADDR_FRAC_BITS) & 0xFFFF) as usize;
             let mut data = ram[byte_addr];
 
             if data == RF5C68_LOOP_SENTINEL {
+                if (self.loop_parked_mask & bit) == 0 {
+                    self.loop_event_mask |= bit;
+                }
                 // Reload 16-bit loop start address (clearing 11 fractional bits) and re-fetch.
                 ch.addr = u32::from(ch.loop_start) << RF5C68_ADDR_FRAC_BITS;
                 data = ram[usize::from(ch.loop_start)];
                 if data == RF5C68_LOOP_SENTINEL {
                     // Loop target is also `$FF`: one-shot stop (park at loop_start emitting silence).
+                    self.loop_parked_mask |= bit;
                     ch.last_left = 0;
                     ch.last_right = 0;
                     continue;
                 }
+                self.loop_parked_mask &= !bit;
+            } else {
+                self.loop_parked_mask &= !bit;
             }
 
+            let active_byte_addr = ((ch.addr >> RF5C68_ADDR_FRAC_BITS) & 0xFFFF) as usize;
             // Advance 27-bit fixed-point `16.11` Wave RAM pointer by 16-bit `FD`.
             ch.addr = ch.addr.wrapping_add(u32::from(ch.fd)) & RF5C68_ADDR_MASK;
+            let next_byte_addr = ((ch.addr >> RF5C68_ADDR_FRAC_BITS) & 0xFFFF) as usize;
+            if (active_byte_addr >> 12) != (next_byte_addr >> 12) {
+                self.loop_event_mask |= bit;
+            }
 
             // Sign-magnitude multiply-shift (unsigned magnitude shifted >> 5 before applying sign,
             // preserving exact ±0 symmetry with zero negative-value DC offset).
@@ -1224,6 +1276,8 @@ impl Rf5c68 {
             bresenham_accum: self.bresenham_accum,
             total_samples: self.total_samples,
             last_stereo_i32: self.last_stereo_i32,
+            loop_event_mask: self.loop_event_mask,
+            loop_parked_mask: self.loop_parked_mask,
             wave_ram: self.wave_ram.0.to_vec(),
         }
     }
@@ -1243,6 +1297,8 @@ impl Rf5c68 {
         self.bresenham_accum = snap.bresenham_accum;
         self.total_samples = snap.total_samples;
         self.last_stereo_i32 = snap.last_stereo_i32;
+        self.loop_event_mask = snap.loop_event_mask;
+        self.loop_parked_mask = snap.loop_parked_mask;
 
         self.wave_ram.0.fill(0);
         let copy_len = snap.wave_ram.len().min(RF5C68_WAVE_RAM_SIZE);

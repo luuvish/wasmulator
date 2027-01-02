@@ -217,6 +217,17 @@ impl DiskGeometry {
         sector_size: 1024,
     };
 
+    /// Standard Fujitsu FM Towns / PC-98 1.18 MiB 2HD floppy (`77 × 2 × 15 × 512` = 1,182,720 B).
+    pub const FMTOWNS_1180K: Self = Self {
+        tracks: 77,
+        sides: 2,
+        sectors_per_track: 15,
+        sector_size: 512,
+    };
+
+    /// Alias for the Japanese 77-track 15-sector 2HD geometry (`77 × 2 × 15 × 512` = 1,182,720 B).
+    pub const PC98_2HD_1200K: Self = Self::FMTOWNS_1180K;
+
     /// Standard Fujitsu FM Towns 1.44 MiB 3.5" 2HD floppy (`80 × 2 × 18 × 512`).
     pub const FMTOWNS_1440K: Self = Self::DOS_1440K;
 
@@ -378,7 +389,9 @@ impl DiskGeometry {
             184_320 => Some(Self::MSX_180K_SS40),
             163_840 => Some(Self::MSX_160K_SS40),
             819_200 => Some(Self::MSX_800K),
+            1_182_720 => Some(Self::FMTOWNS_1180K),
             1_228_800 => Some(Self::DOS_1200K),
+            1_261_568 => Some(Self::FMTOWNS_1230K),
             1_474_560 => Some(Self::MSX_1440K),
             2_949_120 => Some(Self::DOS_2880K),
             _ => {
@@ -406,9 +419,9 @@ impl DiskGeometry {
         }
     }
 
-    /// Infers a standard IBM PC / MS-DOS `.img`/`.ima` flat raw floppy geometry from byte length:
-    /// `160K`, `180K`, `320K` (`40×2×8×512`), `360K` (`40×2×9×512`), `720K`, `1.2M`, `1.44M`,
-    /// and `2.88M`.
+    /// Infers a standard IBM PC / MS-DOS / FM Towns flat raw floppy geometry from byte length:
+    /// `160K`, `180K`, `320K` (`40×2×8×512`), `360K` (`40×2×9×512`), `720K`, `1.18M` (`77×2×15×512`),
+    /// `1.2M`, `1.23M` (`77×2×8×1024`), `1.44M`, and `2.88M`.
     pub const fn from_pc_image_len(image_len: u64) -> Option<Self> {
         match image_len {
             163_840 => Some(Self::DOS_160K),
@@ -416,7 +429,9 @@ impl DiskGeometry {
             327_680 => Some(Self::DOS_320K),
             368_640 => Some(Self::DOS_360K),
             737_280 => Some(Self::DOS_720K),
+            1_182_720 => Some(Self::FMTOWNS_1180K),
             1_228_800 => Some(Self::DOS_1200K),
+            1_261_568 => Some(Self::FMTOWNS_1230K),
             1_474_560 => Some(Self::DOS_1440K),
             2_949_120 => Some(Self::DOS_2880K),
             _ => Self::from_image_len(image_len),
@@ -552,6 +567,39 @@ impl FloppyDrive {
         Ok(geometry)
     }
 
+    /// Mounts a raw IBM PC / FM Towns flat floppy image using [`DiskGeometry::detect_pc`].
+    pub fn mount_pc(
+        &mut self,
+        mut storage: Box<dyn BlockStorage>,
+    ) -> Result<DiskGeometry, DiskError> {
+        let len = storage.len();
+        if len < 128 {
+            return Err(DiskError::InvalidImageSize(len));
+        }
+        let mut sec0 = [0u8; 512];
+        let to_read = (len as usize).min(sec0.len());
+        storage.read_exact_at(0, &mut sec0[..to_read])?;
+
+        let fat_media = if len >= 513 {
+            let mut b = [0u8; 1];
+            storage.read_exact_at(512, &mut b)?;
+            Some(b[0])
+        } else {
+            None
+        };
+
+        let geometry = DiskGeometry::detect_pc(&sec0[..to_read], fat_media, len)
+            .ok_or(DiskError::InvalidImageSize(len))?;
+
+        let _ = self.flush();
+        self.dirty = storage.is_dirty();
+        self.storage = Some(storage);
+        self.geometry = Some(geometry);
+        self.disk_changed = true;
+        self.deleted_marks = [0u64; DELETED_BITSET_WORDS];
+        Ok(geometry)
+    }
+
     /// Mounts a raw `.dsk` disk image with an explicit caller-provided [`DiskGeometry`].
     pub fn mount_with_geometry(
         &mut self,
@@ -644,6 +692,31 @@ impl FloppyDrive {
         }
         self.dirty = false;
         Ok(())
+    }
+
+    /// Clears the drive dirty flag, flushing the backing [`BlockStorage`] if mounted.
+    pub fn clear_dirty(&mut self) {
+        if let Some(storage) = self.storage.as_mut() {
+            let _ = storage.flush();
+        }
+        self.dirty = false;
+    }
+
+    /// Exports the live complete disk image bytes from the mounted [`BlockStorage`].
+    pub fn export_image(&mut self) -> Option<Vec<u8>> {
+        self.storage.as_mut()?.read_all().ok()
+    }
+
+    /// Borrows the underlying [`BlockStorage`], if mounted.
+    #[inline]
+    pub fn storage(&self) -> Option<&dyn BlockStorage> {
+        self.storage.as_deref()
+    }
+
+    /// Mutably borrows the underlying [`BlockStorage`], if mounted.
+    #[inline]
+    pub fn storage_mut(&mut self) -> Option<&mut (dyn BlockStorage + 'static)> {
+        self.storage.as_deref_mut()
     }
 
     /// Current physical track (`0..=MAX_PHYSICAL_TRACK`).
@@ -891,6 +964,19 @@ impl FloppyDriveSet {
         slot.mount(storage)
     }
 
+    /// Mounts a raw IBM PC / FM Towns disk image into Drive A (`0`) or Drive B (`1`).
+    pub fn mount_pc(
+        &mut self,
+        drive: usize,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<DiskGeometry, DiskError> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(DiskError::InvalidDrive(drive))?;
+        slot.mount_pc(storage)
+    }
+
     /// Mounts a disk image with an explicit geometry into Drive A (`0`) or Drive B (`1`).
     pub fn mount_with_geometry(
         &mut self,
@@ -937,6 +1023,18 @@ impl FloppyDriveSet {
             drv.flush()?;
         }
         Ok(())
+    }
+
+    /// Clears the dirty flag on a single drive (flushing its backing storage).
+    pub fn clear_drive_dirty(&mut self, drive: usize) {
+        if let Some(slot) = self.drives.get_mut(drive) {
+            slot.clear_dirty();
+        }
+    }
+
+    /// Exports the live disk image bytes for `drive`, if mounted.
+    pub fn export_drive_image(&mut self, drive: usize) -> Option<Vec<u8>> {
+        self.drives.get_mut(drive)?.export_image()
     }
 
     /// Captures snapshots for both drives (without disk image bytes).

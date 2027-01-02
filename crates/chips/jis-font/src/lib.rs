@@ -38,6 +38,7 @@ pub use kanji::{
     JIS_NON_KANJI_COUNT,
 };
 pub use rom_map::{
+    fmtowns_font16_read, fmtowns_jis_to_rom_offset, fmtowns_rom_offset_to_jis,
     pc88_jis_to_rom_addr, pc88_kanji_rom_read, pc88_rom_addr_to_jis, pc98_cg_port_to_jis,
-    pc98_cg_read,
+    pc98_cg_read, FMTOWNS_ANK16_ROM_OFFSET, FMTOWNS_ANK8_ROM_OFFSET, FMTOWNS_FONT16_ROM_SIZE,
 };

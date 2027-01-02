@@ -395,3 +395,103 @@ fn test_x87_scale_xtract_prem_fxam_constants_and_int_arith() {
         "FXAM(-0.0) must set C3=1, C1=1, C2=0, C0=0"
     );
 }
+
+#[test]
+fn test_dos26_x87_ext80_fprem_fprem1_exact_and_dc_d0_df_aliases() {
+    // 1. Ext80 exact 64-bit significand FPREM / FPREM1 (no f64 53-bit truncation loss!).
+    //    a = 2^63 + 1 (exact in 80-bit Ext80, rounds to 2^63 in f64!), b = 2.0.
+    let two = Ext80::from_i64(2);
+    let big_odd = Ext80 {
+        sig: 0x8000_0000_0000_0001,
+        exp: (Ext80::BIAS + 63) as u16,
+        sign: false,
+    };
+    let (rem_prem, q_prem, done_prem) = big_odd.partial_rem(two, false);
+    assert!(done_prem);
+    assert_eq!(rem_prem, Ext80::ONE, "FPREM(2^63+1, 2) must be exact 1.0");
+    assert_eq!(q_prem, 0, "(2^62) & 7 == 0");
+
+    // FPREM1 tie-to-even: (2^63 + 1) / 2 = 2^62 + 0.5 -> q=2^62 (even) -> rem = +1.0!
+    let (rem_p1_even, q_p1_even, done_p1_even) = big_odd.partial_rem(two, true);
+    assert!(done_p1_even);
+    assert_eq!(rem_p1_even, Ext80::ONE);
+    assert_eq!(q_p1_even, 0);
+
+    // FPREM1 tie-to-even: (2^63 + 3) / 2 = (2^62 + 1) + 0.5 -> q=2^62+1 (odd) -> rounds to 2^62+2, rem = -1.0!
+    let big_odd3 = Ext80 {
+        sig: 0x8000_0000_0000_0003,
+        exp: (Ext80::BIAS + 63) as u16,
+        sign: false,
+    };
+    let (rem_p1_odd, q_p1_odd, done_p1_odd) = big_odd3.partial_rem(two, true);
+    assert!(done_p1_odd);
+    assert_eq!(rem_p1_odd, Ext80::ONE.neg());
+    assert_eq!(q_p1_odd, 2);
+
+    // |a| < |b| with |a| > |b|/2 in FPREM1: 3.0 rem 4.0 -> q=1, rem=-1.0!
+    let (rem_lt, q_lt, done_lt) = Ext80::from_i64(3).partial_rem(Ext80::from_i64(4), true);
+    assert!(done_lt);
+    assert_eq!(rem_lt, Ext80::ONE.neg());
+    assert_eq!(q_lt, 1);
+
+    // Iterative partial reduction (exp_diff >= 64): (2^100) mod 5.
+    // Since 2^4 = 16 ≡ 1 (mod 5), 2^100 = (2^4)^25 ≡ 1 (mod 5),
+    // and floor(2^100 / 5) = (2^100 - 1) / 5: 2^100 mod 40 = 16, so (16 - 1)/5 = 3 => q & 7 == 3!
+    let pow100 = Ext80 {
+        sig: 0x8000_0000_0000_0000,
+        exp: (Ext80::BIAS + 100) as u16,
+        sign: false,
+    };
+    let five = Ext80::from_i64(5);
+    let (step1, _, done1) = pow100.partial_rem(five, false);
+    assert!(
+        !done1,
+        "exp_diff=98 >= 64 must return incomplete (C2=1) on first FPREM"
+    );
+    let (step2, q2, done2) = step1.partial_rem(five, false);
+    assert!(done2, "second FPREM step must complete cleanly");
+    assert_eq!(step2, Ext80::ONE, "2^100 mod 5 must be exact 1.0");
+    assert_eq!(q2, 3, "low 3 bits of floor(2^100 / 5) must be exact 3");
+
+    // 2. Verify x87 DC D0..D7 (FCOM ST(0), ST(i)) & DC D8..DF (FCOMP ST(0), ST(i)) aliases!
+    let mut bus = FpuBus::new(0x10000);
+    let mut cpu = new_386_real(0x1000);
+    // Push ST(1) = pi (~3.14), ST(0) = 1.0 -> ST(0) < ST(1) => C3=0, C2=0, C0=1!
+    // (Buggy code previously compared ST(i) vs ST(0), yielding C0=0, and forgot to pop on DC D8..DF!)
+    bus.load(
+        0x1000,
+        &[
+            0xDB, 0xE3, // FNINIT
+            0xD9, 0xEB, // FLDPI (ST(1) = pi)
+            0xD9, 0xE8, // FLD1  (ST(0) = 1.0)
+            0xDC, 0xD1, // FCOM ST(0), ST(1) alias -> C0=1, NO pop!
+            0xDF, 0xE0, // FNSTSW AX
+            0x89, 0xC3, // MOV BX, AX (save FCOM SW in BX)
+            0xDC, 0xD9, // FCOMP ST(0), ST(1) alias -> C0=1, POPS ST(0) so ST(0) becomes pi!
+            0xDF, 0xE0, // FNSTSW AX (save FCOMP SW in AX)
+            0xF4, // HLT
+        ],
+    );
+    run_until_hlt(&mut cpu, &mut bus);
+
+    let sw_fcom = cpu.state.reg16(reg::BX);
+    let sw_fcomp = cpu.state.reg16(reg::AX);
+    let cc_mask = fpu_sw::C3 | fpu_sw::C2 | fpu_sw::C0;
+    assert_eq!(
+        sw_fcom & cc_mask,
+        fpu_sw::C0,
+        "DC D1 must compare ST(0)=1.0 < ST(1)=pi (C0=1)"
+    );
+    assert_eq!(
+        sw_fcomp & cc_mask,
+        fpu_sw::C0,
+        "DC D9 must compare ST(0)=1.0 < ST(1)=pi (C0=1)"
+    );
+    // After 2 pushes and 1 pop (DC D9), TOP must point to the single remaining element (pi)!
+    assert_eq!(cpu.state.fpu.st(0), Ext80::PI);
+    assert_eq!(
+        cpu.state.fpu.get_tag_phys(cpu.state.fpu.phys_index(1)),
+        fpu_tag::EMPTY,
+        "DC D9 must pop ST(0) cleanly"
+    );
+}

@@ -243,13 +243,17 @@ impl NativeJitExecutor {
     }
 
     #[inline]
-    fn process_dirty_pages(&mut self, state: &X86State, block_phys_page: u32) -> bool {
+    fn process_dirty_pages(&mut self, state: &mut X86State, block_phys_page: u32) -> bool {
         if state.dirty_overflow {
             self.invalidate_all();
+            state.clear_dirty_pages();
             return true;
         }
-        let mut self_mod = false;
         let count = usize::from(state.dirty_page_count);
+        if count == 0 {
+            return false;
+        }
+        let mut self_mod = false;
         for i in 0..count {
             let p = state.dirty_pages[i];
             self.invalidate_page(p);
@@ -257,6 +261,7 @@ impl NativeJitExecutor {
                 self_mod = true;
             }
         }
+        state.clear_dirty_pages();
         self_mod
     }
 
@@ -264,9 +269,17 @@ impl NativeJitExecutor {
     fn invalidate_stage1_range(&mut self, write_min: u32, write_max: u32) {
         let p0 = write_min & PAGE_MASK;
         let p1 = write_max & PAGE_MASK;
-        self.stage1.invalidate_page(p0);
-        if p1 != p0 {
-            self.stage1.invalidate_page(p1);
+        if p1 < p0 || ((p1 - p0) >> 12) >= 16 {
+            self.stage1.invalidate_all();
+            return;
+        }
+        let mut p = p0;
+        loop {
+            self.stage1.invalidate_page(p);
+            if p == p1 {
+                break;
+            }
+            p = p.wrapping_add(4096);
         }
     }
 
@@ -513,6 +526,9 @@ impl BlockExecutor for NativeJitExecutor {
         bus: &mut B,
         max_cycles: u32,
     ) -> u32 {
+        if state.has_dirty_pages() {
+            let _ = self.process_dirty_pages(state, u32::MAX);
+        }
         if max_cycles == 0 {
             return 0;
         }
@@ -529,6 +545,7 @@ impl BlockExecutor for NativeJitExecutor {
 
             if state.halted {
                 if let Some(c) = state.check_pending_interrupt(bus) {
+                    let _ = self.process_dirty_pages(state, u32::MAX);
                     elapsed = elapsed.saturating_add(c);
                     if bus.should_yield() {
                         break;
@@ -543,6 +560,7 @@ impl BlockExecutor for NativeJitExecutor {
             }
 
             if let Some(c) = state.check_pending_interrupt(bus) {
+                let _ = self.process_dirty_pages(state, u32::MAX);
                 elapsed = elapsed.saturating_add(c);
                 if bus.should_yield() {
                     break;
@@ -646,6 +664,7 @@ impl BlockExecutor for NativeJitExecutor {
                 }
                 if op_i > 0 {
                     if let Some(c) = state.check_pending_interrupt(bus) {
+                        let _ = self.process_dirty_pages(state, u32::MAX);
                         elapsed = elapsed.saturating_add(c);
                         if bus.should_yield() {
                             return elapsed;

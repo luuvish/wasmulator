@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Hardware Kanji ROM address mappers for NEC PC-8801 and NEC PC-9801.
+//! Hardware Kanji ROM address mappers for NEC PC-8801, NEC PC-9801, and Fujitsu FM Towns.
 //!
 //! ## NEC PC-8801 Kanji ROM Address Layout (`$E8`/`$E9` Level 1, `$EC`/`$ED` Level 2)
 //! Each 128 KiB Kanji ROM exposes a 16-bit word address (`0x0000..=0xFFFF`, low byte on
@@ -185,5 +185,149 @@ pub fn pc98_cg_read(jis_code: u16, row: u8, right_half: bool) -> u8 {
             }
             None => 0,
         }
+    }
+}
+
+/// Total size of the Fujitsu FM Towns 16-dot Font ROM (`FMT_FNT.ROM`, `256 KiB`).
+pub const FMTOWNS_FONT16_ROM_SIZE: usize = 0x4_0000;
+
+/// Byte offset of the 8x8 ANK font table (`256 x 8 = 2 KiB`) inside `FMT_FNT.ROM`.
+pub const FMTOWNS_ANK8_ROM_OFFSET: u32 = 0x3_D000;
+
+/// Byte offset of the 8x16 ANK font table (`256 x 16 = 4 KiB`) inside `FMT_FNT.ROM`.
+pub const FMTOWNS_ANK16_ROM_OFFSET: u32 = 0x3_D800;
+
+/// Maps a 7-bit JIS X 0208 character code `(hi << 8) | lo` to its 32-byte glyph start
+/// offset inside the Fujitsu FM Towns 256 KiB 16-dot Font ROM (`FMT_FNT.ROM`, mapped at
+/// `$C210_0000..=$C213_FFFF`).
+///
+/// ## Authentic FM Towns `FMT_FNT.ROM` 32-Column JIS Block Layout
+/// Each 16x16 glyph occupies 32 bytes (`16` rows × `2` bytes: left byte at even offsets,
+/// right byte at odd offsets), grouped into 32-column (`1 KiB = 0x400`) strips by
+/// `lo_group = (lo >> 5) - 1` (`0` for `0x20..=0x3F`, `1` for `0x40..=0x5F`, `2` for
+/// `0x60..=0x7F`) and `lo_col = lo & 0x1F`:
+/// - `0x00000..=0x07FFF`: Non-Kanji `hi in 0x20..=0x27` (`0x00000..=0x05FFF`) and JIS Ku 8
+///   box-drawing `hi == 0x28` (`0x06000..=0x06BFF`).
+/// - `0x08000..=0x1FFFF`: Level 1 Kanji `hi in 0x30..=0x4F` (`3 × 32 KiB`).
+/// - `0x20000..=0x37FFF`: Level 2a Kanji `hi in 0x50..=0x6F` (`3 × 32 KiB`).
+/// - `0x38000..=0x3CFFF`: Level 2b Kanji `hi in 0x70..=0x74` (`lo_group = 0, 1` for
+///   `0x70..=0x74` and `lo_group = 2` for `0x70..=0x73`, stopping cleanly before `0x3D000`).
+/// - `0x3D000..=0x3D7FF`: 8x8 ANK font (`256 × 8` bytes).
+/// - `0x3D800..=0x3E7FF`: 8x16 ANK font (`256 × 16` bytes).
+#[inline]
+pub const fn fmtowns_jis_to_rom_offset(jis: u16) -> Option<u32> {
+    let hi = (jis >> 8) as u8;
+    let lo = (jis & 0xFF) as u8;
+    if lo < 0x20 || lo > 0x7F {
+        return None;
+    }
+
+    let col_group = ((lo >> 5) - 1) as u32; // 0, 1, or 2
+    let col = (lo & 0x1F) as u32;
+
+    if hi >= 0x20 && hi <= 0x27 {
+        Some((col_group << 13) | (((hi - 0x20) as u32) << 10) | (col << 5))
+    } else if hi == 0x28 {
+        Some(0x0_6000 | (col_group << 10) | (col << 5))
+    } else if hi >= 0x30 && hi <= 0x4F {
+        Some(0x0_8000 + ((col_group << 15) | (((hi - 0x30) as u32) << 10) | (col << 5)))
+    } else if hi >= 0x50 && hi <= 0x6F {
+        Some(0x2_0000 + ((col_group << 15) | (((hi - 0x50) as u32) << 10) | (col << 5)))
+    } else if hi >= 0x70 && hi <= 0x74 {
+        // Ku 84 (`hi == 0x74`) only defines `0x7421..=0x7426`; `col_group == 2` would
+        // collide with the 8x8 ANK table at `0x3D000`.
+        if hi == 0x74 && col_group >= 2 {
+            return None;
+        }
+        Some(0x3_8000 + ((col_group << 13) | (((hi - 0x70) as u32) << 10) | (col << 5)))
+    } else {
+        None
+    }
+}
+
+/// Inverse of [`fmtowns_jis_to_rom_offset`]: decodes a byte offset inside `FMT_FNT.ROM`
+/// (`0x00000..=0x3FFFF`) into `(jis_code, row_0_15, right_half)` for the JIS X 0208 regions.
+///
+/// Returns `None` for the ANK tables (`0x3D000..=0x3E7FF`) and unmapped/reserved gaps.
+#[inline]
+pub const fn fmtowns_rom_offset_to_jis(rom_offset: u32) -> Option<(u16, u8, bool)> {
+    let off = rom_offset & 0x3_FFFF;
+    let row = ((off >> 1) & 0x0F) as u8;
+    let right_half = (off & 1) != 0;
+    let col = ((off >> 5) & 0x1F) as u8;
+
+    if off < 0x0_6000 {
+        let col_group = ((off >> 13) & 0x03) as u8;
+        let hi = 0x20 + (((off >> 10) & 0x07) as u8);
+        let lo = ((col_group + 1) << 5) | col;
+        Some((((hi as u16) << 8) | (lo as u16), row, right_half))
+    } else if off < 0x0_6C00 {
+        let col_group = ((off - 0x0_6000) >> 10) as u8;
+        let hi = 0x28u8;
+        let lo = ((col_group + 1) << 5) | col;
+        Some((((hi as u16) << 8) | (lo as u16), row, right_half))
+    } else if off < 0x0_8000 {
+        None
+    } else if off < 0x2_0000 {
+        let rel = off - 0x0_8000;
+        let col_group = ((rel >> 15) & 0x03) as u8;
+        let hi = 0x30 + (((rel >> 10) & 0x1F) as u8);
+        let lo = ((col_group + 1) << 5) | col;
+        Some((((hi as u16) << 8) | (lo as u16), row, right_half))
+    } else if off < 0x3_8000 {
+        let rel = off - 0x2_0000;
+        let col_group = ((rel >> 15) & 0x03) as u8;
+        let hi = 0x50 + (((rel >> 10) & 0x1F) as u8);
+        let lo = ((col_group + 1) << 5) | col;
+        Some((((hi as u16) << 8) | (lo as u16), row, right_half))
+    } else if off < 0x3_D000 {
+        let rel = off - 0x3_8000;
+        let col_group = ((rel >> 13) & 0x03) as u8;
+        let row_off = ((rel >> 10) & 0x07) as u8;
+        if row_off > 4 || (row_off == 4 && col_group >= 2) {
+            return None;
+        }
+        let hi = 0x70 + row_off;
+        let lo = ((col_group + 1) << 5) | col;
+        Some((((hi as u16) << 8) | (lo as u16), row, right_half))
+    } else {
+        None
+    }
+}
+
+/// Reads a single byte from the virtual Fujitsu FM Towns 256 KiB 16-dot Font ROM
+/// (`FMT_FNT.ROM`, `$C210_0000..=$C213_FFFF`) using the embedded clean-room JIS/ANK tables.
+///
+/// Serves:
+/// - `0x00000..=0x07FFF`: JIS Non-Kanji (`0x20..=0x27`) & Ku 8 box-drawing (`0x28`).
+/// - `0x08000..=0x1FFFF`: JIS Level 1 Kanji (`0x30..=0x4F`).
+/// - `0x20000..=0x37FFF`: JIS Level 2a Kanji (`0x50..=0x6F`).
+/// - `0x38000..=0x3CFFF`: JIS Level 2b Kanji (`0x70..=0x74`).
+/// - `0x3D000..=0x3D7FF`: 8x8 ANK (`256 × 8` bytes).
+/// - `0x3D800..=0x3E7FF`: 8x16 ANK (`256 × 16` bytes).
+/// - All unmapped offsets return `0x00`.
+#[inline]
+pub fn fmtowns_font16_read(rom_offset: u32) -> u8 {
+    let off = rom_offset & 0x3_FFFF;
+    if (FMTOWNS_ANK8_ROM_OFFSET..FMTOWNS_ANK8_ROM_OFFSET + 0x800).contains(&off) {
+        let rel = off - FMTOWNS_ANK8_ROM_OFFSET;
+        return ank_8x8_row((rel >> 3) as u8, (rel & 7) as u8);
+    }
+    if (FMTOWNS_ANK16_ROM_OFFSET..FMTOWNS_ANK16_ROM_OFFSET + 0x1000).contains(&off) {
+        let rel = off - FMTOWNS_ANK16_ROM_OFFSET;
+        return ank_8x16_row((rel >> 4) as u8, (rel & 15) as u8);
+    }
+    let Some((jis, row, right_half)) = fmtowns_rom_offset_to_jis(off) else {
+        return 0;
+    };
+    match decode_jis_row(jis, row) {
+        Some((left, right)) => {
+            if right_half {
+                right
+            } else {
+                left
+            }
+        }
+        None => 0,
     }
 }

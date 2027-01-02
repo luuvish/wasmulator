@@ -2542,10 +2542,7 @@ struct SyntheticCdiTrack<'a> {
     payload: &'a [u8],
 }
 
-fn build_synthetic_cdi(
-    version: CdiVersion,
-    sessions: &[&[SyntheticCdiTrack<'_>]],
-) -> Vec<u8> {
+fn build_synthetic_cdi(version: CdiVersion, sessions: &[&[SyntheticCdiTrack<'_>]]) -> Vec<u8> {
     let mut out = Vec::new();
     for sess in sessions {
         for tr in *sess {
@@ -2659,7 +2656,10 @@ fn discjuggler_cdi_v2_v3_v35_multisession_modes_toc_and_sector_reads() {
         let cdi_bytes = build_synthetic_cdi(ver, &[&s1, &s2]);
 
         let mut mem = MemoryBlockStorage::new_read_only(cdi_bytes.clone());
-        assert!(is_cdi_storage(&mut mem), "is_cdi_storage failed for {ver:?}");
+        assert!(
+            is_cdi_storage(&mut mem),
+            "is_cdi_storage failed for {ver:?}"
+        );
         let hdr = parse_cdi_header(&mut mem).expect("parse_cdi_header");
         assert_eq!(hdr.version, ver);
         assert_eq!(hdr.session_count, 2);
@@ -2722,5 +2722,41 @@ fn discjuggler_cdi_v2_v3_v35_multisession_modes_toc_and_sector_reads() {
     let mut bogus = vec![0x55u8; 256];
     bogus[248..252].copy_from_slice(&CDI_V35_VERSION.to_le_bytes());
     bogus[252..256].copy_from_slice(&128u32.to_le_bytes());
-    assert!(!is_cdi_storage(&mut MemoryBlockStorage::new_read_only(bogus)));
+    assert!(!is_cdi_storage(&mut MemoryBlockStorage::new_read_only(
+        bogus
+    )));
+}
+
+#[test]
+fn megacd_cooked_iso_lcm_301056_bytes_detects_mode1_2048_before_raw_2352() {
+    // 301,056 == lcm(2352, 2048) == 147 * 2048 == 128 * 2352.
+    // A non-ISO9660 homebrew Mega-CD `.iso` of this exact length has no `\x01CD001` PVD at LBA 16
+    // and no 2352-byte sync header, but starts with "SEGADISCSYSTEM" or "SEGABOOTDISC" at byte 0.
+    const LCM_LEN: usize = 301_056;
+    assert_eq!(LCM_LEN % RAW_SECTOR_SIZE, 0);
+    assert_eq!(LCM_LEN % USER_DATA_SIZE, 0);
+
+    for magic in [
+        b"SEGADISCSYSTEM  ".as_slice(),
+        b"SEGABOOTDISC    ".as_slice(),
+    ] {
+        let mut iso = vec![0u8; LCM_LEN];
+        iso[0..magic.len()].copy_from_slice(magic);
+        // Distinct marker at cooked LBA 1, offset 0 (byte 2048).
+        iso[USER_DATA_SIZE..USER_DATA_SIZE + 8].copy_from_slice(b"MCD-LBA1");
+
+        let mut disc = OpenedDisc::open_auto(Box::new(MemoryBlockStorage::new_read_only(iso)))
+            .expect("Mega-CD cooked 301,056-byte ISO must open cleanly");
+        assert_eq!(disc.toc().tracks.len(), 1);
+        assert_eq!(disc.toc().tracks[0].mode, TrackMode::Mode1_2048);
+        assert_eq!(disc.toc().total_sectors, (LCM_LEN / USER_DATA_SIZE) as u32);
+
+        let mut sec0 = [0u8; USER_DATA_SIZE];
+        disc.read_sector_data(0, &mut sec0).unwrap();
+        assert_eq!(&sec0[0..magic.len()], magic);
+
+        let mut sec1 = [0u8; USER_DATA_SIZE];
+        disc.read_sector_data(1, &mut sec1).unwrap();
+        assert_eq!(&sec1[0..8], b"MCD-LBA1");
+    }
 }

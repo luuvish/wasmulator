@@ -43,6 +43,21 @@ pub const SAMPLE_RATE_HZ: u32 = 44_100;
 /// Master clocks per internal stereo sample (`768`).
 pub const CLOCKS_PER_SAMPLE: u32 = 768;
 
+/// IBM PC / AdLib / Sound Blaster OPL2/OPL3 master crystal clock (`14.31818 MHz`).
+pub const PC_OPL3_MASTER_CLOCK_HZ: u32 = 14_318_180;
+
+/// IBM PC / AdLib / Sound Blaster OPL2/OPL3 master clocks per internal stereo sample (`288`).
+pub const PC_OPL3_CLOCKS_PER_SAMPLE: u32 = 288;
+
+/// IBM PC / AdLib / Sound Blaster OPL2/OPL3 native output sample rate
+/// (`14,318,180 / 288 = 49,715.9027... Hz`, rounded to `49,716 Hz`).
+pub const PC_OPL3_SAMPLE_RATE_HZ: u32 = 49_716;
+
+#[cfg(feature = "serde")]
+const fn default_sample_rate_hz() -> u32 {
+    SAMPLE_RATE_HZ
+}
+
 /// MSX Z80 clock frequency (`3.579545 MHz`) for exact Bresenham stepping via [`Opl4::step_msx_cycles`].
 pub const MSX_CLOCK_HZ: u32 = 3_579_545;
 
@@ -97,6 +112,9 @@ pub struct Opl4SaveState {
     pub master_clock_accum: u32,
     pub msx_clock_accum: u64,
     pub last_stereo: (i16, i16),
+    /// Configured internal sample rate in Hz (`44,100` for MSX OPL4; `49,716` for IBM PC OPL2/3).
+    #[cfg_attr(feature = "serde", serde(default = "default_sample_rate_hz"))]
+    pub sample_rate_hz: u32,
 }
 
 /// Clean-room Yamaha YMF278B (OPL4 / MoonSound) synthesizer.
@@ -137,6 +155,10 @@ pub struct Opl4 {
     msx_clock_accum: u64,
     /// Most recent mixed stereo 16-bit output `(L, R)`.
     last_stereo: (i16, i16),
+    /// Configured internal sample rate in Hz used for Timer 1/2 dividers (`44,100` default for
+    /// MSX YMF278B OPL4; `49,716` for IBM PC AdLib/SB16 YMF262 OPL2/OPL3).
+    #[cfg_attr(feature = "serde", serde(default = "default_sample_rate_hz"))]
+    sample_rate_hz: u32,
 
     /// Optional runtime-loaded immutable wavebank ROM (strictly excluded from serde SaveStates).
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -150,13 +172,27 @@ impl Default for Opl4 {
 }
 
 impl Opl4 {
-    /// Construct a new OPL4 in power-on reset state (512 KiB PCM SRAM, no wavebank loaded).
+    /// Construct a new OPL4 in power-on reset state (512 KiB PCM SRAM, 44,100 Hz MSX rate,
+    /// no wavebank loaded).
     pub fn new() -> Self {
-        Self::with_sram_size(DEFAULT_PCM_SRAM_SIZE)
+        Self::with_sram_size_and_rate(DEFAULT_PCM_SRAM_SIZE, SAMPLE_RATE_HZ)
     }
 
-    /// Construct a new OPL4 with a custom power-of-two PCM SRAM size (`4 KiB..=2 MiB`).
+    /// Construct a new IBM PC AdLib / Sound Blaster OPL2/OPL3 instance clocked at the authentic
+    /// `49,716 Hz` (`14.31818 MHz / 288`) PC sample rate with minimal `4 KiB` unused wave SRAM.
+    pub fn new_pc_opl3() -> Self {
+        Self::with_sram_size_and_rate(4096, PC_OPL3_SAMPLE_RATE_HZ)
+    }
+
+    /// Construct a new OPL4 with a custom power-of-two PCM SRAM size (`4 KiB..=2 MiB`) at the
+    /// default MSX `44,100 Hz` sample rate.
     pub fn with_sram_size(sram_size: usize) -> Self {
+        Self::with_sram_size_and_rate(sram_size, SAMPLE_RATE_HZ)
+    }
+
+    /// Construct a new OPL4 with a custom PCM SRAM size and internal sample rate in Hz
+    /// (e.g. [`SAMPLE_RATE_HZ`] = `44,100` for MSX or [`PC_OPL3_SAMPLE_RATE_HZ`] = `49,716` for PC).
+    pub fn with_sram_size_and_rate(sram_size: usize, sample_rate_hz: u32) -> Self {
         Self {
             fm1_addr_latch: 0,
             fm2_addr_latch: 0,
@@ -177,16 +213,32 @@ impl Opl4 {
             master_clock_accum: 0,
             msx_clock_accum: 0,
             last_stereo: (0, 0),
+            sample_rate_hz: sample_rate_hz.max(1),
             wavebank_rom: Vec::new(),
         }
     }
 
-    /// Reset all mutable registers, FM/Wave channels, timers, and SRAM while keeping any loaded wavebank ROM.
+    /// Reset all mutable registers, FM/Wave channels, timers, and SRAM while keeping any loaded
+    /// wavebank ROM and configured `sample_rate_hz`.
     pub fn reset(&mut self) {
         let sram_len = self.wave.sram.len();
+        let rate_hz = self.sample_rate_hz;
         let rom = core::mem::take(&mut self.wavebank_rom);
-        *self = Self::with_sram_size(sram_len);
+        *self = Self::with_sram_size_and_rate(sram_len, rate_hz);
         self.wavebank_rom = rom;
+    }
+
+    /// Return the configured internal output sample rate in Hz (`44,100` default; `49,716` for PC).
+    #[inline]
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Set the internal output sample rate in Hz (used to parameterize the 80 µs Timer 1 and
+    /// 320 µs Timer 2 dividers; clamped to `>= 1`).
+    #[inline]
+    pub fn set_sample_rate_hz(&mut self, sample_rate_hz: u32) {
+        self.sample_rate_hz = sample_rate_hz.max(1);
     }
 
     /// Load an immutable runtime PCM wavebank (user BYO `yrw801` 2 MiB ROM or CC0/MIT open wavebank).
@@ -550,11 +602,51 @@ impl Opl4 {
         }
     }
 
-    /// Advance one internal stereo sample (`44,100 Hz`), stepping Timers, OPL3 FM, and 24-ch PCM Wave.
+    /// Advance by `pc_master_cycles` of the 14.31818 MHz IBM PC OPL2/OPL3 crystal clock
+    /// (`288` clocks/sample -> `49,716 Hz`), returning the number of samples stepped.
+    pub fn step_pc_cycles(&mut self, pc_master_cycles: u32) -> u32 {
+        let total = self.master_clock_accum + pc_master_cycles;
+        let samples = total / PC_OPL3_CLOCKS_PER_SAMPLE;
+        self.master_clock_accum = total % PC_OPL3_CLOCKS_PER_SAMPLE;
+        for _ in 0..samples {
+            self.clock_sample_at_pc_rate();
+        }
+        samples
+    }
+
+    /// Advance one internal stereo sample at the configured [`Self::sample_rate_hz`] (`44,100 Hz`
+    /// default for MSX OPL4; `49,716 Hz` when constructed via [`Self::new_pc_opl3`] or configured
+    /// via [`Self::set_sample_rate_hz`]), stepping Timers, OPL3 FM, and 24-ch PCM Wave.
     ///
     /// Zero heap allocations; pure integer fixed-point synthesis.
     pub fn clock_sample(&mut self) -> (i16, i16) {
-        self.step_timers();
+        let rate = self.sample_rate_hz;
+        self.clock_sample_with_timer_rate(rate)
+    }
+
+    /// Advance one internal stereo sample explicitly using the IBM PC `49,716 Hz`
+    /// (`14.31818 MHz / 288`) Timer 1/2 divider rate regardless of `self.sample_rate_hz`.
+    ///
+    /// Zero heap allocations; pure integer fixed-point synthesis.
+    #[inline]
+    pub fn clock_sample_at_pc_rate(&mut self) -> (i16, i16) {
+        self.clock_sample_with_timer_rate(PC_OPL3_SAMPLE_RATE_HZ)
+    }
+
+    /// Advance one internal stereo sample at the IBM PC `49,716 Hz` rate and return normalized
+    /// `(f32, f32)` in `-1.0..=1.0`.
+    #[inline]
+    pub fn clock_sample_at_pc_rate_f32(&mut self) -> (f32, f32) {
+        let (l, r) = self.clock_sample_at_pc_rate();
+        (
+            f32::from(l) * (1.0 / 32768.0),
+            f32::from(r) * (1.0 / 32768.0),
+        )
+    }
+
+    #[inline]
+    fn clock_sample_with_timer_rate(&mut self, timer_rate_hz: u32) -> (i16, i16) {
+        self.step_timers_at_rate(timer_rate_hz);
         let (fm_l, fm_r) = self.fm.clock_sample();
         let (wv_l, wv_r) = self.wave.clock_sample(self.opl4_mode, &self.wavebank_rom);
 
@@ -609,6 +701,7 @@ impl Opl4 {
             master_clock_accum: self.master_clock_accum,
             msx_clock_accum: self.msx_clock_accum,
             last_stereo: self.last_stereo,
+            sample_rate_hz: self.sample_rate_hz,
         }
     }
 
@@ -633,21 +726,24 @@ impl Opl4 {
         self.master_clock_accum = state.master_clock_accum;
         self.msx_clock_accum = state.msx_clock_accum;
         self.last_stereo = state.last_stereo;
+        self.sample_rate_hz = state.sample_rate_hz.max(1);
     }
 
     /// Replace all mutable fields from a deserialized [`Opl4`] while retaining `self`'s loaded wavebank ROM.
     pub fn restore_preserving_wavebank(&mut self, mut restored: Self) {
         restored.wavebank_rom = core::mem::take(&mut self.wavebank_rom);
+        restored.sample_rate_hz = restored.sample_rate_hz.max(1);
         *self = restored;
     }
 
     #[inline]
-    fn step_timers(&mut self) {
-        // Exact 80 us Timer 1 tick rate (12,500 Hz vs 44,100 Hz sample rate).
+    fn step_timers_at_rate(&mut self, rate_hz: u32) {
+        let rate = rate_hz.max(1);
+        // Exact 80 us Timer 1 tick rate (12,500 Hz vs sample rate).
         if self.timer1_running {
             self.timer1_accum += 12_500;
-            while self.timer1_accum >= SAMPLE_RATE_HZ {
-                self.timer1_accum -= SAMPLE_RATE_HZ;
+            while self.timer1_accum >= rate {
+                self.timer1_accum -= rate;
                 let (next, overflow) = self.timer1_counter.overflowing_add(1);
                 if overflow {
                     self.timer1_counter = self.timer1_latch;
@@ -663,11 +759,11 @@ impl Opl4 {
             }
         }
 
-        // Exact 320 us Timer 2 tick rate (3,125 Hz vs 44,100 Hz sample rate).
+        // Exact 320 us Timer 2 tick rate (3,125 Hz vs sample rate).
         if self.timer2_running {
             self.timer2_accum += 3_125;
-            while self.timer2_accum >= SAMPLE_RATE_HZ {
-                self.timer2_accum -= SAMPLE_RATE_HZ;
+            while self.timer2_accum >= rate {
+                self.timer2_accum -= rate;
                 let (next, overflow) = self.timer2_counter.overflowing_add(1);
                 if overflow {
                     self.timer2_counter = self.timer2_latch;

@@ -9,7 +9,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::BlockStorage;
+use wasmulator_core_api::{BlockStorage, StorageError};
 
 use crate::crc::crc16_mfm_field;
 use crate::disk::{DiskError, DiskGeometry, DriveSnapshot, FloppyDriveSet, MAX_DRIVES};
@@ -446,6 +446,18 @@ impl Wd2793 {
         Ok(geom)
     }
 
+    /// Mounts a raw IBM PC / FM Towns flat floppy image into `drive` using
+    /// [`DiskGeometry::detect_pc`] (including 1.23M `77×2×8×1024` and 1.18M `77×2×15×512`).
+    pub fn mount_pc_disk(
+        &mut self,
+        drive: usize,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<DiskGeometry, DiskError> {
+        let geom = self.drives.mount_pc(drive, storage)?;
+        self.check_ready_index_interrupts();
+        Ok(geom)
+    }
+
     /// Mounts a raw `.dsk` image with explicit [`DiskGeometry`] into `drive`.
     pub fn mount_disk_with_geometry(
         &mut self,
@@ -505,6 +517,17 @@ impl Wd2793 {
         self.drives.is_dirty(drive)
     }
 
+    /// Alias for [`Self::is_drive_dirty`]: returns `true` if `drive` has unflushed sector writes.
+    #[inline]
+    pub fn drive_dirty(&self, drive: usize) -> bool {
+        self.drives.is_dirty(drive)
+    }
+
+    /// Clears the dirty flag on `drive` (flushing its backing [`BlockStorage`]).
+    pub fn clear_drive_dirty(&mut self, drive: usize) {
+        self.drives.clear_drive_dirty(drive);
+    }
+
     /// Flushes all modified sectors across all drives back to [`BlockStorage`].
     pub fn flush(&mut self) -> Result<(), DiskError> {
         self.drives.flush_all()
@@ -513,6 +536,99 @@ impl Wd2793 {
     /// Flushes modified sectors for a single drive back to [`BlockStorage`].
     pub fn flush_drive(&mut self, drive: usize) -> Result<(), DiskError> {
         self.drives.flush_drive(drive)
+    }
+
+    /// Exports the live complete disk image bytes for `drive`, reflecting all hardware WD2793
+    /// and direct CHS writes. Returns `None` if `drive` is invalid or unmounted.
+    pub fn export_drive_image(&mut self, drive: usize) -> Option<Vec<u8>> {
+        self.drives.export_drive_image(drive)
+    }
+
+    /// Borrows the live backing [`BlockStorage`] for `drive`, if mounted.
+    #[inline]
+    pub fn drive_storage(&self, drive: usize) -> Option<&dyn BlockStorage> {
+        self.drives.get(drive)?.storage()
+    }
+
+    /// Mutably borrows the live backing [`BlockStorage`] for `drive`, if mounted.
+    #[inline]
+    pub fn drive_storage_mut(&mut self, drive: usize) -> Option<&mut (dyn BlockStorage + 'static)> {
+        self.drives.get_mut(drive)?.storage_mut()
+    }
+
+    /// Directly reads a single sector at CHS `(cylinder, head, sector)` (`sector` is `1`-based)
+    /// from the live media mounted in `drive` without altering controller register state.
+    pub fn read_drive_chs(
+        &mut self,
+        drive: usize,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        out: &mut [u8],
+    ) -> Result<usize, DiskError> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(DiskError::InvalidDrive(drive))?;
+        let geom = slot.geometry().ok_or(DiskError::SectorNotFound {
+            cylinder,
+            head,
+            sector,
+        })?;
+        let expected = usize::from(geom.sector_size);
+        if out.len() < expected {
+            return Err(DiskError::InvalidSectorLength {
+                actual: out.len(),
+                expected,
+            });
+        }
+        slot.read_sector(cylinder, head, sector, out)
+            .ok_or(DiskError::SectorNotFound {
+                cylinder,
+                head,
+                sector,
+            })
+    }
+
+    /// Directly writes a single sector at CHS `(cylinder, head, sector)` (`sector` is `1`-based)
+    /// to the live media mounted in `drive`, honoring write-protection and marking `drive` dirty.
+    pub fn write_drive_chs(
+        &mut self,
+        drive: usize,
+        cylinder: u8,
+        head: u8,
+        sector: u8,
+        data: &[u8],
+    ) -> Result<usize, DiskError> {
+        let slot = self
+            .drives
+            .get_mut(drive)
+            .ok_or(DiskError::InvalidDrive(drive))?;
+        if slot.is_write_protected() {
+            return Err(DiskError::WriteProtected);
+        }
+        let geom = slot.geometry().ok_or(DiskError::SectorNotFound {
+            cylinder,
+            head,
+            sector,
+        })?;
+        let expected = usize::from(geom.sector_size);
+        if data.len() < expected {
+            return Err(DiskError::InvalidSectorLength {
+                actual: data.len(),
+                expected,
+            });
+        }
+        match slot.write_sector(cylinder, head, sector, data) {
+            Ok(true) => Ok(expected),
+            Ok(false) => Err(DiskError::SectorNotFound {
+                cylinder,
+                head,
+                sector,
+            }),
+            Err(StorageError::ReadOnly) => Err(DiskError::WriteProtected),
+            Err(e) => Err(DiskError::Storage(e)),
+        }
     }
 
     /// Borrows the underlying dual drive set.

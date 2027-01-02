@@ -837,22 +837,42 @@ impl X86State {
         Ok(())
     }
 
-    /// Load `SS` with an explicit target privilege level (used during ring transitions).
+    /// Load `SS` with an explicit target privilege level (used during ring transitions and task
+    /// switches).
+    ///
+    /// - When `from_tss` is `true` (inner-ring stack load from TSS on Call Gate / Interrupt, or
+    ///   hardware TSS task switch), a null or invalid `SS` raises `#TS(sel)`.
+    /// - When `from_tss` is `false` (outer-ring `RETF` / `IRET` popping `SS` from the stack),
+    ///   a null or invalid `SS` raises `#GP(sel)` (and not-present raises `#SS(sel)`).
     fn load_ss_for_cpl<B: X86Bus>(
         &mut self,
         bus: &mut B,
         selector: u16,
         target_cpl: u8,
+        from_tss: bool,
     ) -> CpuResult<SegmentReg> {
         let err_sel = selector & 0xFFFC;
+        let bad_fault = |code: u16| {
+            if from_tss {
+                X86Fault::InvalidTss(code)
+            } else {
+                X86Fault::GeneralProtection(code)
+            }
+        };
         if err_sel == 0 {
-            return Err(X86Fault::InvalidTss(0));
+            return Err(bad_fault(0));
         }
-        let (desc_lin, raw) = self.read_descriptor(bus, selector)?;
+        let (desc_lin, raw) = match self.read_descriptor(bus, selector) {
+            Ok(v) => v,
+            Err(X86Fault::GeneralProtection(code)) if from_tss => {
+                return Err(X86Fault::InvalidTss(code));
+            }
+            Err(e) => return Err(e),
+        };
         let mut s = SegmentReg::from_descriptor(selector, raw, self.model.is_386());
         let rpl = (selector & 3) as u8;
         if !s.is_writable() || rpl != target_cpl || s.dpl() != target_cpl {
-            return Err(X86Fault::InvalidTss(err_sel));
+            return Err(bad_fault(err_sel));
         }
         if !s.is_present() {
             return Err(X86Fault::StackFault(err_sel));
@@ -1156,7 +1176,7 @@ impl X86State {
                         // Inter-privilege level call!
                         let new_cpl = cs.dpl();
                         let (new_ss_sel, new_esp) = self.read_tss_stack(bus, new_cpl)?;
-                        let new_ss = self.load_ss_for_cpl(bus, new_ss_sel, new_cpl)?;
+                        let new_ss = self.load_ss_for_cpl(bus, new_ss_sel, new_cpl, true)?;
 
                         // Read parameters from caller stack BEFORE switching stacks.
                         let old_ss_sel = self.segs[seg::SS].selector;
@@ -1305,7 +1325,7 @@ impl X86State {
                 let ss = self.pop16(bus)?;
                 (sp16, ss)
             };
-            let outer_ss = self.load_ss_for_cpl(bus, outer_ss_sel, rpl)?;
+            let outer_ss = self.load_ss_for_cpl(bus, outer_ss_sel, rpl, false)?;
             self.cpl = rpl;
             self.segs[seg::SS] = outer_ss;
             self.set_sp_val(outer_esp.wrapping_add(u32::from(imm16)));
@@ -1423,7 +1443,7 @@ impl X86State {
                         return Err(X86Fault::GeneralProtection(target_sel & 0xFFFC));
                     }
                     let (ss0_sel, esp0) = self.read_tss_stack(bus, 0)?;
-                    let ss0 = self.load_ss_for_cpl(bus, ss0_sel, 0)?;
+                    let ss0 = self.load_ss_for_cpl(bus, ss0_sel, 0, true)?;
                     let old_gs = self.segs[seg::GS].selector;
                     let old_fs = self.segs[seg::FS].selector;
                     let old_ds = self.segs[seg::DS].selector;
@@ -1471,7 +1491,7 @@ impl X86State {
                     // Protected-mode outer->inner ring transition!
                     let new_cpl = cs.dpl();
                     let (new_ss_sel, new_esp) = self.read_tss_stack(bus, new_cpl)?;
-                    let new_ss = self.load_ss_for_cpl(bus, new_ss_sel, new_cpl)?;
+                    let new_ss = self.load_ss_for_cpl(bus, new_ss_sel, new_cpl, true)?;
                     let old_ss = self.segs[seg::SS].selector;
                     let old_esp = self.sp_val();
 
@@ -1695,7 +1715,7 @@ impl X86State {
                 let ss = self.pop16(bus)?;
                 (sp16, ss)
             };
-            let outer_ss = self.load_ss_for_cpl(bus, outer_ss_sel, rpl)?;
+            let outer_ss = self.load_ss_for_cpl(bus, outer_ss_sel, rpl, false)?;
             self.cpl = rpl;
             self.segs[seg::SS] = outer_ss;
             self.set_sp_val(outer_esp);
@@ -1915,7 +1935,7 @@ impl X86State {
             self.cpl = (cs_s & 3) as u8;
             self.segs[seg::CS] = cs;
 
-            let ss = self.load_ss_for_cpl(bus, ss_s, self.cpl)?;
+            let ss = self.load_ss_for_cpl(bus, ss_s, self.cpl, true)?;
             self.segs[seg::SS] = ss;
             self.load_seg_reg(bus, seg::ES, es_s)?;
             self.load_seg_reg(bus, seg::DS, ds_s)?;

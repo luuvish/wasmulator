@@ -1050,3 +1050,80 @@ fn test_four_way_parity_memory_limit_a20_wrap_and_cs_limit_guards() {
         assert_eq!(exec.stage1_misses(), 0);
     }
 }
+
+#[cfg(feature = "native-jit")]
+#[test]
+fn test_dos01_hle_int_and_dma_smc_invalidation_stage2b_cranelift() {
+    #[derive(Clone)]
+    struct MbrNativeBus {
+        ram: Vec<u8>,
+    }
+
+    impl X86Bus for MbrNativeBus {
+        fn read8(&mut self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0)
+        }
+        fn write8(&mut self, phys_addr: u32, val: u8) {
+            if let Some(slot) = self.ram.get_mut(phys_addr as usize) {
+                *slot = val;
+            }
+        }
+        fn peek8(&self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0)
+        }
+        fn on_bios_int(&mut self, vector: u8, cpu: &mut wasmulator_cpu_x86::X86State) -> bool {
+            if vector == 0x13 {
+                // Overwrite 0x7C00 with VBR: `MOV AX, 0xBEEF; HLT`
+                self.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0xEF, 0xBE, 0xF4]);
+                cpu.mark_smc_range(0x7C00, 512);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let mut bus = MbrNativeBus {
+        ram: vec![0u8; 0x20000],
+    };
+    // MBR hot loop at 0000:7C00 (promotes to Cranelift Stage 2B!), then jumps to 0000:0600 -> INT 13h -> JMP 0000:7C00!
+    bus.ram[0x7C00..0x7C06].copy_from_slice(&[0x49, 0x75, 0xFD, 0xE9, 0xFA, 0x89]);
+    bus.ram[0x0600..0x0605].copy_from_slice(&[0xCD, 0x13, 0xE9, 0xFB, 0x75]);
+
+    let mut native = CpuX86 {
+        state: wasmulator_cpu_x86::X86State::new(CpuModel::I80386),
+        executor: NativeJitExecutor::with_hot_threshold(2),
+    };
+    for seg_i in 0..6 {
+        native.state.segs[seg_i] = SegmentReg::new_real(0);
+    }
+    native.state.segs[seg::CS] = SegmentReg::new_real_code(0);
+    native.state.eip = 0x7C00;
+    native.state.set_reg16(reg::CX, 20);
+    native.state.set_reg16(reg::SP, 0x7000);
+
+    native.step_block(&mut bus, 3000);
+    assert!(native.state.halted);
+    assert_eq!(
+        native.state.reg16(reg::AX),
+        0xBEEF,
+        "Stage 2B Cranelift JIT must invalidate 0x7C00 on HLE on_bios_int mark_smc_range"
+    );
+    assert!(
+        native.executor.stats().jit_hits > 0,
+        "expected hot MBR loop to promote to Stage 2B Cranelift JIT before invalidation"
+    );
+
+    // Pre-slice DMA overwrite + mark_smc_all before next step_block!
+    bus.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0x77, 0x55, 0xF4]); // MOV AX, 0x5577; HLT
+    native.state.halted = false;
+    native.state.eip = 0x7C00;
+    native.state.mark_smc_all();
+    native.step_block(&mut bus, 200);
+    assert!(native.state.halted);
+    assert_eq!(
+        native.state.reg16(reg::AX),
+        0x5577,
+        "Stage 2B Cranelift JIT must flush pre-slice mark_smc_all before executing cached code"
+    );
+}

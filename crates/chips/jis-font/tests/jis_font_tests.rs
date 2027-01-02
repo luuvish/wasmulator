@@ -2,10 +2,12 @@
 //! Tier 1 verification tests for `wasmulator-jis-font`.
 
 use wasmulator_jis_font::{
-    ank_8x16, ank_8x16_row, ank_8x8, ank_8x8_row, decode_jis_16x16, decode_jis_row, has_jis_glyph,
+    ank_8x16, ank_8x16_row, ank_8x8, ank_8x8_row, decode_jis_16x16, decode_jis_row,
+    fmtowns_font16_read, fmtowns_jis_to_rom_offset, fmtowns_rom_offset_to_jis, has_jis_glyph,
     jis_16x16, jis_to_sjis, kuten_16x16, pc88_jis_to_rom_addr, pc88_kanji_rom_read,
     pc88_rom_addr_to_jis, pc98_cg_port_to_jis, pc98_cg_read, sjis_to_jis, FALLBACK_GLYPH_16X16,
-    JIS_GLYPH_COUNT, JIS_L1_COUNT, JIS_L2_COUNT, JIS_NON_KANJI_COUNT,
+    FMTOWNS_ANK16_ROM_OFFSET, FMTOWNS_ANK8_ROM_OFFSET, FMTOWNS_FONT16_ROM_SIZE, JIS_GLYPH_COUNT,
+    JIS_L1_COUNT, JIS_L2_COUNT, JIS_NON_KANJI_COUNT,
 };
 
 fn is_non_blank(bytes: &[u8]) -> bool {
@@ -351,6 +353,90 @@ fn pc98_cg_rom_read_and_port_conversion() {
     // Unmapped JIS returns 0
     assert_eq!(pc98_cg_read(0x2921, 0, false), 0);
     assert_eq!(pc98_cg_read(0x2921, 0, true), 0);
+}
+
+#[test]
+fn fmtowns_font16_rom_32col_block_offsets_and_ank() {
+    assert_eq!(FMTOWNS_FONT16_ROM_SIZE, 0x4_0000);
+    assert_eq!(FMTOWNS_ANK8_ROM_OFFSET, 0x3_D000);
+    assert_eq!(FMTOWNS_ANK16_ROM_OFFSET, 0x3_D800);
+
+    // Required spot checks:
+    // - 0x3021 ('亜', Level 1 start): 0x08000 + (0 << 15) + (0 << 10) + (1 << 5) = 0x08020
+    assert_eq!(fmtowns_jis_to_rom_offset(0x3021), Some(0x0_8020));
+    // - 0x4959 ('富', Fujitsu / smoke_rom): hi=0x49 (row 25=0x19), lo=0x59 (grp 1, col 25=0x19)
+    //   0x08000 + 0x08000 + (0x19 << 10) + (0x19 << 5) = 0x16720
+    assert_eq!(fmtowns_jis_to_rom_offset(0x4959), Some(0x1_6720));
+    // - Non-Kanji 0x2122 ('、'): (0 << 13) + (1 << 10) + (2 << 5) = 0x00440
+    assert_eq!(fmtowns_jis_to_rom_offset(0x2122), Some(0x0_0440));
+    // - Non-Kanji 0x2422 ('あ'): (0 << 13) + (4 << 10) + (2 << 5) = 0x01040
+    assert_eq!(fmtowns_jis_to_rom_offset(0x2422), Some(0x0_1040));
+    // - Ku 8 box-drawing 0x2821 / 0x2840 inside 0x06000..0x07FFF
+    assert_eq!(fmtowns_jis_to_rom_offset(0x2821), Some(0x0_6020));
+    assert_eq!(fmtowns_jis_to_rom_offset(0x2840), Some(0x0_6400));
+    // - Level 2a start 0x5021 ('弌'): 0x20020
+    assert_eq!(fmtowns_jis_to_rom_offset(0x5021), Some(0x2_0020));
+    // - Level 2b start 0x7021 & last JIS X 0208 char 0x7426 ('熙'): 0x38020 / 0x390C0
+    assert_eq!(fmtowns_jis_to_rom_offset(0x7021), Some(0x3_8020));
+    assert_eq!(fmtowns_jis_to_rom_offset(0x737E), Some(0x3_CFC0));
+    assert_eq!(fmtowns_jis_to_rom_offset(0x7426), Some(0x3_90C0));
+
+    // Boundary & collision rejections: Ku 84 col_group 2 must not overlap ANK at 0x3D000.
+    assert_eq!(fmtowns_jis_to_rom_offset(0x7460), None);
+    assert_eq!(fmtowns_jis_to_rom_offset(0x2921), None);
+    assert_eq!(fmtowns_jis_to_rom_offset(0x7521), None);
+    assert_eq!(fmtowns_jis_to_rom_offset(0x301F), None);
+    assert_eq!(fmtowns_jis_to_rom_offset(0x3080), None);
+
+    // Exhaustive round-trip verification across ALL 6,879 JIS X 0208 glyphs!
+    let mut verified = 0usize;
+    for ku in 1u8..=84 {
+        for ten in 1u8..=94 {
+            let jis = (((ku + 0x20) as u16) << 8) | ((ten + 0x20) as u16);
+            if !has_jis_glyph(jis) {
+                continue;
+            }
+            let base = fmtowns_jis_to_rom_offset(jis).expect("FM Towns JIS ROM offset");
+            assert!(
+                base + 32 <= FMTOWNS_ANK8_ROM_OFFSET,
+                "JIS 0x{jis:04X} offset 0x{base:05X} overlaps ANK region"
+            );
+            let glyph = jis_16x16(jis);
+            for row in 0u32..16 {
+                let off_l = base + row * 2;
+                let off_r = off_l + 1;
+                assert_eq!(
+                    fmtowns_rom_offset_to_jis(off_l),
+                    Some((jis, row as u8, false))
+                );
+                assert_eq!(
+                    fmtowns_rom_offset_to_jis(off_r),
+                    Some((jis, row as u8, true))
+                );
+                assert_eq!(fmtowns_font16_read(off_l), glyph[(row as usize) * 2]);
+                assert_eq!(fmtowns_font16_read(off_r), glyph[(row as usize) * 2 + 1]);
+            }
+            verified += 1;
+        }
+    }
+    assert_eq!(verified, JIS_GLYPH_COUNT);
+
+    // Verify 8x8 ANK at 0x3D000..0x3D7FF and 8x16 ANK at 0x3D800..0x3E7FF.
+    for code in 0u8..=255 {
+        for row in 0u8..8 {
+            let off8 = FMTOWNS_ANK8_ROM_OFFSET + u32::from(code) * 8 + u32::from(row);
+            assert_eq!(fmtowns_rom_offset_to_jis(off8), None);
+            assert_eq!(fmtowns_font16_read(off8), ank_8x8_row(code, row));
+        }
+        for row in 0u8..16 {
+            let off16 = FMTOWNS_ANK16_ROM_OFFSET + u32::from(code) * 16 + u32::from(row);
+            assert_eq!(fmtowns_rom_offset_to_jis(off16), None);
+            assert_eq!(fmtowns_font16_read(off16), ank_8x16_row(code, row));
+        }
+    }
+    // Unmapped tail 0x3E800..0x3FFFF reads 0.
+    assert_eq!(fmtowns_font16_read(0x3_E800), 0);
+    assert_eq!(fmtowns_font16_read(0x3_FFFF), 0);
 }
 
 fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {

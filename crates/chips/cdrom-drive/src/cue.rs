@@ -928,7 +928,23 @@ pub fn detect_raw_track_mode(
         }
     }
 
-    // 4. Fallback to exact file-length divisibility.
+    // 4. Probe Mega-CD / Sega CD cooked 2048-byte boot-sector header ("SEGADISCSYSTEM" /
+    //    "SEGABOOTDISC") at byte 0 BEFORE falling back to `% 2352` length divisibility, so
+    //    non-ISO9660 Mega-CD `.iso` images sized to a multiple of `lcm(2352, 2048) = 301,056`
+    //    bytes are not misdetected as `Mode2_2352`.
+    if len.is_multiple_of(USER_DATA_SIZE as u64) && len >= 16 {
+        let mut hdr = [0u8; 16];
+        if storage.read_exact_at(0, &mut hdr).is_ok()
+            && (hdr.starts_with(b"SEGADISCSYSTEM")
+                || hdr.starts_with(b"SEGABOOTDISC")
+                || hdr.starts_with(b"SEGADATADISC")
+                || hdr.starts_with(b"SEGADISC"))
+        {
+            return Ok((TrackMode::Mode1_2048, 0));
+        }
+    }
+
+    // 5. Fallback to exact file-length divisibility.
     if len.is_multiple_of(RAW_SECTOR_SIZE as u64) {
         Ok((TrackMode::Mode2_2352, 0))
     } else if len.is_multiple_of(USER_DATA_SIZE as u64) {

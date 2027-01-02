@@ -3,14 +3,16 @@
 //! Fujitsu FM Towns (`.bin` 1.23M 77×2×8×1024 / 1.44M / `.d88` / `.fdi`) support in `Upd765`,
 //! while preserving 100% compatibility with MSX, PC-88, X68k, and PC-98.
 
-use wasmulator_core_api::MemoryBlockStorage;
+use std::sync::{Arc, Mutex};
+use wasmulator_core_api::{BlockStorage, MemoryBlockStorage, StorageError};
 use wasmulator_fdc_disk::upd765::{msr, st0, st1, st2};
 use wasmulator_fdc_disk::{
-    D88Disk, D88Image, D88MediaType, D88Sector, DiskGeometry, FdiImage, Upd765, Upd765MediaKind,
-    FDI_HEADER_SIZE, FDI_TYPE_2HD_1230K, FDI_TYPE_2HD_1440K, GEOM_2HD_77X15, GEOM_2HD_80X15,
-    GEOM_DOS_1200K, GEOM_DOS_1440K, GEOM_DOS_160K, GEOM_DOS_180K, GEOM_DOS_2880K, GEOM_DOS_320K,
-    GEOM_DOS_360K, GEOM_DOS_720K, GEOM_FMTOWNS_1230K, GEOM_FMTOWNS_1440K, GEOM_PC88_2DD_640K,
-    GEOM_PC88_2D_320K, GEOM_XDF_2HD_1250K,
+    D88Disk, D88Image, D88MediaType, D88Sector, DiskError, DiskGeometry, FdiImage, Upd765,
+    Upd765Error, Upd765MediaKind, Wd2793, FDI_HEADER_SIZE, FDI_TYPE_2HD_1230K, FDI_TYPE_2HD_1440K,
+    GEOM_2HD_77X15, GEOM_2HD_80X15, GEOM_DOS_1200K, GEOM_DOS_1440K, GEOM_DOS_160K, GEOM_DOS_180K,
+    GEOM_DOS_2880K, GEOM_DOS_320K, GEOM_DOS_360K, GEOM_DOS_720K, GEOM_FMTOWNS_1180K,
+    GEOM_FMTOWNS_1230K, GEOM_FMTOWNS_1440K, GEOM_PC88_2DD_640K, GEOM_PC88_2D_320K,
+    GEOM_XDF_2HD_1250K,
 };
 
 fn send_cmd(fdc: &mut Upd765, bytes: &[u8]) {
@@ -468,4 +470,200 @@ fn upd765_preserves_msx_pc88_x68k_and_pc98_default_geometry_compatibility() {
         .unwrap(),
         Upd765MediaKind::Raw(GEOM_2HD_80X15)
     );
+}
+
+#[test]
+fn fmt20_mount_pc_disk_accepts_headerless_fmtowns_1230k_and_1180k_bin() {
+    assert_eq!(
+        DiskGeometry::from_pc_image_len(1_261_568),
+        Some(DiskGeometry::FMTOWNS_1230K)
+    );
+    assert_eq!(
+        DiskGeometry::from_pc_image_len(1_182_720),
+        Some(DiskGeometry::FMTOWNS_1180K)
+    );
+    assert_eq!(DiskGeometry::FMTOWNS_1180K, GEOM_2HD_77X15);
+    assert_eq!(DiskGeometry::PC98_2HD_1200K, GEOM_FMTOWNS_1180K);
+
+    let mut fdc = Upd765::with_config(8_000_000, 2);
+    let raw_1230 = vec![0xE5u8; 1_261_568];
+    let raw_1180 = vec![0xE5u8; 1_182_720];
+
+    assert_eq!(
+        fdc.mount_pc_disk(0, Box::new(MemoryBlockStorage::new_writable(raw_1230)))
+            .unwrap(),
+        Upd765MediaKind::Raw(GEOM_FMTOWNS_1230K)
+    );
+    assert_eq!(
+        fdc.mount_pc_disk(1, Box::new(MemoryBlockStorage::new_writable(raw_1180)))
+            .unwrap(),
+        Upd765MediaKind::Raw(GEOM_FMTOWNS_1180K)
+    );
+
+    // Wd2793::mount_pc_disk also mounts both headerless FM Towns sizes cleanly.
+    let mut wd = Wd2793::new();
+    assert_eq!(
+        wd.mount_pc_disk(
+            0,
+            Box::new(MemoryBlockStorage::new_writable(vec![0xAAu8; 1_261_568]))
+        )
+        .unwrap(),
+        GEOM_FMTOWNS_1230K
+    );
+    assert_eq!(
+        wd.mount_pc_disk(
+            1,
+            Box::new(MemoryBlockStorage::new_writable(vec![0xBBu8; 1_182_720]))
+        )
+        .unwrap(),
+        GEOM_FMTOWNS_1180K
+    );
+}
+
+#[test]
+fn upd765_and_wd2793_shared_live_storage_export_chs_sync_and_host_flush() {
+    struct SharedHostFile {
+        backing: Arc<Mutex<Vec<u8>>>,
+        flushes: Arc<Mutex<usize>>,
+        dirty: bool,
+    }
+
+    impl BlockStorage for SharedHostFile {
+        fn len(&self) -> u64 {
+            self.backing.lock().unwrap().len() as u64
+        }
+        fn is_writable(&self) -> bool {
+            true
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, StorageError> {
+            let buf = self.backing.lock().unwrap();
+            let start = offset as usize;
+            let avail = buf.len().saturating_sub(start);
+            let n = out.len().min(avail);
+            out[..n].copy_from_slice(&buf[start..start + n]);
+            Ok(n)
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, StorageError> {
+            let mut buf = self.backing.lock().unwrap();
+            let start = offset as usize;
+            buf[start..start + data.len()].copy_from_slice(data);
+            self.dirty = true;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> Result<(), StorageError> {
+            *self.flushes.lock().unwrap() += 1;
+            self.dirty = false;
+            Ok(())
+        }
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+    }
+
+    // 1. Raw 1.44M image backed by a live host file: HW DMA write + HLE CHS write share ONE buffer!
+    let backing = Arc::new(Mutex::new(build_raw_floppy(GEOM_DOS_1440K, 0xF0, true)));
+    let flushes = Arc::new(Mutex::new(0usize));
+    let mut fdc = Upd765::with_config(8_000_000, 2);
+    fdc.set_motor_spinup_cycles(0);
+    fdc.mount_pc_disk(
+        0,
+        Box::new(SharedHostFile {
+            backing: Arc::clone(&backing),
+            flushes: Arc::clone(&flushes),
+            dirty: false,
+        }),
+    )
+    .unwrap();
+    assert!(!fdc.drive_dirty(0));
+    assert!(fdc.drive_storage(0).is_some());
+    assert!(fdc.drive_storage_mut(0).is_some());
+
+    // Write sector (C=0, H=0, R=2) via hardware FDC DMA Write Data (0x45).
+    fdc.set_motor(0, true);
+    send_cmd(&mut fdc, &[0x03, 0xDF, 0x02]);
+    seek_and_sense(&mut fdc, 0, 0, 0);
+    let hw_payload: Vec<u8> = (0..512).map(|i| ((i ^ 0xA5) & 0xFF) as u8).collect();
+    send_cmd(&mut fdc, &[0x45, 0x00, 0, 0, 2, 2, 2, 0x1B, 0xFF]);
+    let wres = dma_write(&mut fdc, &hw_payload, Some(512));
+    assert_eq!(wres[0] & 0xC0, st0::IC_NORMAL);
+    assert!(fdc.drive_dirty(0));
+
+    // HLE direct CHS read immediately observes the HW FDC write without desync!
+    let mut chs_buf = [0u8; 512];
+    assert_eq!(fdc.read_drive_chs(0, 0, 0, 2, &mut chs_buf).unwrap(), 512);
+    assert_eq!(&chs_buf[..], &hw_payload[..]);
+
+    // HLE direct CHS write to sector (C=0, H=0, R=3) updates the SAME live storage!
+    let hle_payload: Vec<u8> = (0usize..512)
+        .map(|i| ((i.wrapping_mul(7) + 3) & 0xFF) as u8)
+        .collect();
+    assert_eq!(fdc.write_drive_chs(0, 0, 0, 3, &hle_payload).unwrap(), 512);
+
+    // Hardware FDC DMA Read Data (0x46) immediately observes the HLE CHS write!
+    send_cmd(&mut fdc, &[0x46, 0x00, 0, 0, 3, 2, 3, 0x1B, 0xFF]);
+    let (dma_rb, rres) = dma_read(&mut fdc, Some(512));
+    assert_eq!(rres[0] & 0xC0, st0::IC_NORMAL);
+    assert_eq!(&dma_rb[..], &hle_payload[..]);
+
+    // export_drive_image returns live bytes reflecting BOTH HW DMA and HLE CHS writes!
+    let exported = fdc.export_drive_image(0).expect("export mounted drive");
+    assert_eq!(exported.len(), 1_474_560);
+    assert_eq!(&exported[512..1024], &hw_payload[..]);
+    assert_eq!(&exported[1024..1536], &hle_payload[..]);
+
+    // Out-of-bounds sector > sectors_per_track (R=19 on 1.44M) must fail cleanly.
+    assert!(matches!(
+        fdc.read_drive_chs(0, 0, 0, 19, &mut chs_buf),
+        Err(Upd765Error::Disk(DiskError::SectorNotFound { .. }))
+    ));
+
+    // flush_drive persists to host backing file and clears drive_dirty!
+    fdc.flush_drive(0).unwrap();
+    assert!(!fdc.drive_dirty(0));
+    assert_eq!(*flushes.lock().unwrap(), 1);
+    {
+        let host = backing.lock().unwrap();
+        assert_eq!(&host[512..1024], &hw_payload[..]);
+        assert_eq!(&host[1024..1536], &hle_payload[..]);
+    }
+
+    // 2. Verify `.fdi` header preservation & `.d88` live readback through export_drive_image/CHS!
+    let fdi = FdiImage::new_blank(GEOM_FMTOWNS_1230K, FDI_TYPE_2HD_1230K, 0xE5).unwrap();
+    let mut fdi_bytes = fdi.to_bytes();
+    fdi_bytes[0x200..0x208].copy_from_slice(b"FDI-LIVE");
+    fdc.mount_pc_disk(1, Box::new(MemoryBlockStorage::new_writable(fdi_bytes)))
+        .unwrap();
+    let fdi_sec = vec![0x5Au8; 1024];
+    assert_eq!(fdc.write_drive_chs(1, 0, 0, 1, &fdi_sec).unwrap(), 1024);
+    let mut fdi_rb = [0u8; 1024];
+    assert_eq!(fdc.read_drive_chs(1, 0, 0, 1, &mut fdi_rb).unwrap(), 1024);
+    assert_eq!(&fdi_rb[..], &fdi_sec[..]);
+    let fdi_exported = fdc.export_drive_image(1).unwrap();
+    assert_eq!(&fdi_exported[0x200..0x208], b"FDI-LIVE");
+    assert_eq!(
+        &fdi_exported[FDI_HEADER_SIZE..FDI_HEADER_SIZE + 1024],
+        &fdi_sec[..]
+    );
+    assert!(fdc.drive_dirty(1));
+    fdc.clear_drive_dirty(1);
+    assert!(!fdc.drive_dirty(1));
+
+    // 3. Verify Wd2793 live CHS + export_drive_image + clear_drive_dirty parity.
+    let mut wd = Wd2793::new();
+    wd.mount_pc_disk(
+        0,
+        Box::new(MemoryBlockStorage::new_writable(vec![0u8; 1_261_568])),
+    )
+    .unwrap();
+    let wd_sec = vec![0x3Cu8; 1024];
+    assert_eq!(wd.write_drive_chs(0, 1, 0, 1, &wd_sec).unwrap(), 1024);
+    assert!(wd.drive_dirty(0));
+    let mut wd_rb = [0u8; 1024];
+    assert_eq!(wd.read_drive_chs(0, 1, 0, 1, &mut wd_rb).unwrap(), 1024);
+    assert_eq!(&wd_rb[..], &wd_sec[..]);
+    let wd_exported = wd.export_drive_image(0).unwrap();
+    let cyl1_off = GEOM_FMTOWNS_1230K.chs_to_offset(1, 0, 1).unwrap() as usize;
+    assert_eq!(&wd_exported[cyl1_off..cyl1_off + 1024], &wd_sec[..]);
+    wd.clear_drive_dirty(0);
+    assert!(!wd.drive_dirty(0));
 }

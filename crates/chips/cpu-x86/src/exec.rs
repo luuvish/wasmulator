@@ -324,7 +324,14 @@ impl X86State {
                 if self.inhibit_irq > 0 {
                     self.inhibit_irq -= 1;
                 }
-                if tf_at_start && self.inhibit_irq == 0 && (self.eflags & eflags::TF) != 0 {
+                // Preserve `tf_at_start` across POPF/POPFD (`0x9D`) so clearing TF `1 -> 0`
+                // still raises single-step `#DB` after POPF completes per Intel x86 architecture
+                // (while real INT/INT3/INTO vector delivery clears TF without trapping).
+                let is_popf = !insn.is_0f() && insn.opcode == 0x9D;
+                if tf_at_start
+                    && self.inhibit_irq == 0
+                    && ((self.eflags & eflags::TF) != 0 || is_popf)
+                {
                     self.trap_pending = true;
                 }
                 // Clear RF after successful instruction completion (386+).
@@ -332,7 +339,10 @@ impl X86State {
                 self.cycles = self.cycles.wrapping_add(u64::from(cycles));
                 StepResult {
                     cycles,
-                    broke_block: insn.is_terminator() || self.halted || self.trap_pending,
+                    broke_block: insn.is_terminator()
+                        || self.halted
+                        || self.trap_pending
+                        || self.dirty_overflow,
                 }
             }
             Err(fault) => {
@@ -1667,7 +1677,8 @@ impl X86State {
                 Ok(3)
             }
             0xFB => {
-                // STI
+                // STI: unconditionally arms the 1-instruction interrupt shadow (even if IF was
+                // already set, matching real 8086/286/386 silicon `STI; HLT` / `STI; IRET`).
                 if self.is_v86() {
                     if self.iopl() < 3 {
                         return Err(X86Fault::GeneralProtection(0));
@@ -1675,11 +1686,8 @@ impl X86State {
                 } else if self.is_pm() && self.cpl > self.iopl() {
                     return Err(X86Fault::GeneralProtection(0));
                 }
-                let was_clear = !self.flag(eflags::IF);
                 self.set_flag(eflags::IF, true);
-                if was_clear {
-                    self.inhibit_irq = 2;
-                }
+                self.inhibit_irq = 2;
                 Ok(3)
             }
             0xFC => {
@@ -2161,16 +2169,7 @@ impl X86State {
                             bus.write16(dst_phys.wrapping_add(i << 1), v);
                         }
                     }
-                    let p_start = dst_phys & !0xFFF;
-                    let p_end = dst_phys.wrapping_add(total_bytes - 1) & !0xFFF;
-                    let mut p = p_start;
-                    loop {
-                        self.record_dirty_phys(p);
-                        if p == p_end || self.dirty_overflow {
-                            break;
-                        }
-                        p = p.wrapping_add(4096);
-                    }
+                    self.mark_smc_range(dst_phys, total_bytes);
                     self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
                     self.set_reg16(reg::CX, (count - chunk) as u16);
                     if chunk < count {
@@ -2199,16 +2198,7 @@ impl X86State {
                                 bus.write16(dst_phys.wrapping_add(i << 1), v);
                             }
                         }
-                        let p_start = dst_phys & !0xFFF;
-                        let p_end = dst_phys.wrapping_add(total_bytes - 1) & !0xFFF;
-                        let mut p = p_start;
-                        loop {
-                            self.record_dirty_phys(p);
-                            if p == p_end || self.dirty_overflow {
-                                break;
-                            }
-                            p = p.wrapping_add(4096);
-                        }
+                        self.mark_smc_range(dst_phys, total_bytes);
                         self.set_reg16(reg::SI, si.wrapping_add(total_bytes) as u16);
                         self.set_reg16(reg::DI, di.wrapping_add(total_bytes) as u16);
                         self.set_reg16(reg::CX, (count - chunk) as u16);

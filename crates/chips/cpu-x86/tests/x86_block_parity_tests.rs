@@ -771,3 +771,132 @@ fn test_three_way_parity_rep_stos_movs_fastpath_and_bios_rom_trap() {
     assert_eq!(interp.state.reg16(reg::AX), 0x5B5B);
     assert_eq!(&b0.ram[0x2200..0x2240], &[0x5Au8; 64]);
 }
+
+#[cfg(feature = "jit-wasm")]
+#[test]
+fn test_dos01_hle_int_trap_and_dma_smc_invalidation_across_interp_stage1_stage2a() {
+    use wasmulator_cpu_x86::{CpuX86, WasmJitExecutor};
+
+    // Simulates a 2-stage DOS MBR -> VBR chainload over 0000:7C00:
+    // - Stage 1 (MBR at 0000:7C00) runs a hot loop (promoting 0x7C00 into Stage 1 & Stage 2A WASM JIT),
+    //   then jumps to a loader at 0000:0600 which invokes `INT 13h` (HLE `on_bios_int`).
+    // - `on_bios_int(0x13)` overwrites `ram[0x7C00..0x7C10]` with VBR code (`MOV AX, 0xBEEF; HLT`)
+    //   and calls `cpu.mark_smc_range(0x7C00, 512)`.
+    // - The loader immediately jumps back to `0000:7C00` IN THE SAME `step_block` call!
+    // - All executors MUST execute the new VBR (`AX = 0xBEEF`), never stale cached MBR code.
+    #[derive(Clone)]
+    struct MbrBus {
+        ram: Vec<u8>,
+        vbr_loaded: bool,
+    }
+
+    impl X86Bus for MbrBus {
+        fn read8(&mut self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0)
+        }
+        fn write8(&mut self, phys_addr: u32, val: u8) {
+            if let Some(slot) = self.ram.get_mut(phys_addr as usize) {
+                *slot = val;
+            }
+        }
+        fn peek8(&self, phys_addr: u32) -> u8 {
+            self.ram.get(phys_addr as usize).copied().unwrap_or(0)
+        }
+        fn on_bios_int(&mut self, vector: u8, cpu: &mut wasmulator_cpu_x86::X86State) -> bool {
+            if vector == 0x13 {
+                // Overwrite 0x7C00 with VBR: `MOV AX, 0xBEEF; HLT`
+                self.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0xEF, 0xBE, 0xF4]);
+                self.vbr_loaded = true;
+                cpu.mark_smc_range(0x7C00, 512);
+                true
+            } else {
+                false
+            }
+        }
+        fn on_bios_trap(
+            &mut self,
+            _cs: u16,
+            _ip: u32,
+            cpu: &mut wasmulator_cpu_x86::X86State,
+        ) -> bool {
+            // Overwrite 0x7C00 via HLE trap with `MOV AX, 0xCAFE; HLT`
+            self.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0xFE, 0xCA, 0xF4]);
+            cpu.mark_smc_page(0x7C00);
+            true
+        }
+    }
+
+    // MBR at 0000:7C00: hot loop `DEC CX; JNZ 0x7C00; JMP 0x0600`
+    // 0x7C00: 49          DEC CX
+    // 0x7C01: 75 FD       JNZ -3 (-> 0x7C00)
+    // 0x7C03: E9 FA 89    JMP rel16 (0x0600 - 0x7C06 = 0x89FA)
+    // Loader at 0000:0600: `INT 13h; JMP 0x7C00`
+    let mut bus = MbrBus {
+        ram: vec![0u8; 0x20000],
+        vbr_loaded: false,
+    };
+    bus.ram[0x7C00..0x7C06].copy_from_slice(&[0x49, 0x75, 0xFD, 0xE9, 0xFA, 0x89]);
+    // 0x0600: CD 13 (INT 13h); E9 FB 75 (JMP 0x7C00: 0x7C00 - 0x0605 = 0x75FB)
+    bus.ram[0x0600..0x0605].copy_from_slice(&[0xCD, 0x13, 0xE9, 0xFB, 0x75]);
+
+    let init = |s: &mut wasmulator_cpu_x86::X86State| {
+        for seg_i in 0..6 {
+            s.segs[seg_i] = SegmentReg::new_real(0);
+        }
+        s.segs[seg::CS] = SegmentReg::new_real_code(0);
+        s.eip = 0x7C00;
+        s.set_reg16(reg::CX, 16);
+        s.set_reg16(reg::SP, 0x7000);
+    };
+
+    let mut interp = X86InterpreterCpu::new(CpuModel::I80386);
+    let mut stage1 = X86Cpu::new(CpuModel::I80386);
+    let mut stage2a = CpuX86 {
+        state: wasmulator_cpu_x86::X86State::new(CpuModel::I80386),
+        executor: WasmJitExecutor::with_hot_threshold(2),
+    };
+    init(&mut interp.state);
+    init(&mut stage1.state);
+    init(&mut stage2a.state);
+
+    let mut b0 = bus.clone();
+    let mut b1 = bus.clone();
+    let mut b2 = bus;
+
+    let c0 = interp.step_block(&mut b0, 2000);
+    let c1 = stage1.step_block(&mut b1, 2000);
+    let c2 = stage2a.step_block(&mut b2, 2000);
+
+    assert_eq!(c0, c1);
+    assert_eq!(c0, c2);
+    assert!(interp.state.halted && stage1.state.halted && stage2a.state.halted);
+    assert_eq!(interp.state.reg16(reg::AX), 0xBEEF);
+    assert_eq!(stage1.state.reg16(reg::AX), 0xBEEF);
+    assert_eq!(stage2a.state.reg16(reg::AX), 0xBEEF);
+
+    // Also test pre-slice external DMA write + mark_smc_page before step_block!
+    b1.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0x34, 0x12, 0xF4]); // MOV AX, 0x1234; HLT
+    b2.ram[0x7C00..0x7C04].copy_from_slice(&[0xB8, 0x34, 0x12, 0xF4]);
+    stage1.state.halted = false;
+    stage1.state.eip = 0x7C00;
+    stage1.state.mark_smc_page(0x7C00);
+    stage2a.state.halted = false;
+    stage2a.state.eip = 0x7C00;
+    stage2a.state.mark_smc_page(0x7C00);
+    stage1.step_block(&mut b1, 200);
+    stage2a.step_block(&mut b2, 200);
+    assert_eq!(stage1.state.reg16(reg::AX), 0x1234);
+    assert_eq!(stage2a.state.reg16(reg::AX), 0x1234);
+
+    // Also test HLE trap (`0xC4 0xC4`) with `mark_smc_page`!
+    b1.ram[0x0700..0x0705].copy_from_slice(&[0xC4, 0xC4, 0xE9, 0xFB, 0x74]); // trap; JMP 0x7C00
+    b2.ram[0x0700..0x0705].copy_from_slice(&[0xC4, 0xC4, 0xE9, 0xFB, 0x74]);
+    stage1.state.halted = false;
+    stage1.state.eip = 0x0700;
+    stage2a.state.halted = false;
+    stage2a.state.eip = 0x0700;
+    stage1.step_block(&mut b1, 200);
+    stage2a.step_block(&mut b2, 200);
+    assert_eq!(stage1.state.reg16(reg::AX), 0xCAFE);
+    assert_eq!(stage2a.state.reg16(reg::AX), 0xCAFE);
+}

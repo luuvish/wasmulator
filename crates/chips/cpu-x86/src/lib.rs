@@ -128,15 +128,19 @@ impl<E: BlockExecutor> CpuX86<E> {
     /// 4 KiB physical pages in the block cache.
     #[inline]
     pub fn step_budgeted<B: X86Bus>(&mut self, bus: &mut B, max_cycles: u32) -> StepResult {
-        let res = self.state.step_one_budgeted(bus, max_cycles);
-        if self.state.dirty_overflow {
-            self.executor.invalidate_all();
-        } else {
-            for i in 0..usize::from(self.state.dirty_page_count) {
-                self.executor.invalidate_page(self.state.dirty_pages[i]);
-            }
+        if self.state.has_dirty_pages() {
+            self.flush_dirty_pages();
         }
+        let res = self.state.step_one_budgeted(bus, max_cycles);
+        self.flush_dirty_pages();
         res
+    }
+
+    /// Flush any SMC dirty pages accumulated on [`Self::state`] (e.g. via [`X86State::mark_smc_page`],
+    /// [`X86State::mark_smc_range`], or [`X86State::mark_smc_all`]) into the active [`BlockExecutor`].
+    #[inline]
+    pub fn flush_dirty_pages(&mut self) {
+        self.state.flush_smc_to(&mut self.executor);
     }
 
     /// Execute up to/at least `max_cycles` using the active [`BlockExecutor`].
@@ -151,6 +155,28 @@ impl<E: BlockExecutor> CpuX86<E> {
     #[inline]
     pub fn invalidate_page(&mut self, phys_addr: u32) {
         self.executor.invalidate_page(phys_addr);
+    }
+
+    /// Invalidate cached blocks overlapping physical range `[phys_addr, phys_addr + len)`.
+    #[inline]
+    pub fn invalidate_range(&mut self, phys_addr: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let first_page = phys_addr & !0xFFF;
+        let last_page = phys_addr.saturating_add(len - 1) & !0xFFF;
+        if (last_page.saturating_sub(first_page) >> 12) >= 16 {
+            self.executor.invalidate_all();
+            return;
+        }
+        let mut page = first_page;
+        loop {
+            self.executor.invalidate_page(page);
+            if page == last_page {
+                break;
+            }
+            page = page.wrapping_add(4096);
+        }
     }
 
     /// Invalidate all cached blocks.

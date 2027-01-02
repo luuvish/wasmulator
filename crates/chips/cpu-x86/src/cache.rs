@@ -332,16 +332,21 @@ impl DecodedBlockCache {
         &self.entries[slot_idx]
     }
 
-    /// Apply SMC dirty-page invalidations recorded by `state` during the last instruction.
+    /// Apply SMC dirty-page invalidations recorded by `state` during the last instruction
+    /// (or externally via `mark_smc_*`) and clear them.
     /// Returns `true` if `block_phys_page` itself was modified (forcing immediate block exit).
     #[inline]
-    fn process_dirty_pages(&mut self, state: &X86State, block_phys_page: u32) -> bool {
+    fn process_dirty_pages(&mut self, state: &mut X86State, block_phys_page: u32) -> bool {
         if state.dirty_overflow {
             self.invalidate_all();
+            state.clear_dirty_pages();
             return true;
         }
-        let mut self_mod = false;
         let count = usize::from(state.dirty_page_count);
+        if count == 0 {
+            return false;
+        }
+        let mut self_mod = false;
         for i in 0..count {
             let p = state.dirty_pages[i];
             self.invalidate_page(p);
@@ -349,6 +354,7 @@ impl DecodedBlockCache {
                 self_mod = true;
             }
         }
+        state.clear_dirty_pages();
         self_mod
     }
 }
@@ -360,6 +366,9 @@ impl BlockExecutor for DecodedBlockCache {
         bus: &mut B,
         max_cycles: u32,
     ) -> u32 {
+        if state.has_dirty_pages() {
+            let _ = self.process_dirty_pages(state, u32::MAX);
+        }
         if max_cycles == 0 {
             return 0;
         }
@@ -377,6 +386,7 @@ impl BlockExecutor for DecodedBlockCache {
             // 1. O(1) HLT idle-cycle fusion (matching InterpreterExecutor exactly).
             if state.halted {
                 if let Some(c) = state.check_pending_interrupt(bus) {
+                    let _ = self.process_dirty_pages(state, u32::MAX);
                     elapsed = elapsed.saturating_add(c);
                     if bus.should_yield() {
                         break;
@@ -392,6 +402,7 @@ impl BlockExecutor for DecodedBlockCache {
 
             // 2. Check pending interrupts/traps before entering a block.
             if let Some(c) = state.check_pending_interrupt(bus) {
+                let _ = self.process_dirty_pages(state, u32::MAX);
                 elapsed = elapsed.saturating_add(c);
                 if bus.should_yield() {
                     break;
@@ -485,6 +496,7 @@ impl BlockExecutor for DecodedBlockCache {
                 }
                 if op_i > 0 {
                     if let Some(c) = state.check_pending_interrupt(bus) {
+                        let _ = self.process_dirty_pages(state, u32::MAX);
                         elapsed = elapsed.saturating_add(c);
                         if bus.should_yield() {
                             return elapsed;

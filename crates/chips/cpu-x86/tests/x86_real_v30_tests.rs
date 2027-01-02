@@ -1494,3 +1494,103 @@ fn rep_string_preempted_by_irq_between_slices_with_block_parity() {
         assert_eq!(v, 0xBEEF, "word {w} mismatch after IRQ preemption");
     }
 }
+
+#[test]
+fn test_dos26_popf_tf_1_to_0_db_and_sti_shadow_when_if_already_set() {
+    // 1. POPF clearing TF `1 -> 0` must STILL raise single-step #DB (INT 1) immediately after POPF!
+    {
+        let mut bus = FlatBus::new(0x20000);
+        // IVT[1] (#DB) -> 0000:0500 (`INC BX; IRET`)
+        bus.load(4, &[0x00, 0x05, 0x00, 0x00]);
+        bus.load(0x0500, &[0x43, 0xCF]); // INC BX; IRET
+
+        // Program at 0000:1000:
+        //   PUSH 0x0002 (TF=0)
+        //   POPF        (executed while TF=1 -> clears TF 1->0, MUST raise #DB before NOP!)
+        //   NOP         (executed after #DB IRET with TF=0 -> NO further #DB!)
+        //   HLT
+        bus.load(
+            0x1000,
+            &[
+                0xB8, 0x02, 0x00, // MOV AX, 0x0002 (TF=0)
+                0x50, // PUSH AX
+                0x9D, // POPF (at IP=0x1004)
+                0x90, // NOP  (at IP=0x1005)
+                0xF4, // HLT
+            ],
+        );
+
+        let mut cpu = setup_real(CpuModel::I80386, 0, 0x1000);
+        cpu.state.set_reg16(reg::BX, 0);
+        // Start with TF=0 for MOV AX / PUSH AX, then enable TF=1 right before POPF.
+        cpu.step(&mut bus); // MOV AX, 0x0002
+        cpu.step(&mut bus); // PUSH AX
+        assert_eq!(cpu.state.eip, 0x1004);
+        cpu.state.set_flag(eflags::TF, true);
+
+        // Execute POPF (TF 1 -> 0): flag becomes 0, trap_pending must become true!
+        cpu.step(&mut bus);
+        assert!(!cpu.state.flag(eflags::TF), "POPF must clear TF to 0");
+        assert!(
+            cpu.state.trap_pending,
+            "POPF clearing TF 1->0 must preserve prev_tf and arm #DB"
+        );
+
+        // Next step dispatches #DB to 0000:0500!
+        cpu.step(&mut bus);
+        assert_eq!(cpu.state.eip, 0x0500);
+        cpu.step(&mut bus); // INC BX -> BX = 1
+        cpu.step(&mut bus); // IRET -> back to 0x1005 (NOP) with TF=0
+        assert_eq!(cpu.state.eip, 0x1005);
+        assert_eq!(cpu.state.reg16(reg::BX), 1);
+
+        cpu.step(&mut bus); // NOP (TF=0 -> no more #DB)
+        assert!(!cpu.state.trap_pending);
+        cpu.step(&mut bus); // HLT
+        assert!(cpu.state.halted);
+        assert_eq!(cpu.state.reg16(reg::BX), 1);
+    }
+
+    // 2. STI executed when IF is ALREADY 1 must STILL create a 1-instruction IRQ shadow!
+    {
+        let mut bus = FlatBus::new(0x20000);
+        // IVT[0x20] -> 0000:0700 (`MOV DX, 0xCAFE; IRET`)
+        bus.load(0x20 * 4, &[0x00, 0x07, 0x00, 0x00]);
+        bus.load(0x0700, &[0xBA, 0xFE, 0xCA, 0xCF]);
+
+        bus.load(
+            0x1000,
+            &[
+                0xFB, // STI (with IF ALREADY 1!)
+                0xB9, 0x34, 0x12, // MOV CX, 0x1234 (must execute BEFORE pending IRQ 0x20!)
+                0x90, // NOP (IRQ 0x20 fires here!)
+                0xF4, // HLT
+            ],
+        );
+        let mut cpu = setup_real(CpuModel::I80386, 0, 0x1000);
+        cpu.state.set_reg16(reg::DX, 0);
+        cpu.state.set_flag(eflags::IF, true); // IF ALREADY 1!
+
+        // Step 1: STI with IF=1 arms shadow (inhibit_irq = 2 -> decremented to 1).
+        cpu.step(&mut bus);
+        assert!(cpu.state.flag(eflags::IF));
+        assert_eq!(cpu.state.inhibit_irq, 1);
+
+        // Queue maskable IRQ right after STI.
+        bus.irq_queue.push(0x20);
+
+        // Step 2: MOV CX, 0x1234 MUST execute under STI shadow before IRQ fires!
+        cpu.step(&mut bus);
+        assert_eq!(cpu.state.reg16(reg::CX), 0x1234);
+        assert_eq!(cpu.state.reg16(reg::DX), 0);
+        assert_eq!(cpu.state.eip, 0x1004);
+        assert_eq!(cpu.state.inhibit_irq, 0);
+
+        // Step 3: Now IRQ 0x20 fires before NOP!
+        cpu.step(&mut bus);
+        assert_eq!(cpu.state.eip, 0x0700);
+        cpu.step(&mut bus); // MOV DX, 0xCAFE
+        cpu.step(&mut bus); // IRET
+        assert_eq!(cpu.state.reg16(reg::DX), 0xCAFE);
+    }
+}

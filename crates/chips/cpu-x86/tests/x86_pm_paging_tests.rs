@@ -1043,3 +1043,137 @@ fn test_80386_dos_fmtowns_ac_detect_pm_hle_hooks_v86_int3_and_unreal_mode() {
         );
     }
 }
+
+#[test]
+fn test_dos25_outer_ring_iret_and_retf_invalid_ss_raise_gp_while_tss_ss_raises_ts() {
+    // GDT:
+    //   0x08: Ring 0 32-bit code (base=0, limit=4G)
+    //   0x10: Ring 0 32-bit data (base=0, limit=4G)
+    //   0x18: Ring 3 32-bit code (DPL=3, base=0, limit=4G) -> sel 0x1B
+    //   0x20: Ring 3 32-bit read-only data (DPL=3, NOT writable! access=0xF0) -> sel 0x23
+    //   0x28: 32-bit TSS at 0x2000 (limit=0x67)
+    // IDT:
+    //   Vector 10 (#TS) -> 0x08:0x5000 (`MOV EAX, 10; HLT`)
+    //   Vector 13 (#GP) -> 0x08:0x5100 (`MOV EAX, 13; HLT`)
+    let build_base = || {
+        let mut bus = PmBus::new(0x40000);
+        bus.w64(0x1008, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0));
+        bus.w64(0x1010, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0));
+        bus.w64(0x1018, make_seg_desc(0, 0xF_FFFF, 0xFA, 0xC0));
+        bus.w64(0x1020, make_seg_desc(0, 0xF_FFFF, 0xF0, 0xC0)); // read-only data DPL=3
+        bus.w64(0x1028, make_seg_desc(0x2000, 0x0067, 0x89, 0x00));
+        bus.w64(0x1800 + 10 * 8, make_gate_desc(0x0008, 0x5000, 0, 0x8E));
+        bus.w64(0x1800 + 13 * 8, make_gate_desc(0x0008, 0x5100, 0, 0x8E));
+        bus.w64(0x1800 + 0x30 * 8, make_gate_desc(0x0008, 0x5200, 0, 0xEE)); // Ring-3 callable INT 30h
+        bus.load(0x5000, &[0xB8, 10, 0, 0, 0, 0xF4]); // MOV EAX, 10; HLT
+        bus.load(0x5100, &[0xB8, 13, 0, 0, 0, 0xF4]); // MOV EAX, 13; HLT
+        bus.load(0x5200, &[0xB8, 0x30, 0, 0, 0, 0xF4]);
+        bus
+    };
+
+    // 1. Ring 0 -> Ring 3 IRETD with null SS (0x0000) and read-only SS (0x0023) -> MUST raise #GP (13)!
+    for (bad_ss, expected_err) in [(0x0000u32, 0u32), (0x0023u32, 0x0020u32)] {
+        let mut bus = build_base();
+        bus.load(0x3000, &[0xCF]); // IRETD
+                                   // Stack frame at ESP=0x8000: [EIP, CS=0x1B, EFLAGS=0x0002, ESP3=0x7000, SS3=bad_ss]
+        bus.w32(0x8000, 0x4000);
+        bus.w32(0x8004, 0x001B);
+        bus.w32(0x8008, 0x0002);
+        bus.w32(0x800C, 0x7000);
+        bus.w32(0x8010, bad_ss);
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        cpu.state.gdtr = DescriptorTableReg::new(0x1000, 0x30);
+        cpu.state.idtr = DescriptorTableReg::new(0x1800, 0x07FF);
+        cpu.state.cr0 = cr0::PE | cr0::ET;
+        cpu.state.cpl = 0;
+        cpu.state.segs[seg::CS] =
+            SegmentReg::from_descriptor(0x08, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0), true);
+        cpu.state.segs[seg::SS] =
+            SegmentReg::from_descriptor(0x10, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0), true);
+        cpu.state.segs[seg::DS] = cpu.state.segs[seg::SS];
+        cpu.state.eip = 0x3000;
+        cpu.state.set_reg32(reg::ESP, 0x8000);
+
+        for _ in 0..8 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert_eq!(
+            cpu.state.reg32(reg::EAX),
+            13,
+            "Ring 0 -> Ring 3 IRETD with invalid SS=0x{bad_ss:04X} must raise #GP (13), not #TS"
+        );
+        let pushed_err = bus.r32(cpu.state.reg32(reg::ESP));
+        assert_eq!(pushed_err, expected_err);
+    }
+
+    // 2. Ring 0 -> Ring 3 RETF (0xCB) with invalid SS=0x0023 -> MUST raise #GP (13)!
+    {
+        let mut bus = build_base();
+        bus.load(0x3000, &[0xCB]); // RETF (32-bit)
+        bus.w32(0x8000, 0x4000); // EIP
+        bus.w32(0x8004, 0x001B); // CS (RPL=3)
+        bus.w32(0x8008, 0x7000); // outer ESP
+        bus.w32(0x800C, 0x0023); // invalid outer SS (read-only)
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        cpu.state.gdtr = DescriptorTableReg::new(0x1000, 0x30);
+        cpu.state.idtr = DescriptorTableReg::new(0x1800, 0x07FF);
+        cpu.state.cr0 = cr0::PE | cr0::ET;
+        cpu.state.cpl = 0;
+        cpu.state.segs[seg::CS] =
+            SegmentReg::from_descriptor(0x08, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0), true);
+        cpu.state.segs[seg::SS] =
+            SegmentReg::from_descriptor(0x10, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0), true);
+        cpu.state.segs[seg::DS] = cpu.state.segs[seg::SS];
+        cpu.state.eip = 0x3000;
+        cpu.state.set_reg32(reg::ESP, 0x8000);
+
+        for _ in 0..8 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert_eq!(
+            cpu.state.reg32(reg::EAX),
+            13,
+            "Ring 0 -> Ring 3 RETF with invalid SS must raise #GP (13), not #TS"
+        );
+    }
+
+    // 3. Contrast: Ring 3 -> Ring 0 INT 30h with invalid SS0=0x0023 inside TSS -> MUST still raise #TS (10)!
+    {
+        let mut bus = build_base();
+        bus.w32(0x2000 + 4, 0x8800); // TSS.ESP0
+        bus.w16(0x2000 + 8, 0x0023); // TSS.SS0 = invalid for Ring 0!
+        bus.load(0x4000, &[0xCD, 0x30]); // INT 30h in Ring 3
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        cpu.state.gdtr = DescriptorTableReg::new(0x1000, 0x30);
+        cpu.state.idtr = DescriptorTableReg::new(0x1800, 0x07FF);
+        cpu.state.cr0 = cr0::PE | cr0::ET;
+        cpu.state.cpl = 0;
+        cpu.state.load_tr(&mut bus, 0x28).expect("LTR");
+        // Verify direct deliver_interrupt returns Err(InvalidTss(0x20)) when loading bad SS0 from TSS!
+        cpu.state.cpl = 3;
+        cpu.state.segs[seg::CS] =
+            SegmentReg::from_descriptor(0x1B, make_seg_desc(0, 0xF_FFFF, 0xFA, 0xC0), true);
+        cpu.state.segs[seg::SS] =
+            SegmentReg::from_descriptor(0x10, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0), true);
+        cpu.state.eip = 0x4000;
+        cpu.state.set_reg32(reg::ESP, 0x7000);
+
+        let res = cpu.state.deliver_interrupt(&mut bus, 0x30, true, None);
+        assert_eq!(
+            res,
+            Err(X86Fault::InvalidTss(0x0020)),
+            "TSS SS0 load failure must still raise #TS (10)"
+        );
+    }
+}

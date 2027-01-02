@@ -477,23 +477,32 @@ pub fn exec_x87<B: X86Bus>(
             }
             Ok(26)
         }
-        // ---- 0xDC register: ST(i) op ST(0) (note reversed SUB/DIV encoding!) ----
+        // ---- 0xDC register: ST(i) op ST(0) + undocumented FCOM/FCOMP ST(0), ST(i) aliases ----
         (0xDC, None) => {
             let st0 = cpu.fpu.read_st(0);
             let sti = cpu.fpu.read_st(rm);
-            // Intel encoding: DC E0..E7 is FSUBR ST(i), ST(0) = ST(0) - ST(i);
-            // DC E8..EF is FSUB ST(i), ST(0) = ST(i) - ST(0);
-            // DC F0..F7 is FDIVR ST(i), ST(0) = ST(0) / ST(i);
-            // DC F8..FF is FDIV ST(i), ST(0) = ST(i) / ST(0).
-            let mapped_op = match reg_op {
-                4 => 5,
-                5 => 4,
-                6 => 7,
-                7 => 6,
-                x => x,
-            };
-            if let Some(res) = cpu.fpu.exec_arith(mapped_op, sti, st0) {
-                cpu.fpu.set_st(rm, res);
+            if reg_op == 2 || reg_op == 3 {
+                // Undocumented 8087/287/387 aliases:
+                // DC D0..D7 = FCOM ST(0), ST(i); DC D8..DF = FCOMP ST(0), ST(i).
+                let _ = cpu.fpu.exec_arith(reg_op, st0, sti);
+                if reg_op == 3 {
+                    cpu.fpu.pop();
+                }
+            } else {
+                // Intel encoding: DC E0..E7 is FSUBR ST(i), ST(0) = ST(0) - ST(i);
+                // DC E8..EF is FSUB ST(i), ST(0) = ST(i) - ST(0);
+                // DC F0..F7 is FDIVR ST(i), ST(0) = ST(0) / ST(i);
+                // DC F8..FF is FDIV ST(i), ST(0) = ST(i) / ST(0).
+                let mapped_op = match reg_op {
+                    4 => 5,
+                    5 => 4,
+                    6 => 7,
+                    7 => 6,
+                    x => x,
+                };
+                if let Some(res) = cpu.fpu.exec_arith(mapped_op, sti, st0) {
+                    cpu.fpu.set_st(rm, res);
+                }
             }
             Ok(18)
         }
@@ -618,6 +627,12 @@ pub fn exec_x87<B: X86Bus>(
                 }
                 cpu.fpu.set_cc(c3, c2, false, c0);
                 cpu.fpu.pop();
+                cpu.fpu.pop();
+            } else if reg_op == 2 {
+                // Undocumented alias: DE D0..D7 = FCOMP ST(0), ST(i).
+                let st0 = cpu.fpu.read_st(0);
+                let sti = cpu.fpu.read_st(rm);
+                let _ = cpu.fpu.exec_arith(2, st0, sti);
                 cpu.fpu.pop();
             } else {
                 let st0 = cpu.fpu.read_st(0);
@@ -860,6 +875,9 @@ fn exec_d9_reg(cpu: &mut X86State, modrm: u8) -> CpuResult<()> {
             // FPREM1 (IEEE)
             let a = fpu.read_st(0);
             let b = fpu.read_st(1);
+            if a.is_inf() || b.is_zero() || a.is_snan() || b.is_snan() {
+                fpu.set_exception(sw::IE);
+            }
             let (rem, q, complete) = a.partial_rem(b, true);
             fpu.set_st(0, rem);
             fpu.set_cc((q & 2) != 0, !complete, (q & 1) != 0, (q & 4) != 0);
@@ -878,6 +896,9 @@ fn exec_d9_reg(cpu: &mut X86State, modrm: u8) -> CpuResult<()> {
             // FPREM (truncated)
             let a = fpu.read_st(0);
             let b = fpu.read_st(1);
+            if a.is_inf() || b.is_zero() || a.is_snan() || b.is_snan() {
+                fpu.set_exception(sw::IE);
+            }
             let (rem, q, complete) = a.partial_rem(b, false);
             fpu.set_st(0, rem);
             fpu.set_cc((q & 2) != 0, !complete, (q & 1) != 0, (q & 4) != 0);

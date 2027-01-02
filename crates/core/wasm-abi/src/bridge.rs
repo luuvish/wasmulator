@@ -391,6 +391,7 @@ impl<M: Machine> WasmMachineBridge<M> {
 
     pub fn mount_firmware(&mut self, slot_id: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
         self.machine.mount_firmware(slot_id, bytes)?;
+        self.rewind.clear();
         self.memory_epoch();
         Ok(())
     }
@@ -2137,6 +2138,149 @@ mod tests {
                     .unwrap()
             ),
             0xDEAD_BEEF
+        );
+    }
+
+    #[test]
+    fn mount_firmware_clears_stale_rewind_history() {
+        static FW_DESC: SystemDescriptor = SystemDescriptor {
+            id: SystemId::Mcd,
+            display_name: "MOCK-FW-REWIND",
+            native_fps_num: 60,
+            native_fps_den: 1,
+            displays: &[DisplayDescriptor {
+                id: 0,
+                label: "Main",
+                max_width: 320,
+                max_height: 240,
+                par_num: 1,
+                par_den: 1,
+                aspect_num: 4,
+                aspect_den: 3,
+                touch_capable: false,
+            }],
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+
+        struct MockFirmwareMachine {
+            frame: u64,
+            bios_mounted: bool,
+        }
+
+        impl Machine for MockFirmwareMachine {
+            fn descriptor(&self) -> &'static SystemDescriptor {
+                &FW_DESC
+            }
+            fn reset(&mut self, _: ResetKind) {
+                self.frame = 0;
+            }
+            fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+                self.frame += 1;
+                if ctx.present_video {
+                    ctx.video.present(
+                        0,
+                        320,
+                        240,
+                        PixelFormat::Rgba8888,
+                        InterlaceField::Progressive,
+                    );
+                }
+                Ok(FrameStats {
+                    cycles_executed: 1000,
+                    instructions_executed: 250,
+                    frame_number: self.frame,
+                    audio_frames_produced: 0,
+                    gpu_command_bytes: 0,
+                    video_updated: ctx.present_video,
+                    persistent_dirty: false,
+                    rumble: [[0; 2]; 4],
+                })
+            }
+            fn step_cycles(
+                &mut self,
+                _: u32,
+                _: &mut FrameContext<'_>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn step_instruction(
+                &mut self,
+                _: &mut FrameContext<'_>,
+                _: Option<&mut dyn DebugProbe>,
+            ) -> Result<StepStats, CoreError> {
+                Ok(StepStats::default())
+            }
+            fn mount_media(&mut self, _: u8, _: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn eject_media(&mut self, _: u8) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn mount_firmware(&mut self, slot_id: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
+                if slot_id != "mcd-bios-us" || bytes.is_empty() {
+                    return Err(CoreError::InvalidMedia(String::from("bad firmware")));
+                }
+                self.bios_mounted = true;
+                self.reset(ResetKind::Hard);
+                Ok(())
+            }
+            fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+                let mut b = [0u8; 9];
+                b[0..8].copy_from_slice(&self.frame.to_le_bytes());
+                b[8] = u8::from(self.bios_mounted);
+                writer.write_section_bytes("FW_META", 1, &b)?;
+                Ok(())
+            }
+            fn load_state(&mut self, reader: &mut SaveStateReader) -> Result<(), CoreError> {
+                reader.expect_system(SystemId::Mcd, 1)?;
+                let (_, b) = reader.read_section_bytes("FW_META")?;
+                self.frame = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                self.bios_mounted = b[8] != 0;
+                Ok(())
+            }
+            fn take_dirty_pages(&mut self, out: &mut [u64]) {
+                out.fill(0);
+            }
+            fn sync_cheats(&mut self, _: &CheatTable) {}
+            fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut bridge = WasmMachineBridge::new(
+            MockFirmwareMachine {
+                frame: 0,
+                bios_mounted: false,
+            },
+            1,
+        );
+        for _ in 0..10 {
+            bridge.run_frame(0.5, true).unwrap();
+        }
+        assert!(bridge.rewind_stats().total_frames_rewindable > 0);
+        assert!(bridge.rewind_stats().keyframes_stored > 0);
+
+        // Failing mount_firmware must leave existing rewind snapshots intact.
+        assert!(bridge
+            .mount_firmware("invalid-slot", vec![1, 2, 3])
+            .is_err());
+        assert!(bridge.rewind_stats().total_frames_rewindable > 0);
+
+        // Successful BYO BIOS mount must clear all pre-BIOS rewind snapshots cleanly.
+        bridge
+            .mount_firmware("mcd-bios-us", [0x4E, 0x71].repeat(64))
+            .unwrap();
+        assert!(bridge.machine().bios_mounted);
+        assert_eq!(bridge.rewind_stats().total_frames_rewindable, 0);
+        assert_eq!(bridge.rewind_stats().keyframes_stored, 0);
+        assert!(
+            bridge.rewind_frames(1).is_err(),
+            "stale pre-BIOS rewind snapshots must not survive mount_firmware"
         );
     }
 }

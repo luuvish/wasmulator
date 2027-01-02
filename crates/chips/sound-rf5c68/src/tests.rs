@@ -852,3 +852,91 @@ fn golden_polyphonic_deterministic_stream_and_interleaved_buffers() {
     }
     assert_eq!(fnv, replay_fnv);
 }
+
+#[test]
+fn loop_event_mask_tracks_ff_sentinel_one_shot_park_bank_wrap_and_snapshot() {
+    let mut chip = Rf5c68::new_fmtowns_8mhz();
+    assert_eq!(chip.peek_loop_event_mask(), 0);
+    assert_eq!(chip.take_loop_event_mask(), 0);
+
+    chip.write_reg(reg::CTRL, reg::CTRL_ENABLE | reg::CTRL_CHANNEL_SELECT);
+
+    // 1. Looping channel (ch 0): 3 samples at 0x0100..0x0102 + $FF at 0x0103, LS = 0x0100.
+    chip.write_wave_ram_slice(
+        0x0100,
+        &[0x80 | 10, 0x80 | 20, 0x80 | 30, RF5C68_LOOP_SENTINEL],
+    );
+    setup_channel(&mut chip, 0, 0x20, 0x11, RF5C68_FD_UNITY, 0x0100, 0x01);
+
+    // 2. One-shot channel (ch 2): 2 samples at 0x0200..0x0201 + $FF at 0x0202, LS = 0x0202 ($FF).
+    chip.write_wave_ram_slice(0x0200, &[0x80 | 40, 0x80 | 50, RF5C68_LOOP_SENTINEL]);
+    setup_channel(&mut chip, 2, 0x20, 0x11, RF5C68_FD_UNITY, 0x0202, 0x02);
+
+    // 3. 4 KiB bank boundary crossing channel (ch 5): starts at 0x0FFE -> crosses 0x0FFF->0x1000!
+    // Use $FF at 0x0F00 to jump into 0x0FFE cleanly, or start at page 0x0F with FD=0x8000 (16 B/step).
+    // Even simpler: start at page 0x0F (0x0F00) with FD = 0x8000 (16 B/sample):
+    // 16 samples reach 0x0F00 + 16*16 = 0x1000 -> crosses bank 0 -> bank 1 on sample 15!
+    for addr in 0x0F00u16..=0x1020 {
+        chip.write_wave_ram(addr, 0x80 | 5);
+    }
+    setup_channel(&mut chip, 5, 0x20, 0x11, 0x8000, 0x0F00, 0x0F);
+
+    // Enable ch 0, ch 2, ch 5 (active-low).
+    chip.write_reg(reg::ON_OFF, !((1 << 0) | (1 << 2) | (1 << 5)));
+
+    // Sample 0 & 1: ch0 plays 0x0100..0x0101, ch2 plays 0x0200..0x0201, ch5 in bank 0 -> no events.
+    chip.step_sample_i32();
+    chip.step_sample_i32();
+    assert_eq!(chip.take_loop_event_mask(), 0);
+
+    // Sample 2: ch2 hits $FF at 0x0202 and parks -> bit 2 fires! ch0 plays 0x0102.
+    chip.step_sample_i32();
+    assert_eq!(chip.peek_loop_event_mask(), 1 << 2);
+    assert_eq!(chip.take_loop_event_mask(), 1 << 2);
+    assert_eq!(chip.take_loop_event_mask(), 0);
+
+    // Sample 3: ch0 hits $FF at 0x0103 and loops -> bit 0 fires!
+    // ch2 stays parked at $FF -> MUST NOT re-fire bit 2!
+    chip.step_sample_i32();
+    assert_eq!(chip.take_loop_event_mask(), 1 << 0);
+
+    // Samples 4..15: ch0 loops again on sample 6, 9, 12, 15; ch5 crosses 0x0FF0->0x1000 on sample 15!
+    let mut seen_ch5 = false;
+    let mut ch0_loops = 0u32;
+    for _ in 4..16 {
+        chip.step_sample_i32();
+        let ev = chip.take_loop_event_mask();
+        assert_eq!(ev & (1 << 2), 0, "parked one-shot ch2 must not re-fire IRQ");
+        if (ev & (1 << 0)) != 0 {
+            ch0_loops += 1;
+        }
+        if (ev & (1 << 5)) != 0 {
+            seen_ch5 = true;
+        }
+    }
+    assert_eq!(ch0_loops, 4, "looping ch0 must fire on every $FF loop wrap");
+    assert!(
+        seen_ch5,
+        "ch5 must fire on 4 KiB bank boundary crossing 0x0FFF->0x1000"
+    );
+
+    // Streaming refill on ch2: overwriting parked $FF at 0x0202 re-arms and fires again on 0x0203=$FF!
+    chip.write_wave_ram(0x0202, 0x80 | 60);
+    chip.write_wave_ram(0x0203, RF5C68_LOOP_SENTINEL);
+    chip.step_sample_i32(); // plays 0x0202
+    assert_eq!(chip.take_loop_event_mask() & (1 << 2), 0);
+    chip.step_sample_i32(); // hits 0x0203=$FF -> re-fires bit 2!
+    assert_ne!(chip.take_loop_event_mask() & (1 << 2), 0);
+
+    // SaveState snapshot preserves pending loop_event_mask and parked state bit-exactly.
+    chip.step_sample_i32();
+    let snap = chip.save_snapshot();
+    let mut restored = Rf5c68::new_fmtowns_8mhz();
+    restored.load_snapshot(&snap);
+    assert_eq!(chip, restored);
+    assert_eq!(chip.take_loop_event_mask(), restored.take_loop_event_mask());
+    for _ in 0..8 {
+        assert_eq!(chip.step_sample_i32(), restored.step_sample_i32());
+        assert_eq!(chip.take_loop_event_mask(), restored.take_loop_event_mask());
+    }
+}

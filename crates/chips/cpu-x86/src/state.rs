@@ -732,7 +732,13 @@ impl X86State {
         self.dirty_overflow = false;
     }
 
-    /// Record a physical memory write at `phys_addr` for Stage 1 SMC invalidation.
+    /// True if any physical SMC dirty pages (or bulk overflow) are currently pending flush.
+    #[inline(always)]
+    pub const fn has_dirty_pages(&self) -> bool {
+        self.dirty_overflow || self.dirty_page_count > 0
+    }
+
+    /// Record a physical memory write at `phys_addr` for Stage 1 / Stage 2 SMC invalidation.
     #[inline(always)]
     pub fn record_dirty_phys(&mut self, phys_addr: u32) {
         let page = phys_addr & !0xFFF;
@@ -748,6 +754,53 @@ impl X86State {
         } else {
             self.dirty_overflow = true;
         }
+    }
+
+    /// Mark the 4 KiB physical page containing `phys_addr` dirty for Stage 1 / Stage 2A / Stage 2B
+    /// SMC cache invalidation (for use by HLE BIOS/DOS/PM hooks, DMA transfers, and memory remaps).
+    #[inline(always)]
+    pub fn mark_smc_page(&mut self, phys_addr: u32) {
+        self.record_dirty_phys(phys_addr);
+    }
+
+    /// Mark all 4 KiB physical pages overlapping `[phys_addr, phys_addr + len)` dirty for SMC
+    /// cache invalidation. Saturates in O(1) into a full cache flush (`dirty_overflow = true`)
+    /// when more than 4 distinct pages are dirtied.
+    #[inline]
+    pub fn mark_smc_range(&mut self, phys_addr: u32, len: u32) {
+        if len == 0 || self.dirty_overflow {
+            return;
+        }
+        let first_page = phys_addr & !0xFFF;
+        let last_page = phys_addr.saturating_add(len - 1) & !0xFFF;
+        let mut page = first_page;
+        loop {
+            self.record_dirty_phys(page);
+            if self.dirty_overflow || page == last_page {
+                break;
+            }
+            page = page.wrapping_add(4096);
+        }
+    }
+
+    /// Request full Stage 1 / Stage 2A / Stage 2B SMC block-cache invalidation (e.g., on EMS page
+    /// remaps, ROM/RAM overlay bank switches, or bulk DMA loads).
+    #[inline(always)]
+    pub fn mark_smc_all(&mut self) {
+        self.dirty_overflow = true;
+    }
+
+    /// Flush any pending SMC dirty pages recorded on `self` into `executor` and clear them.
+    #[inline]
+    pub fn flush_smc_to<E: crate::cache::BlockExecutor>(&mut self, executor: &mut E) {
+        if self.dirty_overflow {
+            executor.invalidate_all();
+        } else {
+            for i in 0..usize::from(self.dirty_page_count) {
+                executor.invalidate_page(self.dirty_pages[i]);
+            }
+        }
+        self.clear_dirty_pages();
     }
 
     /// True if the CPU is currently in protected mode (`CR0.PE == 1`).

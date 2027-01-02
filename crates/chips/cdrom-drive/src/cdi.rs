@@ -31,9 +31,8 @@ pub const CDI_V3_VERSION: u32 = 0x8000_0005;
 pub const CDI_V35_VERSION: u32 = 0x8000_0006;
 
 /// 10-byte DiscJuggler per-track synchronization signature (stored twice per track entry).
-pub const CDI_TRACK_START_MARK: [u8; 10] = [
-    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
-];
+pub const CDI_TRACK_START_MARK: [u8; 10] =
+    [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
 
 /// Maximum safety cap for CDI trailing metadata table size (`4 MiB`).
 const MAX_CDI_METADATA_BYTES: u64 = 4 * 1024 * 1024;
@@ -343,7 +342,8 @@ pub fn parse_cdi_header(storage: &mut dyn BlockStorage) -> Result<CdiHeader, CdE
                 }
             }
 
-            let (track_mode, sub_size) = decode_cdi_track_mode(mode_code, sector_size_code, control)?;
+            let (track_mode, sub_size) =
+                decode_cdi_track_mode(mode_code, sector_size_code, control)?;
             let sector_stride = track_mode.sector_size() + sub_size;
             let stored_sectors = if total_length > 0 {
                 total_length
@@ -369,8 +369,8 @@ pub fn parse_cdi_header(storage: &mut dyn BlockStorage) -> Result<CdiHeader, CdE
                 } else {
                     stored_sectors.saturating_sub(effective_pregap)
                 };
-            let data_file_offset = running_file_offset
-                + (effective_pregap as u64) * (sector_stride as u64);
+            let data_file_offset =
+                running_file_offset + (effective_pregap as u64) * (sector_stride as u64);
             let end_lba = start_lba.saturating_add(backed_sectors);
             if end_lba > max_end_lba {
                 max_end_lba = end_lba;
