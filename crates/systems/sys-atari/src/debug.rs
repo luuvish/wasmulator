@@ -26,14 +26,14 @@ pub static ATARI_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
         id: 0,
         name: "RAM",
         base_addr: 0x0000,
-        size: 0x2800, // 2600 RIOT $0080..$00FF + 7800 4 KiB Work RAM $1800..$27FF
+        size: 0x3000, // 2600 RIOT $0080..$00FF + 7800 4 KiB Work RAM $1800..$27FF & mirror $2800..$2FFF
         writable: true,
     },
     MemoryRegionDesc {
         id: 1,
         name: "CART_RAM",
         base_addr: 0x4000,
-        size: 0x4000, // 16 KiB SuperGame EXRAM / DPC+ / 2600 Superchip RAM
+        size: 0x8000, // Up to 32 KiB SuperGame EXRAM / DPC+ 4 KiB / 2600 Superchip/FA/E7 RAM
         writable: true,
     },
     MemoryRegionDesc {
@@ -167,12 +167,12 @@ impl DebugInspector for AtariMachine {
     fn read_memory(&self, region_id: u8, offset: u32, out: &mut [u8]) -> usize {
         let off = offset as usize;
         match region_id {
-            // Region 0: Console Work RAM (`0x0000..=0x27FF`)
+            // Region 0: Console Work RAM (`0x0000..=0x2FFF`, including 7800 mirror `$2800..=$2FFF`)
             0 => {
-                if off >= 0x2800 {
+                if off >= 0x3000 {
                     return 0;
                 }
-                let n = out.len().min(0x2800 - off);
+                let n = out.len().min(0x3000 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
                     let a = off + i;
                     *slot = if !self.bus.in_maria_mode() {
@@ -183,6 +183,8 @@ impl DebugInspector for AtariMachine {
                         }
                     } else if (0x1800..=0x27FF).contains(&a) {
                         self.bus.work_ram[a - 0x1800]
+                    } else if (0x2800..=0x2FFF).contains(&a) {
+                        self.bus.work_ram[0x0800 + (a & 0x07FF)]
                     } else if (0x0040..=0x00FF).contains(&a) || (0x0140..=0x01FF).contains(&a) {
                         self.bus.work_ram[0x0800 + a]
                     } else if (0x0480..=0x04FF).contains(&a) || (0x0580..=0x05FF).contains(&a) {
@@ -193,14 +195,22 @@ impl DebugInspector for AtariMachine {
                 }
                 n
             }
-            // Region 1: Cartridge Expansion RAM (`0x0000..=0x3FFF`)
+            // Region 1: Cartridge Expansion RAM (`ram_2600` on 2600 non-DPC+, else `exram`)
             1 => {
-                let len = self.bus.cart.exram.len();
-                if off >= len {
+                let use_ram_2600 = !self.bus.in_maria_mode()
+                    && !matches!(self.bus.cart.mapper_2600, crate::cart::Mapper2600::DpcPlus);
+                let slice: &[u8] = if use_ram_2600 {
+                    &self.bus.cart.ram_2600[..]
+                } else if !self.bus.in_maria_mode() {
+                    &self.bus.cart.exram[..4096]
+                } else {
+                    &self.bus.cart.exram[..]
+                };
+                if off >= slice.len() {
                     return 0;
                 }
-                let n = out.len().min(len - off);
-                out[..n].copy_from_slice(&self.bus.cart.exram[off..off + n]);
+                let n = out.len().min(slice.len() - off);
+                out[..n].copy_from_slice(&slice[off..off + n]);
                 n
             }
             // Region 2: Full CPU Bus peek
@@ -214,14 +224,14 @@ impl DebugInspector for AtariMachine {
                 }
                 n
             }
-            // Region 3: TIA registers (`0x00..=0x3F`)
+            // Region 3: TIA registers (`0x00..=0x3F`: write-shadow regs + live read regs)
             3 => {
                 if off >= 0x40 {
                     return 0;
                 }
                 let n = out.len().min(0x40 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.tia.read(((off + i) & 0x0F) as u8, 0);
+                    *slot = self.bus.tia.peek_debug_reg((off + i) as u8);
                 }
                 n
             }
@@ -247,14 +257,14 @@ impl DebugInspector for AtariMachine {
                 }
                 n
             }
-            // Region 6: POKEY registers (`0x00..=0x0F`)
+            // Region 6: POKEY registers (`0x00..=0x0F`: write shadows + live RANDOM)
             6 => {
                 if off >= 0x10 {
                     return 0;
                 }
                 let n = out.len().min(0x10 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.pokey.read((off + i) as u8);
+                    *slot = self.bus.pokey.peek_debug_reg((off + i) as u8);
                 }
                 n
             }
@@ -286,10 +296,10 @@ impl DebugInspector for AtariMachine {
         let off = offset as usize;
         match region_id {
             0 => {
-                if off >= 0x2800 {
+                if off >= 0x3000 {
                     return 0;
                 }
-                let n = data.len().min(0x2800 - off);
+                let n = data.len().min(0x3000 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
                     let a = off + i;
                     if !self.bus.in_maria_mode() {
@@ -299,6 +309,9 @@ impl DebugInspector for AtariMachine {
                         }
                     } else if (0x1800..=0x27FF).contains(&a) {
                         self.bus.work_ram[a - 0x1800] = b;
+                        self.bus.dirty_pages[0] |= 1u64 << 0;
+                    } else if (0x2800..=0x2FFF).contains(&a) {
+                        self.bus.work_ram[0x0800 + (a & 0x07FF)] = b;
                         self.bus.dirty_pages[0] |= 1u64 << 0;
                     } else if (0x0040..=0x00FF).contains(&a) || (0x0140..=0x01FF).contains(&a) {
                         self.bus.work_ram[0x0800 + a] = b;
@@ -311,16 +324,33 @@ impl DebugInspector for AtariMachine {
                 n
             }
             1 => {
-                let len = self.bus.cart.exram.len();
-                if off >= len {
-                    return 0;
+                let use_ram_2600 = !self.bus.in_maria_mode()
+                    && !matches!(self.bus.cart.mapper_2600, crate::cart::Mapper2600::DpcPlus);
+                if use_ram_2600 {
+                    let len = self.bus.cart.ram_2600.len();
+                    if off >= len {
+                        return 0;
+                    }
+                    let n = data.len().min(len - off);
+                    self.bus.cart.ram_2600[off..off + n].copy_from_slice(&data[..n]);
+                    self.bus.dirty_pages[0] |= 1u64 << 1;
+                    n
+                } else {
+                    let len = if !self.bus.in_maria_mode() {
+                        4096
+                    } else {
+                        self.bus.cart.exram.len()
+                    };
+                    if off >= len {
+                        return 0;
+                    }
+                    let n = data.len().min(len - off);
+                    self.bus.cart.exram[off..off + n].copy_from_slice(&data[..n]);
+                    for a in off..off + n {
+                        self.bus.dirty_pages[0] |= 1u64 << (2 + (a >> 12));
+                    }
+                    n
                 }
-                let n = data.len().min(len - off);
-                self.bus.cart.exram[off..off + n].copy_from_slice(&data[..n]);
-                for a in off..off + n {
-                    self.bus.dirty_pages[0] |= 1u64 << (2 + (a >> 12));
-                }
-                n
             }
             2 => {
                 if off >= 0x1_0000 {
@@ -381,7 +411,7 @@ impl DebugInspector for AtariMachine {
                 let n = data.len().min(len - off);
                 self.bus.hsc.nvram[off..off + n].copy_from_slice(&data[..n]);
                 self.bus.hsc.dirty = true;
-                self.bus.dirty_pages[0] |= 1u64 << 6;
+                self.bus.dirty_pages[0] |= 1u64 << 10;
                 n
             }
             8 => {
@@ -498,21 +528,21 @@ impl DebugInspector for AtariMachine {
         let oam_summary = vec![
             format!(
                 "P0: x={} grp=${:02X} nusiz=${:02X} ref={} vdel={}",
-                tia.p0_pos, tia.grp0, tia.nusiz0, u8::from(tia.refp0 != 0), tia.vdelp0
+                tia.p0_screen_x(), tia.grp0, tia.nusiz0, u8::from(tia.refp0 != 0), tia.vdelp0
             ),
             format!(
                 "P1: x={} grp=${:02X} nusiz=${:02X} ref={} vdel={}",
-                tia.p1_pos, tia.grp1, tia.nusiz1, u8::from(tia.refp1 != 0), tia.vdelp1
+                tia.p1_screen_x(), tia.grp1, tia.nusiz1, u8::from(tia.refp1 != 0), tia.vdelp1
             ),
             format!(
                 "M0: x={} en={} lock={} | M1: x={} en={} lock={} | BL: x={} en={} vdel={}",
-                tia.m0_pos,
+                tia.m0_screen_x(),
                 u8::from(tia.enam0 != 0),
                 u8::from(tia.resmp0 != 0),
-                tia.m1_pos,
+                tia.m1_screen_x(),
                 u8::from(tia.enam1 != 0),
                 u8::from(tia.resmp1 != 0),
-                tia.bl_pos,
+                tia.bl_screen_x(),
                 u8::from(tia.enabl != 0),
                 tia.vdelbl,
             ),

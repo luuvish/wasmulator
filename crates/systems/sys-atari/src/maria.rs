@@ -66,6 +66,8 @@ pub struct MariaState {
     pub scanline: u16,
     pub vblank: bool,
     pub wsync_halt: bool,
+    pub wsync_release_pending: bool,
+    pub write_mode: bool,
     pub dll_ptr: u16,
     pub dl_ptr: u16,
     pub zone_offset: u8,
@@ -91,8 +93,12 @@ pub struct Maria {
     pub scanline: u16,
     /// True during VBlank (`MSTAT` bit 7).
     pub vblank: bool,
-    /// True after `STA WSYNC` (`$24`), halting SALLY until end of current scanline.
+    /// True after `STA WSYNC` (`$24`), halting SALLY until the cycle after scanline wrap.
     pub wsync_halt: bool,
+    /// Set on scanline wrap so `wsync_halt` clears at the start of the next SALLY cycle.
+    pub wsync_release_pending: bool,
+    /// Sticky MARIA `Write Mode` (`WM`) latch set only by 5-byte extended DL headers.
+    pub write_mode: bool,
     /// Active Display List List pointer being stepped across zones.
     pub dll_ptr: u16,
     /// Active Display List pointer for the current zone.
@@ -131,6 +137,8 @@ impl Maria {
             scanline: 0,
             vblank: true,
             wsync_halt: false,
+            wsync_release_pending: false,
+            write_mode: false,
             dll_ptr: 0,
             dl_ptr: 0,
             zone_offset: 0,
@@ -157,6 +165,8 @@ impl Maria {
         self.scanline = 0;
         self.vblank = true;
         self.wsync_halt = false;
+        self.wsync_release_pending = false;
+        self.write_mode = false;
         self.dll_ptr = 0;
         self.dl_ptr = 0;
         self.zone_offset = 0;
@@ -172,6 +182,15 @@ impl Maria {
         self.frame_complete = false;
         self.fb_indices.fill(0);
         self.line_is_320.fill(false);
+    }
+
+    /// Clears `wsync_halt` at the start of the first SALLY cycle after a scanline wrap.
+    #[inline]
+    pub fn begin_cpu_cycle(&mut self) {
+        if self.wsync_release_pending {
+            self.wsync_halt = false;
+            self.wsync_release_pending = false;
+        }
     }
 
     #[inline]
@@ -242,25 +261,36 @@ impl Maria {
         (self.zone_h16 && (addr & 0x1000) != 0) || (self.zone_h8 && (addr & 0x0800) != 0)
     }
 
-    /// Active scanline range `(first_visible, visible_end)` for NTSC (`262`) or PAL (`312`).
+    /// Hardware active DMA scanline range `(active_start, active_end)`:
+    /// - NTSC (`262` lines): `20` VBlank (`0..20`) + `242` active DMA lines (`20..262`).
+    /// - PAL (`312` lines): `20` VBlank (`0..20`) + `292` active DMA lines (`20..312`).
     #[inline]
-    const fn visible_scanline_range(&self) -> (u16, u16) {
+    pub const fn active_scanline_range(&self) -> (u16, u16) {
         match self.region {
-            AtariRegion::Ntsc => (16, 16 + A7800_HEIGHT), // lines 16..256 (240 visible)
-            AtariRegion::Pal => (36, 36 + A7800_HEIGHT),  // lines 36..276 (240 visible)
+            AtariRegion::Ntsc => (20, 262),
+            AtariRegion::Pal => (20, 312),
         }
     }
 
-    /// Evaluates one scanline of MARIA DMA using the zero-overhead memory reader closure `read_mem`.
+    /// First scanline of the centered `240`-line display viewport inside the active DMA region:
+    /// - NTSC (`242` active lines): `1` line cropped top & bottom (`21..261`).
+    /// - PAL (`292` active lines): `26` lines cropped top & bottom (`46..286`).
+    #[inline]
+    pub const fn display_viewport_start(&self) -> u16 {
+        match self.region {
+            AtariRegion::Ntsc => 21,
+            AtariRegion::Pal => 46,
+        }
+    }
+
+    /// Evaluates MARIA DMA for the current scanline (`self.scanline`) without advancing `scanline`.
     ///
     /// Returns `(sally_halt_cycles, trigger_dli_nmi)`.
-    pub fn process_scanline<F>(&mut self, mut read_mem: F) -> (u16, bool)
+    pub fn process_scanline_dma<F>(&mut self, mut read_mem: F) -> (u16, bool)
     where
         F: FnMut(u16) -> u8,
     {
-        self.wsync_halt = false;
-        let total_lines = self.region.lines_per_frame();
-        let (vis_start, vis_end) = self.visible_scanline_range();
+        let (active_start, active_end) = self.active_scanline_range();
         let line = self.scanline;
 
         let mut maria_clocks: u16 = 0;
@@ -275,10 +305,13 @@ impl Maria {
             self.last_dli_count = 0;
         }
 
-        if line < vis_start || line >= vis_end {
+        if line < active_start || line >= active_end {
             self.vblank = true;
+            // Clear active zone latch during VBlank so mid-frame DMA re-enable cannot resume
+            // a stale DLL pointer from the previous frame.
+            self.dma_active_zone = false;
             // On the scanline immediately preceding the first active line, latch DPPH/DPPL
-            if line + 1 == vis_start && dma_enabled {
+            if line + 1 == active_start && dma_enabled {
                 self.dll_ptr = u16::from_be_bytes([
                     self.regs[usize::from(reg::DPPH)],
                     self.regs[usize::from(reg::DPPL)],
@@ -289,29 +322,34 @@ impl Maria {
             }
         } else {
             self.vblank = false;
-            let fb_y = usize::from(line - vis_start);
-            let row_base = fb_y * (A7800_WIDTH_320 as usize);
+            let vp_start = self.display_viewport_start();
+            let fb_y_opt = if line >= vp_start && (line - vp_start) < A7800_HEIGHT {
+                Some(usize::from(line - vp_start))
+            } else {
+                None
+            };
+            let row_base_opt = fb_y_opt.map(|y| y * (A7800_WIDTH_320 as usize));
             let rm = ctrl & 0x03;
             let is_320_mode = rm == 0x02 || rm == 0x03;
             let kangaroo = (ctrl & 0x04) != 0;
             let cw_two_byte = (ctrl & 0x10) != 0;
 
             if dma_enabled && self.dma_active_zone {
-                self.line_is_320[fb_y] = is_320_mode;
                 if is_320_mode {
                     self.frame_used_320 = true;
                 }
-
-                // Clear scanline to BACKGRND
-                let bg = self.bg_color();
-                self.fb_indices[row_base..row_base + (A7800_WIDTH_320 as usize)].fill(bg);
+                if let (Some(fb_y), Some(row_base)) = (fb_y_opt, row_base_opt) {
+                    self.line_is_320[fb_y] = is_320_mode;
+                    let bg = self.bg_color();
+                    self.fb_indices[row_base..row_base + (A7800_WIDTH_320 as usize)].fill(bg);
+                }
 
                 // Startup + shutdown DMA overhead
                 maria_clocks = maria_clocks.saturating_add(20);
 
-                // Render Display List objects for current zone & zone_offset
+                // Render Display List objects (and account DMA clocks even on cropped active lines)
                 let dl_clocks = self.render_display_list(
-                    row_base,
+                    row_base_opt,
                     rm,
                     kangaroo,
                     cw_two_byte,
@@ -319,42 +357,67 @@ impl Maria {
                 );
                 maria_clocks = maria_clocks.saturating_add(dl_clocks);
 
-                // Advance zone vertical offset; load next DLL entry at zone boundary
+                // At the final scanline of the current zone (zone_offset == 0):
+                // 1) Fire DLI if THIS zone's DLL entry requested DLI (including Zone 0 & final zone).
+                // 2) Fetch the next zone's DLL entry only if another active scanline follows.
                 if self.zone_offset == 0 {
-                    // Load next DLL entry for the upcoming scanline
-                    self.load_next_dll(&mut read_mem);
-                    maria_clocks = maria_clocks.saturating_add(10);
-                    // On real 7800, DLI NMI fires on the last line of a zone if the *upcoming*
-                    // or current zone requests DLI; trigger if the newly fetched zone has DLI!
                     if self.zone_dli {
                         trigger_dli = true;
                         self.last_dli_count = self.last_dli_count.saturating_add(1);
                     }
+                    if line + 1 < active_end {
+                        self.load_next_dll(&mut read_mem);
+                        maria_clocks = maria_clocks.saturating_add(10);
+                    }
                 } else {
                     self.zone_offset -= 1;
                 }
-            } else {
-                // DMA off: fill scanline with border color
+            } else if let (Some(fb_y), Some(row_base)) = (fb_y_opt, row_base_opt) {
+                // DMA off: fill visible viewport scanline with border color
                 self.line_is_320[fb_y] = false;
                 let border = self.border_color();
                 self.fb_indices[row_base..row_base + (A7800_WIDTH_320 as usize)].fill(border);
             }
         }
 
-        // Advance scanline counter
+        // Convert MARIA master clocks (7.16 MHz) to stolen SALLY cycles (1.79 MHz = ÷4)
+        let sally_halt = (maria_clocks.min(MARIA_SCANLINE_DMA_BUDGET) + 3) >> 2;
+        self.last_dma_cycles = sally_halt;
+        self.total_frame_dma_cycles = self
+            .total_frame_dma_cycles
+            .saturating_add(u32::from(sally_halt));
+
+        (sally_halt, trigger_dli)
+    }
+
+    /// Completes the current scanline at clock `454 -> 0`, scheduling `WSYNC` release for the
+    /// next SALLY cycle, advancing `scanline`, and updating `MSTAT` VBlank status.
+    #[inline]
+    pub fn end_scanline(&mut self) {
+        if self.wsync_halt {
+            self.wsync_release_pending = true;
+        }
+        let total_lines = self.region.lines_per_frame();
         self.scanline += 1;
         if self.scanline >= total_lines {
             self.scanline = 0;
             self.last_frame_used_320 = self.frame_used_320;
             self.frame_complete = true;
         }
+        let (active_start, active_end) = self.active_scanline_range();
+        self.vblank = self.scanline < active_start || self.scanline >= active_end;
+    }
 
-        // Convert MARIA master clocks (7.16 MHz) to stolen SALLY cycles (1.79 MHz = ÷4)
-        let sally_halt = (maria_clocks.min(MARIA_SCANLINE_DMA_BUDGET) + 3) >> 2;
-        self.last_dma_cycles = sally_halt;
-        self.total_frame_dma_cycles = self.total_frame_dma_cycles.saturating_add(u32::from(sally_halt));
-
-        (sally_halt, trigger_dli)
+    /// Evaluates one complete scanline of MARIA DMA + line advance (standalone helper for tests).
+    pub fn process_scanline<F>(&mut self, read_mem: F) -> (u16, bool)
+    where
+        F: FnMut(u16) -> u8,
+    {
+        let res = self.process_scanline_dma(read_mem);
+        self.end_scanline();
+        self.wsync_halt = false;
+        self.wsync_release_pending = false;
+        res
     }
 
     #[inline]
@@ -375,7 +438,7 @@ impl Maria {
 
     fn render_display_list<F>(
         &mut self,
-        row_base: usize,
+        row_base_opt: Option<usize>,
         rm: u8,
         kangaroo: bool,
         cw_two_byte: bool,
@@ -403,19 +466,19 @@ impl Maria {
             }
 
             let is_5byte = (b1 & 0x1F) == 0 && (b1 & 0x40) != 0;
-            let (low_addr, high_addr, write_mode, indirect, palette, width_bytes, hpos) = if is_5byte
-            {
+            let (low_addr, high_addr, indirect, palette, width_bytes, hpos) = if is_5byte {
                 let b2 = read_mem(dl.wrapping_add(2));
                 let b3 = read_mem(dl.wrapping_add(3));
                 let b4 = read_mem(dl.wrapping_add(4));
                 dl = dl.wrapping_add(5);
                 clocks = clocks.saturating_add(10);
-                let wm = (b1 & 0x80) != 0;
+                // Real MARIA latches WM only on 5-byte extended headers!
+                self.write_mode = (b1 & 0x80) != 0;
                 let ind = (b1 & 0x20) != 0;
                 let pal = (b3 >> 5) & 0x07;
                 let w5 = b3 & 0x1F;
                 let width = if w5 == 0 { 32u8 } else { 32 - w5 };
-                (b0, b2, wm, ind, pal, width, b4)
+                (b0, b2, ind, pal, width, b4)
             } else {
                 let b2 = read_mem(dl.wrapping_add(2));
                 let b3 = read_mem(dl.wrapping_add(3));
@@ -424,8 +487,9 @@ impl Maria {
                 let pal = (b1 >> 5) & 0x07;
                 let w5 = b1 & 0x1F;
                 let width = 32 - w5;
-                (b0, b2, false, false, pal, width, b3)
+                (b0, b2, false, pal, width, b3)
             };
+            let write_mode = self.write_mode;
 
             // Horizontal position is in 160-mode pixels (`0..159` visible; `>=160` wraps mod 256!)
             let mut x_dot = u16::from(hpos) * 2;
@@ -440,29 +504,41 @@ impl Maria {
                     let ch = read_mem(ch_addr);
                     let gfx_addr = chbase.wrapping_add(z_off << 8).wrapping_add(u16::from(ch));
                     clocks = clocks.saturating_add(6);
-                    let byte0 = if self.is_holey(gfx_addr) {
-                        0
-                    } else {
-                        read_mem(gfx_addr)
-                    };
-                    self.plot_byte(row_base, &mut x_dot, byte0, rm, write_mode, palette, kangaroo);
-                    if cw_two_byte && clocks < MARIA_SCANLINE_DMA_BUDGET {
-                        let gfx_addr2 = gfx_addr.wrapping_add(1);
-                        clocks = clocks.saturating_add(3);
-                        let byte1 = if self.is_holey(gfx_addr2) {
+                    if let Some(row_base) = row_base_opt {
+                        let byte0 = if self.is_holey(gfx_addr) {
                             0
                         } else {
-                            read_mem(gfx_addr2)
+                            read_mem(gfx_addr)
                         };
                         self.plot_byte(
                             row_base,
                             &mut x_dot,
-                            byte1,
+                            byte0,
                             rm,
                             write_mode,
                             palette,
                             kangaroo,
                         );
+                    }
+                    if cw_two_byte && clocks < MARIA_SCANLINE_DMA_BUDGET {
+                        let gfx_addr2 = gfx_addr.wrapping_add(1);
+                        clocks = clocks.saturating_add(3);
+                        if let Some(row_base) = row_base_opt {
+                            let byte1 = if self.is_holey(gfx_addr2) {
+                                0
+                            } else {
+                                read_mem(gfx_addr2)
+                            };
+                            self.plot_byte(
+                                row_base,
+                                &mut x_dot,
+                                byte1,
+                                rm,
+                                write_mode,
+                                palette,
+                                kangaroo,
+                            );
+                        }
                     }
                 } else {
                     // Direct mode: vertical offset adds to the HIGH byte of the graphics address
@@ -470,12 +546,22 @@ impl Maria {
                         u16::from_be_bytes([high_addr.wrapping_add(self.zone_offset), low_addr])
                             .wrapping_add(i);
                     clocks = clocks.saturating_add(3);
-                    let byte = if self.is_holey(gfx_addr) {
-                        0
-                    } else {
-                        read_mem(gfx_addr)
-                    };
-                    self.plot_byte(row_base, &mut x_dot, byte, rm, write_mode, palette, kangaroo);
+                    if let Some(row_base) = row_base_opt {
+                        let byte = if self.is_holey(gfx_addr) {
+                            0
+                        } else {
+                            read_mem(gfx_addr)
+                        };
+                        self.plot_byte(
+                            row_base,
+                            &mut x_dot,
+                            byte,
+                            rm,
+                            write_mode,
+                            palette,
+                            kangaroo,
+                        );
+                    }
                 }
             }
         }
@@ -483,15 +569,17 @@ impl Maria {
         clocks
     }
 
+    /// Writes a 2-dot 320-mode cell pair into MARIA's 160-cell line RAM.
+    ///
+    /// On real MARIA, transparency is evaluated per 2-dot pair: a pair is transparent iff
+    /// both raw dots are `0` and `kangaroo == false`; otherwise BOTH dots overwrite the cell
+    /// (with `0`-color dots writing `BACKGRND`).
     #[inline]
-    fn write_dot_320(&mut self, row_base: usize, x_dot: u16, color_idx: u8, pal: u8, kangaroo: bool) {
-        let x = (x_dot & 0x1FF) as usize; // 512-dot wrap space (0..320 visible)
-        if x < (A7800_WIDTH_320 as usize) {
-            if color_idx != 0 {
-                self.fb_indices[row_base + x] = self.palette_color(pal, color_idx);
-            } else if kangaroo {
-                self.fb_indices[row_base + x] = self.bg_color();
-            }
+    fn write_pair_320(&mut self, row_base: usize, x_dot: u16, c0: u8, c1: u8, pal: u8) {
+        let x = (x_dot & 0x1FF) as usize;
+        if x + 1 < (A7800_WIDTH_320 as usize) {
+            self.fb_indices[row_base + x] = self.palette_color(pal, c0);
+            self.fb_indices[row_base + x + 1] = self.palette_color(pal, c1);
         }
     }
 
@@ -554,49 +642,70 @@ impl Maria {
                 self.write_pixel_160(row_base, *x_dot, p1_lo, p1_pal, kangaroo);
                 *x_dot = x_dot.wrapping_add(2);
             }
-            // 320D: 8 pixels/byte, 1bpp interleaved with palette bits 1/0 -> 8 dots
+            // 320D: 8 pixels/byte (4 pairs), 1bpp raw transparency BEFORE mixing palette bits 1/0
             (0x02, false) => {
                 let pal_base = palette & 0x04;
                 let even_lo = (palette >> 1) & 0x01;
                 let odd_lo = palette & 0x01;
-                for i in 0u8..8 {
-                    let bit = (byte >> (7 - i)) & 0x01;
-                    let c = (bit << 1) | if (i & 1) == 0 { even_lo } else { odd_lo };
-                    self.write_dot_320(row_base, *x_dot, c, pal_base, kangaroo);
-                    *x_dot = x_dot.wrapping_add(1);
+                for p in 0u8..4 {
+                    let b0 = (byte >> (7 - p * 2)) & 0x01;
+                    let b1 = (byte >> (6 - p * 2)) & 0x01;
+                    if b0 != 0 || b1 != 0 || kangaroo {
+                        let c0 = (b0 << 1) | even_lo;
+                        let c1 = (b1 << 1) | odd_lo;
+                        self.write_pair_320(row_base, *x_dot, c0, c1, pal_base);
+                    }
+                    *x_dot = x_dot.wrapping_add(2);
                 }
             }
-            // 320B: 4 pixels/byte, 2bpp split nibbles `(7,3), (6,2), (5,1), (4,0)` -> 4 dots
+            // 320B: 4 pixels/byte (2 pairs), 2bpp split nibbles, ONLY palettes 0 & 4 (`palette & 0x04`)
             (0x02, true) => {
-                for i in 0u8..4 {
-                    let hi = (byte >> (7 - i)) & 0x01;
-                    let lo = (byte >> (3 - i)) & 0x01;
-                    let c = (hi << 1) | lo;
-                    self.write_dot_320(row_base, *x_dot, c, palette, kangaroo);
-                    *x_dot = x_dot.wrapping_add(1);
+                let pal = palette & 0x04;
+                for p in 0u8..2 {
+                    let i0 = p * 2;
+                    let i1 = i0 + 1;
+                    let c0 = (((byte >> (7 - i0)) & 0x01) << 1) | ((byte >> (3 - i0)) & 0x01);
+                    let c1 = (((byte >> (7 - i1)) & 0x01) << 1) | ((byte >> (3 - i1)) & 0x01);
+                    if c0 != 0 || c1 != 0 || kangaroo {
+                        self.write_pair_320(row_base, *x_dot, c0, c1, pal);
+                    }
+                    *x_dot = x_dot.wrapping_add(2);
                 }
             }
-            // 320A: 8 pixels/byte, 1bpp using color 2 of selected palette -> 8 dots
+            // 320A: 8 pixels/byte (4 pairs), 1bpp color 2 with 2-dot pair transparency
             (0x03, false) => {
-                for i in 0u8..8 {
-                    let bit = (byte >> (7 - i)) & 0x01;
-                    let c = if bit != 0 { 2 } else { 0 };
-                    self.write_dot_320(row_base, *x_dot, c, palette, kangaroo);
-                    *x_dot = x_dot.wrapping_add(1);
+                for p in 0u8..4 {
+                    let b0 = (byte >> (7 - p * 2)) & 0x01;
+                    let b1 = (byte >> (6 - p * 2)) & 0x01;
+                    if b0 != 0 || b1 != 0 || kangaroo {
+                        let c0 = if b0 != 0 { 2 } else { 0 };
+                        let c1 = if b1 != 0 { 2 } else { 0 };
+                        self.write_pair_320(row_base, *x_dot, c0, c1, palette);
+                    }
+                    *x_dot = x_dot.wrapping_add(2);
                 }
             }
-            // 320C: 4 pixels/byte, upper nibble 4×1bpp dots, lower nibble selects sub-palette
-            // for left pair (bits 3..2) and right pair (bits 1..0), color 2 -> 4 dots
+            // 320C: 4 pixels/byte (2 pairs), upper nibble 4×1bpp, lower nibble selects sub-palette
             (0x03, true) => {
                 let pal_left = (palette & 0x04) | ((byte >> 2) & 0x03);
                 let pal_right = (palette & 0x04) | (byte & 0x03);
-                for i in 0u8..4 {
-                    let bit = (byte >> (7 - i)) & 0x01;
-                    let pal_use = if i < 2 { pal_left } else { pal_right };
-                    let c = if bit != 0 { 2 } else { 0 };
-                    self.write_dot_320(row_base, *x_dot, c, pal_use, kangaroo);
-                    *x_dot = x_dot.wrapping_add(1);
+                let b0 = (byte >> 7) & 0x01;
+                let b1 = (byte >> 6) & 0x01;
+                if b0 != 0 || b1 != 0 || kangaroo {
+                    let c0 = if b0 != 0 { 2 } else { 0 };
+                    let c1 = if b1 != 0 { 2 } else { 0 };
+                    self.write_pair_320(row_base, *x_dot, c0, c1, pal_left);
                 }
+                *x_dot = x_dot.wrapping_add(2);
+
+                let b2 = (byte >> 5) & 0x01;
+                let b3 = (byte >> 4) & 0x01;
+                if b2 != 0 || b3 != 0 || kangaroo {
+                    let c2 = if b2 != 0 { 2 } else { 0 };
+                    let c3 = if b3 != 0 { 2 } else { 0 };
+                    self.write_pair_320(row_base, *x_dot, c2, c3, pal_right);
+                }
+                *x_dot = x_dot.wrapping_add(2);
             }
             // RM == 01 is unused/reserved on real MARIA -> advance 8 dots transparently
             _ => {
@@ -676,6 +785,8 @@ impl Maria {
             scanline: self.scanline,
             vblank: self.vblank,
             wsync_halt: self.wsync_halt,
+            wsync_release_pending: self.wsync_release_pending,
+            write_mode: self.write_mode,
             dll_ptr: self.dll_ptr,
             dl_ptr: self.dl_ptr,
             zone_offset: self.zone_offset,
@@ -698,6 +809,8 @@ impl Maria {
         self.scanline = s.scanline % self.region.lines_per_frame();
         self.vblank = s.vblank;
         self.wsync_halt = s.wsync_halt;
+        self.wsync_release_pending = s.wsync_release_pending;
+        self.write_mode = s.write_mode;
         self.dll_ptr = s.dll_ptr;
         self.dl_ptr = s.dl_ptr;
         self.zone_offset = s.zone_offset & 0x0F;

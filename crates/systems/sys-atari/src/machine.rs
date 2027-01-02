@@ -302,10 +302,10 @@ impl AtariMachine {
                 continue;
             };
 
-            let byte_count = match width {
-                CheatWidth::U8 => 1usize,
-                CheatWidth::U16 => 2usize,
-                CheatWidth::U32 => 4usize,
+            let (byte_count, cmp_mask) = match width {
+                CheatWidth::U8 => (1usize, 0x0000_00FFu32),
+                CheatWidth::U16 => (2usize, 0x0000_FFFFu32),
+                CheatWidth::U32 => (4usize, 0xFFFF_FFFFu32),
             };
             let val_bytes = value.to_le_bytes();
 
@@ -322,6 +322,8 @@ impl AtariMachine {
                             }
                         } else if (0x1800..=0x27FF).contains(&a) {
                             Some(bus.work_ram[(a - 0x1800) as usize])
+                        } else if (0x2800..=0x2FFF).contains(&a) {
+                            Some(bus.work_ram[0x0800 + (a & 0x07FF) as usize])
                         } else if (0x0040..=0x00FF).contains(&a) || (0x0140..=0x01FF).contains(&a) {
                             Some(bus.work_ram[0x0800 + a as usize])
                         } else if (0x0480..=0x04FF).contains(&a) || (0x0580..=0x05FF).contains(&a) {
@@ -343,7 +345,7 @@ impl AtariMachine {
                                 }
                             }
                         }
-                        if !ok || u32::from_le_bytes(cur) != cmp {
+                        if !ok || u32::from_le_bytes(cur) != (cmp & cmp_mask) {
                             continue;
                         }
                     }
@@ -360,6 +362,9 @@ impl AtariMachine {
                         } else if (0x1800..=0x27FF).contains(&a) {
                             self.bus.work_ram[(a - 0x1800) as usize] = b;
                             self.bus.dirty_pages[0] |= 1u64 << 0;
+                        } else if (0x2800..=0x2FFF).contains(&a) {
+                            self.bus.work_ram[0x0800 + (a & 0x07FF) as usize] = b;
+                            self.bus.dirty_pages[0] |= 1u64 << 0;
                         } else if (0x0040..=0x00FF).contains(&a) || (0x0140..=0x01FF).contains(&a) {
                             self.bus.work_ram[0x0800 + a as usize] = b;
                             self.bus.dirty_pages[0] |= 1u64 << 0;
@@ -370,25 +375,47 @@ impl AtariMachine {
                     }
                 }
                 ATARI_CHEAT_REGION_CART_RAM => {
-                    let off = (addr as usize) & 0x3FFF;
-                    if off + byte_count > self.bus.cart.exram.len() {
-                        continue;
-                    }
-                    if let Some(cmp) = compare {
-                        let mut cur = [0u8; 4];
-                        cur[..byte_count]
-                            .copy_from_slice(&self.bus.cart.exram[off..off + byte_count]);
-                        if u32::from_le_bytes(cur) != cmp {
+                    let use_ram_2600 = !self.bus.in_maria_mode()
+                        && !matches!(self.bus.cart.mapper_2600, crate::cart::Mapper2600::DpcPlus);
+                    if use_ram_2600 {
+                        let off = addr as usize;
+                        if off + byte_count > self.bus.cart.ram_2600.len() {
                             continue;
                         }
-                    }
-                    for (i, &b) in val_bytes.iter().take(byte_count).enumerate() {
-                        let idx = (off + i) & 0x3FFF;
-                        self.bus.cart.exram[idx] = b;
-                        self.bus.dirty_pages[0] |= 1u64 << (2 + (idx >> 12));
-                        if idx < self.bus.cart.ram_2600.len() && !self.bus.in_maria_mode() {
-                            self.bus.cart.ram_2600[idx] = b;
-                            self.bus.dirty_pages[0] |= 1u64 << 1;
+                        if let Some(cmp) = compare {
+                            let mut cur = [0u8; 4];
+                            cur[..byte_count]
+                                .copy_from_slice(&self.bus.cart.ram_2600[off..off + byte_count]);
+                            if u32::from_le_bytes(cur) != (cmp & cmp_mask) {
+                                continue;
+                            }
+                        }
+                        for (i, &b) in val_bytes.iter().take(byte_count).enumerate() {
+                            self.bus.cart.ram_2600[off + i] = b;
+                        }
+                        self.bus.dirty_pages[0] |= 1u64 << 1;
+                    } else {
+                        let max_len = if !self.bus.in_maria_mode() {
+                            4096 // DPC+ 4 KiB display RAM
+                        } else {
+                            self.bus.cart.exram.len()
+                        };
+                        let off = addr as usize;
+                        if off + byte_count > max_len {
+                            continue;
+                        }
+                        if let Some(cmp) = compare {
+                            let mut cur = [0u8; 4];
+                            cur[..byte_count]
+                                .copy_from_slice(&self.bus.cart.exram[off..off + byte_count]);
+                            if u32::from_le_bytes(cur) != (cmp & cmp_mask) {
+                                continue;
+                            }
+                        }
+                        for (i, &b) in val_bytes.iter().take(byte_count).enumerate() {
+                            let idx = off + i;
+                            self.bus.cart.exram[idx] = b;
+                            self.bus.dirty_pages[0] |= 1u64 << (2 + (idx >> 12));
                         }
                     }
                 }
@@ -399,14 +426,8 @@ impl AtariMachine {
 
     #[inline]
     fn step_cpu_instruction(&mut self) -> u32 {
-        if self.bus.take_dli_nmi() {
-            self.cpu.trigger_nmi();
-        }
-        let cyc = self.cpu.step_exact(&mut self.bus);
-        if self.bus.take_dli_nmi() {
-            self.cpu.trigger_nmi();
-        }
-        cyc
+        // MARIA DLI NMI is sampled cycle-accurately via `Bus6502::poll_nmi_line()` inside `Cpu6502`.
+        self.cpu.step_exact(&mut self.bus)
     }
 
     #[inline]
@@ -612,6 +633,7 @@ impl Machine for AtariMachine {
         }
         let c = self.step_cpu_instruction();
         self.bus.flush_audio();
+        let _ = self.bus.audio.flush_to_sink(ctx.audio, ctx.drc_fill_ratio);
         let frame_completed = if self.frame_completed() {
             self.clear_frame_completed();
             self.frame_number = self.frame_number.wrapping_add(1);
@@ -657,18 +679,24 @@ impl Machine for AtariMachine {
                 self.synthetic_cart_mounted = false;
                 self.media_fingerprints[usize::from(slot_id)] = hash;
 
-                // Apply `.a78` auto-detected hardware profile / region / controller when in Auto mode
+                // Apply `.a78` auto-detected hardware profile / region / controller / artifact mode in Auto mode
                 self.active_hw = Self::resolve_hw(self.config.model, Some(self.bus.cart.hardware));
-                if let Some(det_reg) = self.bus.cart.detected_region {
-                    if self.config.model == AtariModel::Auto {
+                if self.config.model == AtariModel::Auto {
+                    if let Some(det_reg) = self.bus.cart.detected_region {
                         self.config.region = det_reg;
                         self.bus.config.region = det_reg;
                     }
-                }
-                if let Some(det_ctrl) = self.bus.cart.detected_controller {
-                    if self.config.model == AtariModel::Auto {
+                    if let Some(det_ctrl) = self.bus.cart.detected_controller {
                         self.config.controller = det_ctrl;
                         self.bus.config.controller = det_ctrl;
+                    }
+                    if self.bus.cart.a78_header.is_some() {
+                        self.config.artifact_colors = self.bus.cart.detected_artifact;
+                        self.bus.config.artifact_colors = self.bus.cart.detected_artifact;
+                        if self.bus.cart.detected_hsc {
+                            self.config.hsc_enabled = true;
+                            self.bus.config.hsc_enabled = true;
+                        }
                     }
                 }
                 self.reset(ResetKind::Hard);
@@ -688,7 +716,7 @@ impl Machine for AtariMachine {
                 };
                 self.bus.hsc.load_storage(&bytes, backing);
                 self.media_fingerprints[usize::from(slot_id)] = hash;
-                self.bus.dirty_pages[0] |= 1u64 << 6;
+                self.bus.dirty_pages[0] |= 1u64 << 10;
                 Ok(())
             }
             media_slots::SAVEKEY_EEPROM => {
@@ -787,7 +815,9 @@ impl Machine for AtariMachine {
                 writer.write_section_bytes("PHOSPHOR", 1, &prev_bytes)?;
             }
         }
-        if self.bus.savekey.dirty {
+        // Always save non-erased SaveKey EEPROM contents (independent of `dirty` flag so
+        // saves survive `flush_persistent_storage()` and clean states roll back on rewind).
+        if self.bus.savekey.data.iter().any(|&b| b != 0xFF) {
             writer.write_section_bytes("SAVEKEY", 1, &self.bus.savekey.data[..])?;
         }
         Ok(())
@@ -845,10 +875,15 @@ impl Machine for AtariMachine {
             }
         }
         if let Ok((_, sk)) = reader.read_section_bytes("SAVEKEY") {
-            if sk.len() == self.bus.savekey.data.len() {
+            if sk.len() == self.bus.savekey.data.len() && self.bus.savekey.data[..] != *sk {
                 self.bus.savekey.data.copy_from_slice(sk);
                 self.bus.savekey.dirty = true;
             }
+        } else if self.bus.savekey.data.iter().any(|&b| b != 0xFF) {
+            // Absent SAVEKEY section means SaveKey was completely erased (0xFF) in the snapshot;
+            // roll back any subsequent writes!
+            self.bus.savekey.data.fill(0xFF);
+            self.bus.savekey.dirty = true;
         }
         Ok(())
     }
@@ -874,8 +909,8 @@ impl Machine for AtariMachine {
             match e.kind {
                 CheatKind::RamWrite {
                     region_id, addr, ..
-                } if (region_id == ATARI_CHEAT_REGION_RAM && addr <= 0x27FF)
-                    || (region_id == ATARI_CHEAT_REGION_CART_RAM && addr <= 0x3FFF) =>
+                } if (region_id == ATARI_CHEAT_REGION_RAM && addr <= 0x2FFF)
+                    || (region_id == ATARI_CHEAT_REGION_CART_RAM && addr <= 0x7FFF) =>
                 {
                     self.active_ram_cheats.push(e.clone());
                 }

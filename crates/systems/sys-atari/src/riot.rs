@@ -153,6 +153,12 @@ impl Riot6532 {
     #[inline]
     pub fn set_swcha_input(&mut self, pins: u8) {
         self.swcha_in = pins;
+        self.check_pa7_edge();
+    }
+
+    /// Checks PA7 effective pin state against previous sampled level and latches `pa7_irq_flag`.
+    #[inline]
+    fn check_pa7_edge(&mut self) {
         let pa7 = (self.effective_swcha() & 0x80) != 0;
         if pa7 != self.prev_pa7 {
             if (self.pa7_positive_edge && pa7) || (!self.pa7_positive_edge && !pa7) {
@@ -168,10 +174,12 @@ impl Riot6532 {
         self.swchb_in = pins;
     }
 
-    /// Effective Port A pin value combining output latches (DDR=1) and external pins (DDR=0).
+    /// Effective Port A pin value using real MOS 6532 wired-AND passive pull-up semantics:
+    /// output bits driven low pull the pin low, while output high / input bits float high
+    /// and can still be pulled low by external peripherals (joysticks / SaveKey SDA).
     #[inline]
     pub const fn effective_swcha(&self) -> u8 {
-        (self.swcha_out & self.swacnt) | (self.swcha_in & !self.swacnt)
+        (self.swcha_out | !self.swacnt) & self.swcha_in
     }
 
     /// Effective Port B pin value combining output latches (DDR=1) and external pins (DDR=0).
@@ -276,15 +284,12 @@ impl Riot6532 {
             match addr & 0x03 {
                 0x00 => {
                     self.swcha_out = val;
-                    let pa7 = (self.effective_swcha() & 0x80) != 0;
-                    if pa7 != self.prev_pa7 {
-                        if (self.pa7_positive_edge && pa7) || (!self.pa7_positive_edge && !pa7) {
-                            self.pa7_irq_flag = true;
-                        }
-                        self.prev_pa7 = pa7;
-                    }
+                    self.check_pa7_edge();
                 }
-                0x01 => self.swacnt = val,
+                0x01 => {
+                    self.swacnt = val;
+                    self.check_pa7_edge();
+                }
                 0x02 => self.swchb_out = val,
                 0x03 => self.swbcnt = val,
                 _ => {}

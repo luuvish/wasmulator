@@ -118,44 +118,33 @@ impl Pokey {
     }
 
     #[inline]
+    fn reload_pair(&mut self, lo_ch: usize) {
+        let fast = if lo_ch == 0 {
+            (self.audctl & 0x40) != 0
+        } else {
+            (self.audctl & 0x20) != 0
+        };
+        self.div_counter[lo_ch] = u32::from(self.audf[lo_ch]) + if fast { 7 } else { 1 };
+        self.div_counter[lo_ch + 1] = u32::from(self.audf[lo_ch + 1]) + 1;
+    }
+
+    #[inline]
     fn reload_channel(&mut self, ch: usize) {
         let ch1_fast = (self.audctl & 0x40) != 0;
         let ch3_fast = (self.audctl & 0x20) != 0;
-        let join12 = (self.audctl & 0x10) != 0;
-        let join34 = (self.audctl & 0x08) != 0;
 
         match ch {
             0 => {
-                if join12 {
-                    let v = u32::from(self.audf[0]) | (u32::from(self.audf[1]) << 8);
-                    self.div_counter[0] = v + if ch1_fast { 7 } else { 1 };
-                } else {
-                    self.div_counter[0] = u32::from(self.audf[0]) + if ch1_fast { 4 } else { 1 };
-                }
+                self.div_counter[0] = u32::from(self.audf[0]) + if ch1_fast { 4 } else { 1 };
             }
             1 => {
-                if join12 {
-                    let v = u32::from(self.audf[0]) | (u32::from(self.audf[1]) << 8);
-                    self.div_counter[1] = v + if ch1_fast { 7 } else { 1 };
-                } else {
-                    self.div_counter[1] = u32::from(self.audf[1]) + 1;
-                }
+                self.div_counter[1] = u32::from(self.audf[1]) + 1;
             }
             2 => {
-                if join34 {
-                    let v = u32::from(self.audf[2]) | (u32::from(self.audf[3]) << 8);
-                    self.div_counter[2] = v + if ch3_fast { 7 } else { 1 };
-                } else {
-                    self.div_counter[2] = u32::from(self.audf[2]) + if ch3_fast { 4 } else { 1 };
-                }
+                self.div_counter[2] = u32::from(self.audf[2]) + if ch3_fast { 4 } else { 1 };
             }
             _ => {
-                if join34 {
-                    let v = u32::from(self.audf[2]) | (u32::from(self.audf[3]) << 8);
-                    self.div_counter[3] = v + if ch3_fast { 7 } else { 1 };
-                } else {
-                    self.div_counter[3] = u32::from(self.audf[3]) + 1;
-                }
+                self.div_counter[3] = u32::from(self.audf[3]) + 1;
             }
         }
     }
@@ -175,11 +164,24 @@ impl Pokey {
                 self.base_div = self.base_clock_period();
             }
             0x09 => {
-                // STIMER: reload all 4 audio frequency counters and reset output flip-flops.
-                for ch in 0..4 {
-                    self.reload_channel(ch);
-                    self.out_bit[ch] = false;
+                // STIMER: reload all 4 audio frequency counters in phase, set output flip-flops
+                // high, and reset high-pass filter latches.
+                let join12 = (self.audctl & 0x10) != 0;
+                let join34 = (self.audctl & 0x08) != 0;
+                if join12 {
+                    self.reload_pair(0);
+                } else {
+                    self.reload_channel(0);
+                    self.reload_channel(1);
                 }
+                if join34 {
+                    self.reload_pair(2);
+                } else {
+                    self.reload_channel(2);
+                    self.reload_channel(3);
+                }
+                self.out_bit = [true; 4];
+                self.hp_latch = [false; 2];
             }
             0x0F => {
                 self.skctl = val;
@@ -206,6 +208,25 @@ impl Pokey {
                 }
             }
             _ => 0xFF,
+        }
+    }
+
+    /// Side-effect-free debug register inspector exposing write-shadowed POKEY registers + `RANDOM`.
+    #[inline]
+    pub fn peek_debug_reg(&self, reg_offset: u8) -> u8 {
+        match reg_offset & 0x0F {
+            0x00 => self.audf[0],
+            0x01 => self.audc[0],
+            0x02 => self.audf[1],
+            0x03 => self.audc[1],
+            0x04 => self.audf[2],
+            0x05 => self.audc[2],
+            0x06 => self.audf[3],
+            0x07 => self.audc[3],
+            0x08 => self.audctl,
+            0x0A => self.read(0x0A),
+            0x0F => self.skctl,
+            _ => 0x00,
         }
     }
 
@@ -276,10 +297,11 @@ impl Pokey {
     /// Advances POKEY by `1` CPU cycle (`1.79 MHz` NTSC / `1.77 MHz` PAL).
     #[inline]
     pub fn step_cycle(&mut self) {
-        if self.in_init_state() {
-            return;
+        // Real POKEY init state (SKCTL & 3 == 0) halts & resets ONLY the polynomial counters;
+        // audio timers, pure tones, and volume-only PCM continue running normally.
+        if !self.in_init_state() {
+            self.step_polys();
         }
-        self.step_polys();
 
         self.base_div = self.base_div.saturating_sub(1);
         let base_tick = if self.base_div == 0 {
@@ -294,21 +316,19 @@ impl Pokey {
         let join12 = (self.audctl & 0x10) != 0;
         let join34 = (self.audctl & 0x08) != 0;
 
-        // Channel 0 & Channel 1 (optionally joined into 16-bit counter)
+        // Channel 0 & Channel 1 (true Ch0 -> Ch1 16-bit cascade when join12 is set)
         if join12 {
-            if ch1_fast || base_tick {
-                self.div_counter[1] = self.div_counter[1].saturating_sub(1);
-                if self.div_counter[1] == 0 {
-                    self.reload_channel(1);
-                    self.clock_channel_output(1);
-                }
-            }
-            // In 16-bit mode Ch0 still clocks independently on its 8-bit reload if audible
             if ch1_fast || base_tick {
                 self.div_counter[0] = self.div_counter[0].saturating_sub(1);
                 if self.div_counter[0] == 0 {
-                    self.div_counter[0] = u32::from(self.audf[0]) + if ch1_fast { 4 } else { 1 };
                     self.clock_channel_output(0);
+                    self.div_counter[1] = self.div_counter[1].saturating_sub(1);
+                    if self.div_counter[1] == 0 {
+                        self.reload_pair(0);
+                        self.clock_channel_output(1);
+                    } else {
+                        self.div_counter[0] = 256;
+                    }
                 }
             }
         } else {
@@ -328,24 +348,23 @@ impl Pokey {
             }
         }
 
-        // Channel 2 & Channel 3 (optionally joined into 16-bit counter)
+        // Channel 2 & Channel 3 (true Ch2 -> Ch3 16-bit cascade when join34 is set)
         let mut ch2_underflow = false;
         let mut ch3_underflow = false;
         if join34 {
             if ch3_fast || base_tick {
-                self.div_counter[3] = self.div_counter[3].saturating_sub(1);
-                if self.div_counter[3] == 0 {
-                    self.reload_channel(3);
-                    self.clock_channel_output(3);
-                    ch3_underflow = true;
-                }
-            }
-            if ch3_fast || base_tick {
                 self.div_counter[2] = self.div_counter[2].saturating_sub(1);
                 if self.div_counter[2] == 0 {
-                    self.div_counter[2] = u32::from(self.audf[2]) + if ch3_fast { 4 } else { 1 };
                     self.clock_channel_output(2);
                     ch2_underflow = true;
+                    self.div_counter[3] = self.div_counter[3].saturating_sub(1);
+                    if self.div_counter[3] == 0 {
+                        self.reload_pair(2);
+                        self.clock_channel_output(3);
+                        ch3_underflow = true;
+                    } else {
+                        self.div_counter[2] = 256;
+                    }
                 }
             }
         } else {
@@ -380,20 +399,15 @@ impl Pokey {
     /// Advances POKEY by `cycles` CPU cycles.
     #[inline]
     pub fn step_cycles(&mut self, cycles: u32) {
-        if self.in_init_state() {
-            return;
-        }
         for _ in 0..cycles {
             self.step_cycle();
         }
     }
 
-    /// Returns the instantaneous mixed normalized POKEY output in `[-1.0, 1.0]`.
+    /// Returns the instantaneous mixed unipolar POKEY DAC output in `[0.0, 1.0]`
+    /// (centered smoothly by `AtariAudio`'s first-order DC blocker).
     #[inline]
     pub fn sample_f32(&self) -> f32 {
-        if self.in_init_state() {
-            return 0.0;
-        }
         let hp1 = (self.audctl & 0x04) != 0;
         let hp2 = (self.audctl & 0x02) != 0;
         let mut sum = 0i32;
@@ -401,24 +415,23 @@ impl Pokey {
         for ch in 0..4 {
             let ctrl = self.audc[ch];
             let vol = i32::from(ctrl & 0x0F);
-            if vol == 0 {
-                continue;
-            }
             if (ctrl & 0x10) != 0 {
-                // Volume-only PCM mode: DC output proportional to 4-bit volume
-                sum += vol * 2 - 15;
-            } else {
+                // Volume-only PCM mode: strictly monotonic unipolar 0..+15
+                sum += vol;
+            } else if vol > 0 {
                 let mut bit = self.out_bit[ch];
                 if ch == 0 && hp1 {
                     bit ^= self.hp_latch[0];
                 } else if ch == 1 && hp2 {
                     bit ^= self.hp_latch[1];
                 }
-                sum += if bit { vol } else { -vol };
+                if bit {
+                    sum += vol;
+                }
             }
         }
-        // 4 channels × max ±15 = ±60; gentle non-linear soft saturation matching POKEY DAC
-        (sum as f32) * (1.0 / 64.0)
+        // 4 channels × max +15 = +60 -> normalized [0.0, 1.0]
+        (sum as f32) * (1.0 / 60.0)
     }
 
     pub fn save_state(&self) -> PokeyState {

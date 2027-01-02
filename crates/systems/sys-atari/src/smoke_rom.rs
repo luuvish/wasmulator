@@ -408,7 +408,7 @@ pub fn build_2600_dpcplus_pal_smoke_rom() -> Vec<u8> {
         rom[freq_base + note * 4..freq_base + note * 4 + 4].copy_from_slice(&inc.to_le_bytes());
     }
 
-    // Assemble bank 0 starting at $F080 (since $F000..=$F07F are DPC+ registers!)
+    // Assemble bank 5 (real DPC+ startup bank $1FFB) starting at $F080 ($F000..=$F07F are DPC+ regs!)
     let mut a = Asm::new(0xF080);
     a.sei();
     a.cld();
@@ -421,17 +421,18 @@ pub fn build_2600_dpcplus_pal_smoke_rom() -> Vec<u8> {
     a.inx();
     a.bne_to(clr);
 
-    // Initialize DPC+ 3-voice music notes & waves (`$1068..=$106D`)
-    a.lda_imm(0x18);
-    a.sta_abs(0x1068); // Note 0
-    a.lda_imm(0x24);
-    a.sta_abs(0x1069); // Note 1
-    a.lda_imm(0x30);
-    a.sta_abs(0x106A); // Note 2
+    // Initialize DPC+ 3-voice music waveforms (`$1075..=$1077`) & notes (`$1078..=$107A`)
+    // per official DPCplus.h register layout
     a.lda_imm(0x01);
-    a.sta_abs(0x106B); // Wave 0
-    a.sta_abs(0x106C); // Wave 1
-    a.sta_abs(0x106D); // Wave 2
+    a.sta_abs(0x1075); // WAVEFORM0
+    a.sta_abs(0x1076); // WAVEFORM1
+    a.sta_abs(0x1077); // WAVEFORM2
+    a.lda_imm(0x18);
+    a.sta_abs(0x1078); // NOTE0
+    a.lda_imm(0x24);
+    a.sta_abs(0x1079); // NOTE1
+    a.lda_imm(0x30);
+    a.sta_abs(0x107A); // NOTE2
     // Configure TIA audio channel 0 for DPC+ PCM output (AUDC0 = 0, volume fed from DPC+ music)
     a.lda_imm(0x00);
     a.sta_zp(0x15); // AUDC0 = constant DC
@@ -484,10 +485,10 @@ pub fn build_2600_dpcplus_pal_smoke_rom() -> Vec<u8> {
     a.lda_imm(0x02);
     a.sta_zp(0x01);
 
-    // Update music note from frame
+    // Update music note 0 ($1078) from frame
     a.lda_zp(0x80);
     a.and_imm(0x3F);
-    a.sta_abs(0x1068);
+    a.sta_abs(0x1078);
     a.sta_zp(0x18); // AUDF1
 
     let vb_w = a.pc();
@@ -501,8 +502,8 @@ pub fn build_2600_dpcplus_pal_smoke_rom() -> Vec<u8> {
     a.ldx_imm(228);
     let kern = a.pc();
     a.sta_zp(0x02); // WSYNC
-    // Read DPC+ 3-voice music amplitude -> AUDV0
-    a.lda_abs(0x1004);
+    // Read DPC+ 3-voice music amplitude ($1005) -> AUDV0
+    a.lda_abs(0x1005);
     a.sta_zp(0x19); // AUDV0
     // Read DPC+ fractional fetcher 0 -> COLUBK
     a.lda_abs(0x1018);
@@ -540,7 +541,11 @@ pub fn build_2600_dpcplus_pal_smoke_rom() -> Vec<u8> {
 
     let bank0_off = 3072;
     let len = a.code.len().min(4090 - 0x80);
-    rom[bank0_off + 0x80..bank0_off + 0x80 + len].copy_from_slice(&a.code[..len]);
+    // Place boot code in Bank 5 (authentic DPC+ startup bank $1FFB) as well as Bank 0
+    for b in [0usize, 5usize] {
+        let base = bank0_off + b * 4096;
+        rom[base + 0x80..base + 0x80 + len].copy_from_slice(&a.code[..len]);
+    }
     // Set vectors in all 6 banks so any bank boots cleanly at $F080
     for b in 0..6 {
         let base = bank0_off + b * 4096;
@@ -657,16 +662,15 @@ pub fn build_7800_smoke_a78(
     a.lda_imm(0xE0);
     a.sta_zp(0x34); // CHBASE
 
-    // Build 15 DLL entries (15 zones × 16 scanlines = 240 lines) at $1900 in Work RAM
-    // Zone 0..14: DLL byte0 = DLI(on zones 3,7,11) | 15 (16 lines), byte1=$1A, byte2=zone*0x10
-    // Build corresponding Display Lists at $1A00..$1AFF:
-    //   - 4-byte header (160A / 320A / 320D)
-    //   - 5-byte extended header (160B / 320B / 320C + indirect character mode on zone >= 8)
-    //   - 2-byte terminator (`00 00`)
+    // Build authentic active-height DLL at $1900 in Work RAM:
+    // - NTSC: 15 zones × 16 lines + 1 bottom zone × 2 lines = 242 active DMA lines
+    // - PAL:  18 zones × 16 lines + 1 bottom zone × 4 lines = 292 active DMA lines
+    let full_zones: u8 = if pal { 18 } else { 15 };
+    let tail_offset: u8 = if pal { 0x03 } else { 0x01 };
     a.ldx_imm(0x00);
     a.ldy_imm(0x00);
     let dll_build = a.pc();
-    // Byte 0: offset=15, set DLI bit ($80) on every 4th zone (3, 7, 11)
+    // Byte 0: offset=15, set DLI bit ($80) on every 4th zone (3, 7, 11, 15)
     a.txa();
     a.and_imm(0x03);
     a.cmp_imm(0x03);
@@ -682,8 +686,9 @@ pub fn build_7800_smoke_a78(
     a.lda_imm(0x1A);
     a.sta_abs_y(0x1900);
     a.iny();
-    // Byte 2: DL low = zone * 16 (`X << 4`)
+    // Byte 2: DL low = (zone & 0x0F) * 16 (`(X & 0x0F) << 4`)
     a.txa();
+    a.and_imm(0x0F);
     a.asl_a();
     a.asl_a();
     a.asl_a();
@@ -691,47 +696,68 @@ pub fn build_7800_smoke_a78(
     a.sta_abs_y(0x1900);
     a.iny();
     a.inx();
-    a.cpx_imm(15);
+    a.cpx_imm(full_zones);
     a.bne_to(dll_build);
+    // Final tail zone completing exact 242 (NTSC) or 292 (PAL) active MARIA lines
+    a.lda_imm(tail_offset);
+    a.sta_abs_y(0x1900);
+    a.iny();
+    a.lda_imm(0x1A);
+    a.sta_abs_y(0x1900);
+    a.iny();
+    a.lda_imm(0x00);
+    a.sta_abs_y(0x1900);
 
-    // Populate Display Lists at $1A00..$1AEF (16 bytes per zone):
-    //   offset +0..+3: 4-byte DL header: low=$00, pal|w5=(pal<<5)|24 (8 bytes), hi=$E0, hpos=16
-    //   offset +4..+8: 5-byte extended DL header: low=$00, wm|ext|ind=$E0 (indirect+WM) or $C0 (direct+WM), hi=$D0/$E0, pal|w5=(pal<<5)|26 (6 bytes), hpos=80
-    //   offset +9..+10: terminator 0x00, 0x00
+    // Populate 16 Display Lists at $1A00..$1AFF (16 bytes per zone):
+    //   +0..+4: 5-byte header WM=0 (160A / 320A / 320D), direct $E000, pal 1, 8 bytes, hpos=16
+    //   +5..+9: 5-byte header WM=1 (160B / 320B / 320C), indirect $D000 (320) or direct $E000 (160), pal 4, 6 bytes, hpos=80
+    //   +10..+13: 4-byte header (inherits sticky WM=1!), direct $E000, pal 0, 4 bytes, hpos=120
+    //   +14..+15: terminator 0x00, 0x00
     a.ldx_imm(0x00);
     let dl_build = a.pc();
-    // 4-byte header
+    // 5-byte header with WM=0 (explicitly clears sticky write_mode per zone!)
     a.lda_imm(0x00);
     a.sta_abs_x(0x1A00); // low = $00
-    a.lda_imm(0x38); // pal 1, width = 32-24 = 8 bytes
+    a.lda_imm(0x40); // WM=0, EXT=1, IND=0
     a.sta_abs_x(0x1A01);
     a.lda_imm(0xE0); // hi = $E0
     a.sta_abs_x(0x1A02);
-    a.lda_imm(16); // hpos = 16
+    a.lda_imm(0x38); // pal 1, width = 32-24 = 8 bytes
     a.sta_abs_x(0x1A03);
-
-    // 5-byte extended header (write_mode=1 -> 160B / 320B / 320C; indirect=1 when mode_320)
-    a.lda_imm(0x00);
+    a.lda_imm(16); // hpos = 16
     a.sta_abs_x(0x1A04);
-    a.lda_imm(if mode_320 { 0xE0 } else { 0xC0 }); // WM=1, EXT=1, IND=mode_320
+
+    // 5-byte extended header (WM=1 -> 160B / 320B / 320C; indirect=1 when mode_320)
+    a.lda_imm(0x00);
     a.sta_abs_x(0x1A05);
-    a.lda_imm(if mode_320 { 0xD0 } else { 0xE0 }); // indirect tilemap $D000 or direct $E000
+    a.lda_imm(if mode_320 { 0xE0 } else { 0xC0 }); // WM=1, EXT=1, IND=mode_320
     a.sta_abs_x(0x1A06);
-    a.lda_imm(0x5A); // pal 2, width = 32-26 = 6 bytes
+    a.lda_imm(if mode_320 { 0xD0 } else { 0xE0 }); // indirect tilemap $D000 or direct $E000
     a.sta_abs_x(0x1A07);
-    a.lda_imm(80); // hpos = 80
+    a.lda_imm(0x9A); // pal 4, width = 32-26 = 6 bytes
     a.sta_abs_x(0x1A08);
+    a.lda_imm(80); // hpos = 80
+    a.sta_abs_x(0x1A09);
+
+    // 4-byte header (inherits sticky WM=1!)
+    a.lda_imm(0x00);
+    a.sta_abs_x(0x1A0A);
+    a.lda_imm(0x1C); // pal 0, width = 32-28 = 4 bytes
+    a.sta_abs_x(0x1A0B);
+    a.lda_imm(0xE0);
+    a.sta_abs_x(0x1A0C);
+    a.lda_imm(120); // hpos = 120
+    a.sta_abs_x(0x1A0D);
 
     // Terminator
     a.lda_imm(0x00);
-    a.sta_abs_x(0x1A09);
-    a.sta_abs_x(0x1A0A);
+    a.sta_abs_x(0x1A0E);
+    a.sta_abs_x(0x1A0F);
 
     a.txa();
     a.clc();
     a.adc_imm(16);
     a.tax();
-    a.cpx_imm(240);
     a.bne_to(dl_build);
 
     // Point MARIA DPPH/DPPL -> $1900
@@ -809,14 +835,13 @@ pub fn build_7800_smoke_a78(
     a.ldx_imm(0x00);
     let anim_dl = a.pc();
     a.lda_zp(SPR_X);
-    a.sta_abs_x(0x1A03); // 4-byte object HPOS
+    a.sta_abs_x(0x1A04); // 5-byte WM=0 object HPOS
     a.eor_imm(0x40);
-    a.sta_abs_x(0x1A08); // 5-byte extended object HPOS
+    a.sta_abs_x(0x1A09); // 5-byte WM=1 object HPOS
     a.txa();
     a.clc();
     a.adc_imm(16);
     a.tax();
-    a.cpx_imm(240);
     a.bne_to(anim_dl);
 
     // Update TIA & POKEY audio pitch smoothly

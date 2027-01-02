@@ -35,7 +35,10 @@ pub mod tia;
 pub mod wasm_api;
 
 pub use audio::{AtariAudio, AtariAudioState, ATARI_INTERMEDIATE_RATE_HZ};
-pub use bus::{AtariBus, AtariBusState, A7800_WORK_RAM_BYTES, ATARI_MAIN_RAM_SECTION_BYTES};
+pub use bus::{
+    AtariBus, AtariBusState, A7800_WORK_RAM_BYTES, ATARI_MAIN_RAM_SECTION_BYTES,
+    MARIA_DMA_START_CLOCK,
+};
 pub use cart::{
     detect_2600_mapper, A78Header, AtariCartridge, CartridgeState, DpcState, HighScoreCart,
     Mapper2600, Mapper7800, RomCheatPatch, SaveKeyEeprom, SaveKeyI2cState, A78_HEADER_BYTES,
@@ -67,7 +70,10 @@ pub use smoke_rom::{
     build_2600_dpcplus_pal_smoke_rom, build_2600_tia_smoke_rom, build_7800_smoke_a78,
     build_smoke_rom, scenario_for_config, AtariSmokeScenario,
 };
-pub use tia::{rreg as tia_rreg, wreg as tia_wreg, Tia, TiaAudioChannel, TiaState, TIA_FB_PIXELS};
+pub use tia::{
+    rreg as tia_rreg, wreg as tia_wreg, MissileBallCounter, PlayerCounter, Tia, TiaAudioChannel,
+    TiaState, TIA_FB_PIXELS,
+};
 
 #[cfg(feature = "wasm")]
 pub use wasm_api::WasmulatorAtari;

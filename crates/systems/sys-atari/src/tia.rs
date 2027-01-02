@@ -174,6 +174,12 @@ impl TiaAudioChannel {
         self.freq_counter = self.audf & 0x1F;
 
         let p5 = self.step_poly5();
+        // Exact 5-bit LFSR state decodes (verified over 31-state cycle of x^5 + x^3 + 1):
+        // - div31_pulse: states 0x1F (0) & 0x10 (18) -> 18 / 13 clocks apart (exact 13/18 duty)
+        // - div15_5_pulse: states 0x1F (0) & 0x05 (15) -> 15 / 16 clocks apart (÷15.5)
+        let div31_pulse = self.poly5 == 0x1F || self.poly5 == 0x10;
+        let div15_5_pulse = self.poly5 == 0x1F || self.poly5 == 0x05;
+
         match self.audc & 0x0F {
             0x0 | 0xB => {
                 // Constant high (DC / volume-only PCM)
@@ -184,8 +190,8 @@ impl TiaAudioChannel {
                 self.out_bit = self.step_poly4();
             }
             0x2 => {
-                // Div-15 -> 4-bit poly (gated on poly5 == 0x1F/0x0F pattern)
-                if p5 && (self.poly5 & 0x03) == 0x01 {
+                // Div-15.5 (2 pulses per 31 clocks, 15/16 apart) -> 4-bit polynomial
+                if div15_5_pulse {
                     self.out_bit = self.step_poly4();
                 }
             }
@@ -200,8 +206,10 @@ impl TiaAudioChannel {
                 self.out_bit = !self.out_bit;
             }
             0x6 | 0xA => {
-                // Div 31 (poly5 period pulse)
-                self.out_bit = (self.poly5 & 0x10) != 0;
+                // Div-31 pure bass tone: toggles on 2 poly5 states (13H / 18L duty)
+                if div31_pulse {
+                    self.out_bit = !self.out_bit;
+                }
             }
             0x7 | 0x9 => {
                 // 5-bit polynomial directly
@@ -217,10 +225,10 @@ impl TiaAudioChannel {
                 self.out_bit = self.div6 < 3;
             }
             0xE => {
-                // Div 93 (poly5 ÷ 3)
-                if (self.poly5 & 0x1F) == 0x1F {
-                    self.div6 = (self.div6 + 1) % 3;
-                    self.out_bit = self.div6 == 0;
+                // Div-93: clocks ÷6 on the 2 div-31 pulses (~50% duty over 93 clocks)
+                if div31_pulse {
+                    self.div6 = (self.div6 + 1) % 6;
+                    self.out_bit = self.div6 < 3;
                 }
             }
             0xF if p5 => {
@@ -232,16 +240,263 @@ impl TiaAudioChannel {
         }
     }
 
+    /// Unipolar 4-bit TIA DAC output level (`0..=15`) matching real TIA silicon + DC blocker.
     #[inline]
     pub fn sample_level(&self) -> i32 {
         let v = i32::from(self.audv & 0x0F);
-        if v == 0 {
-            0
-        } else if self.out_bit {
+        if self.out_bit || matches!(self.audc & 0x0F, 0x00 | 0x0B) {
             v
         } else {
-            -v
+            0
         }
+    }
+}
+
+/// Hardware 160-clock horizontal position & 8-bit graphic scan counter for TIA Players (`P0`/`P1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerCounter {
+    pub counter: u8,
+    pub start_delay: u8,
+    pub pending_main: bool,
+    pub drawing: bool,
+    pub drawing_main: bool,
+    pub scan_bit: u8,
+    pub scan_sub: u8,
+}
+
+/// Lookup table: `true` when counter `c` (`0..160`) will NOT hit any multi-copy start-trigger
+/// (`12, 28, 60, 156`) during the next 3 color clocks (`c`, `c+1`, `c+2`).
+const COUNTER_SAFE_3: [bool; 160] = {
+    let mut t = [true; 160];
+    t[10] = false;
+    t[11] = false;
+    t[12] = false;
+    t[26] = false;
+    t[27] = false;
+    t[28] = false;
+    t[58] = false;
+    t[59] = false;
+    t[60] = false;
+    t[154] = false;
+    t[155] = false;
+    t[156] = false;
+    t
+};
+
+#[inline(always)]
+const fn advance_counter_3(c: u8) -> u8 {
+    let n = c + 3;
+    if n >= 160 {
+        n - 160
+    } else {
+        n
+    }
+}
+
+impl PlayerCounter {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            counter: 0,
+            start_delay: 0,
+            pending_main: false,
+            drawing: false,
+            drawing_main: false,
+            scan_bit: 0,
+            scan_sub: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_skip_3(&self) -> bool {
+        !self.drawing && self.start_delay == 0 && COUNTER_SAFE_3[usize::from(self.counter)]
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip_3(&mut self) {
+        self.counter = advance_counter_3(self.counter);
+    }
+
+    #[inline]
+    pub fn reset_to(&mut self, counter: u8) {
+        self.counter = counter % 160;
+        self.start_delay = 0;
+        self.pending_main = false;
+        self.drawing = false;
+        self.drawing_main = false;
+        self.scan_bit = 0;
+        self.scan_sub = 0;
+    }
+
+    /// Advances the player horizontal & scan counters by 1 color clock.
+    /// Returns `(pixel_on, resmp_lock_pulse)`.
+    #[inline(always)]
+    pub fn clock(&mut self, nusiz: u8, grp: u8, reflect: bool) -> (bool, bool) {
+        let c = self.counter;
+        if !self.drawing && self.start_delay == 0 && (c & 0x03) != 0 {
+            self.counter = if c == 159 { 0 } else { c + 1 };
+            return (false, false);
+        }
+        let mut pixel = false;
+        let mut resmp_pulse = false;
+        if self.drawing {
+            if self.drawing_main && self.scan_bit == 2 && self.scan_sub == 0 {
+                resmp_pulse = true;
+            }
+            if grp != 0 {
+                let shift = if reflect {
+                    self.scan_bit
+                } else {
+                    7 - self.scan_bit
+                };
+                pixel = ((grp >> shift) & 1) != 0;
+            }
+            let width_div = match nusiz & 0x07 {
+                5 => 2,
+                7 => 4,
+                _ => 1,
+            };
+            self.scan_sub += 1;
+            if self.scan_sub >= width_div {
+                self.scan_sub = 0;
+                self.scan_bit += 1;
+                if self.scan_bit >= 8 {
+                    self.drawing = false;
+                    self.drawing_main = false;
+                }
+            }
+        }
+        if self.start_delay != 0 {
+            self.start_delay -= 1;
+            if self.start_delay == 0 {
+                self.drawing = true;
+                self.drawing_main = self.pending_main;
+                self.scan_bit = 0;
+                self.scan_sub = 0;
+            }
+        }
+        if (c & 0x03) == 0 {
+            let mode = nusiz & 0x07;
+            if c == 156 {
+                // 2x/4x players incur +1 color clock startup delay vs 1x players
+                self.start_delay = if mode == 5 || mode == 7 { 7 } else { 6 };
+                self.pending_main = true;
+            } else if c == 12 {
+                if mode == 1 || mode == 3 {
+                    self.start_delay = 6;
+                    self.pending_main = false;
+                }
+            } else if c == 28 {
+                if mode == 2 || mode == 3 || mode == 6 {
+                    self.start_delay = 6;
+                    self.pending_main = false;
+                }
+            } else if c == 60 && (mode == 4 || mode == 6) {
+                self.start_delay = 6;
+                self.pending_main = false;
+            }
+        }
+        self.counter = if c == 159 { 0 } else { c + 1 };
+        (pixel, resmp_pulse)
+    }
+
+    /// Computes the nominal visible screen X (`0..160`) where the main copy starts on a normal line.
+    #[inline]
+    pub const fn screen_x(&self, nusiz: u8) -> u8 {
+        let mode = nusiz & 0x07;
+        let base: u16 = if mode == 5 || mode == 7 { 164 } else { 163 };
+        ((base - (self.counter as u16 % 160)) % 160) as u8
+    }
+}
+
+/// Hardware 160-clock horizontal position & width counter for TIA Missiles (`M0`/`M1`) & Ball (`BL`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissileBallCounter {
+    pub counter: u8,
+    pub start_delay: u8,
+    pub drawing: bool,
+    pub width_pos: u8,
+}
+
+impl MissileBallCounter {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            counter: 0,
+            start_delay: 0,
+            drawing: false,
+            width_pos: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_skip_3_missile(&self) -> bool {
+        !self.drawing && self.start_delay == 0 && COUNTER_SAFE_3[usize::from(self.counter)]
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_skip_3_ball(&self) -> bool {
+        !self.drawing && self.start_delay == 0 && (self.counter < 154 || self.counter > 156)
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip_3(&mut self) {
+        self.counter = advance_counter_3(self.counter);
+    }
+
+    #[inline]
+    pub fn reset_to(&mut self, counter: u8) {
+        self.counter = counter % 160;
+        self.start_delay = 0;
+        self.drawing = false;
+        self.width_pos = 0;
+    }
+
+    #[inline(always)]
+    pub fn clock(&mut self, size_reg: u8, is_missile: bool, enabled: bool) -> bool {
+        let c = self.counter;
+        if !self.drawing && self.start_delay == 0 && (c & 0x03) != 0 {
+            self.counter = if c == 159 { 0 } else { c + 1 };
+            return false;
+        }
+        let mut pixel = false;
+        if self.drawing {
+            let w = 1u8 << ((size_reg >> 4) & 0x03);
+            if self.width_pos < w {
+                pixel = enabled;
+            }
+            self.width_pos += 1;
+            if self.width_pos >= w {
+                self.drawing = false;
+            }
+        }
+        if self.start_delay != 0 {
+            self.start_delay -= 1;
+            if self.start_delay == 0 {
+                self.drawing = true;
+                self.width_pos = 0;
+            }
+        }
+        if (c & 0x03) == 0 {
+            if c == 156 {
+                self.start_delay = 5;
+            } else if is_missile {
+                let mode = size_reg & 0x07;
+                if (c == 12 && (mode == 1 || mode == 3))
+                    || (c == 28 && (mode == 2 || mode == 3 || mode == 6))
+                    || (c == 60 && (mode == 4 || mode == 6))
+                {
+                    self.start_delay = 5;
+                }
+            }
+        }
+        self.counter = if c == 159 { 0 } else { c + 1 };
+        pixel
+    }
+
+    #[inline]
+    pub const fn screen_x(&self) -> u8 {
+        ((162u16 - (self.counter as u16 % 160)) % 160) as u8
     }
 }
 
@@ -257,7 +512,11 @@ pub struct TiaState {
     pub vblank: u8,
     pub wsync_halt: bool,
     pub hmove_blank: bool,
-    pub hmove_pending_next_line: bool,
+    pub hmove_delay: u8,
+    pub hm_start_delay: u8,
+    pub hm_running: bool,
+    pub hm_counter: u8,
+    pub hm_active_mask: u8,
     pub nusiz0: u8,
     pub nusiz1: u8,
     pub colup0: u8,
@@ -270,6 +529,10 @@ pub struct TiaState {
     pub pf0: u8,
     pub pf1: u8,
     pub pf2: u8,
+    pub pf_bits: u32,
+    pub pf_bits_pending: u32,
+    pub pf_delay: u8,
+    pub pf_latched_bit: bool,
     pub grp0: u8,
     pub grp1: u8,
     pub grp0_old: u8,
@@ -288,11 +551,11 @@ pub struct TiaState {
     pub vdelbl: u8,
     pub resmp0: u8,
     pub resmp1: u8,
-    pub p0_pos: u8,
-    pub p1_pos: u8,
-    pub m0_pos: u8,
-    pub m1_pos: u8,
-    pub bl_pos: u8,
+    pub p0: PlayerCounter,
+    pub p1: PlayerCounter,
+    pub m0: MissileBallCounter,
+    pub m1: MissileBallCounter,
+    pub bl: MissileBallCounter,
     pub cxm0p: u8,
     pub cxm1p: u8,
     pub cxp0fb: u8,
@@ -309,7 +572,8 @@ pub struct TiaState {
     pub inpt5_raw: bool,
     pub inpt4_latched: bool,
     pub inpt5_latched: bool,
-    pub proline_two_btn: bool,
+    pub proline_attached: [bool; 2],
+    pub proline_two_btn: [bool; 2],
     pub proline_inpt: [bool; 4],
     pub bw_mode: bool,
     pub frame_complete: bool,
@@ -330,11 +594,20 @@ pub struct Tia {
     pub presented_height: u16,
     pub vsync: u8,
     pub vblank: u8,
-    /// True after `STA WSYNC`, holding 6507 `RDY` low until `horiz_clock` wraps to `0`.
+    /// True after `STA WSYNC`, holding 6507 `RDY` low until cycle 0 (`horiz_clock == 0`) begins.
     pub wsync_halt: bool,
-    /// True during current scanline when normal `HMOVE` extends HBlank by 8 clocks (`68..76`).
+    /// True when `HMOVE` extends HBlank by 8 clocks (`68..76`); reset at `horiz_clock == 0` (`SHB`).
     pub hmove_blank: bool,
-    pub hmove_pending_next_line: bool,
+    /// 3-clock delay from `HMOVE` write until `hmove_blank` latches.
+    pub hmove_delay: u8,
+    /// 3-clock delay after `hmove_blank` latch until the 15-step `HMEC` clock begins.
+    pub hm_start_delay: u8,
+    /// True while the 4-bit `HMOVE` counter (`0..15`) is actively stepping.
+    pub hm_running: bool,
+    /// Current 4-bit `HMOVE` comparator counter (`0..=15`).
+    pub hm_counter: u8,
+    /// Bitmask of objects receiving `HMEC` clocks during HBlank (`bit 0=P0, 1=P1, 2=M0, 3=M1, 4=BL`).
+    pub hm_active_mask: u8,
 
     pub nusiz0: u8,
     pub nusiz1: u8,
@@ -348,8 +621,14 @@ pub struct Tia {
     pub pf0: u8,
     pub pf1: u8,
     pub pf2: u8,
-    /// Cached 20-bit playfield pattern (`bit 0` = leftmost PF pixel `x=0..3`).
+    /// Active 20-bit playfield pattern (`bit 0` = leftmost PF pixel `x=0..3`).
     pf_bits: u32,
+    /// Pending 20-bit playfield pattern delayed by 2 color clocks on `PF0/PF1/PF2` writes.
+    pf_bits_pending: u32,
+    /// Remaining color clocks before `pf_bits_pending` commits into `pf_bits`.
+    pf_delay: u8,
+    /// Playfield pixel bit latched on each 4-color-clock (`hc & 3 == 0`) playfield boundary.
+    pf_latched_bit: bool,
 
     pub grp0: u8,
     pub grp1: u8,
@@ -372,12 +651,12 @@ pub struct Tia {
     pub resmp0: u8,
     pub resmp1: u8,
 
-    /// Horizontal positions in visible screen coordinates (`0..160`).
-    pub p0_pos: u8,
-    pub p1_pos: u8,
-    pub m0_pos: u8,
-    pub m1_pos: u8,
-    pub bl_pos: u8,
+    /// Per-object hardware 160-clock position & scan counters (`P0`, `P1`, `M0`, `M1`, `BL`).
+    pub p0: PlayerCounter,
+    pub p1: PlayerCounter,
+    pub m0: MissileBallCounter,
+    pub m1: MissileBallCounter,
+    pub bl: MissileBallCounter,
 
     // All 15 hardware collision latches across 8 read registers.
     pub cxm0p: u8,
@@ -403,9 +682,11 @@ pub struct Tia {
     /// Latched fire button values when `VBLANK` bit 6 is set (`false` = pressed).
     pub inpt4_latched: bool,
     pub inpt5_latched: bool,
-    /// True when Atari 7800 ProLine 2-button mode maps buttons onto `INPT0..3`.
-    pub proline_two_btn: bool,
-    /// Atari 7800 ProLine button states (`true` = pressed -> `INPTx` bit 7 = 1 on 7800!).
+    /// True per port `[P1, P2]` when an Atari 7800 ProLine/Joystick is attached (not Paddle).
+    pub proline_attached: [bool; 2],
+    /// True per port `[P1, P2]` when `SWBCNT`/`SWCHB` selects 7800 ProLine 2-button mode.
+    pub proline_two_btn: [bool; 2],
+    /// Atari 7800 ProLine button states (`true` = pressed -> `INPTx` bit 7 = 1 in 2-button mode).
     pub proline_inpt: [bool; 4],
     /// Optional 2600 B&W TV switch mirror (when `true`, software reads `SWCHB` bit 3 = 0).
     pub bw_mode: bool,
@@ -431,7 +712,11 @@ impl Tia {
             vblank: 0,
             wsync_halt: false,
             hmove_blank: false,
-            hmove_pending_next_line: false,
+            hmove_delay: 0,
+            hm_start_delay: 0,
+            hm_running: false,
+            hm_counter: 15,
+            hm_active_mask: 0,
             nusiz0: 0,
             nusiz1: 0,
             colup0: 0,
@@ -445,6 +730,9 @@ impl Tia {
             pf1: 0,
             pf2: 0,
             pf_bits: 0,
+            pf_bits_pending: 0,
+            pf_delay: 0,
+            pf_latched_bit: false,
             grp0: 0,
             grp1: 0,
             grp0_old: 0,
@@ -463,11 +751,11 @@ impl Tia {
             vdelbl: 0,
             resmp0: 0,
             resmp1: 0,
-            p0_pos: 0,
-            p1_pos: 0,
-            m0_pos: 0,
-            m1_pos: 0,
-            bl_pos: 0,
+            p0: PlayerCounter::new(),
+            p1: PlayerCounter::new(),
+            m0: MissileBallCounter::new(),
+            m1: MissileBallCounter::new(),
+            bl: MissileBallCounter::new(),
             cxm0p: 0,
             cxm1p: 0,
             cxp0fb: 0,
@@ -484,7 +772,8 @@ impl Tia {
             inpt5_raw: true,
             inpt4_latched: true,
             inpt5_latched: true,
-            proline_two_btn: false,
+            proline_attached: [false; 2],
+            proline_two_btn: [false; 2],
             proline_inpt: [false; 4],
             bw_mode: false,
             frame_complete: false,
@@ -506,7 +795,11 @@ impl Tia {
         self.vblank = 0;
         self.wsync_halt = false;
         self.hmove_blank = false;
-        self.hmove_pending_next_line = false;
+        self.hmove_delay = 0;
+        self.hm_start_delay = 0;
+        self.hm_running = false;
+        self.hm_counter = 15;
+        self.hm_active_mask = 0;
         self.nusiz0 = 0;
         self.nusiz1 = 0;
         self.colup0 = 0;
@@ -520,6 +813,9 @@ impl Tia {
         self.pf1 = 0;
         self.pf2 = 0;
         self.pf_bits = 0;
+        self.pf_bits_pending = 0;
+        self.pf_delay = 0;
+        self.pf_latched_bit = false;
         self.grp0 = 0;
         self.grp1 = 0;
         self.grp0_old = 0;
@@ -538,11 +834,11 @@ impl Tia {
         self.vdelbl = 0;
         self.resmp0 = 0;
         self.resmp1 = 0;
-        self.p0_pos = 0;
-        self.p1_pos = 0;
-        self.m0_pos = 0;
-        self.m1_pos = 0;
-        self.bl_pos = 0;
+        self.p0 = PlayerCounter::new();
+        self.p1 = PlayerCounter::new();
+        self.m0 = MissileBallCounter::new();
+        self.m1 = MissileBallCounter::new();
+        self.bl = MissileBallCounter::new();
         self.clear_collisions();
         self.audio_div = 0;
         self.audio_ch[0].reset();
@@ -552,12 +848,34 @@ impl Tia {
         self.inpt5_raw = true;
         self.inpt4_latched = true;
         self.inpt5_latched = true;
-        self.proline_two_btn = false;
+        self.proline_attached = [false; 2];
+        self.proline_two_btn = [false; 2];
         self.proline_inpt = [false; 4];
         self.frame_complete = false;
         self.vsync_seen_lines = 0;
         self.fb_indices.fill(0);
         self.prev_rgba.fill(0xFF00_0000);
+    }
+
+    #[inline]
+    pub const fn p0_screen_x(&self) -> u8 {
+        self.p0.screen_x(self.nusiz0)
+    }
+    #[inline]
+    pub const fn p1_screen_x(&self) -> u8 {
+        self.p1.screen_x(self.nusiz1)
+    }
+    #[inline]
+    pub const fn m0_screen_x(&self) -> u8 {
+        self.m0.screen_x()
+    }
+    #[inline]
+    pub const fn m1_screen_x(&self) -> u8 {
+        self.m1.screen_x()
+    }
+    #[inline]
+    pub const fn bl_screen_x(&self) -> u8 {
+        self.bl.screen_x()
     }
 
     #[inline]
@@ -573,47 +891,40 @@ impl Tia {
     }
 
     #[inline]
-    fn rebuild_pf_bits(&mut self) {
-        let p0 = u32::from((self.pf0 >> 4) & 0x0F);
-        let p1 = u32::from(self.pf1.reverse_bits()) << 4;
-        let p2 = u32::from(self.pf2) << 12;
-        self.pf_bits = p0 | p1 | p2;
-    }
-
-    #[inline]
-    fn missile_lock_pos(player_pos: u8, nusiz: u8) -> u8 {
-        let offset = match nusiz & 0x07 {
-            5 => 6,  // double-width player center
-            7 => 10, // quad-width player center
-            _ => 3,  // standard-width player center
-        };
-        (player_pos + offset) % 160
-    }
-
-    #[inline]
-    fn strobe_position(&self, is_player: bool) -> u8 {
-        let latency = if is_player { 5u16 } else { 4u16 };
-        if self.horiz_clock < TIA_HBLANK_CLOCKS {
-            if is_player {
-                3
-            } else {
-                2
-            }
+    fn current_hblank_end(&self) -> u16 {
+        if self.hmove_blank {
+            TIA_HBLANK_CLOCKS + 8
         } else {
-            ((self.horiz_clock - TIA_HBLANK_CLOCKS + latency) % 160) as u8
+            TIA_HBLANK_CLOCKS
         }
     }
 
     #[inline]
-    fn apply_hmove_shift(pos: u8, hm_reg: u8, early: bool) -> u8 {
-        let hm = i16::from((hm_reg as i8) >> 4); // -8..=+7 (positive = left, negative = right)
-        let delta = if early {
-            // Early HMOVE (cycle 73/74): extra +8 left bias, no right motion, no left-edge comb!
-            hm + 8
+    fn compute_pf_bits(&self) -> u32 {
+        let p0 = u32::from((self.pf0 >> 4) & 0x0F);
+        let p1 = u32::from(self.pf1.reverse_bits()) << 4;
+        let p2 = u32::from(self.pf2) << 12;
+        p0 | p1 | p2
+    }
+
+    /// Stages a Playfield register update through TIA's 2-color-clock write pipeline.
+    #[inline]
+    fn schedule_pf_update(&mut self) {
+        self.pf_bits_pending = self.compute_pf_bits();
+        self.pf_delay = 2;
+    }
+
+    /// Initial counter value when strobing `RESP0/1/RESM0/1/RESBL`:
+    /// - During HBlank (`hc < hblank_end`): resets counter to `0` (`X=3` for 1×, `X=4` for 2×/4×, `X=2` for M/BL).
+    /// - During visible (`hc >= hblank_end`): resets counter to `158` (2-clock visible reset lag ->
+    ///   `X+5` for 1×, `X+6` for 2×/4×, `X+4` for M/BL; main copy suppressed on strobe line!).
+    #[inline]
+    fn strobe_reset_counter(&self) -> u8 {
+        if self.horiz_clock < self.current_hblank_end() {
+            0
         } else {
-            hm
-        };
-        (i16::from(pos) - delta).rem_euclid(160) as u8
+            158
+        }
     }
 
     /// Writes a TIA register (`addr & 0x3F`).
@@ -623,7 +934,8 @@ impl Tia {
                 let was_on = (self.vsync & 0x02) != 0;
                 let now_on = (val & 0x02) != 0;
                 self.vsync = val;
-                if was_on && !now_on && self.frame_lines >= 120 {
+                // Require at least 2 VSYNC scanlines so 1-cycle spurious VSYNC glitches do not cut frames.
+                if was_on && !now_on && self.frame_lines >= 120 && self.vsync_seen_lines >= 2 {
                     self.finish_frame();
                 } else if now_on && !was_on {
                     self.vsync_seen_lines = 0;
@@ -662,36 +974,35 @@ impl Tia {
             wreg::REFP1 => self.refp1 = val & 0x08,
             wreg::PF0 => {
                 self.pf0 = val & 0xF0;
-                self.rebuild_pf_bits();
+                self.schedule_pf_update();
             }
             wreg::PF1 => {
                 self.pf1 = val;
-                self.rebuild_pf_bits();
+                self.schedule_pf_update();
             }
             wreg::PF2 => {
                 self.pf2 = val;
-                self.rebuild_pf_bits();
+                self.schedule_pf_update();
             }
             wreg::RESP0 => {
-                self.p0_pos = self.strobe_position(true);
-                if (self.resmp0 & 0x02) != 0 {
-                    self.m0_pos = Self::missile_lock_pos(self.p0_pos, self.nusiz0);
-                }
+                let c = self.strobe_reset_counter();
+                self.p0.reset_to(c);
             }
             wreg::RESP1 => {
-                self.p1_pos = self.strobe_position(true);
-                if (self.resmp1 & 0x02) != 0 {
-                    self.m1_pos = Self::missile_lock_pos(self.p1_pos, self.nusiz1);
-                }
+                let c = self.strobe_reset_counter();
+                self.p1.reset_to(c);
             }
             wreg::RESM0 => {
-                self.m0_pos = self.strobe_position(false);
+                let c = self.strobe_reset_counter();
+                self.m0.reset_to(c);
             }
             wreg::RESM1 => {
-                self.m1_pos = self.strobe_position(false);
+                let c = self.strobe_reset_counter();
+                self.m1.reset_to(c);
             }
             wreg::RESBL => {
-                self.bl_pos = self.strobe_position(false);
+                let c = self.strobe_reset_counter();
+                self.bl.reset_to(c);
             }
             wreg::AUDC0 => self.audio_ch[0].audc = val & 0x0F,
             wreg::AUDC1 => self.audio_ch[1].audc = val & 0x0F,
@@ -721,36 +1032,12 @@ impl Tia {
             wreg::VDELP0 => self.vdelp0 = val & 0x01,
             wreg::VDELP1 => self.vdelp1 = val & 0x01,
             wreg::VDELBL => self.vdelbl = val & 0x01,
-            wreg::RESMP0 => {
-                self.resmp0 = val & 0x02;
-                if (self.resmp0 & 0x02) != 0 {
-                    self.m0_pos = Self::missile_lock_pos(self.p0_pos, self.nusiz0);
-                }
-            }
-            wreg::RESMP1 => {
-                self.resmp1 = val & 0x02;
-                if (self.resmp1 & 0x02) != 0 {
-                    self.m1_pos = Self::missile_lock_pos(self.p1_pos, self.nusiz1);
-                }
-            }
+            wreg::RESMP0 => self.resmp0 = val & 0x02,
+            wreg::RESMP1 => self.resmp1 = val & 0x02,
             wreg::HMOVE => {
-                let early = self.horiz_clock >= 210;
-                if !early && self.horiz_clock < 24 {
-                    self.hmove_blank = true;
-                }
-                self.p0_pos = Self::apply_hmove_shift(self.p0_pos, self.hmp0, early);
-                self.p1_pos = Self::apply_hmove_shift(self.p1_pos, self.hmp1, early);
-                self.m0_pos = if (self.resmp0 & 0x02) != 0 {
-                    Self::missile_lock_pos(self.p0_pos, self.nusiz0)
-                } else {
-                    Self::apply_hmove_shift(self.m0_pos, self.hmm0, early)
-                };
-                self.m1_pos = if (self.resmp1 & 0x02) != 0 {
-                    Self::missile_lock_pos(self.p1_pos, self.nusiz1)
-                } else {
-                    Self::apply_hmove_shift(self.m1_pos, self.hmm1, early)
-                };
-                self.bl_pos = Self::apply_hmove_shift(self.bl_pos, self.hmbl, early);
+                // Real TIA 3-clock HMOVE strobe delay -> latches hmove_blank, then 3 clocks later
+                // starts the 15-step ÷4 HMEC clock state machine.
+                self.hmove_delay = 3;
             }
             wreg::HMCLR => {
                 self.hmp0 = 0;
@@ -779,9 +1066,11 @@ impl Tia {
             rreg::CXPPMM => (self.cxppmm & 0xC0) | low,
             rreg::INPT0..=rreg::INPT3 => {
                 let idx = usize::from((reg & 0x0F) - rreg::INPT0);
-                let high = if self.proline_two_btn {
-                    // Atari 7800 ProLine 2-button mode: bit 7 is HIGH when button is pressed.
-                    self.proline_inpt[idx]
+                let port = idx >> 1;
+                let high = if self.proline_attached[port] {
+                    // On Atari 7800 with ProLine/Joystick attached:
+                    // 2-button mode drives INPT0..3 HIGH when button pressed; 1-button mode keeps LOW.
+                    self.proline_two_btn[port] && self.proline_inpt[idx]
                 } else if (self.vblank & 0x80) != 0 {
                     // Capacitors grounded/dumped while VBLANK bit 7 = 1.
                     false
@@ -810,6 +1099,51 @@ impl Tia {
         }
     }
 
+    /// Side-effect-free debugger register read across `$00..=$3F`:
+    /// - `$00..=$2C`: write register shadows (`VSYNC`, `COLUBK`, `PF0..PF2`, `AUDC/F/V`, `GRP`, `HM`, etc.)
+    /// - `$30..=$3F`: live collision & input read registers (`CXM0P..INPT5`).
+    pub fn peek_debug_reg(&self, reg: u8) -> u8 {
+        match reg & 0x3F {
+            wreg::VSYNC => self.vsync,
+            wreg::VBLANK => self.vblank,
+            wreg::NUSIZ0 => self.nusiz0,
+            wreg::NUSIZ1 => self.nusiz1,
+            wreg::COLUP0 => self.colup0,
+            wreg::COLUP1 => self.colup1,
+            wreg::COLUPF => self.colupf,
+            wreg::COLUBK => self.colubk,
+            wreg::CTRLPF => self.ctrlpf,
+            wreg::REFP0 => self.refp0,
+            wreg::REFP1 => self.refp1,
+            wreg::PF0 => self.pf0,
+            wreg::PF1 => self.pf1,
+            wreg::PF2 => self.pf2,
+            wreg::AUDC0 => self.audio_ch[0].audc,
+            wreg::AUDC1 => self.audio_ch[1].audc,
+            wreg::AUDF0 => self.audio_ch[0].audf,
+            wreg::AUDF1 => self.audio_ch[1].audf,
+            wreg::AUDV0 => self.audio_ch[0].audv,
+            wreg::AUDV1 => self.audio_ch[1].audv,
+            wreg::GRP0 => self.grp0,
+            wreg::GRP1 => self.grp1,
+            wreg::ENAM0 => self.enam0,
+            wreg::ENAM1 => self.enam1,
+            wreg::ENABL => self.enabl,
+            wreg::HMP0 => self.hmp0,
+            wreg::HMP1 => self.hmp1,
+            wreg::HMM0 => self.hmm0,
+            wreg::HMM1 => self.hmm1,
+            wreg::HMBL => self.hmbl,
+            wreg::VDELP0 => self.vdelp0,
+            wreg::VDELP1 => self.vdelp1,
+            wreg::VDELBL => self.vdelbl,
+            wreg::RESMP0 => self.resmp0,
+            wreg::RESMP1 => self.resmp1,
+            0x30..=0x3F => self.read(reg & 0x0F, 0),
+            _ => 0x00,
+        }
+    }
+
     /// Updates raw joystick fire inputs (`pressed = true` pulls pin low).
     #[inline]
     pub fn set_fire_buttons(&mut self, p1_pressed: bool, p2_pressed: bool) {
@@ -828,18 +1162,23 @@ impl Tia {
         }
     }
 
-    /// Instantaneous normalized mixed output of both TIA polynomial audio channels in `[-1, 1]`.
+    /// Instantaneous normalized unipolar output of both TIA audio channels in `[0.0, 1.0]`.
     #[inline]
     pub fn audio_sample_f32(&self) -> f32 {
         let sum = self.audio_ch[0].sample_level() + self.audio_ch[1].sample_level();
-        // Max ±30 across 2 channels -> comfortable headroom ~0.85 peak
-        (sum as f32) * (1.0 / 34.0)
+        // Max 30 across 2 channels (0..15 each); AtariAudio DC blocker centers cleanly
+        (sum as f32) * (1.0 / 30.0)
     }
 
-    /// Advances ONLY the TIA audio polynomial counters by `color_clocks` (used in Atari 7800 mode
-    /// where MARIA renders video while TIA continues generating 2-channel audio).
+    /// Advances TIA audio polynomial counters and analog RC paddle capacitor charging by
+    /// `color_clocks` (used in Atari 7800 mode where MARIA renders video while TIA continues
+    /// generating 2-channel audio & sampling paddle pots).
     #[inline]
     pub fn step_audio_only(&mut self, color_clocks: u16) {
+        if (self.vblank & 0x80) == 0 {
+            let cyc = u32::from(color_clocks / 3).max(1);
+            self.paddle_charge_cycles = self.paddle_charge_cycles.saturating_add(cyc);
+        }
         self.audio_div += color_clocks;
         while self.audio_div >= 114 {
             self.audio_div -= 114;
@@ -860,124 +1199,93 @@ impl Tia {
             AtariRegion::Pal => A2600_NTSC_HEIGHT,
         };
         let raw_vis = self.scanline.saturating_sub(top_crop);
-        self.presented_height = raw_vis.clamp(min_h, default_h);
+        let new_h = raw_vis.clamp(min_h, default_h);
+        let prev_h = self.presented_height.min(A2600_PAL_HEIGHT);
+        if new_h < prev_h {
+            let start = usize::from(new_h) * usize::from(A2600_WIDTH);
+            let end = usize::from(prev_h) * usize::from(A2600_WIDTH);
+            if start < end && end <= self.fb_indices.len() {
+                self.fb_indices[start..end].fill(0);
+                self.prev_rgba[start..end].fill(0xFF00_0000);
+            }
+        }
+        self.presented_height = new_h;
         self.scanline = 0;
         self.frame_lines = 0;
+        self.vsync_seen_lines = 0;
         self.frame_complete = true;
     }
 
-    #[inline]
-    fn player_pixel_on(x: u8, pos: u8, nusiz: u8, grp: u8, reflect: bool) -> bool {
-        if grp == 0 {
-            return false;
+    /// Evaluates the 4-clock `HMEC` comparator and (when `in_hblank == true`) emits extra clocks
+    /// to every object whose `hm_active_mask` latch remains set.
+    #[inline(always)]
+    fn tick_hmec(&mut self, in_hblank: bool, grp0: u8, grp1: u8, ref0: bool, ref1: bool, bl_en: bool) {
+        let cnt = self.hm_counter;
+        let mut mask = self.hm_active_mask;
+        if mask != 0 {
+            if (mask & 0x01) != 0 {
+                if cnt == ((self.hmp0 >> 4) ^ 0x08) {
+                    mask &= !0x01;
+                } else if in_hblank {
+                    let (_, r0) = self.p0.clock(self.nusiz0, grp0, ref0);
+                    if r0 && (self.resmp0 & 0x02) != 0 {
+                        self.m0.reset_to(0);
+                    }
+                }
+            }
+            if (mask & 0x02) != 0 {
+                if cnt == ((self.hmp1 >> 4) ^ 0x08) {
+                    mask &= !0x02;
+                } else if in_hblank {
+                    let (_, r1) = self.p1.clock(self.nusiz1, grp1, ref1);
+                    if r1 && (self.resmp1 & 0x02) != 0 {
+                        self.m1.reset_to(0);
+                    }
+                }
+            }
+            if (mask & 0x04) != 0 {
+                if cnt == ((self.hmm0 >> 4) ^ 0x08) {
+                    mask &= !0x04;
+                } else if in_hblank {
+                    let m0_en = (self.enam0 & 0x02) != 0 && (self.resmp0 & 0x02) == 0;
+                    let _ = self.m0.clock(self.nusiz0, true, m0_en);
+                }
+            }
+            if (mask & 0x08) != 0 {
+                if cnt == ((self.hmm1 >> 4) ^ 0x08) {
+                    mask &= !0x08;
+                } else if in_hblank {
+                    let m1_en = (self.enam1 & 0x02) != 0 && (self.resmp1 & 0x02) == 0;
+                    let _ = self.m1.clock(self.nusiz1, true, m1_en);
+                }
+            }
+            if (mask & 0x10) != 0 {
+                if cnt == ((self.hmbl >> 4) ^ 0x08) {
+                    mask &= !0x10;
+                } else if in_hblank {
+                    let _ = self.bl.clock(self.ctrlpf, false, bl_en);
+                }
+            }
+            self.hm_active_mask = mask;
         }
-        let d = if x >= pos {
-            x - pos
-        } else {
-            (u16::from(x) + 160 - u16::from(pos)) as u8
-        };
-        let mode = nusiz & 0x07;
-        let bit_pos = match mode {
-            0 => {
-                if d < 8 {
-                    d
-                } else {
-                    return false;
-                }
+        if self.hm_running {
+            if self.hm_counter < 15 {
+                self.hm_counter += 1;
+            } else {
+                self.hm_running = false;
             }
-            1 => {
-                if d < 8 {
-                    d
-                } else if (16..24).contains(&d) {
-                    d - 16
-                } else {
-                    return false;
-                }
-            }
-            2 => {
-                if d < 8 {
-                    d
-                } else if (32..40).contains(&d) {
-                    d - 32
-                } else {
-                    return false;
-                }
-            }
-            3 => {
-                if d < 8 {
-                    d
-                } else if (16..24).contains(&d) {
-                    d - 16
-                } else if (32..40).contains(&d) {
-                    d - 32
-                } else {
-                    return false;
-                }
-            }
-            4 => {
-                if d < 8 {
-                    d
-                } else if (64..72).contains(&d) {
-                    d - 64
-                } else {
-                    return false;
-                }
-            }
-            5 => {
-                if d < 16 {
-                    d >> 1
-                } else {
-                    return false;
-                }
-            }
-            6 => {
-                if d < 8 {
-                    d
-                } else if (32..40).contains(&d) {
-                    d - 32
-                } else if (64..72).contains(&d) {
-                    d - 64
-                } else {
-                    return false;
-                }
-            }
-            _ => {
-                if d < 32 {
-                    d >> 2
-                } else {
-                    return false;
-                }
-            }
-        };
-        let shift = if reflect { bit_pos } else { 7 - bit_pos };
-        ((grp >> shift) & 1) != 0
-    }
-
-    #[inline]
-    fn missile_pixel_on(x: u8, pos: u8, nusiz: u8, enam: u8, resmp: u8) -> bool {
-        if (enam & 0x02) == 0 || (resmp & 0x02) != 0 {
-            return false;
-        }
-        let w = 1u8 << ((nusiz >> 4) & 0x03);
-        let d = if x >= pos {
-            x - pos
-        } else {
-            (u16::from(x) + 160 - u16::from(pos)) as u8
-        };
-        match nusiz & 0x07 {
-            0 | 5 | 7 => d < w,
-            1 => d < w || (d >= 16 && d < 16 + w),
-            2 => d < w || (d >= 32 && d < 32 + w),
-            3 => d < w || (d >= 16 && d < 16 + w) || (d >= 32 && d < 32 + w),
-            4 => d < w || (d >= 64 && d < 64 + w),
-            6 => d < w || (d >= 32 && d < 32 + w) || (d >= 64 && d < 64 + w),
-            _ => false,
         }
     }
 
     /// Advances the Atari 2600 TIA by exactly `1` 6507 CPU cycle (`3` color clocks).
     #[inline]
     pub fn step_cpu_cycle(&mut self) {
+        // ATR-01: Release WSYNC RDY halt at the start of cycle 0 (`horiz_clock == 0`) so
+        // `STA WSYNC` on cycle 74 stalls cycle 75 and resumes cleanly on cycle 0 (`STA WSYNC; STA HMOVE` -> hc == 9).
+        if self.horiz_clock == 0 {
+            self.wsync_halt = false;
+        }
+
         // Charge analog paddle RC capacitor counters when VBLANK bit 7 is clear
         if (self.vblank & 0x80) == 0 {
             self.paddle_charge_cycles = self.paddle_charge_cycles.saturating_add(1);
@@ -991,23 +1299,137 @@ impl Tia {
             self.audio_ch[1].tick();
         }
 
+        let hc0 = self.horiz_clock;
+        let no_hm_delays = !self.hm_running
+            && self.hm_active_mask == 0
+            && self.hmove_delay == 0
+            && self.hm_start_delay == 0;
+
+        // Bit-exact HBlank 3-clock fast path (~29% of every scanline): clocks hc0..hc0+3 all lie
+        // strictly inside HBlank (< 68) with no HMEC activity and no scanline wrap.
+        if no_hm_delays && hc0 <= TIA_HBLANK_CLOCKS - 3 {
+            if self.pf_delay != 0 {
+                if self.pf_delay <= 3 {
+                    self.pf_delay = 0;
+                    self.pf_bits = self.pf_bits_pending;
+                } else {
+                    self.pf_delay -= 3;
+                }
+            }
+            self.horiz_clock = hc0 + 3;
+            return;
+        }
+
         let top_crop: u16 = match self.region {
             AtariRegion::Ntsc => 22,
             AtariRegion::Pal => 30,
         };
         let max_vis_h = self.region.a2600_default_height();
-        let row_opt = if self.scanline >= top_crop && (self.scanline - top_crop) < max_vis_h {
+        let mut row_opt = if self.scanline >= top_crop && (self.scanline - top_crop) < max_vis_h {
             Some((self.scanline - top_crop) as usize * (A2600_WIDTH as usize))
         } else {
             None
         };
 
-        let hblank_end = if self.hmove_blank {
+        let vblank_on = (self.vblank & 0x02) != 0 || (self.vsync & 0x02) != 0;
+        let pf_reflect = (self.ctrlpf & 0x01) != 0;
+        let score_mode = (self.ctrlpf & 0x02) != 0;
+        let pf_priority = (self.ctrlpf & 0x04) != 0;
+
+        // Bit-exact Active-Region 3-clock fast path (all 3 clocks strictly inside active video,
+        // no HMEC/PF delays, no line wrap): when all 5 object counters are idle & away from
+        // triggers, advance all 5 counters by 3 clocks without per-clock sprite/collision branches!
+        let hblank_end0 = if self.hmove_blank {
             TIA_HBLANK_CLOCKS + 8
         } else {
             TIA_HBLANK_CLOCKS
         };
-        let vblank_on = (self.vblank & 0x02) != 0 || (self.vsync & 0x02) != 0;
+        if no_hm_delays
+            && self.pf_delay == 0
+            && hc0 >= hblank_end0
+            && hc0 <= TIA_CLOCKS_PER_LINE - 4
+            && self.p0.can_skip_3()
+            && self.p1.can_skip_3()
+            && self.m0.can_skip_3_missile()
+            && self.m1.can_skip_3_missile()
+            && self.bl.can_skip_3_ball()
+        {
+            self.p0.skip_3();
+            self.p1.skip_3();
+            self.m0.skip_3();
+            self.m1.skip_3();
+            self.bl.skip_3();
+            self.horiz_clock = hc0 + 3;
+
+            let x0 = (hc0 - TIA_HBLANK_CLOCKS) as usize;
+            if let Some(row_base) = row_opt {
+                if vblank_on {
+                    // Still keep pf_latched_bit exact in case VBLANK clears mid-quad on next cycle
+                    let aligned = (hc0 + 3) & !3;
+                    if aligned < hc0 + 3 {
+                        let pf_px = ((aligned - TIA_HBLANK_CLOCKS) as u8) >> 2;
+                        let pf_bit = if pf_px < 20 {
+                            pf_px
+                        } else if pf_reflect {
+                            39 - pf_px
+                        } else {
+                            pf_px - 20
+                        };
+                        self.pf_latched_bit = ((self.pf_bits >> pf_bit) & 1) != 0;
+                    }
+                    let dst = &mut self.fb_indices[row_base + x0..row_base + x0 + 3];
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                } else {
+                    let bk = self.colubk >> 1;
+                    let dst = &mut self.fb_indices[row_base + x0..row_base + x0 + 3];
+                    for (i, out_px) in dst.iter_mut().enumerate() {
+                        let hc = hc0 + i as u16;
+                        let x = (x0 + i) as u8;
+                        if (hc & 0x03) == 0 {
+                            let pf_px = x >> 2;
+                            let pf_bit = if pf_px < 20 {
+                                pf_px
+                            } else if pf_reflect {
+                                39 - pf_px
+                            } else {
+                                pf_px - 20
+                            };
+                            self.pf_latched_bit = ((self.pf_bits >> pf_bit) & 1) != 0;
+                        }
+                        *out_px = if self.pf_latched_bit {
+                            let pf_color = if score_mode && !pf_priority {
+                                if x < 80 {
+                                    self.colup0
+                                } else {
+                                    self.colup1
+                                }
+                            } else {
+                                self.colupf
+                            };
+                            pf_color >> 1
+                        } else {
+                            bk
+                        };
+                    }
+                }
+            } else {
+                let aligned = (hc0 + 3) & !3;
+                if aligned < hc0 + 3 {
+                    let pf_px = ((aligned - TIA_HBLANK_CLOCKS) as u8) >> 2;
+                    let pf_bit = if pf_px < 20 {
+                        pf_px
+                    } else if pf_reflect {
+                        39 - pf_px
+                    } else {
+                        pf_px - 20
+                    };
+                    self.pf_latched_bit = ((self.pf_bits >> pf_bit) & 1) != 0;
+                }
+            }
+            return;
+        }
 
         let grp0 = if (self.vdelp0 & 1) != 0 {
             self.grp0_old
@@ -1021,25 +1443,41 @@ impl Tia {
         };
         let ref0 = (self.refp0 & 0x08) != 0;
         let ref1 = (self.refp1 & 0x08) != 0;
-        let bl_enabled = if (self.vdelbl & 1) != 0 {
+        let m0_en = (self.enam0 & 0x02) != 0 && (self.resmp0 & 0x02) == 0;
+        let m1_en = (self.enam1 & 0x02) != 0 && (self.resmp1 & 0x02) == 0;
+        let bl_en = if (self.vdelbl & 1) != 0 {
             (self.enabl_old & 0x02) != 0
         } else {
             (self.enabl & 0x02) != 0
         };
-        let bl_w = 1u8 << ((self.ctrlpf >> 4) & 0x03);
-        let pf_reflect = (self.ctrlpf & 0x01) != 0;
-        let score_mode = (self.ctrlpf & 0x02) != 0;
-        let pf_priority = (self.ctrlpf & 0x04) != 0;
 
         // Render 3 exact color clocks
         for _ in 0..3 {
             let hc = self.horiz_clock;
-            if hc >= TIA_HBLANK_CLOCKS {
+            let hblank_end = if self.hmove_blank {
+                TIA_HBLANK_CLOCKS + 8
+            } else {
+                TIA_HBLANK_CLOCKS
+            };
+
+            if hc < hblank_end {
+                if (hc & 0x03) == 0 && (self.hm_running || self.hm_active_mask != 0) {
+                    self.tick_hmec(true, grp0, grp1, ref0, ref1, bl_en);
+                }
+                if hc >= TIA_HBLANK_CLOCKS {
+                    // Extended 8-clock HMOVE left-edge comb (black, collisions inhibited)
+                    if let Some(row_base) = row_opt {
+                        let x = usize::from(hc - TIA_HBLANK_CLOCKS);
+                        self.fb_indices[row_base + x] = 0;
+                    }
+                }
+            } else {
                 let x = (hc - TIA_HBLANK_CLOCKS) as u8;
-                let color_byte = if vblank_on || hc < hblank_end {
-                    0u8
-                } else {
-                    // Playfield lookup (4 clocks per PF bit)
+                if (hc & 0x03) == 0 {
+                    if self.hm_running || self.hm_active_mask != 0 {
+                        self.tick_hmec(false, grp0, grp1, ref0, ref1, bl_en);
+                    }
+                    // Latch playfield bit on each 4-clock playfield boundary (after 2-clock PF delay)
                     let pf_px = x >> 2;
                     let pf_bit = if pf_px < 20 {
                         pf_px
@@ -1048,34 +1486,25 @@ impl Tia {
                     } else {
                         pf_px - 20
                     };
-                    let pf = ((self.pf_bits >> pf_bit) & 1) != 0;
+                    self.pf_latched_bit = ((self.pf_bits >> pf_bit) & 1) != 0;
+                }
+                let pf = self.pf_latched_bit;
 
-                    let p0 = Self::player_pixel_on(x, self.p0_pos, self.nusiz0, grp0, ref0);
-                    let p1 = Self::player_pixel_on(x, self.p1_pos, self.nusiz1, grp1, ref1);
-                    let m0 = Self::missile_pixel_on(
-                        x,
-                        self.m0_pos,
-                        self.nusiz0,
-                        self.enam0,
-                        self.resmp0,
-                    );
-                    let m1 = Self::missile_pixel_on(
-                        x,
-                        self.m1_pos,
-                        self.nusiz1,
-                        self.enam1,
-                        self.resmp1,
-                    );
-                    let bl = bl_enabled && {
-                        let d = if x >= self.bl_pos {
-                            x - self.bl_pos
-                        } else {
-                            (u16::from(x) + 160 - u16::from(self.bl_pos)) as u8
-                        };
-                        d < bl_w
-                    };
+                // Clock all 5 hardware position/scan counters; RESMP locks M0/M1 on player beam pass!
+                let (p0, r0) = self.p0.clock(self.nusiz0, grp0, ref0);
+                if r0 && (self.resmp0 & 0x02) != 0 {
+                    self.m0.reset_to(0);
+                }
+                let (p1, r1) = self.p1.clock(self.nusiz1, grp1, ref1);
+                if r1 && (self.resmp1 & 0x02) != 0 {
+                    self.m1.reset_to(0);
+                }
+                let m0 = self.m0.clock(self.nusiz0, true, m0_en);
+                let m1 = self.m1.clock(self.nusiz1, true, m1_en);
+                let bl = self.bl.clock(self.ctrlpf, false, bl_en);
 
-                    // Update all 15 hardware collision latches
+                // Update all 15 hardware collision latches whenever outside HBlank (INCLUDING VBLANK!)
+                if p0 | p1 | m0 | m1 | bl {
                     if m0 {
                         if p1 {
                             self.cxm0p |= 0x80;
@@ -1129,55 +1558,63 @@ impl Tia {
                     if bl && pf {
                         self.cxblpf |= 0x80;
                     }
+                }
 
-                    // Priority & score-mode color selection
-                    let pf_color = if score_mode && !pf_priority {
-                        if x < 80 {
-                            self.colup0
-                        } else {
-                            self.colup1
-                        }
+                if let Some(row_base) = row_opt {
+                    let color_byte = if vblank_on {
+                        0u8
                     } else {
-                        self.colupf
-                    };
-
-                    if pf_priority {
-                        if pf {
-                            pf_color
-                        } else if bl {
+                        let pf_color = if score_mode && !pf_priority {
+                            if x < 80 {
+                                self.colup0
+                            } else {
+                                self.colup1
+                            }
+                        } else {
                             self.colupf
+                        };
+
+                        if pf_priority {
+                            if pf {
+                                pf_color
+                            } else if bl {
+                                self.colupf
+                            } else if p0 || m0 {
+                                self.colup0
+                            } else if p1 || m1 {
+                                self.colup1
+                            } else {
+                                self.colubk
+                            }
                         } else if p0 || m0 {
                             self.colup0
                         } else if p1 || m1 {
                             self.colup1
+                        } else if pf {
+                            pf_color
+                        } else if bl {
+                            self.colupf
                         } else {
                             self.colubk
                         }
-                    } else if p0 || m0 {
-                        self.colup0
-                    } else if p1 || m1 {
-                        self.colup1
-                    } else if pf {
-                        pf_color
-                    } else if bl {
-                        self.colupf
-                    } else {
-                        self.colubk
-                    }
-                };
-
-                if let Some(row_base) = row_opt {
-                    let idx = row_base + usize::from(x);
-                    self.fb_indices[idx] = color_byte >> 1;
+                    };
+                    self.fb_indices[row_base + usize::from(x)] = color_byte >> 1;
                 }
             }
 
+            // Advance 2-clock Playfield write pipeline
+            if self.pf_delay != 0 {
+                self.pf_delay -= 1;
+                if self.pf_delay == 0 {
+                    self.pf_bits = self.pf_bits_pending;
+                }
+            }
+
+            // Advance horizontal clock & handle SHB (Set HBlank) at wrap 228 -> 0
             self.horiz_clock += 1;
             if self.horiz_clock >= TIA_CLOCKS_PER_LINE {
                 self.horiz_clock = 0;
-                self.wsync_halt = false;
-                self.hmove_blank = self.hmove_pending_next_line;
-                self.hmove_pending_next_line = false;
+                self.hmove_blank = false;
                 self.scanline = self.scanline.saturating_add(1);
                 self.frame_lines = self.frame_lines.saturating_add(1);
                 if (self.vsync & 0x02) != 0 {
@@ -1188,6 +1625,30 @@ impl Tia {
                 let safety_lines = self.region.lines_per_frame() + 30;
                 if self.frame_lines >= safety_lines {
                     self.finish_frame();
+                }
+
+                row_opt = if self.scanline >= top_crop && (self.scanline - top_crop) < max_vis_h {
+                    Some((self.scanline - top_crop) as usize * (A2600_WIDTH as usize))
+                } else {
+                    None
+                };
+            }
+
+            // Advance HMOVE 3-clock latch delay & 3-clock HMEC start delay AFTER SHB wrap so
+            // cycles 73/74 naturally suppress the comb while cycle 75 latches comb on the new line.
+            if self.hm_start_delay != 0 {
+                self.hm_start_delay -= 1;
+                if self.hm_start_delay == 0 {
+                    self.hm_running = true;
+                    self.hm_counter = 0;
+                    self.hm_active_mask = 0x1F;
+                }
+            }
+            if self.hmove_delay != 0 {
+                self.hmove_delay -= 1;
+                if self.hmove_delay == 0 {
+                    self.hmove_blank = true;
+                    self.hm_start_delay = 3;
                 }
             }
         }
@@ -1212,18 +1673,29 @@ impl Tia {
             if dst_row + w * 4 > dst.len() {
                 break;
             }
-            for x in 0..w {
-                let color_idx = usize::from(self.fb_indices[src_row + x] & 0x7F);
-                let mut rgba = pal[color_idx];
-                if phosphor_blend {
-                    let prev = self.prev_rgba[src_row + x];
-                    rgba = blend_phosphor_50(rgba, prev);
-                    self.prev_rgba[src_row + x] = rgba;
-                } else {
-                    self.prev_rgba[src_row + x] = rgba;
+            let src_line = &self.fb_indices[src_row..src_row + w];
+            let prev_line = &mut self.prev_rgba[src_row..src_row + w];
+            let dst_line = &mut dst[dst_row..dst_row + w * 4];
+            if phosphor_blend {
+                for ((&idx, prev), out) in src_line
+                    .iter()
+                    .zip(prev_line.iter_mut())
+                    .zip(dst_line.chunks_exact_mut(4))
+                {
+                    let rgba = blend_phosphor_50(pal[usize::from(idx & 0x7F)], *prev);
+                    *prev = rgba;
+                    out.copy_from_slice(&rgba.to_le_bytes());
                 }
-                let off = dst_row + x * 4;
-                dst[off..off + 4].copy_from_slice(&rgba.to_le_bytes());
+            } else {
+                for ((&idx, prev), out) in src_line
+                    .iter()
+                    .zip(prev_line.iter_mut())
+                    .zip(dst_line.chunks_exact_mut(4))
+                {
+                    let rgba = pal[usize::from(idx & 0x7F)];
+                    *prev = rgba;
+                    out.copy_from_slice(&rgba.to_le_bytes());
+                }
             }
         }
 
@@ -1241,7 +1713,11 @@ impl Tia {
             vblank: self.vblank,
             wsync_halt: self.wsync_halt,
             hmove_blank: self.hmove_blank,
-            hmove_pending_next_line: self.hmove_pending_next_line,
+            hmove_delay: self.hmove_delay,
+            hm_start_delay: self.hm_start_delay,
+            hm_running: self.hm_running,
+            hm_counter: self.hm_counter,
+            hm_active_mask: self.hm_active_mask,
             nusiz0: self.nusiz0,
             nusiz1: self.nusiz1,
             colup0: self.colup0,
@@ -1254,6 +1730,10 @@ impl Tia {
             pf0: self.pf0,
             pf1: self.pf1,
             pf2: self.pf2,
+            pf_bits: self.pf_bits,
+            pf_bits_pending: self.pf_bits_pending,
+            pf_delay: self.pf_delay,
+            pf_latched_bit: self.pf_latched_bit,
             grp0: self.grp0,
             grp1: self.grp1,
             grp0_old: self.grp0_old,
@@ -1272,11 +1752,11 @@ impl Tia {
             vdelbl: self.vdelbl,
             resmp0: self.resmp0,
             resmp1: self.resmp1,
-            p0_pos: self.p0_pos,
-            p1_pos: self.p1_pos,
-            m0_pos: self.m0_pos,
-            m1_pos: self.m1_pos,
-            bl_pos: self.bl_pos,
+            p0: self.p0,
+            p1: self.p1,
+            m0: self.m0,
+            m1: self.m1,
+            bl: self.bl,
             cxm0p: self.cxm0p,
             cxm1p: self.cxm1p,
             cxp0fb: self.cxp0fb,
@@ -1293,6 +1773,7 @@ impl Tia {
             inpt5_raw: self.inpt5_raw,
             inpt4_latched: self.inpt4_latched,
             inpt5_latched: self.inpt5_latched,
+            proline_attached: self.proline_attached,
             proline_two_btn: self.proline_two_btn,
             proline_inpt: self.proline_inpt,
             bw_mode: self.bw_mode,
@@ -1311,7 +1792,11 @@ impl Tia {
         self.vblank = s.vblank;
         self.wsync_halt = s.wsync_halt;
         self.hmove_blank = s.hmove_blank;
-        self.hmove_pending_next_line = s.hmove_pending_next_line;
+        self.hmove_delay = s.hmove_delay;
+        self.hm_start_delay = s.hm_start_delay;
+        self.hm_running = s.hm_running;
+        self.hm_counter = s.hm_counter & 0x0F;
+        self.hm_active_mask = s.hm_active_mask & 0x1F;
         self.nusiz0 = s.nusiz0;
         self.nusiz1 = s.nusiz1;
         self.colup0 = s.colup0;
@@ -1324,7 +1809,10 @@ impl Tia {
         self.pf0 = s.pf0;
         self.pf1 = s.pf1;
         self.pf2 = s.pf2;
-        self.rebuild_pf_bits();
+        self.pf_bits = s.pf_bits;
+        self.pf_bits_pending = s.pf_bits_pending;
+        self.pf_delay = s.pf_delay;
+        self.pf_latched_bit = s.pf_latched_bit;
         self.grp0 = s.grp0;
         self.grp1 = s.grp1;
         self.grp0_old = s.grp0_old;
@@ -1343,11 +1831,16 @@ impl Tia {
         self.vdelbl = s.vdelbl;
         self.resmp0 = s.resmp0;
         self.resmp1 = s.resmp1;
-        self.p0_pos = s.p0_pos % 160;
-        self.p1_pos = s.p1_pos % 160;
-        self.m0_pos = s.m0_pos % 160;
-        self.m1_pos = s.m1_pos % 160;
-        self.bl_pos = s.bl_pos % 160;
+        self.p0 = s.p0;
+        self.p0.counter %= 160;
+        self.p1 = s.p1;
+        self.p1.counter %= 160;
+        self.m0 = s.m0;
+        self.m0.counter %= 160;
+        self.m1 = s.m1;
+        self.m1.counter %= 160;
+        self.bl = s.bl;
+        self.bl.counter %= 160;
         self.cxm0p = s.cxm0p;
         self.cxm1p = s.cxm1p;
         self.cxp0fb = s.cxp0fb;
@@ -1364,6 +1857,7 @@ impl Tia {
         self.inpt5_raw = s.inpt5_raw;
         self.inpt4_latched = s.inpt4_latched;
         self.inpt5_latched = s.inpt5_latched;
+        self.proline_attached = s.proline_attached;
         self.proline_two_btn = s.proline_two_btn;
         self.proline_inpt = s.proline_inpt;
         self.bw_mode = s.bw_mode;
