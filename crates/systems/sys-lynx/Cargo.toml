@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-lynx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Atari Lynx (I / II) system engine (WDC 65SC02 Mikey @ 4 MHz + 64 KiB RAM + MAPCTL, Suzy SCB sprite blitter & 16x16 math unit, Mikey 8x cascadable timers + 160x102 12-bit RGB444 TATE LCD + 4-ch LFSR/PCM stereo audio -> 48 kHz Sinc DRC, .lnx/.o/93Cxx EEPROM, clean-room HLE boot, WasmulatorLynx) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-cpu-6502 = { workspace = true, features = ["serde"] }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+miniz_oxide = { workspace = true }
