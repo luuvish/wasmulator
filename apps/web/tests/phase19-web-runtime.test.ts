@@ -1126,61 +1126,171 @@ test("Optional BYO firmware validation & Clean-Room HLE badges for dos, fmtowns 
 // 8. Cheats (DOS, FM Towns, Mega-CD)
 // ============================================================================
 
-test("Phase 19 cheat decoders: DOS Raw/VRAM, FM Towns 32-bit Raw/VRAM, MCD AR/PAR + Game Genie + Sub/Word/Z80 RAM", () => {
-  // DOS cheats
+test("Phase 19 cheat decoders match Rust cheat_p19.rs 1:1 (DOS, FM Towns, MCD PAR/AR/Raw)", () => {
+  // --- DOS cheats (Region 0 Main RAM 0x00000000..=0x03FFFFFF only) ---
+  assert.equal(DosCheatDecoder.realModeLinear(0x0040, 0x0010), 0x0410);
   const dosRaw = parseCheatCode("012345:AB", "DOS Lives", "dos");
   assert.equal(dosRaw.addr, 0x012345);
   assert.equal(dosRaw.value, 0xab);
   assert.equal(dosRaw.size, 1);
-  const dosVram = DosCheatDecoder.decode("VRAM:00100:55");
-  assert.equal(dosVram.addr, 0x00100);
-  assert.equal(dosVram.value, 0x55);
-  assert.equal(dosVram.bank, 1);
-  assert.throws(() => DosCheatDecoder.decode("INVALID_CODE"));
-  assert.ok(getCheatFormatHint("dos").length > 0);
-  assert.ok(getCheatPlaceholder("dos").length > 0);
+  assert.equal(dosRaw.bank, 0);
 
-  // FM Towns cheats
+  const dosRamTag = DosCheatDecoder.decode("RAM:00100:2:03E7");
+  assert.equal(dosRamTag.addr, 0x00100);
+  assert.equal(dosRamTag.size, 2);
+  assert.equal(dosRamTag.value, 0x03e7);
+  assert.equal(dosRamTag.bank, 0);
+
+  const dosRegion0 = DosCheatDecoder.decode("0:00200:4:0000FFFF=00000001");
+  assert.equal(dosRegion0.addr, 0x00200);
+  assert.equal(dosRegion0.size, 4);
+  assert.equal(dosRegion0.value, 0x0000ffff);
+  assert.equal(dosRegion0.compare, 1);
+  assert.equal(dosRegion0.bank, 0);
+
+  const dosEq = DosCheatDecoder.decode("00100=99");
+  assert.equal(dosEq.addr, 0x00100);
+  assert.equal(dosEq.value, 0x99);
+  const dosDash = DosCheatDecoder.decode("00100-77");
+  assert.equal(dosDash.addr, 0x00100);
+  assert.equal(dosDash.value, 0x77);
+  const dosShort8 = DosCheatDecoder.decode("001000AB");
+  assert.equal(dosShort8.addr, 0x001000);
+  assert.equal(dosShort8.value, 0xab);
+
+  // Reject unsupported VRAM / region 1 / out-of-range
+  assert.throws(() => DosCheatDecoder.decode("VRAM:00100:55"));
+  assert.throws(() => DosCheatDecoder.decode("1:00100:1:55"));
+  assert.throws(() => DosCheatDecoder.decode("04000000:FF"));
+  assert.throws(() => DosCheatDecoder.decode("INVALID_CODE"));
+  assert.ok(!getCheatFormatHint("dos").includes("VRAM:"));
+  assert.ok(getCheatPlaceholder("dos").includes("RAM:"));
+
+  // --- FM Towns cheats (Region 0 Main RAM 0x00000000..=0x01FFFFFF only) ---
   const fmRaw = parseCheatCode("001020:FF:01", "Towns HP", "fmtowns");
   assert.equal(fmRaw.addr, 0x001020);
   assert.equal(fmRaw.value, 0xff);
   assert.equal(fmRaw.compare, 0x01);
-  const fmVram = FmTownsCheatDecoder.decode("VRAM:000200:77");
-  assert.equal(fmVram.addr, 0x000200);
-  assert.equal(fmVram.value, 0x77);
-  assert.equal(fmVram.bank, 1);
+  assert.equal(fmRaw.bank, 0);
+
+  const fmRamTag = FmTownsCheatDecoder.decode("RAM:00010000:2:03E7");
+  assert.equal(fmRamTag.addr, 0x00010000);
+  assert.equal(fmRamTag.size, 2);
+  assert.equal(fmRamTag.value, 0x03e7);
+  assert.equal(fmRamTag.bank, 0);
+
+  const fmRegion0 = FmTownsCheatDecoder.decode("0:000200:1:5A");
+  assert.equal(fmRegion0.addr, 0x000200);
+  assert.equal(fmRegion0.value, 0x5a);
+  assert.equal(fmRegion0.bank, 0);
+
+  const fmEq = FmTownsCheatDecoder.decode("00100=42");
+  assert.equal(fmEq.addr, 0x00100);
+  assert.equal(fmEq.value, 0x42);
+
+  // Reject unsupported VRAM / region 1 / out-of-range
+  assert.throws(() => FmTownsCheatDecoder.decode("VRAM:000200:77"));
+  assert.throws(() => FmTownsCheatDecoder.decode("1:000200:1:77"));
+  assert.throws(() => FmTownsCheatDecoder.decode("02000000:FF"));
   assert.throws(() => FmTownsCheatDecoder.decode("NOT-A-CHEAT"));
-  assert.ok(getCheatFormatHint("fmtowns").length > 0);
-  assert.ok(getCheatPlaceholder("fmtowns").length > 0);
+  assert.ok(!getCheatFormatHint("fmtowns").includes("VRAM:"));
+  assert.ok(!getCheatPlaceholder("fmtowns").includes("VRAM:"));
 
-  // Mega-CD cheats: AR/PAR 16-bit, MD Game Genie, PRG/WRAM/Z80 domain prefixes
-  const mcdAr = McdCheatDecoder.decode("FF1234:0063");
-  assert.equal(mcdAr.addr, 0x1234);
-  assert.equal(mcdAr.size, 2);
-  assert.equal(mcdAr.value, 0x0063);
+  // --- Mega-CD cheats (strictly regions 0=MAIN/WRAM, 1=PRG, 2=WORD; PAR + 12-hex AR + Raw) ---
+  // Region tags: MAIN: & WRAM: -> Region 0; PRG: -> Region 1; WORD: -> Region 2
+  const mcdMainTag = McdCheatDecoder.decode("MAIN:0020:09");
+  assert.equal(mcdMainTag.bank, 0);
+  assert.equal(mcdMainTag.addr, 0x0020);
+  assert.equal(mcdMainTag.value, 0x09);
 
-  const mcdGg = parseCheatCode("ATBT-AA32", "Sonic Rings", "mcd");
-  assert.equal(mcdGg.kind, "rom-compare-replace");
-  assert.equal(mcdGg.size, 2);
+  const mcdWramTag = McdCheatDecoder.decode("WRAM:FF0020:09");
+  assert.equal(mcdWramTag.bank, 0);
+  assert.equal(mcdWramTag.addr, 0x0020);
+  assert.equal(mcdWramTag.value, 0x09);
 
-  const mcdPrg = McdCheatDecoder.decode("PRG:001234:5A");
-  assert.equal(mcdPrg.addr, 0x001234);
-  assert.equal(mcdPrg.value, 0x5a);
-  assert.equal(mcdPrg.bank, 1);
+  const mcdPrgTag = McdCheatDecoder.decode("PRG:001234:5A");
+  assert.equal(mcdPrgTag.bank, 1);
+  assert.equal(mcdPrgTag.addr, 0x001234);
+  assert.equal(mcdPrgTag.value, 0x5a);
 
-  const mcdWram = McdCheatDecoder.decode("WRAM:000100:A5");
-  assert.equal(mcdWram.addr, 0x000100);
-  assert.equal(mcdWram.value, 0xa5);
-  assert.equal(mcdWram.bank, 2);
+  const mcdWord2m = McdCheatDecoder.decode("WORD:200040:CAFE");
+  assert.equal(mcdWord2m.bank, 2);
+  assert.equal(mcdWord2m.addr, 0x000040);
+  assert.equal(mcdWord2m.size, 2);
+  assert.equal(mcdWord2m.value, 0xcafe);
 
-  const mcdZ80 = McdCheatDecoder.decode("Z80:0100:42");
-  assert.equal(mcdZ80.addr, 0x0100);
-  assert.equal(mcdZ80.value, 0x42);
-  assert.equal(mcdZ80.bank, 3);
+  const mcdWordSub2m = McdCheatDecoder.decode("WORD:080100:A5");
+  assert.equal(mcdWordSub2m.bank, 2);
+  assert.equal(mcdWordSub2m.addr, 0x000100);
+  assert.equal(mcdWordSub2m.value, 0xa5);
 
+  // Sub 68k 1M Word RAM window (0x0C0000..=0x0DFFFF) masks to 128 KiB (& 0x1FFFF)
+  const mcdWord1m = McdCheatDecoder.decode("WORD:0C0100:55");
+  assert.equal(mcdWord1m.bank, 2);
+  assert.equal(mcdWord1m.addr, 0x000100);
+  assert.equal(mcdWord1m.value, 0x55);
+
+  // 6-hex PAR resolves 24-bit bus addresses to RAM writes across all 3 regions (never MD ROM patch!)
+  const mcdParMain = McdCheatDecoder.decode("FF1234:0063");
+  assert.equal(mcdParMain.kind, "ram-write");
+  assert.equal(mcdParMain.bank, 0);
+  assert.equal(mcdParMain.addr, 0x1234);
+  assert.equal(mcdParMain.size, 2);
+  assert.equal(mcdParMain.value, 0x0063);
+
+  const mcdParPrg = McdCheatDecoder.decode("006010:4E71");
+  assert.equal(mcdParPrg.kind, "ram-write");
+  assert.equal(mcdParPrg.bank, 1);
+  assert.equal(mcdParPrg.addr, 0x6010);
+  assert.equal(mcdParPrg.size, 2);
+  assert.equal(mcdParPrg.value, 0x4e71);
+
+  const mcdParWord = McdCheatDecoder.decode("200040:CAFE");
+  assert.equal(mcdParWord.kind, "ram-write");
+  assert.equal(mcdParWord.bank, 2);
+  assert.equal(mcdParWord.addr, 0x0040);
+  assert.equal(mcdParWord.size, 2);
+  assert.equal(mcdParWord.value, 0xcafe);
+
+  // 12-hex Action Replay: 10/00/30 bus, 11/01/31 PRG, 12/02/32 Word, D0..D3/E0/E1 conditionals + Big-Endian applyToRam
+  const arCondEntry = parseCheatCode("D0200040 0007\n12000042 CAFE", "WordCond", "mcd");
+  assert.equal(arCondEntry.kind, "ram-write");
+  assert.equal(arCondEntry.bank, 2);
+  assert.equal(arCondEntry.addr, 0x0042);
+  assert.equal(arCondEntry.value, 0xcafe);
+
+  const mainWram = new Uint8Array(0x100);
+  const prgRam = new Uint8Array(0x8000);
+  const wordRam = new Uint8Array(0x100);
+  wordRam[0x40] = 0x00;
+  wordRam[0x41] = 0x07;
+  const fullArProg = McdCheatDecoder.decodeProgram(
+    "30FF0020 0009\n10FF0022 03E7\n11006010 4E71\nD0200040 0007\n12000042 CAFE\nE0FF0020 0009\n31006012 00AB",
+  );
+  assert.equal(McdCheatDecoder.applyToRam(fullArProg, mainWram, prgRam, wordRam), 5);
+  assert.equal(mainWram[0x20], 0x09);
+  assert.equal(mainWram[0x22], 0x03); // Big-Endian hi
+  assert.equal(mainWram[0x23], 0xe7); // Big-Endian lo
+  assert.equal(prgRam[0x6010], 0x4e);
+  assert.equal(prgRam[0x6011], 0x71);
+  assert.equal(prgRam[0x6012], 0xab);
+  assert.equal(wordRam[0x42], 0xca);
+  assert.equal(wordRam[0x43], 0xfe);
+
+  // Reject unsupported formats/regions/opcodes matching Rust cheat_p19.rs
+  assert.throws(() => McdCheatDecoder.decode("ATBT-AA32")); // MD Game Genie unsupported
+  assert.throws(() => McdCheatDecoder.decode("REBT-A6XJ")); // MD Game Genie unsupported
+  assert.throws(() => McdCheatDecoder.decode("Z80:0100:42")); // Region 3 unsupported
+  assert.throws(() => McdCheatDecoder.decode("3:0010:8:FF")); // Region 3 unsupported
+  assert.throws(() => McdCheatDecoder.decode("400000:1234")); // Out of MCD RAM bus ranges
+  assert.throws(() => McdCheatDecoder.decode("PRG:080000:FF")); // Exceeds 512 KiB PRG-RAM
+  assert.throws(() => McdCheatDecoder.decode("WORD:240000:FF")); // Exceeds 256 KiB Word RAM
+  assert.throws(() => McdCheatDecoder.decode("D0FF0010 0001")); // Trailing conditional
+  assert.throws(() => McdCheatDecoder.decode("99FF0010 0001")); // Unknown AR opcode
   assert.throws(() => McdCheatDecoder.decode("BAD!CODE"));
-  assert.ok(getCheatFormatHint("mcd").length > 0);
-  assert.ok(getCheatPlaceholder("mcd").length > 0);
+  assert.ok(!getCheatFormatHint("mcd").includes("Game Genie"));
+  assert.ok(!getCheatFormatHint("mcd").includes("Z80"));
+  assert.ok(getCheatPlaceholder("mcd").includes("WORD:"));
 });
 
 // ============================================================================

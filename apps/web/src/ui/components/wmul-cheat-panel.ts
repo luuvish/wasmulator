@@ -89,7 +89,7 @@ export class WmulCheatPanelElement extends HTMLElement {
                                     : this.systemSlug === "fmtowns"
                                       ? "Run a search to inspect live FM Towns 2–32 MiB Main RAM ($000000–$1FFFFFF; mock core stores P1 X/Y at $000000/$000001)."
                                       : this.systemSlug === "mcd"
-                                        ? "Run a search to inspect live Mega-CD Main 68k WRAM ($FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG:000000), & Word RAM (WRAM:000000)."
+                                        ? "Run a search to inspect live Mega-CD Main 68k WRAM ($FF0000–$FFFFFF / MAIN:/WRAM:), Sub 68k PRG-RAM (PRG:000000), & Shared Word RAM (WORD:000000)."
                                         : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =

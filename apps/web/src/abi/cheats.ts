@@ -1250,11 +1250,11 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
     case "vb":
       return "Supports Virtual Boy V810 Work RAM ($05000000–$0500FFFF / $0000–$FFFF) & Cart SRAM ($06000000–$0600FFFF / SRAM:ADDR) Raw cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], SRAM:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, and ROM:ADDR:VAL[=CMP].";
     case "dos":
-      return "Supports MS-DOS Conventional & Extended Raw RAM cheats ($00000–$03FFFFFF, up to 64 MiB): ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
+      return "Supports MS-DOS Linear Physical Raw RAM cheats ($00000000–$03FFFFFF, up to 64 MiB): ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], RAM:ADDR:VAL[=CMP], 0:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
     case "fmtowns":
-      return "Supports FM Towns 386 Main RAM ($00000000–$01FFFFFF, up to 32 MiB) & VRAM (VRAM:ADDR) Raw cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], VRAM:ADDR:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
+      return "Supports FM Towns 386DX Linear Physical Raw RAM cheats ($00000000–$01FFFFFF, up to 32 MiB): ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], RAM:ADDR:VAL[=CMP], 0:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
     case "mcd":
-      return "Supports Mega-CD Action Replay / PAR (AAAAAA:VVVV / AAAAAA:VV), Mega Drive Game Genie (XXXX-XXXX), and Raw RAM cheats across Main 68k WRAM ($FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG:ADDR:VAL), Word RAM (WRAM:ADDR:VAL), and Z80 RAM (Z80:ADDR:VAL).";
+      return "Supports Mega-CD Action Replay (10/00/30 bus, 11/01/31 PRG, 12/02/32 Word, D0–D3/E0–E1 conditionals), PAR (AAAAAA:VVVV / AAAAAA:VV), and Raw RAM across Main 68k WRAM (MAIN:/WRAM: $FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG: $000000–$07FFFF), and Shared Word RAM (WORD: $200000–$23FFFF / $080000–$0DFFFF).";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1306,11 +1306,11 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
     case "vb":
       return "Code (e.g. 05000100:99, 0100=99, 05000100:4:000003E7, SRAM:0010:FF)";
     case "dos":
-      return "Code (e.g. 00100:FF, 00100:2:03E7, 00100000:4:0000FFFF, 00100=99)";
+      return "Code (e.g. 00100:FF, RAM:00100:2:03E7, 00100000:4:0000FFFF, 00100=99)";
     case "fmtowns":
-      return "Code (e.g. 00010000:FF, 00010000:2:03E7, VRAM:00100:FF, 00100=99)";
+      return "Code (e.g. 00010000:FF, RAM:00010000:2:03E7, 00010000:4:0000FFFF, 00100=99)";
     case "mcd":
-      return "Code (e.g. FF1234:0099, REBT-A6XJ, PRG:001000:FF, WRAM:000100:2:03E7, 0010:99)";
+      return "Code (e.g. FF1234:0099, 006010:4E71, 10FF0020 03E7, PRG:001000:FF, WORD:000100:2:03E7)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -3469,93 +3469,278 @@ export class VbCheatDecoder {
   }
 }
 
+export const DOS_CHEAT_REGION_RAM = 0 as const;
+export const DOS_RAM_MAX_ADDR = 0x03ffffff;
+export const FMTOWNS_CHEAT_REGION_RAM = 0 as const;
+export const FMTOWNS_RAM_MAX_ADDR = 0x01ffffff;
+export const MCD_CHEAT_REGION_MAIN_WRAM = 0 as const;
+export const MCD_CHEAT_REGION_PRG_RAM = 1 as const;
+export const MCD_CHEAT_REGION_WORD_RAM = 2 as const;
+
+function decodeSingleRegionRawCheat(
+  rawCode: string,
+  name: string | undefined,
+  systemName: string,
+  regionId: number,
+  maxAddr: number,
+  rangeDesc: string,
+): CheatEntry {
+  const trimmed = rawCode.trim();
+  if (!trimmed) {
+    throw new Error(`${systemName} cheat code cannot be empty`);
+  }
+  const canonicalCode = trimmed.toUpperCase();
+  const validateAddr = (rawAddr: number): number => {
+    const a = rawAddr >>> 0;
+    if (a <= maxAddr) {
+      return a;
+    }
+    throw new Error(
+      `${systemName} RAM address 0x${a.toString(16).toUpperCase().padStart(8, "0")} out of range (${rangeDesc})`,
+    );
+  };
+  const makeEntry = (
+    addr: number,
+    size: 1 | 2 | 4,
+    value: number,
+    compare?: number,
+  ): CheatEntry => ({
+    id: makeCheatId(),
+    name: name?.trim() || `${systemName} RAM $${addr.toString(16).toUpperCase().padStart(6, "0")}`,
+    code: canonicalCode,
+    kind: "ram-write",
+    enabled: true,
+    addr: addr >>> 0,
+    size,
+    value: value >>> 0,
+    bank: regionId,
+    ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+  });
+
+  if (!trimmed.includes(":")) {
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      const lhs = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=")) {
+        throw new Error(
+          `Invalid ${systemName} cheat '${rawCode}': unexpected multiple '=' separators`,
+        );
+      }
+      const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+      const { value, len } = parseM68kZ80Hex(rhs);
+      const size = inferM68kWidthFromHexLen(len);
+      return makeEntry(addr, size, value);
+    }
+
+    const dashIdx = trimmed.indexOf("-");
+    if (dashIdx >= 0) {
+      const lhs = trimmed.slice(0, dashIdx);
+      const rhs = trimmed.slice(dashIdx + 1);
+      if (rhs.includes("-")) {
+        throw new Error(`Unsupported ${systemName} cheat format '${rawCode}'`);
+      }
+      const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+      const { value, len } = parseM68kZ80Hex(rhs);
+      const size = inferM68kWidthFromHexLen(len);
+      return makeEntry(addr, size, value);
+    }
+
+    if (/^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+      const raw = Number.parseInt(trimmed, 16) >>> 0;
+      const addr = validateAddr((raw >>> 8) & 0x00ffffff);
+      const value = raw & 0xff;
+      return makeEntry(addr, 1, value);
+    }
+
+    throw new Error(`Unsupported ${systemName} cheat format '${rawCode}'`);
+  }
+
+  let mainPart = trimmed;
+  let eqCompare: { readonly value: number; readonly len: number } | null = null;
+  const eqIdx = trimmed.indexOf("=");
+  if (eqIdx >= 0) {
+    mainPart = trimmed.slice(0, eqIdx);
+    const rhs = trimmed.slice(eqIdx + 1);
+    if (rhs.includes("=") || rhs.includes(":")) {
+      throw new Error(`Invalid compare suffix in ${systemName} cheat '${rawCode}'`);
+    }
+    eqCompare = parseM68kZ80Hex(rhs);
+  }
+
+  const decodeMidLast = (addr: number, mid: string, last: string): CheatEntry => {
+    const explicit = parseExplicitM68kWidth(mid);
+    if (explicit !== null) {
+      const { value } = parseM68kZ80Hex(last);
+      validateM68kValueForWidth(value, explicit, "value");
+      let compare: number | undefined;
+      if (eqCompare !== null) {
+        validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+        compare = eqCompare.value;
+      }
+      return makeEntry(addr, explicit, value, compare);
+    }
+    if (eqCompare === null) {
+      const v = parseM68kZ80Hex(mid);
+      const c = parseM68kZ80Hex(last);
+      const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+      return makeEntry(addr, size, v.value, c.value);
+    }
+    throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+  };
+
+  const parts = mainPart.split(":").map((p) => p.trim());
+  const firstUpper = parts[0]?.toUpperCase() ?? "";
+
+  if (parts.length === 2 && firstUpper === "RAM") {
+    if (eqCompare === null) {
+      throw new Error(`Missing value in ${systemName} RAM cheat '${rawCode}'`);
+    }
+    const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+    const size = inferM68kWidthFromHexLen(eqCompare.len);
+    return makeEntry(addr, size, eqCompare.value);
+  }
+
+  if (parts.length === 3 && firstUpper === "RAM") {
+    const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+    const v = parseM68kZ80Hex(parts[2]!);
+    if (eqCompare !== null) {
+      const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+      return makeEntry(addr, size, v.value, eqCompare.value);
+    }
+    const size = inferM68kWidthFromHexLen(v.len);
+    return makeEntry(addr, size, v.value);
+  }
+
+  if (parts.length === 4 && firstUpper === "RAM") {
+    const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+    return decodeMidLast(addr, parts[2]!, parts[3]!);
+  }
+
+  if (parts.length === 2) {
+    const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+    const v = parseM68kZ80Hex(parts[1]!);
+    if (eqCompare !== null) {
+      const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+      return makeEntry(addr, size, v.value, eqCompare.value);
+    }
+    const size = inferM68kWidthFromHexLen(v.len);
+    return makeEntry(addr, size, v.value);
+  }
+
+  if (parts.length === 3) {
+    const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+    return decodeMidLast(addr, parts[1]!, parts[2]!);
+  }
+
+  if (parts.length === 4) {
+    const regVal = parseM68kZ80Hex(parts[0]!).value;
+    if (regVal > 0xff) {
+      throw new Error("region_id must fit in u8");
+    }
+    if (regVal !== regionId) {
+      throw new Error(
+        `Unsupported ${systemName} cheat region ${regVal} (expected ${regionId} = Main RAM)`,
+      );
+    }
+    const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+    return decodeMidLast(addr, parts[2]!, parts[3]!);
+  }
+
+  throw new Error(
+    `Invalid ${systemName} cheat syntax '${rawCode}' (expected ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], RAM:ADDR:VAL[=CMP], or 0:ADDR:SIZE:VAL[=CMP])`,
+  );
+}
+
 /**
- * Clean-room IBM PC / MS-DOS Raw RAM cheat decoder:
- * - Region 0: Conventional + Extended RAM (`0x00000000..=0x03FFFFFF`, up to 64 MiB)
- * - Region 1: Video RAM (`VRAM:0x000000..=0x3FFFFF`, up to 4 MiB SVGA VRAM)
+ * Clean-room IBM PC / MS-DOS Raw RAM cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p19.rs::DosCheatDecoder` 1:1:
+ * - Region 0 ONLY: Conventional + Extended RAM (`0x00000000..=0x03FFFFFF`, up to 64 MiB).
  */
 export class DosCheatDecoder {
   static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
     const a = rawAddr >>> 0;
-    if (a <= 0x03ffffff) {
-      return { regionId: 0, addr: a };
+    if (a <= DOS_RAM_MAX_ADDR) {
+      return { regionId: DOS_CHEAT_REGION_RAM, addr: a };
     }
     return null;
   }
 
-  static resolveVramAddress(rawAddr: number): number | null {
-    const a = rawAddr >>> 0;
-    if (a <= 0x3fffff) {
-      return a;
-    }
-    return null;
+  static realModeLinear(seg: number, off: number): number {
+    return (((seg & 0xffff) << 4) + (off & 0xffff)) >>> 0;
   }
 
   static decode(rawCode: string, name?: string): CheatEntry {
-    return decodeHandheldTwoRegionRawCheat(
+    return decodeSingleRegionRawCheat(
       rawCode,
       name,
-      "MS-DOS",
-      "VRAM",
-      "0x00000000..=0x03FFFFFF (up to 64 MiB Conventional/Extended RAM)",
-      "0x000000..=0x3FFFFF (up to 4 MiB VGA/SVGA VRAM)",
-      DosCheatDecoder.resolveRamAddress,
-      DosCheatDecoder.resolveVramAddress,
+      "DOS",
+      DOS_CHEAT_REGION_RAM,
+      DOS_RAM_MAX_ADDR,
+      "0x00000000..=0x03FFFFFF (64 MiB Main RAM)",
     );
   }
 }
 
 /**
- * Clean-room Fujitsu FM Towns Raw RAM cheat decoder:
- * - Region 0: 386DX Main RAM (`0x00000000..=0x01FFFFFF`, up to 32 MiB)
- * - Region 1: Dual-Layer CRTC VRAM (`VRAM:0x00000..=0x7FFFF` or `$80000000..=$8007FFFF`, 512 KiB)
+ * Clean-room Fujitsu FM Towns Raw RAM cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p19.rs::FmTownsCheatDecoder` 1:1:
+ * - Region 0 ONLY: 80386DX Main RAM (`0x00000000..=0x01FFFFFF`, up to 32 MiB).
  */
 export class FmTownsCheatDecoder {
-  static resolveRamAddress(rawAddr: number): { readonly regionId: 0 | 1; readonly addr: number } | null {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
     const a = rawAddr >>> 0;
-    if (a <= 0x01ffffff) {
-      return { regionId: 0, addr: a };
-    }
-    if (a >= 0x80000000 && a <= 0x8007ffff) {
-      return { regionId: 1, addr: (a - 0x80000000) >>> 0 };
-    }
-    return null;
-  }
-
-  static resolveVramAddress(rawAddr: number): number | null {
-    const a = rawAddr >>> 0;
-    if (a >= 0x80000000 && a <= 0x8007ffff) {
-      return (a - 0x80000000) >>> 0;
-    }
-    if (a <= 0x7ffff) {
-      return a;
+    if (a <= FMTOWNS_RAM_MAX_ADDR) {
+      return { regionId: FMTOWNS_CHEAT_REGION_RAM, addr: a };
     }
     return null;
   }
 
   static decode(rawCode: string, name?: string): CheatEntry {
-    return decodeHandheldTwoRegionRawCheat(
+    return decodeSingleRegionRawCheat(
       rawCode,
       name,
       "FM Towns",
-      "VRAM",
-      "0x00000000..=0x01FFFFFF (up to 32 MiB Main RAM) or 0x80000000..=0x8007FFFF (512 KiB VRAM)",
-      "0x00000..=0x7FFFF or 0x80000000..=0x8007FFFF (512 KiB VRAM)",
-      FmTownsCheatDecoder.resolveRamAddress,
-      FmTownsCheatDecoder.resolveVramAddress,
+      FMTOWNS_CHEAT_REGION_RAM,
+      FMTOWNS_RAM_MAX_ADDR,
+      "0x00000000..=0x01FFFFFF (32 MiB Main RAM)",
     );
   }
 }
 
+export type McdActionReplayCondOp = "eq" | "ne" | "lt" | "gt";
+
+export interface McdActionReplayCondition {
+  readonly regionId: 0 | 1 | 2;
+  readonly addr: number;
+  readonly size: 1 | 2 | 4;
+  readonly op: McdActionReplayCondOp;
+  readonly expected: number;
+}
+
+export interface McdActionReplayStep {
+  readonly conditions: readonly McdActionReplayCondition[];
+  readonly regionId: 0 | 1 | 2;
+  readonly addr: number;
+  readonly size: 1 | 2 | 4;
+  readonly value: number;
+}
+
+export interface McdActionReplayProgram {
+  readonly normalizedCode: string;
+  readonly steps: readonly McdActionReplayStep[];
+}
+
 /**
- * Clean-room Sega Mega-CD / Sega CD Action Replay, Game Genie & Multi-Region Raw RAM decoder:
- * - Action Replay / Pro Action Replay: `AAAAAA:VVVV` / `AAAAAA:VV` (e.g. `FF1234:0099`, `001234:4E71`)
- * - Mega Drive Game Genie: `XXXX-XXXX`
- * - Raw RAM regions:
- *   - Region 0: Main 68k Work RAM (`$FF0000..=$FFFFFF` or `$0000..=$FFFF` -> `$0000..=$FFFF`)
- *   - Region 1: Sub 68k PRG-RAM (`PRG:ADDR:VAL[=CMP]` or `1:ADDR:SIZE:VAL`, 512 KiB `$00000..=$7FFFF`)
- *   - Region 2: Shared Word RAM (`WRAM:ADDR:VAL[=CMP]` / `WORD:ADDR:VAL` or `2:ADDR:SIZE:VAL`, 256 KiB `$00000..=$3FFFF`)
- *   - Region 3: Z80 Sound RAM (`Z80:ADDR:VAL[=CMP]` or `3:ADDR:SIZE:VAL`, 8 KiB `$0000..=$1FFF`)
+ * Clean-room Sega Mega-CD / Sega CD Action Replay, PAR, and Multi-Region Raw RAM decoder
+ * matching Rust `crates/core/runtime/src/cheat_p19.rs::McdActionReplayDecoder` 1:1:
+ * - Region 0 (`MAIN:` / `WRAM:`): Main 68k 64 KiB Work RAM (`$FF0000..=$FFFFFF` or `$0000..=$FFFF`)
+ * - Region 1 (`PRG:`): Sub 68k 512 KiB PRG-RAM (`$000000..=$07FFFF`)
+ * - Region 2 (`WORD:`): Shared 256 KiB Word RAM (`$200000..=$23FFFF`, `$080000..=$0BFFFF`,
+ *   `$0C0000..=$0DFFFF` 1M window `& 0x1FFFF`, or `$00000..=$3FFFF`)
+ * - 6/8-hex PAR (`AAAAAA:VVVV` / `AAAAAA:VV` / `AAAAAAAA:VVVVVVVV`, `:` or `-`) resolved via 24-bit bus addr
+ * - 12-hex Action Replay (`10/00/30` bus addr24, `11/01/31` PRG-RAM, `12/02/32` Word RAM,
+ *   `D0..D3` 16-bit BE & `E0/E1` 8-bit conditionals)
  */
 export class McdCheatDecoder {
   static resolveMainWramAddress(rawAddr: number): number | null {
@@ -3567,23 +3752,583 @@ export class McdCheatDecoder {
 
   static resolvePrgRamAddress(rawAddr: number): number | null {
     const a = rawAddr >>> 0;
-    if (a <= 0x7ffff) return a;
+    if (a <= 0x7ffff) return a & 0x7ffff;
     return null;
   }
 
   static resolveWordRamAddress(rawAddr: number): number | null {
     const a = rawAddr >>> 0;
-    if (a >= 0x200000 && a <= 0x23ffff) return (a - 0x200000) >>> 0;
-    if (a >= 0x080000 && a <= 0x0bffff) return (a - 0x080000) >>> 0;
-    if (a <= 0x3ffff) return a;
+    if ((a >= 0x200000 && a <= 0x23ffff) || (a >= 0x080000 && a <= 0x0bffff)) {
+      return a & 0x3ffff;
+    }
+    if (a >= 0x0c0000 && a <= 0x0dffff) {
+      return a & 0x1ffff;
+    }
+    if (a <= 0x3ffff) {
+      return a;
+    }
     return null;
   }
 
-  static resolveZ80RamAddress(rawAddr: number): number | null {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0 | 1 | 2; readonly addr: number } | null {
     const a = rawAddr >>> 0;
-    if (a >= 0xa00000 && a <= 0xa01fff) return a & 0x1fff;
-    if (a <= 0x1fff) return a;
+    if (a >= 0xff0000 && a <= 0xffffff) {
+      return { regionId: MCD_CHEAT_REGION_MAIN_WRAM, addr: a & 0xffff };
+    }
+    if ((a >= 0x200000 && a <= 0x23ffff) || (a >= 0x080000 && a <= 0x0bffff)) {
+      return { regionId: MCD_CHEAT_REGION_WORD_RAM, addr: a & 0x3ffff };
+    }
+    if (a >= 0x0c0000 && a <= 0x0dffff) {
+      return { regionId: MCD_CHEAT_REGION_WORD_RAM, addr: a & 0x1ffff };
+    }
+    if (a > 0xffff && a <= 0x7ffff) {
+      return { regionId: MCD_CHEAT_REGION_PRG_RAM, addr: a & 0x7ffff };
+    }
+    if (a <= 0xffff) {
+      return { regionId: MCD_CHEAT_REGION_MAIN_WRAM, addr: a };
+    }
     return null;
+  }
+
+  static resolveBusAddr24(addr24: number): { readonly regionId: 0 | 1 | 2; readonly addr: number } | null {
+    const a = addr24 >>> 0;
+    if (a >= 0xff0000 && a <= 0xffffff) {
+      return { regionId: MCD_CHEAT_REGION_MAIN_WRAM, addr: a & 0xffff };
+    }
+    if (a <= 0x7ffff) {
+      return { regionId: MCD_CHEAT_REGION_PRG_RAM, addr: a & 0x7ffff };
+    }
+    if ((a >= 0x200000 && a <= 0x23ffff) || (a >= 0x080000 && a <= 0x0bffff)) {
+      return { regionId: MCD_CHEAT_REGION_WORD_RAM, addr: a & 0x3ffff };
+    }
+    if (a >= 0x0c0000 && a <= 0x0dffff) {
+      return { regionId: MCD_CHEAT_REGION_WORD_RAM, addr: a & 0x1ffff };
+    }
+    return null;
+  }
+
+  static looksLikeMcdPar(rawCode: string): boolean {
+    const trimmed = rawCode.trim();
+    if (trimmed.includes("=") || trimmed.includes("\n") || trimmed.includes(";")) {
+      return false;
+    }
+    const sepIdx = trimmed.includes(":") ? trimmed.indexOf(":") : trimmed.indexOf("-");
+    if (sepIdx <= 0) return false;
+    const lhs = trimmed.slice(0, sepIdx).trim();
+    const rhs = trimmed.slice(sepIdx + 1).trim();
+    const validPair =
+      (lhs.length === 6 && (rhs.length === 2 || rhs.length === 4)) ||
+      (lhs.length === 8 && (rhs.length === 2 || rhs.length === 4 || rhs.length === 8));
+    return validPair && /^[0-9A-Fa-f]+$/.test(lhs) && /^[0-9A-Fa-f]+$/.test(rhs);
+  }
+
+  private static decodeMcdPar(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    const sepIdx = trimmed.includes(":") ? trimmed.indexOf(":") : trimmed.indexOf("-");
+    if (sepIdx <= 0) {
+      throw new Error(
+        `Invalid Mega-CD PAR code '${rawCode}' (expected AAAAAA:VVVV or AAAAAA:VV)`,
+      );
+    }
+    const lhs = trimmed.slice(0, sepIdx).trim();
+    const rhs = trimmed.slice(sepIdx + 1).trim();
+    if (!/^[0-9A-Fa-f]+$/.test(lhs) || !/^[0-9A-Fa-f]+$/.test(rhs)) {
+      throw new Error(`Invalid Mega-CD PAR hex in '${rawCode}'`);
+    }
+    const rawAddr = Number.parseInt(lhs, 16) >>> 0;
+    const value = Number.parseInt(rhs, 16) >>> 0;
+    const size: 1 | 2 | 4 = rhs.length === 2 ? 1 : rhs.length === 4 ? 2 : 4;
+    const resolved = McdCheatDecoder.resolveBusAddr24(rawAddr);
+    if (!resolved) {
+      throw new Error(
+        `Mega-CD PAR address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of Main WRAM (0xFF0000..=0xFFFFFF), PRG-RAM (0x000000..=0x07FFFF), and Word RAM (0x200000..=0x23FFFF / 0x080000..=0x0DFFFF) ranges`,
+      );
+    }
+    const regionLabel =
+      resolved.regionId === 0 ? "MAIN" : resolved.regionId === 1 ? "PRG" : "WORD";
+    return {
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `Mega-CD ${regionLabel} $${resolved.addr.toString(16).toUpperCase().padStart(5, "0")}`,
+      code: trimmed.toUpperCase(),
+      kind: "ram-write",
+      enabled: true,
+      addr: resolved.addr,
+      size,
+      value,
+      bank: resolved.regionId,
+    };
+  }
+
+  private static decodeRawColon(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    const canonicalCode = trimmed.toUpperCase();
+    let mainPart = trimmed;
+    let eqCompare: { readonly value: number; readonly len: number } | null = null;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      mainPart = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=") || rhs.includes(":")) {
+        throw new Error(`Invalid compare suffix in Mega-CD cheat '${rawCode}'`);
+      }
+      eqCompare = parseM68kZ80Hex(rhs);
+    }
+
+    const makeEntry = (
+      regionId: 0 | 1 | 2,
+      addr: number,
+      size: 1 | 2 | 4,
+      value: number,
+      compare?: number,
+    ): CheatEntry => {
+      const tag = regionId === 0 ? "MAIN" : regionId === 1 ? "PRG" : "WORD";
+      return {
+        id: makeCheatId(),
+        name:
+          name?.trim() || `Mega-CD ${tag} $${addr.toString(16).toUpperCase().padStart(5, "0")}`,
+        code: canonicalCode,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size,
+        value: value >>> 0,
+        bank: regionId,
+        ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+      };
+    };
+
+    const decodeMidLast = (
+      regionId: 0 | 1 | 2,
+      addr: number,
+      mid: string,
+      last: string,
+    ): CheatEntry => {
+      const explicit = parseExplicitM68kWidth(mid);
+      if (explicit !== null) {
+        const { value } = parseM68kZ80Hex(last);
+        validateM68kValueForWidth(value, explicit, "value");
+        let compare: number | undefined;
+        if (eqCompare !== null) {
+          validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+          compare = eqCompare.value;
+        }
+        return makeEntry(regionId, addr, explicit, value, compare);
+      }
+      if (eqCompare === null) {
+        const v = parseM68kZ80Hex(mid);
+        const c = parseM68kZ80Hex(last);
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+        return makeEntry(regionId, addr, size, v.value, c.value);
+      }
+      throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+    };
+
+    const resolveTagged = (
+      tag: string,
+      rawAddr: number,
+    ): { readonly regionId: 0 | 1 | 2; readonly addr: number } => {
+      const upper = tag.toUpperCase();
+      if (upper === "MAIN" || upper === "WRAM") {
+        const addr = McdCheatDecoder.resolveMainWramAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Mega-CD Main WRAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF)`,
+          );
+        }
+        return { regionId: MCD_CHEAT_REGION_MAIN_WRAM, addr };
+      }
+      if (upper === "PRG") {
+        const addr = McdCheatDecoder.resolvePrgRamAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Mega-CD PRG-RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x000000..=0x07FFFF)`,
+          );
+        }
+        return { regionId: MCD_CHEAT_REGION_PRG_RAM, addr };
+      }
+      if (upper === "WORD") {
+        const addr = McdCheatDecoder.resolveWordRamAddress(rawAddr);
+        if (addr === null) {
+          throw new Error(
+            `Mega-CD Word RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x200000..=0x23FFFF, 0x080000..=0x0DFFFF, or 0x00000..=0x3FFFF)`,
+          );
+        }
+        return { regionId: MCD_CHEAT_REGION_WORD_RAM, addr };
+      }
+      throw new Error(`Unsupported Mega-CD cheat tag '${tag}' (expected MAIN, WRAM, PRG, or WORD)`);
+    };
+
+    const parts = mainPart.split(":").map((p) => p.trim());
+    const firstUpper = parts[0]?.toUpperCase() ?? "";
+    const isTag =
+      firstUpper === "MAIN" ||
+      firstUpper === "WRAM" ||
+      firstUpper === "PRG" ||
+      firstUpper === "WORD";
+
+    if (parts.length === 2 && isTag) {
+      if (eqCompare === null) {
+        throw new Error(`Missing value in Mega-CD ${parts[0]} cheat '${rawCode}'`);
+      }
+      const { regionId, addr } = resolveTagged(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      const size = inferM68kWidthFromHexLen(eqCompare.len);
+      return makeEntry(regionId, addr, size, eqCompare.value);
+    }
+
+    if (parts.length === 3 && isTag) {
+      const { regionId, addr } = resolveTagged(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeEntry(regionId, addr, size, v.value, eqCompare.value);
+      }
+      const size = inferM68kWidthFromHexLen(v.len);
+      return makeEntry(regionId, addr, size, v.value);
+    }
+
+    if (parts.length === 4 && isTag) {
+      const { regionId, addr } = resolveTagged(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    if (parts.length === 2) {
+      const rawAddr = parseM68kZ80Hex(parts[0]!).value;
+      const resolved = McdCheatDecoder.resolveRamAddress(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `Mega-CD RAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of Main WRAM / PRG-RAM / Word RAM ranges`,
+        );
+      }
+      const v = parseM68kZ80Hex(parts[1]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeEntry(resolved.regionId, resolved.addr, size, v.value, eqCompare.value);
+      }
+      const size = inferM68kWidthFromHexLen(v.len);
+      return makeEntry(resolved.regionId, resolved.addr, size, v.value);
+    }
+
+    if (parts.length === 3) {
+      const rawAddr = parseM68kZ80Hex(parts[0]!).value;
+      const resolved = McdCheatDecoder.resolveRamAddress(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `Mega-CD RAM address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of Main WRAM / PRG-RAM / Word RAM ranges`,
+        );
+      }
+      return decodeMidLast(resolved.regionId, resolved.addr, parts[1]!, parts[2]!);
+    }
+
+    if (parts.length === 4) {
+      const regVal = parseM68kZ80Hex(parts[0]!).value;
+      if (regVal > 0xff) {
+        throw new Error("region_id must fit in u8");
+      }
+      const rawAddr = parseM68kZ80Hex(parts[1]!).value;
+      let regionId: 0 | 1 | 2;
+      let addr: number | null;
+      if (regVal === MCD_CHEAT_REGION_MAIN_WRAM) {
+        regionId = MCD_CHEAT_REGION_MAIN_WRAM;
+        addr = McdCheatDecoder.resolveMainWramAddress(rawAddr);
+      } else if (regVal === MCD_CHEAT_REGION_PRG_RAM) {
+        regionId = MCD_CHEAT_REGION_PRG_RAM;
+        addr = McdCheatDecoder.resolvePrgRamAddress(rawAddr);
+      } else if (regVal === MCD_CHEAT_REGION_WORD_RAM) {
+        regionId = MCD_CHEAT_REGION_WORD_RAM;
+        addr = McdCheatDecoder.resolveWordRamAddress(rawAddr);
+      } else {
+        throw new Error(
+          `Unsupported Mega-CD cheat region ${regVal} (expected 0 = Main WRAM, 1 = PRG-RAM, or 2 = Word RAM)`,
+        );
+      }
+      if (addr === null) {
+        throw new Error(
+          `Mega-CD region ${regionId} address 0x${rawAddr.toString(16).toUpperCase().padStart(6, "0")} out of range`,
+        );
+      }
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    throw new Error(`Invalid Mega-CD cheat syntax '${rawCode}'`);
+  }
+
+  /**
+   * Parses a Mega-CD 12-hex Action Replay script, 6/8-hex PAR, or Raw Main/PRG/Word RAM cheat
+   * into an executable Big-Endian program matching Rust `McdActionReplayDecoder::parse_program`.
+   */
+  static decodeProgram(rawCode: string): McdActionReplayProgram {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("Mega-CD cheat code cannot be empty");
+    }
+    if (McdCheatDecoder.looksLikeMcdPar(trimmed)) {
+      const entry = McdCheatDecoder.decodeMcdPar(trimmed);
+      return {
+        normalizedCode: entry.code,
+        steps: [
+          {
+            conditions: [],
+            regionId: (entry.bank ?? 0) as 0 | 1 | 2,
+            addr: entry.addr,
+            size: entry.size,
+            value: entry.value,
+          },
+        ],
+      };
+    }
+    if (trimmed.includes(":")) {
+      const entry = McdCheatDecoder.decodeRawColon(trimmed);
+      const regionId = (entry.bank ?? 0) as 0 | 1 | 2;
+      return {
+        normalizedCode: entry.code,
+        steps: [
+          {
+            conditions:
+              entry.compare !== undefined
+                ? [
+                    {
+                      regionId,
+                      addr: entry.addr,
+                      size: entry.size,
+                      op: "eq",
+                      expected: entry.compare,
+                    },
+                  ]
+                : [],
+            regionId,
+            addr: entry.addr,
+            size: entry.size,
+            value: entry.value,
+          },
+        ],
+      };
+    }
+
+    const pairs = tokenizePsxGameSharkLines(trimmed);
+    const normalizedCode = pairs.map((p) => `${p[2]} ${p[3]}`).join("\n");
+    const steps: McdActionReplayStep[] = [];
+    let pendingConds: McdActionReplayCondition[] = [];
+
+    for (let i = 0; i < pairs.length; i++) {
+      const [w0, w1, w0Hex, w1Hex] = pairs[i]!;
+      const tt = (w0 >>> 24) & 0xff;
+      const addr24 = w0 & 0x00ffffff;
+
+      if (tt === 0x10 || tt === 0x00) {
+        const resolved = McdCheatDecoder.resolveBusAddr24(addr24);
+        if (!resolved) {
+          throw new Error(
+            `Mega-CD Action Replay address '${w0Hex} ${w1Hex}' out of Main WRAM / PRG-RAM / Word RAM range`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: resolved.regionId,
+          addr: (resolved.addr & ~1) >>> 0,
+          size: 2,
+          value: w1 & 0xffff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x30) {
+        const resolved = McdCheatDecoder.resolveBusAddr24(addr24);
+        if (!resolved) {
+          throw new Error(
+            `Mega-CD Action Replay address '${w0Hex} ${w1Hex}' out of Main WRAM / PRG-RAM / Word RAM range`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: resolved.regionId,
+          addr: resolved.addr,
+          size: 1,
+          value: w1 & 0xff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x11 || tt === 0x01) {
+        const off = McdCheatDecoder.resolvePrgRamAddress(addr24);
+        if (off === null) {
+          throw new Error(
+            `Mega-CD Action Replay PRG-RAM address '${w0Hex} ${w1Hex}' out of 512 KiB range (0x000000..=0x07FFFF)`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: MCD_CHEAT_REGION_PRG_RAM,
+          addr: (off & ~1) >>> 0,
+          size: 2,
+          value: w1 & 0xffff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x31) {
+        const off = McdCheatDecoder.resolvePrgRamAddress(addr24);
+        if (off === null) {
+          throw new Error(
+            `Mega-CD Action Replay PRG-RAM address '${w0Hex} ${w1Hex}' out of 512 KiB range (0x000000..=0x07FFFF)`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: MCD_CHEAT_REGION_PRG_RAM,
+          addr: off,
+          size: 1,
+          value: w1 & 0xff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x12 || tt === 0x02) {
+        const off = McdCheatDecoder.resolveWordRamAddress(addr24);
+        if (off === null) {
+          throw new Error(
+            `Mega-CD Action Replay Word RAM address '${w0Hex} ${w1Hex}' out of 256 KiB range`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: MCD_CHEAT_REGION_WORD_RAM,
+          addr: (off & ~1) >>> 0,
+          size: 2,
+          value: w1 & 0xffff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt === 0x32) {
+        const off = McdCheatDecoder.resolveWordRamAddress(addr24);
+        if (off === null) {
+          throw new Error(
+            `Mega-CD Action Replay Word RAM address '${w0Hex} ${w1Hex}' out of 256 KiB range`,
+          );
+        }
+        steps.push({
+          conditions: pendingConds,
+          regionId: MCD_CHEAT_REGION_WORD_RAM,
+          addr: off,
+          size: 1,
+          value: w1 & 0xff,
+        });
+        pendingConds = [];
+        continue;
+      }
+      if (tt >= 0xd0 && tt <= 0xd3) {
+        const resolved = McdCheatDecoder.resolveBusAddr24(addr24);
+        if (!resolved) {
+          throw new Error(
+            `Mega-CD Action Replay conditional address '${w0Hex} ${w1Hex}' out of Main WRAM / PRG-RAM / Word RAM range`,
+          );
+        }
+        const op: McdActionReplayCondOp =
+          tt === 0xd0 ? "eq" : tt === 0xd1 ? "ne" : tt === 0xd2 ? "lt" : "gt";
+        pendingConds.push({
+          regionId: resolved.regionId,
+          addr: (resolved.addr & ~1) >>> 0,
+          size: 2,
+          op,
+          expected: w1 & 0xffff,
+        });
+        continue;
+      }
+      if (tt === 0xe0 || tt === 0xe1) {
+        const resolved = McdCheatDecoder.resolveBusAddr24(addr24);
+        if (!resolved) {
+          throw new Error(
+            `Mega-CD Action Replay conditional address '${w0Hex} ${w1Hex}' out of Main WRAM / PRG-RAM / Word RAM range`,
+          );
+        }
+        pendingConds.push({
+          regionId: resolved.regionId,
+          addr: resolved.addr,
+          size: 1,
+          op: tt === 0xe0 ? "eq" : "ne",
+          expected: w1 & 0xff,
+        });
+        continue;
+      }
+      throw new Error(
+        `Unsupported Mega-CD Action Replay opcode 0x${tt.toString(16).toUpperCase().padStart(2, "0")} in '${w0Hex} ${w1Hex}'`,
+      );
+    }
+
+    if (pendingConds.length > 0) {
+      throw new Error(
+        `Mega-CD Action Replay conditional code '${normalizedCode}' has no following write operation`,
+      );
+    }
+    if (steps.length === 0) {
+      throw new Error(`Mega-CD Action Replay script '${rawCode}' produced no write operations`);
+    }
+    return { normalizedCode, steps };
+  }
+
+  /**
+   * Executes a decoded Mega-CD Action Replay program in Big-Endian 68000 byte order against
+   * Main 68k WRAM (region 0), Sub 68k PRG-RAM (region 1), and Shared Word RAM (region 2).
+   */
+  static applyToRam(
+    program: McdActionReplayProgram,
+    mainWram: Uint8Array,
+    prgRam: Uint8Array = new Uint8Array(0),
+    wordRam: Uint8Array = new Uint8Array(0),
+  ): number {
+    const bankFor = (regionId: 0 | 1 | 2): Uint8Array =>
+      regionId === 0 ? mainWram : regionId === 1 ? prgRam : wordRam;
+    const readBe = (buf: Uint8Array, addr: number, size: 1 | 2 | 4): number | null => {
+      if (addr + size > buf.byteLength) return null;
+      if (size === 1) return buf[addr]!;
+      if (size === 2) return ((buf[addr]! << 8) | buf[addr + 1]!) >>> 0;
+      return (
+        ((buf[addr]! << 24) |
+          (buf[addr + 1]! << 16) |
+          (buf[addr + 2]! << 8) |
+          buf[addr + 3]!) >>>
+        0
+      );
+    };
+    const writeBe = (buf: Uint8Array, addr: number, value: number, size: 1 | 2 | 4): boolean => {
+      if (addr + size > buf.byteLength) return false;
+      if (size === 1) {
+        buf[addr] = value & 0xff;
+      } else if (size === 2) {
+        buf[addr] = (value >>> 8) & 0xff;
+        buf[addr + 1] = value & 0xff;
+      } else {
+        buf[addr] = (value >>> 24) & 0xff;
+        buf[addr + 1] = (value >>> 16) & 0xff;
+        buf[addr + 2] = (value >>> 8) & 0xff;
+        buf[addr + 3] = value & 0xff;
+      }
+      return true;
+    };
+
+    let writes = 0;
+    for (const step of program.steps) {
+      let ok = true;
+      for (const cond of step.conditions) {
+        const cur = readBe(bankFor(cond.regionId), cond.addr, cond.size);
+        if (cur === null) {
+          ok = false;
+          break;
+        }
+        if (cond.op === "eq" && cur !== cond.expected) ok = false;
+        else if (cond.op === "ne" && cur === cond.expected) ok = false;
+        else if (cond.op === "lt" && !(cur < cond.expected)) ok = false;
+        else if (cond.op === "gt" && !(cur > cond.expected)) ok = false;
+        if (!ok) break;
+      }
+      if (!ok) continue;
+      if (writeBe(bankFor(step.regionId), step.addr, step.value, step.size)) {
+        writes++;
+      }
+    }
+    return writes;
   }
 
   static decode(rawCode: string, name?: string): CheatEntry {
@@ -3591,119 +4336,40 @@ export class McdCheatDecoder {
     if (!trimmed) {
       throw new Error("Mega-CD cheat code cannot be empty");
     }
-    const cleaned = trimmed.toUpperCase().replace(/\s+/g, "");
-
-    // 1. Pro Action Replay / Action Replay (`AAAAAA:VVVV` or `AAAAAA:VV`, 6-hex address without `=`)
-    if (!cleaned.includes("=") && MdParDecoder.STRICT_RE.test(cleaned)) {
-      return MdParDecoder.decode(rawCode, name);
+    if (McdCheatDecoder.looksLikeMcdPar(trimmed)) {
+      return McdCheatDecoder.decodeMcdPar(trimmed, name);
     }
-
-    // 2. Named Mega-CD Sub-CPU PRG-RAM (`PRG:...`), Word RAM (`WRAM:...` / `WORD:...`),
-    //    or Z80 RAM (`Z80:...`) prefix
-    const upper = trimmed.toUpperCase();
-    const colonIdx = upper.indexOf(":");
-    if (colonIdx > 0) {
-      const prefix = upper.slice(0, colonIdx).trim();
-      const rest = trimmed.slice(colonIdx + 1).trim();
-      if (prefix === "PRG" || prefix === "WRAM" || prefix === "WORD" || prefix === "Z80") {
-        const regionId = prefix === "PRG" ? 1 : prefix === "Z80" ? 3 : 2;
-        const resolver =
-          prefix === "PRG"
-            ? McdCheatDecoder.resolvePrgRamAddress
-            : prefix === "Z80"
-              ? McdCheatDecoder.resolveZ80RamAddress
-              : McdCheatDecoder.resolveWordRamAddress;
-        const rangeDesc =
-          prefix === "PRG"
-            ? "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)"
-            : prefix === "Z80"
-              ? "0x0000..=0x1FFF or 0xA00000..=0xA01FFF (8 KiB Z80 RAM)"
-              : "0x00000..=0x3FFFF, 0x080000..=0x0BFFFF, or 0x200000..=0x23FFFF (256 KiB Word RAM)";
-        const sub = decodeHandheldTwoRegionRawCheat(
-          rest,
-          name,
-          `Mega-CD ${prefix}`,
-          "UNUSED",
-          rangeDesc,
-          rangeDesc,
-          (a) => {
-            const addr = resolver(a);
-            return addr !== null ? { regionId, addr } : null;
-          },
-          () => null,
-        );
-        return {
-          ...sub,
-          code: upper,
-          bank: regionId,
-          name:
-            name?.trim() ||
-            `Mega-CD ${prefix} $${sub.addr.toString(16).toUpperCase().padStart(5, "0")}`,
-        };
-      }
-
-      // Explicit numeric region syntax `REGION:ADDR:SIZE:VAL[=CMP]` for regions 0..3
-      const parts = upper.split(":").map((p) => p.trim());
-      if (parts.length === 4 && /^[0-3]$/.test(parts[0]!)) {
-        const regionId = Number.parseInt(parts[0]!, 10);
-        const resolver =
-          regionId === 0
-            ? McdCheatDecoder.resolveMainWramAddress
-            : regionId === 1
-              ? McdCheatDecoder.resolvePrgRamAddress
-              : regionId === 2
-                ? McdCheatDecoder.resolveWordRamAddress
-                : McdCheatDecoder.resolveZ80RamAddress;
-        const sub = decodeHandheldTwoRegionRawCheat(
-          parts.slice(1).join(":"),
-          name,
-          "Mega-CD",
-          "UNUSED",
-          "valid region offset",
-          "valid region offset",
-          (a) => {
-            const addr = resolver(a);
-            return addr !== null ? { regionId, addr } : null;
-          },
-          () => null,
-        );
-        return { ...sub, code: upper, bank: regionId };
-      }
-
-      // Standard raw RAM / ROM colon syntax (`ADDR:VAL`, `ADDR:SIZE:VAL`, `ROM:ADDR:VAL`)
-      return decodeHandheldTwoRegionRawCheat(
-        rawCode,
-        name,
-        "Mega-CD",
-        "PRG",
-        "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF (64 KiB Main 68k WRAM)",
-        "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)",
-        (a) => {
-          const addr = McdCheatDecoder.resolveMainWramAddress(a);
-          return addr !== null ? { regionId: 0, addr } : null;
-        },
-        McdCheatDecoder.resolvePrgRamAddress,
-      );
+    if (trimmed.includes(":")) {
+      return McdCheatDecoder.decodeRawColon(trimmed, name);
     }
-
-    // 3. Raw `ADDR=VAL` syntax
-    if (trimmed.includes("=")) {
-      return decodeHandheldTwoRegionRawCheat(
-        rawCode,
-        name,
-        "Mega-CD",
-        "PRG",
-        "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF (64 KiB Main 68k WRAM)",
-        "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)",
-        (a) => {
-          const addr = McdCheatDecoder.resolveMainWramAddress(a);
-          return addr !== null ? { regionId: 0, addr } : null;
-        },
-        McdCheatDecoder.resolvePrgRamAddress,
-      );
-    }
-
-    // 4. Mega Drive Game Genie (`XXXX-XXXX`)
-    return MdGameGenieDecoder.decode(rawCode, name);
+    const prog = McdCheatDecoder.decodeProgram(trimmed);
+    const first = prog.steps[0]!;
+    const firstCond = first.conditions[0];
+    const compare =
+      first.conditions.length === 1 &&
+      firstCond?.op === "eq" &&
+      firstCond.regionId === first.regionId &&
+      firstCond.addr === first.addr &&
+      firstCond.size === first.size
+        ? firstCond.expected
+        : undefined;
+    const regionLabel =
+      first.regionId === 0 ? "MAIN" : first.regionId === 1 ? "PRG" : "WORD";
+    return {
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `Mega-CD AR ${regionLabel} $${first.addr.toString(16).toUpperCase().padStart(5, "0")}`,
+      code: prog.normalizedCode,
+      kind: "ram-write",
+      enabled: true,
+      addr: first.addr,
+      size: first.size,
+      value: first.value,
+      bank: first.regionId,
+      ...(compare !== undefined ? { compare } : {}),
+    };
   }
 }
+
+export const McdActionReplayDecoder = McdCheatDecoder;

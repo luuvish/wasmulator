@@ -151,6 +151,7 @@ import {
 import { ShaderPipelineId } from "../renderer/types.js";
 import {
   DcCodeBreakerDecoder,
+  McdCheatDecoder,
   N64GameSharkDecoder,
   PsxGameSharkDecoder,
   SaturnActionReplayDecoder,
@@ -6912,6 +6913,14 @@ export class MockCore implements CoreInstance {
             try {
               const prog = SaturnActionReplayDecoder.decodeProgram(cheat.code);
               SaturnActionReplayDecoder.applyToRam(prog, this.wram);
+              continue;
+            } catch {
+              // Fall back to standard WRAM freeze below
+            }
+          } else if (this.descriptor.slug === "mcd") {
+            try {
+              const prog = McdCheatDecoder.decodeProgram(cheat.code);
+              McdCheatDecoder.applyToRam(prog, this.wram);
               continue;
             } catch {
               // Fall back to standard WRAM freeze below
