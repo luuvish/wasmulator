@@ -4,18 +4,25 @@
 
 import {
   AMIGA_MEDIA_SLOT,
+  ATARI_HSC_NVRAM_SIZE_BYTES,
+  ATARI_MEDIA_SLOT,
+  ATARI_SAVEKEY_EEPROM_SIZE_BYTES,
   C64_MEDIA_SLOT,
+  COLECO_MEDIA_SLOT,
   CPS_EEPROM_SIZE_BYTES,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DC_VMU_SIZE_BYTES,
   DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_ATARI_RUNTIME_CONFIG,
   DEFAULT_C64_RUNTIME_CONFIG,
+  DEFAULT_COLECO_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_DOS_RUNTIME_CONFIG,
   DEFAULT_FMTOWNS_RUNTIME_CONFIG,
+  DEFAULT_LYNX_RUNTIME_CONFIG,
   DEFAULT_MCD_RUNTIME_CONFIG,
   DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
@@ -58,6 +65,7 @@ import {
   GB_MEDIA_SLOT,
   GBA_FIRMWARE_KEYS,
   GBA_MEDIA_SLOT,
+  LYNX_MEDIA_SLOT,
   MCD_BRAM_CART_SIZE_BYTES,
   MCD_BRAM_INT_SIZE_BYTES,
   MCD_MEDIA_SLOT,
@@ -95,7 +103,9 @@ import {
   X68K_RAM_MIN_MB,
   type AmigaCowStats,
   type AmigaRuntimeConfig,
+  type AtariRuntimeConfig,
   type C64RuntimeConfig,
+  type ColecoRuntimeConfig,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -121,6 +131,7 @@ import {
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaRuntimeConfig,
+  type LynxRuntimeConfig,
   type McdDeinterlaceMode,
   type McdPadMode,
   type McdRegion,
@@ -203,15 +214,20 @@ import {
 } from "../renderer/calibration.js";
 import {
   AMIGA_HLE_KICKSTART_BADGE,
+  ATARI_DIRECT_BOOT_BADGE,
   C64_HLE_KERNAL_BADGE,
+  COLECO_HLE_OS7_BADGE,
   DC_HLE_BIOS_BADGE,
   DOS_HLE_BIOS_BADGE,
   FMTOWNS_HLE_BIOS_BADGE,
   formatAmigaFirmwareStatus,
+  formatAtariFirmwareStatus,
   formatC64FirmwareStatus,
+  formatColecoFirmwareStatus,
   formatDcFirmwareStatus,
   formatDosFirmwareStatus,
   formatFmTownsFirmwareStatus,
+  formatLynxFirmwareStatus,
   formatMcdFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
@@ -219,6 +235,7 @@ import {
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
   formatWsFirmwareStatus,
+  LYNX_HLE_BOOT_BADGE,
   MCD_HLE_BIOS_BADGE,
   NEOGEO_HLE_BIOS_BADGE,
   NGP_HLE_BIOS_BADGE,
@@ -227,10 +244,13 @@ import {
   SEGA32X_HLE_BOOT_BADGE,
   WS_DIRECT_BOOT_BADGE,
   type AmigaFirmwareStatusSummary,
+  type AtariFirmwareStatusSummary,
   type C64FirmwareStatusSummary,
+  type ColecoFirmwareStatusSummary,
   type DcFirmwareStatusSummary,
   type DosFirmwareStatusSummary,
   type FmTownsFirmwareStatusSummary,
+  type LynxFirmwareStatusSummary,
   type McdFirmwareStatusSummary,
   type NeoGeoFirmwareStatusSummary,
   type NgpFirmwareStatusSummary,
@@ -240,6 +260,7 @@ import {
   type WsFirmwareStatusSummary,
 } from "./firmware-registry.js";
 import {
+  ATARI_HSC_LOCK_KEY,
   FMTOWNS_CMOS_LOCK_KEY,
   MCD_BRAM_LOCK_KEY,
 } from "../storage/opfs-store.js";
@@ -277,28 +298,53 @@ import {
   normalizeAmigaRuntimeConfig,
   type AmigaServerConfigPatch,
 } from "../worker/amiga-control.js";
+import {
+  buildColecoServerConfigPayload,
+  normalizeColecoRuntimeConfig,
+  type ColecoServerConfigPatch,
+} from "../worker/coleco-control.js";
+import {
+  buildAtariServerConfigPayload,
+  normalizeAtariRuntimeConfig,
+  type AtariServerConfigPatch,
+} from "../worker/atari-control.js";
+import {
+  buildLynxServerConfigPayload,
+  normalizeLynxRuntimeConfig,
+  type LynxServerConfigPatch,
+} from "../worker/lynx-control.js";
 
 export {
   AMIGA_HLE_KICKSTART_BADGE,
+  ATARI_DIRECT_BOOT_BADGE,
+  ATARI_HSC_LOCK_KEY,
   buildAmigaServerConfigPayload,
+  buildAtariServerConfigPayload,
   buildC64ServerConfigPayload,
+  buildColecoServerConfigPayload,
   buildDosServerConfigPayload,
   buildFmTownsServerConfigPayload,
+  buildLynxServerConfigPayload,
   buildMcdServerConfigPayload,
   buildNgpServerConfigPayload,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
   C64_HLE_KERNAL_BADGE,
+  COLECO_HLE_OS7_BADGE,
   DC_HLE_BIOS_BADGE,
   DOS_HLE_BIOS_BADGE,
   FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
+  LYNX_HLE_BOOT_BADGE,
   MCD_BRAM_LOCK_KEY,
   formatAmigaFirmwareStatus,
+  formatAtariFirmwareStatus,
   formatC64FirmwareStatus,
+  formatColecoFirmwareStatus,
   formatDcFirmwareStatus,
   formatDosFirmwareStatus,
   formatFmTownsFirmwareStatus,
+  formatLynxFirmwareStatus,
   formatMcdFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
@@ -315,13 +361,19 @@ export {
   WS_DIRECT_BOOT_BADGE,
   type AmigaFirmwareStatusSummary,
   type AmigaServerConfigPatch,
+  type AtariFirmwareStatusSummary,
+  type AtariServerConfigPatch,
   type C64FirmwareStatusSummary,
   type C64ServerConfigPatch,
+  type ColecoFirmwareStatusSummary,
+  type ColecoServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DosFirmwareStatusSummary,
   type DosServerConfigPatch,
   type FmTownsFirmwareStatusSummary,
   type FmTownsServerConfigPatch,
+  type LynxFirmwareStatusSummary,
+  type LynxServerConfigPatch,
   type McdFirmwareStatusSummary,
   type McdServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
@@ -799,6 +851,9 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "fmtowns") return fmtownsCmosFilename();
   if (systemSlug === "mcd") return mcdInternalBramFilename();
   if (systemSlug === "c64") return c64EasyFlashSaveFilename(mediaKey);
+  if (systemSlug === "coleco") return colecoSaveFilename(mediaKey);
+  if (systemSlug === "atari") return atariHscNvramFilename();
+  if (systemSlug === "lynx") return lynxEepromFilename(mediaKey);
   return `${mediaKey}.sav`;
 }
 
@@ -807,8 +862,9 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
  * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`), Saturn uses
  * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`), Neo Geo uses
  * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.nv`),
- * FM Towns uses global 8 KiB CMOS RAM (`fmtowns-cmos.sav`), and Mega-CD uses global
- * Internal/Cart BRAM files (`mcd-bram-int.brm` / `mcd-bram-cart.brm`) loaded at boot.
+ * FM Towns uses global 8 KiB CMOS RAM (`fmtowns-cmos.sav`), Mega-CD uses global
+ * Internal/Cart BRAM files (`mcd-bram-int.brm` / `mcd-bram-cart.brm`), and Atari uses global
+ * 4 KiB High Score Cart NVRAM (`atari-hsc.nv`) loaded at boot plus per-game SaveKey EEPROM on Slot 2.
  */
 export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
   return (
@@ -819,7 +875,8 @@ export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug)
     systemSlug !== "fmtowns" &&
     systemSlug !== "mcd" &&
     systemSlug !== "c64" &&
-    systemSlug !== "amiga"
+    systemSlug !== "amiga" &&
+    systemSlug !== "atari"
   );
 }
 
@@ -1332,8 +1389,73 @@ export const FMTOWNS_CONFIG_STORAGE_KEY = "wasmulator.fmtowns.config.v1";
 export const MCD_CONFIG_STORAGE_KEY = "wasmulator.mcd.config.v1";
 export const C64_CONFIG_STORAGE_KEY = "wasmulator.c64.config.v1";
 export const AMIGA_CONFIG_STORAGE_KEY = "wasmulator.amiga.config.v1";
+export const COLECO_CONFIG_STORAGE_KEY = "wasmulator.coleco.config.v1";
+export const ATARI_CONFIG_STORAGE_KEY = "wasmulator.atari.config.v1";
+export const LYNX_CONFIG_STORAGE_KEY = "wasmulator.lynx.config.v1";
 export const VB_DIRECT_BOOT_BADGE =
   "Direct Cartridge Boot Active (No BIOS Required)";
+
+export function colecoSaveFilename(mediaKey: string): string {
+  return `${mediaKey}.eep`;
+}
+
+export function atariHscNvramFilename(): string {
+  return "atari-hsc.nv";
+}
+
+export function atariSaveKeyEepromFilename(mediaKey: string): string {
+  return `${mediaKey}.eep`;
+}
+
+export function lynxEepromFilename(mediaKey: string): string {
+  return `${mediaKey}.eep`;
+}
+
+export function createInitialAtariHscSlotEntry(
+  persistedSize?: number,
+): InitialSaturnBupSlotEntry {
+  return {
+    slotId: ATARI_MEDIA_SLOT.HSC_NVRAM,
+    name: atariHscNvramFilename(),
+    sizeBytes: persistedSize ?? ATARI_HSC_NVRAM_SIZE_BYTES,
+    writable: true,
+    dirty: false,
+    opfsKey: atariHscNvramFilename(),
+  };
+}
+
+export function createInitialAtariSaveKeySlotEntry(
+  mediaKey: string,
+  persistedSize?: number,
+): InitialSaturnBupSlotEntry {
+  const filename = atariSaveKeyEepromFilename(mediaKey);
+  return {
+    slotId: ATARI_MEDIA_SLOT.SAVEKEY_EEPROM,
+    name: filename,
+    sizeBytes: persistedSize ?? ATARI_SAVEKEY_EEPROM_SIZE_BYTES,
+    writable: true,
+    dirty: false,
+    opfsKey: filename,
+  };
+}
+
+export function resolveColecoRuntimeConfig(
+  persisted: Partial<ColecoRuntimeConfig> | null | undefined,
+): ColecoRuntimeConfig {
+  return normalizeColecoRuntimeConfig(persisted ?? DEFAULT_COLECO_RUNTIME_CONFIG);
+}
+
+export function resolveAtariRuntimeConfig(
+  persisted: Partial<AtariRuntimeConfig> | null | undefined,
+): AtariRuntimeConfig {
+  return normalizeAtariRuntimeConfig(persisted ?? DEFAULT_ATARI_RUNTIME_CONFIG);
+}
+
+export function resolveLynxRuntimeConfig(
+  persisted: Partial<LynxRuntimeConfig> | null | undefined,
+): LynxRuntimeConfig {
+  return normalizeLynxRuntimeConfig(persisted ?? DEFAULT_LYNX_RUNTIME_CONFIG);
+}
 
 export function c64EasyFlashSaveFilename(mediaKey: string): string {
   return `${mediaKey}.ef`;
@@ -2587,7 +2709,8 @@ export type GlobalShortcutAction =
   | "quick-load"
   | "rewind"
   | "fast-forward"
-  | "c64-joy-swap";
+  | "c64-joy-swap"
+  | "lynx-rotate-tate";
 
 /**
  * Resolves a host global emulator shortcut key (`keydown`).
@@ -2597,6 +2720,7 @@ export type GlobalShortcutAction =
  * - On PC-8801/PC-98/DOS/FM Towns/C64/Amiga, `F5` is a hardware/gameplay key and NEVER triggers
  *   Quick-Save Slot 1 simultaneously; `F6` triggers Quick-Save Slot 1 instead.
  * - On Commodore 64, `Alt+J` triggers instant Joystick Port 1/2 Swap (`"c64-joy-swap"`).
+ * - On Atari Lynx, `Alt+R` cycles TATE orientation (`normal` -> `left-90` -> `right-90`, `"lynx-rotate-tate"`).
  */
 export function resolveGlobalShortcut(
   code: string,
@@ -2607,6 +2731,9 @@ export function resolveGlobalShortcut(
 ): GlobalShortcutAction | null {
   if (systemSlug === "c64" && altKey && code === "KeyJ") {
     return "c64-joy-swap";
+  }
+  if (systemSlug === "lynx" && altKey && code === "KeyR") {
+    return "lynx-rotate-tate";
   }
   if (keyboardCaptured) return null;
   if (hasKeyboardMatrix) {
@@ -3129,6 +3256,31 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     }
     return false;
   }
+  if (activeSlug === "coleco" || activeSlug === "lynx") {
+    // Keep shared .rom / .bin cartridge drops on active ColecoVision or Atari Lynx rather than
+    // auto-switching away to MSX (.rom) or PSX (.bin), unless explicit PS-X EXE magic is present.
+    if (detectedSlug === "msx" && lower.endsWith(".rom")) {
+      return true;
+    }
+    if (detectedSlug === "psx" && lower.endsWith(".bin")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "atari") {
+    // Keep shared headerless .bin Atari 2600 / 7800 ROM drops on active atari unless explicit
+    // PS-X EXE magic is present.
+    if (detectedSlug === "psx" && lower.endsWith(".bin")) {
+      if (headerBytes && headerBytes.byteLength >= 8 && hasAsciiAt(headerBytes, 0, "PS-X EXE")) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
   if (activeSlug === "amiga") {
     // Keep unformatted/headerless .hdf hard disk drops on active Amiga unless an explicit
     // Sharp X68000 SASI/SCSI header ("X68SCSI1") is detected.
@@ -3282,7 +3434,7 @@ export function resolveSystemCalibrationConfig(
       widescreen16x9: undefined,
       tateRotation: undefined,
     };
-  } else if (slug === "dos" || slug === "fmtowns" || slug === "c64") {
+  } else if (slug === "dos" || slug === "fmtowns" || slug === "c64" || slug === "coleco" || slug === "atari") {
     calibration = {
       ...calibration,
       lcdColorCorrection: false,
@@ -3298,10 +3450,10 @@ export function resolveSystemCalibrationConfig(
       widescreen16x9: undefined,
       tateRotation: undefined,
     };
-  } else if (slug === "ws" || slug === "ngp" || slug === "vb") {
-    // WonderSwan Color, Neo Geo Pocket Color & Virtual Boy handle color/stereo output natively
-    // inside their 2D cores; keep shader uLcdGamma disabled and clear any leaked widescreen/TATE
-    // flags so 1:1 PAR (including 768x224 VB SBS 3D and 144x224 WS TATE) is preserved.
+  } else if (slug === "ws" || slug === "ngp" || slug === "vb" || slug === "lynx") {
+    // WonderSwan Color, Neo Geo Pocket Color, Virtual Boy & Atari Lynx handle color/grid/stereo
+    // output natively inside their 2D cores; keep shader uLcdGamma disabled and clear any leaked
+    // widescreen/TATE flags so 1:1 PAR (including 102x160 Lynx TATE & 144x224 WS TATE) is preserved.
     calibration = {
       ...calibration,
       lcdColorCorrection: false,
@@ -3319,6 +3471,7 @@ export interface BatteryFlushSlotPassFlags {
   readonly flushedFmTownsCmos?: boolean;
   readonly flushedMcdBramInt?: boolean;
   readonly flushedC64EasyFlash?: boolean;
+  readonly flushedAtariHsc?: boolean;
 }
 
 /**
@@ -3347,6 +3500,13 @@ export function shouldFlushMediaSlotInBatteryPass(
     !(slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) &&
     !(slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) &&
     !(slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) &&
+    !(slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) &&
+    !(slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM) &&
+    !(
+      slug === "atari" &&
+      Boolean(flags.flushedAtariHsc) &&
+      slotId === ATARI_MEDIA_SLOT.HSC_NVRAM
+    ) &&
     !(slug === "neogeo" && Boolean(flags.flushedNeoGeoMemcard) && slotId === NEOGEO_MEDIA_SLOT.MEMCARD) &&
     !(slug === "dc" && Boolean(flags.flushedDcVmuA1) && slotId === DC_MEDIA_SLOT.VMU_A1) &&
     !(
@@ -3401,7 +3561,11 @@ export function isDedicatedSaveNamespaceMediaSlot(slug: SystemSlug, slotId: numb
     (slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS) ||
     (slug === "mcd" &&
       (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART)) ||
-    (slug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH)
+    (slug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH) ||
+    (slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) ||
+    (slug === "atari" &&
+      (slotId === ATARI_MEDIA_SLOT.HSC_NVRAM || slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM)) ||
+    (slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM)
   );
 }
 
@@ -3479,6 +3643,12 @@ export function hasPrimaryMountedMedia(
         mountedSlots.has(AMIGA_MEDIA_SLOT.DF3) ||
         mountedSlots.has(AMIGA_MEDIA_SLOT.HDF0)
       );
+    case "coleco":
+      return mountedSlots.has(COLECO_MEDIA_SLOT.CARTRIDGE);
+    case "atari":
+      return mountedSlots.has(ATARI_MEDIA_SLOT.CARTRIDGE);
+    case "lynx":
+      return mountedSlots.has(LYNX_MEDIA_SLOT.CART);
     default:
       return mountedSlots.size > 0;
   }
@@ -3517,6 +3687,7 @@ export async function mountServerFirmwareWithOpfsCleanup(params: {
 export function getGlobalSystemSaveLockKey(slug: SystemSlug): string | null {
   if (slug === "mcd") return MCD_BRAM_LOCK_KEY;
   if (slug === "fmtowns") return FMTOWNS_CMOS_LOCK_KEY;
+  if (slug === "atari") return ATARI_HSC_LOCK_KEY;
   return null;
 }
 

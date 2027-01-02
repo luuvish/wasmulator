@@ -13,11 +13,21 @@ import {
   type AmigaRegion,
   type AmigaRuntimeConfig,
   type AmigaSlowRamKb,
+  type AtariActiveModel,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariPokeyMode,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
+  type ColecoBiosMode,
+  type ColecoControllerMode,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -47,6 +57,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type InterlaceField,
+  type LynxBiosMode,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdPadMode,
   type McdRegion,
   type McdRuntimeConfig,
@@ -230,6 +244,10 @@ export interface WorkerReadyEvent {
   readonly c64Config?: C64RuntimeConfig;
   readonly amigaConfig?: AmigaRuntimeConfig;
   readonly amigaCowStats?: AmigaCowStats | null;
+  readonly colecoConfig?: ColecoRuntimeConfig;
+  readonly atariConfig?: AtariRuntimeConfig;
+  readonly atariActiveModel?: AtariActiveModel;
+  readonly lynxConfig?: LynxRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -502,6 +520,57 @@ export interface AmigaRegionUpdatedEvent {
   readonly rewindStats?: RewindStats;
 }
 
+export interface ColecoConfigUpdatedEvent {
+  readonly config: ColecoRuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface ColecoRegionUpdatedEvent {
+  readonly region: ColecoRegion;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface AtariConfigUpdatedEvent {
+  readonly config: AtariRuntimeConfig;
+  readonly activeModel: AtariActiveModel;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface AtariModelUpdatedEvent {
+  readonly model: AtariModel;
+  readonly activeModel: AtariActiveModel;
+  readonly displayName: string;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface AtariRegionUpdatedEvent {
+  readonly region: AtariRegion;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
+}
+
+export interface LynxConfigUpdatedEvent {
+  readonly config: LynxRuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -657,6 +726,36 @@ export interface WorkerClientCallbacks {
   onAmigaFloppyTurboUpdated?(enabled: boolean): void;
   onAmigaCd32PadUpdated?(enabled: boolean): void;
   onAmigaCowStats?(stats: AmigaCowStats): void;
+  onColecoConfigUpdated?(ev: ColecoConfigUpdatedEvent): void;
+  onColecoRegionUpdated?(ev: ColecoRegionUpdatedEvent): void;
+  onColecoSgmUpdated?(ev: { readonly enabled: boolean; readonly displayName: string }): void;
+  onColecoVideoOptionsUpdated?(ev: {
+    readonly spriteLimit: boolean;
+    readonly overscanBorder: boolean;
+  }): void;
+  onColecoBiosModeUpdated?(biosMode: ColecoBiosMode): void;
+  onColecoControllerUpdated?(controller: ColecoControllerMode): void;
+  onAtariConfigUpdated?(ev: AtariConfigUpdatedEvent): void;
+  onAtariModelUpdated?(ev: AtariModelUpdatedEvent): void;
+  onAtariRegionUpdated?(ev: AtariRegionUpdatedEvent): void;
+  onAtariVideoOptionsUpdated?(ev: {
+    readonly phosphorBlend: boolean;
+    readonly artifactColors: boolean;
+  }): void;
+  onAtariControllerUpdated?(controller: AtariControllerMode): void;
+  onAtariPokeyUpdated?(pokey: AtariPokeyMode): void;
+  onAtariHscEnabledUpdated?(enabled: boolean): void;
+  onLynxConfigUpdated?(ev: LynxConfigUpdatedEvent): void;
+  onLynxModelUpdated?(ev: { readonly model: LynxModel; readonly displayName: string }): void;
+  onLynxOrientationUpdated?(ev: {
+    readonly orientation: LynxOrientation;
+    readonly autoRotateControls: boolean;
+  }): void;
+  onLynxVideoOptionsUpdated?(ev: {
+    readonly lcdColorCorrection: boolean;
+    readonly lcdGrid: boolean;
+  }): void;
+  onLynxBiosModeUpdated?(biosMode: LynxBiosMode): void;
   onRewindStatsUpdated?(stats: RewindStats): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
@@ -1652,6 +1751,78 @@ export class EmulatorWorkerClient {
     this.post({ type: "amiga-reset-cow-overlay", slotId, imageName });
   }
 
+  setColecoConfig(config: ColecoRuntimeConfig): void {
+    this.post({ type: "set-coleco-config", config });
+  }
+
+  setColecoRegion(region: ColecoRegion): void {
+    this.post({ type: "set-coleco-region", region });
+  }
+
+  setColecoSgm(enabled: boolean): void {
+    this.post({ type: "set-coleco-sgm", enabled });
+  }
+
+  setColecoVideoOptions(spriteLimit: boolean, overscanBorder: boolean): void {
+    this.post({ type: "set-coleco-video-options", spriteLimit, overscanBorder });
+  }
+
+  setColecoBiosMode(biosMode: ColecoBiosMode): void {
+    this.post({ type: "set-coleco-bios-mode", biosMode });
+  }
+
+  setColecoController(controller: ColecoControllerMode): void {
+    this.post({ type: "set-coleco-controller", controller });
+  }
+
+  setAtariConfig(config: AtariRuntimeConfig): void {
+    this.post({ type: "set-atari-config", config });
+  }
+
+  setAtariModel(model: AtariModel): void {
+    this.post({ type: "set-atari-model", model });
+  }
+
+  setAtariRegion(region: AtariRegion): void {
+    this.post({ type: "set-atari-region", region });
+  }
+
+  setAtariVideoOptions(phosphorBlend: boolean, artifactColors: boolean): void {
+    this.post({ type: "set-atari-video-options", phosphorBlend, artifactColors });
+  }
+
+  setAtariController(controller: AtariControllerMode): void {
+    this.post({ type: "set-atari-controller", controller });
+  }
+
+  setAtariPokey(pokey: AtariPokeyMode): void {
+    this.post({ type: "set-atari-pokey", pokey });
+  }
+
+  setAtariHscEnabled(enabled: boolean): void {
+    this.post({ type: "set-atari-hsc-enabled", enabled });
+  }
+
+  setLynxConfig(config: LynxRuntimeConfig): void {
+    this.post({ type: "set-lynx-config", config });
+  }
+
+  setLynxModel(model: LynxModel): void {
+    this.post({ type: "set-lynx-model", model });
+  }
+
+  setLynxOrientation(orientation: LynxOrientation, autoRotateControls?: boolean): void {
+    this.post({ type: "set-lynx-orientation", orientation, autoRotateControls });
+  }
+
+  setLynxVideoOptions(lcdColorCorrection: boolean, lcdGrid: boolean): void {
+    this.post({ type: "set-lynx-video-options", lcdColorCorrection, lcdGrid });
+  }
+
+  setLynxBiosMode(biosMode: LynxBiosMode): void {
+    this.post({ type: "set-lynx-bios-mode", biosMode });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1966,6 +2137,10 @@ export class EmulatorWorkerClient {
           c64Config: msg.c64Config,
           amigaConfig: msg.amigaConfig,
           amigaCowStats: msg.amigaCowStats,
+          colecoConfig: msg.colecoConfig,
+          atariConfig: msg.atariConfig,
+          atariActiveModel: msg.atariActiveModel,
+          lynxConfig: msg.lynxConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -2954,6 +3129,171 @@ export class EmulatorWorkerClient {
       case "amiga-cow-stats": {
         this.syncRewindStats(msg.rewindStats);
         this.callbacks.onAmigaCowStats?.(msg.stats);
+        break;
+      }
+
+      case "coleco-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "coleco-region-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoRegionUpdated?.({
+          region: msg.region,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "coleco-sgm-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoSgmUpdated?.({
+          enabled: msg.enabled,
+          displayName: msg.displayName,
+        });
+        break;
+      }
+
+      case "coleco-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoVideoOptionsUpdated?.({
+          spriteLimit: msg.spriteLimit,
+          overscanBorder: msg.overscanBorder,
+        });
+        break;
+      }
+
+      case "coleco-bios-mode-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoBiosModeUpdated?.(msg.biosMode);
+        break;
+      }
+
+      case "coleco-controller-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onColecoControllerUpdated?.(msg.controller);
+        break;
+      }
+
+      case "atari-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariConfigUpdated?.({
+          config: msg.config,
+          activeModel: msg.activeModel,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "atari-model-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariModelUpdated?.({
+          model: msg.model,
+          activeModel: msg.activeModel,
+          displayName: msg.displayName,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "atari-region-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariRegionUpdated?.({
+          region: msg.region,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "atari-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariVideoOptionsUpdated?.({
+          phosphorBlend: msg.phosphorBlend,
+          artifactColors: msg.artifactColors,
+        });
+        break;
+      }
+
+      case "atari-controller-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariControllerUpdated?.(msg.controller);
+        break;
+      }
+
+      case "atari-pokey-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariPokeyUpdated?.(msg.pokey);
+        break;
+      }
+
+      case "atari-hsc-enabled-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onAtariHscEnabledUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "lynx-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onLynxConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
+        });
+        break;
+      }
+
+      case "lynx-model-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onLynxModelUpdated?.({
+          model: msg.model,
+          displayName: msg.displayName,
+        });
+        break;
+      }
+
+      case "lynx-orientation-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onLynxOrientationUpdated?.({
+          orientation: msg.orientation,
+          autoRotateControls: msg.autoRotateControls,
+        });
+        break;
+      }
+
+      case "lynx-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onLynxVideoOptionsUpdated?.({
+          lcdColorCorrection: msg.lcdColorCorrection,
+          lcdGrid: msg.lcdGrid,
+        });
+        break;
+      }
+
+      case "lynx-bios-mode-updated": {
+        this.syncRewindStats(msg.rewindStats);
+        this.callbacks.onLynxBiosModeUpdated?.(msg.biosMode);
         break;
       }
 

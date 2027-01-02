@@ -162,6 +162,88 @@ export const VB_BUTTON_BITS = {
 
 export type VbButtonName = keyof typeof VB_BUTTON_BITS;
 
+/**
+ * Locked Phase 21 ColecoVision 20-bit button definitions (`InputFrame.pad_buttons[0..2]`, `0x000FFFFF`).
+ * Bits `0..3`: UP/DOWN/LEFT/RIGHT, `4..5`: FIRE_L/FIRE_R, `6..7`: FIRE_PURPLE/FIRE_BLUE (Super Action),
+ * `8..17`: KEY_0..KEY_9, `18..19`: KEY_STAR/KEY_HASH.
+ */
+export const COLECO_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  FIRE_L: 1 << 4,
+  FIRE_R: 1 << 5,
+  FIRE_PURPLE: 1 << 6,
+  FIRE_BLUE: 1 << 7,
+  KEY_0: 1 << 8,
+  KEY_1: 1 << 9,
+  KEY_2: 1 << 10,
+  KEY_3: 1 << 11,
+  KEY_4: 1 << 12,
+  KEY_5: 1 << 13,
+  KEY_6: 1 << 14,
+  KEY_7: 1 << 15,
+  KEY_8: 1 << 16,
+  KEY_9: 1 << 17,
+  KEY_STAR: 1 << 18,
+  KEY_HASH: 1 << 19,
+} as const;
+
+export type ColecoButtonName = keyof typeof COLECO_BUTTON_BITS;
+
+/**
+ * Locked Phase 21 Atari 2600 / 7800 button bit definitions (`InputFrame.pad_buttons[0..2]`).
+ * `pad0` (`0x0C3F`): UP..RIGHT, A (Fire/LeftFire/Paddle0Fire), B (RightFire 7800/Paddle1Fire),
+ * SELECT (Console Select), START (2600 Reset / 7800 Pause); `pad1` (`0x003F`).
+ */
+export const ATARI_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  A: 1 << 4,
+  B: 1 << 5,
+  SELECT: 1 << 10,
+  START: 1 << 11,
+} as const;
+
+export type AtariButtonName = keyof typeof ATARI_BUTTON_BITS;
+
+/**
+ * Locked Phase 21 Atari 2600 / 7800 console hardware switches packed into
+ * `InputFrame.system_flags` (`0x003F`).
+ */
+export const ATARI_SYSTEM_FLAGS = {
+  RESET: 1 << 0,
+  SELECT: 1 << 1,
+  BW_MODE: 1 << 2,
+  LEFT_DIFF_A: 1 << 3,
+  RIGHT_DIFF_A: 1 << 4,
+  PAUSE_7800: 1 << 5,
+} as const;
+
+/**
+ * Locked Phase 21 Atari Lynx 9-bit button definitions (`InputFrame.pad_buttons[0]`, `0x01FF`, 1P).
+ * Bits `0..3`: UP/DOWN/LEFT/RIGHT, `4`: A, `5`: B, `6`: OPT1, `7`: OPT2, `8`: PAUSE.
+ */
+export const LYNX_BUTTON_BITS = {
+  UP: 1 << 0,
+  DOWN: 1 << 1,
+  LEFT: 1 << 2,
+  RIGHT: 1 << 3,
+  A: 1 << 4,
+  B: 1 << 5,
+  OPT1: 1 << 6,
+  OPT2: 1 << 7,
+  PAUSE: 1 << 8,
+} as const;
+
+export type LynxButtonName = keyof typeof LYNX_BUTTON_BITS;
+
+/** Hardware Atari Lynx screen-flip combo (`OPT2 | PAUSE = 0x0180`). */
+export const LYNX_SCREEN_FLIP_COMBO = LYNX_BUTTON_BITS.OPT2 | LYNX_BUTTON_BITS.PAUSE;
+
 export const POINTER_FLAG = {
   ACTIVE: 1 << 0,
   RELATIVE: 1 << 1,
@@ -519,6 +601,93 @@ export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
     }
     return 0;
   }
+  if (systemSlug === "coleco") {
+    if (upper in COLECO_BUTTON_BITS) {
+      return COLECO_BUTTON_BITS[upper as ColecoButtonName];
+    }
+    switch (upper) {
+      case "A":
+      case "FIRE":
+      case "LEFT_FIRE":
+      case "FIREL":
+        return COLECO_BUTTON_BITS.FIRE_L;
+      case "B":
+      case "RIGHT_FIRE":
+      case "FIRER":
+        return COLECO_BUTTON_BITS.FIRE_R;
+      case "X":
+      case "PURPLE":
+        return COLECO_BUTTON_BITS.FIRE_PURPLE;
+      case "Y":
+      case "BLUE":
+        return COLECO_BUTTON_BITS.FIRE_BLUE;
+      case "0":
+        return COLECO_BUTTON_BITS.KEY_0;
+      case "1":
+        return COLECO_BUTTON_BITS.KEY_1;
+      case "2":
+        return COLECO_BUTTON_BITS.KEY_2;
+      case "3":
+        return COLECO_BUTTON_BITS.KEY_3;
+      case "4":
+        return COLECO_BUTTON_BITS.KEY_4;
+      case "5":
+        return COLECO_BUTTON_BITS.KEY_5;
+      case "6":
+        return COLECO_BUTTON_BITS.KEY_6;
+      case "7":
+        return COLECO_BUTTON_BITS.KEY_7;
+      case "8":
+        return COLECO_BUTTON_BITS.KEY_8;
+      case "9":
+        return COLECO_BUTTON_BITS.KEY_9;
+      case "*":
+      case "STAR":
+        return COLECO_BUTTON_BITS.KEY_STAR;
+      case "#":
+      case "HASH":
+      case "POUND":
+        return COLECO_BUTTON_BITS.KEY_HASH;
+      default:
+        return 0;
+    }
+  }
+  if (systemSlug === "atari") {
+    if (upper in ATARI_BUTTON_BITS) {
+      return ATARI_BUTTON_BITS[upper as AtariButtonName];
+    }
+    switch (upper) {
+      case "FIRE":
+      case "FIRE_L":
+      case "LEFT_FIRE":
+        return ATARI_BUTTON_BITS.A;
+      case "FIRE_R":
+      case "RIGHT_FIRE":
+        return ATARI_BUTTON_BITS.B;
+      case "PAUSE":
+      case "RESET":
+        return ATARI_BUTTON_BITS.START;
+      default:
+        return 0;
+    }
+  }
+  if (systemSlug === "lynx") {
+    if (upper in LYNX_BUTTON_BITS) {
+      return LYNX_BUTTON_BITS[upper as LynxButtonName];
+    }
+    switch (upper) {
+      case "OPTION1":
+      case "OPT_1":
+        return LYNX_BUTTON_BITS.OPT1;
+      case "OPTION2":
+      case "OPT_2":
+        return LYNX_BUTTON_BITS.OPT2;
+      case "START":
+        return LYNX_BUTTON_BITS.PAUSE;
+      default:
+        return 0;
+    }
+  }
   if (upper === "C" && systemSlug === "saturn") {
     // Sega Saturn has 13 distinct digital buttons (A/B/C/X/Y/Z + L/R shoulders):
     // route Saturn face button C to C_RIGHT (bit 22) so it never collides with R shoulder (bit 9).
@@ -631,6 +800,42 @@ export function padButtonBit(name: string, systemSlug?: SystemSlug): number {
     case "PAUSE-START":
     case "PAUSE_START":
       return BUTTON_BITS.START;
+    case "FIRE_L":
+      return COLECO_BUTTON_BITS.FIRE_L;
+    case "FIRE_R":
+      return COLECO_BUTTON_BITS.FIRE_R;
+    case "FIRE_PURPLE":
+      return COLECO_BUTTON_BITS.FIRE_PURPLE;
+    case "FIRE_BLUE":
+      return COLECO_BUTTON_BITS.FIRE_BLUE;
+    case "KEY_0":
+      return COLECO_BUTTON_BITS.KEY_0;
+    case "KEY_1":
+      return COLECO_BUTTON_BITS.KEY_1;
+    case "KEY_2":
+      return COLECO_BUTTON_BITS.KEY_2;
+    case "KEY_3":
+      return COLECO_BUTTON_BITS.KEY_3;
+    case "KEY_4":
+      return COLECO_BUTTON_BITS.KEY_4;
+    case "KEY_5":
+      return COLECO_BUTTON_BITS.KEY_5;
+    case "KEY_6":
+      return COLECO_BUTTON_BITS.KEY_6;
+    case "KEY_7":
+      return COLECO_BUTTON_BITS.KEY_7;
+    case "KEY_8":
+      return COLECO_BUTTON_BITS.KEY_8;
+    case "KEY_9":
+      return COLECO_BUTTON_BITS.KEY_9;
+    case "KEY_STAR":
+      return COLECO_BUTTON_BITS.KEY_STAR;
+    case "KEY_HASH":
+      return COLECO_BUTTON_BITS.KEY_HASH;
+    case "OPT1":
+      return LYNX_BUTTON_BITS.OPT1;
+    case "OPT2":
+      return LYNX_BUTTON_BITS.OPT2;
     default:
       return 0;
   }

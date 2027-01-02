@@ -1259,6 +1259,12 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports Commodore 64 Raw RAM ($0000–$FFFF): POKE <dec_addr>,<dec_val> (e.g. POKE 53280,0), Action Replay (AAAAVV / AAAA:VV), RAM:AAAA:VV, 0:AAAA:SIZE:VV[=CMP], AAAA=VV, AAAA-VV, and AAAA:VV:CMP.";
     case "amiga":
       return "Supports Amiga 24-bit Action Replay (AAAAAA:VVVV / AAAAAA:VV) and multi-region Raw RAM across Chip RAM (CHIP:/0: $000000–$1FFFFF), Fast RAM (FAST:/1: $200000–$9FFFFF), and Slow RAM (SLOW:/2: $C00000–$D7FFFF): ADDR:VAL[=CMP], ADDR:SIZE:VAL[=CMP], ADDR=VAL, ADDR-VAL.";
+    case "coleco":
+      return "Supports ColecoVision Base 1 KiB Work RAM ($6000–$7FFF) & Super Game Module 32 KiB RAM ($0000–$7FFF) on region 0: AAAAVV, AAAAAAVV, RAM:/SGM:/0:ADDR:SIZE:VAL[=CMP], ADDR:VAL[=CMP], ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, and CoW MegaCart ROM:ADDR:VAL[=CMP].";
+    case "atari":
+      return "Supports Atari 2600 RIOT RAM (4-hex AAVV / RIOT: $0080–$00FF), Atari 7800 4 KiB Work RAM ($0000–$27FF, region 0), Cart EXRAM / Superchip (CART:/EXRAM:/1: $4000–$7FFF or 0000–3FFF), AAAAVV, AAAAAAVV, Raw RAM, and CoW ROM:ADDR:VAL[=CMP].";
+    case "lynx":
+      return "Supports Atari Lynx 64 KiB unified Main RAM ($0000–$FFFF, region 0): 6-hex AAAAVV, 8-hex AAAAAAVV, RAM:/0:ADDR:SIZE:VAL[=CMP], ADDR:VAL[=CMP], ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, and CoW Cartridge ROM:ADDR:VAL[=CMP].";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1319,6 +1325,12 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. POKE 53280,0, 0400:41, 0810FF, RAM:C000:FF, 0:0400:2:03E7)";
     case "amiga":
       return "Code (e.g. 001000:0099, 200100:4E71, C00100:FF, CHIP:001000:2:03E7, FAST:000100:FF)";
+    case "coleco":
+      return "Code (e.g. 7020:09, 702009, SGM:2040:16:03E7=0005, ROM:8123:00=3D)";
+    case "atari":
+      return "Code (e.g. A409, RIOT:01A4:05, 182003, EXRAM:0100:16:1234=0001, ROM:F012:EA=C6)";
+    case "lynx":
+      return "Code (e.g. 020009, RAM:0300:16:1388=0064, 0:0400:8:EA=CE, ROM:010200:EA=CE)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1379,6 +1391,16 @@ export function parseCheatCode(
   }
   if (systemSlug === "amiga") {
     return AmigaCheatDecoder.decode(rawCode, name);
+  }
+  // Phase 21 explicit modes (ColecoVision, Atari 2600/7800, Atari Lynx)
+  if (systemSlug === "coleco") {
+    return ColecoCheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "atari") {
+    return AtariCheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "lynx") {
+    return LynxCheatDecoder.decode(rawCode, name);
   }
 
   // PSP CWCheat format: `_L 0x0AAAAAAA 0x000000VV` (type 0=8-bit, 1=16-bit, 2=32-bit RAM write)
@@ -4849,5 +4871,868 @@ export class AmigaCheatDecoder {
     }
 
     throw new Error(`Invalid Amiga cheat syntax '${rawCode}'`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 21: ColecoVision, Atari 2600/7800, and Atari Lynx Cheat Decoders
+// Exact 1:1 mirrors of crates/core/runtime/src/cheat_p21.rs
+// ---------------------------------------------------------------------------
+
+export const COLECO_CHEAT_REGION_RAM = 0 as const;
+export const COLECO_BASE_RAM_BASE = 0x6000;
+export const COLECO_BASE_RAM_END = 0x7fff;
+export const COLECO_BASE_RAM_MASK = 0x03ff;
+export const COLECO_RAM_MAX_ADDR = 0x7fff;
+export const COLECO_ROM_BASE = 0x8000;
+export const COLECO_ROM_MAX_ADDR = 0x0fffff;
+
+export const ATARI_CHEAT_REGION_RAM = 0 as const;
+export const ATARI_CHEAT_REGION_CART_RAM = 1 as const;
+export const ATARI_RIOT_RAM_BASE = 0x0080;
+export const ATARI_RIOT_RAM_END = 0x00ff;
+export const ATARI_RIOT_RAM_MASK = 0x007f;
+export const ATARI_7800_WORK_RAM_BASE = 0x1800;
+export const ATARI_7800_WORK_RAM_END = 0x27ff;
+export const ATARI_WORK_RAM_MAX_ADDR = 0x27ff;
+export const ATARI_CART_RAM_BASE = 0x4000;
+export const ATARI_CART_RAM_END = 0x7fff;
+export const ATARI_CART_RAM_MASK = 0x3fff;
+export const ATARI_ROM_MAX_ADDR = 0x07ffff;
+
+export const LYNX_CHEAT_REGION_RAM = 0 as const;
+export const LYNX_RAM_MAX_ADDR = 0xffff;
+export const LYNX_ROM_MAX_ADDR = 0x1fffff;
+
+function decodeP21RomPatch(
+  systemName: string,
+  maxRomAddr: number,
+  addrStr: string,
+  valStr: string,
+  eqCompare: { readonly value: number; readonly len: number } | null,
+  rawCode: string,
+  name?: string,
+): CheatEntry {
+  const addr = parseM68kZ80Hex(addrStr).value >>> 0;
+  if (addr > maxRomAddr) {
+    throw new Error(
+      `${systemName} ROM address 0x${addr.toString(16).toUpperCase().padStart(6, "0")} out of range (0x0000..=0x${maxRomAddr.toString(16).toUpperCase().padStart(6, "0")})`,
+    );
+  }
+  const rawVal = parseM68kZ80Hex(valStr).value >>> 0;
+  if (rawVal > 0xff) {
+    throw new Error(`${systemName} ROM cheat replacement value must fit in u8 (00..=FF)`);
+  }
+  let compare: number | undefined;
+  if (eqCompare !== null) {
+    const rawCmp = eqCompare.value >>> 0;
+    if (rawCmp > 0xff) {
+      throw new Error(`${systemName} ROM cheat compare value must fit in u8 (00..=FF)`);
+    }
+    compare = rawCmp;
+  }
+  return {
+    id: makeCheatId(),
+    name:
+      name?.trim() ||
+      `${systemName} ROM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+    code: rawCode.trim().toUpperCase(),
+    kind: "rom-compare-replace",
+    enabled: true,
+    addr,
+    size: 1,
+    value: rawVal,
+    ...(compare !== undefined ? { compare } : {}),
+  };
+}
+
+/**
+ * Clean-room ColecoVision cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p21.rs::ColecoCheatDecoder` 1:1.
+ */
+export class ColecoCheatDecoder {
+  static resolveRamAddress(
+    rawAddr: number,
+  ): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    return a <= COLECO_RAM_MAX_ADDR
+      ? { regionId: COLECO_CHEAT_REGION_RAM, addr: a }
+      : null;
+  }
+
+  static baseRamOffset(addr: number): number {
+    return (addr & COLECO_BASE_RAM_MASK) >>> 0;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("ColecoVision cheat code cannot be empty");
+    }
+    const canonicalCode = trimmed.toUpperCase();
+
+    const validateAddr = (rawAddr: number): number => {
+      const a = rawAddr >>> 0;
+      if (a <= COLECO_RAM_MAX_ADDR) return a;
+      throw new Error(
+        `ColecoVision RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0x7FFF; use ROM:ADDR:VAL for cartridge ROM)`,
+      );
+    };
+
+    const makeRamEntry = (
+      addr: number,
+      size: 1 | 2 | 4,
+      value: number,
+      compare?: number,
+    ): CheatEntry => ({
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `ColecoVision RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+      code: canonicalCode,
+      kind: "ram-write",
+      enabled: true,
+      addr: addr >>> 0,
+      size,
+      value: value >>> 0,
+      bank: COLECO_CHEAT_REGION_RAM,
+      ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+    });
+
+    if (!trimmed.includes(":")) {
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx >= 0) {
+        const lhs = trimmed.slice(0, eqIdx);
+        const rhs = trimmed.slice(eqIdx + 1);
+        if (rhs.includes("=")) {
+          throw new Error(
+            `Invalid ColecoVision cheat '${rawCode}': unexpected multiple '=' separators`,
+          );
+        }
+        const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeRamEntry(addr, size, v.value);
+      }
+
+      const dashIdx = trimmed.indexOf("-");
+      if (dashIdx >= 0) {
+        const lhs = trimmed.slice(0, dashIdx);
+        const rhs = trimmed.slice(dashIdx + 1);
+        if (rhs.includes("-")) {
+          throw new Error(`Unsupported ColecoVision cheat format '${rawCode}'`);
+        }
+        const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        const size = inferM68kWidthFromHexLen(v.len);
+        return makeRamEntry(addr, size, v.value);
+      }
+
+      if (/^[0-9A-Fa-f]{6}$/.test(trimmed) || /^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+        const raw = Number.parseInt(trimmed, 16) >>> 0;
+        const addr = validateAddr((raw >>> 8) & 0x00ffffff);
+        return makeRamEntry(addr, 1, raw & 0xff);
+      }
+
+      throw new Error(`Unsupported ColecoVision cheat format '${rawCode}'`);
+    }
+
+    let mainPart = trimmed;
+    let eqCompare: { readonly value: number; readonly len: number } | null = null;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      mainPart = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=") || rhs.includes(":")) {
+        throw new Error(`Invalid compare suffix in ColecoVision cheat '${rawCode}'`);
+      }
+      eqCompare = parseM68kZ80Hex(rhs);
+    }
+
+    const decodeMidLast = (addr: number, mid: string, last: string): CheatEntry => {
+      const explicit = parseExplicitM68kWidth(mid);
+      if (explicit !== null) {
+        const { value } = parseM68kZ80Hex(last);
+        validateM68kValueForWidth(value, explicit, "value");
+        let compare: number | undefined;
+        if (eqCompare !== null) {
+          validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+          compare = eqCompare.value;
+        }
+        return makeRamEntry(addr, explicit, value, compare);
+      }
+      if (eqCompare === null) {
+        const v = parseM68kZ80Hex(mid);
+        const c = parseM68kZ80Hex(last);
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+        return makeRamEntry(addr, size, v.value, c.value);
+      }
+      throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+    };
+
+    const parts = mainPart.split(":").map((p) => p.trim());
+    const firstUpper = parts[0]?.toUpperCase() ?? "";
+    const isRamTag = firstUpper === "RAM" || firstUpper === "SGM";
+
+    if (parts.length === 3 && firstUpper === "ROM") {
+      return decodeP21RomPatch(
+        "ColecoVision",
+        COLECO_ROM_MAX_ADDR,
+        parts[1]!,
+        parts[2]!,
+        eqCompare,
+        rawCode,
+        name,
+      );
+    }
+    if (parts.length === 4 && firstUpper === "ROM") {
+      const explicit = parseExplicitM68kWidth(parts[2]!);
+      if (explicit !== null) {
+        if (explicit !== 1) {
+          throw new Error("ColecoVision ROM cheat width must be 8-bit (1/8/u8)");
+        }
+        return decodeP21RomPatch(
+          "ColecoVision",
+          COLECO_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[3]!,
+          eqCompare,
+          rawCode,
+          name,
+        );
+      }
+      if (eqCompare === null) {
+        const cmp = parseM68kZ80Hex(parts[3]!);
+        return decodeP21RomPatch(
+          "ColecoVision",
+          COLECO_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[2]!,
+          cmp,
+          rawCode,
+          name,
+        );
+      }
+      throw new Error(
+        `Invalid width '${parts[2]}' in ColecoVision ROM cheat (expected 8/1/u8)`,
+      );
+    }
+
+    if (parts.length === 2 && isRamTag) {
+      if (eqCompare === null) {
+        throw new Error(`Missing value in ColecoVision ${parts[0]} cheat '${rawCode}'`);
+      }
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      const size = inferM68kWidthFromHexLen(eqCompare.len);
+      return makeRamEntry(addr, size, eqCompare.value);
+    }
+    if (parts.length === 3 && isRamTag) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 4 && isRamTag) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(addr, parts[2]!, parts[3]!);
+    }
+
+    if (parts.length === 2) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+      const v = parseM68kZ80Hex(parts[1]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 3 && parts[0] === "0" && parseExplicitM68kWidth(parts[1]!) === null) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 3) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+      return decodeMidLast(addr, parts[1]!, parts[2]!);
+    }
+    if (parts.length === 4) {
+      const regVal = parseM68kZ80Hex(parts[0]!).value;
+      if (regVal > 0xff) {
+        throw new Error("region_id must fit in u8");
+      }
+      if (regVal !== COLECO_CHEAT_REGION_RAM) {
+        throw new Error(
+          `Unsupported ColecoVision cheat region ${regVal} (expected 0 = Work/SGM RAM)`,
+        );
+      }
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(addr, parts[2]!, parts[3]!);
+    }
+
+    throw new Error(`Invalid ColecoVision cheat syntax '${rawCode}'`);
+  }
+}
+
+/**
+ * Clean-room Atari 2600 (VCS) & Atari 7800 (ProSystem) cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p21.rs::AtariCheatDecoder` 1:1.
+ */
+export class AtariCheatDecoder {
+  static resolveBusAddress(
+    rawAddr: number,
+  ): { readonly regionId: 0 | 1; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a <= ATARI_WORK_RAM_MAX_ADDR) {
+      return { regionId: ATARI_CHEAT_REGION_RAM, addr: a };
+    }
+    if (a >= ATARI_CART_RAM_BASE && a <= ATARI_CART_RAM_END) {
+      return { regionId: ATARI_CHEAT_REGION_CART_RAM, addr: (a - ATARI_CART_RAM_BASE) >>> 0 };
+    }
+    return null;
+  }
+
+  static resolveRiotAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= ATARI_RIOT_RAM_BASE && a <= ATARI_RIOT_RAM_END) {
+      return a;
+    }
+    if (a >= 0x0180 && a <= 0x01ff) {
+      return (a - 0x0100) >>> 0;
+    }
+    if (a <= ATARI_RIOT_RAM_MASK) {
+      return (ATARI_RIOT_RAM_BASE + a) >>> 0;
+    }
+    return null;
+  }
+
+  static resolveCartRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= ATARI_CART_RAM_BASE && a <= ATARI_CART_RAM_END) {
+      return (a - ATARI_CART_RAM_BASE) >>> 0;
+    }
+    if (a <= ATARI_CART_RAM_MASK) {
+      return a;
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("Atari cheat code cannot be empty");
+    }
+    const canonicalCode = trimmed.toUpperCase();
+
+    const resolveBusOrThrow = (rawAddr: number): { readonly regionId: 0 | 1; readonly addr: number } => {
+      const resolved = AtariCheatDecoder.resolveBusAddress(rawAddr);
+      if (!resolved) {
+        throw new Error(
+          `Atari bus address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(4, "0")} out of Work RAM (0x0000..=0x27FF) and Cart EXRAM (0x4000..=0x7FFF) ranges (use ROM:ADDR:VAL for cartridge ROM)`,
+        );
+      }
+      return resolved;
+    };
+
+    const resolveForRegion = (
+      regionId: number,
+      rawAddr: number,
+    ): { readonly regionId: 0 | 1; readonly addr: number } => {
+      const a = rawAddr >>> 0;
+      if (regionId === ATARI_CHEAT_REGION_RAM) {
+        if (a <= ATARI_WORK_RAM_MAX_ADDR) {
+          return { regionId: ATARI_CHEAT_REGION_RAM, addr: a };
+        }
+        throw new Error(
+          `Atari Work RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0x27FF)`,
+        );
+      }
+      if (regionId === ATARI_CHEAT_REGION_CART_RAM) {
+        const off = AtariCheatDecoder.resolveCartRamAddress(a);
+        if (off === null) {
+          throw new Error(
+            `Atari Cart RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x4000..=0x7FFF or 0x0000..=0x3FFF)`,
+          );
+        }
+        return { regionId: ATARI_CHEAT_REGION_CART_RAM, addr: off };
+      }
+      throw new Error(
+        `Unsupported Atari cheat region ${regionId} (expected 0 = Work/RIOT RAM or 1 = Cart EXRAM)`,
+      );
+    };
+
+    const resolveNamedTag = (
+      tag: string,
+      rawAddr: number,
+    ): { readonly regionId: 0 | 1; readonly addr: number } => {
+      const upper = tag.toUpperCase();
+      if (upper === "RIOT") {
+        const resolved = AtariCheatDecoder.resolveRiotAddress(rawAddr);
+        if (resolved === null) {
+          throw new Error(
+            `Atari 2600 RIOT RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(4, "0")} out of range (0x0080..=0x00FF, 0x0180..=0x01FF, or 0x00..=0x7F)`,
+          );
+        }
+        return { regionId: ATARI_CHEAT_REGION_RAM, addr: resolved };
+      }
+      if (upper === "CART" || upper === "EXRAM") {
+        return resolveForRegion(ATARI_CHEAT_REGION_CART_RAM, rawAddr);
+      }
+      if (upper === "RAM") {
+        return resolveBusOrThrow(rawAddr);
+      }
+      throw new Error(
+        `Unsupported Atari cheat tag '${tag}' (expected RAM, RIOT, CART, EXRAM, or ROM)`,
+      );
+    };
+
+    const makeRamEntry = (
+      regionId: 0 | 1,
+      addr: number,
+      size: 1 | 2 | 4,
+      value: number,
+      compare?: number,
+    ): CheatEntry => {
+      const regionLabel = regionId === ATARI_CHEAT_REGION_CART_RAM ? "CART" : "RAM";
+      return {
+        id: makeCheatId(),
+        name:
+          name?.trim() ||
+          `Atari ${regionLabel} $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+        code: canonicalCode,
+        kind: "ram-write",
+        enabled: true,
+        addr: addr >>> 0,
+        size,
+        value: value >>> 0,
+        bank: regionId,
+        ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+      };
+    };
+
+    if (!trimmed.includes(":")) {
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx >= 0) {
+        const lhs = trimmed.slice(0, eqIdx);
+        const rhs = trimmed.slice(eqIdx + 1);
+        if (rhs.includes("=")) {
+          throw new Error(`Invalid Atari cheat '${rawCode}': unexpected multiple '=' separators`);
+        }
+        const { regionId, addr } = resolveBusOrThrow(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(v.len), v.value);
+      }
+
+      const dashIdx = trimmed.indexOf("-");
+      if (dashIdx >= 0) {
+        const lhs = trimmed.slice(0, dashIdx);
+        const rhs = trimmed.slice(dashIdx + 1);
+        if (rhs.includes("-")) {
+          throw new Error(`Unsupported Atari cheat format '${rawCode}'`);
+        }
+        const { regionId, addr } = resolveBusOrThrow(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(v.len), v.value);
+      }
+
+      // 4-hex Atari 2600 RIOT shorthand `AAVV` (`AA` in `0x80..=0xFF`).
+      if (/^[0-9A-Fa-f]{4}$/.test(trimmed)) {
+        const raw = Number.parseInt(trimmed, 16) >>> 0;
+        const rawAddr = (raw >>> 8) & 0xff;
+        if (rawAddr < ATARI_RIOT_RAM_BASE || rawAddr > ATARI_RIOT_RAM_END) {
+          throw new Error(
+            `Atari 2600 4-hex RIOT address 0x${rawAddr.toString(16).toUpperCase().padStart(2, "0")} out of range (0x80..=0xFF)`,
+          );
+        }
+        return makeRamEntry(ATARI_CHEAT_REGION_RAM, rawAddr, 1, raw & 0xff);
+      }
+
+      if (/^[0-9A-Fa-f]{6}$/.test(trimmed) || /^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+        const raw = Number.parseInt(trimmed, 16) >>> 0;
+        const { regionId, addr } = resolveBusOrThrow((raw >>> 8) & 0x00ffffff);
+        return makeRamEntry(regionId, addr, 1, raw & 0xff);
+      }
+
+      throw new Error(`Unsupported Atari cheat format '${rawCode}'`);
+    }
+
+    let mainPart = trimmed;
+    let eqCompare: { readonly value: number; readonly len: number } | null = null;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      mainPart = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=") || rhs.includes(":")) {
+        throw new Error(`Invalid compare suffix in Atari cheat '${rawCode}'`);
+      }
+      eqCompare = parseM68kZ80Hex(rhs);
+    }
+
+    const decodeMidLast = (
+      regionId: 0 | 1,
+      addr: number,
+      mid: string,
+      last: string,
+    ): CheatEntry => {
+      const explicit = parseExplicitM68kWidth(mid);
+      if (explicit !== null) {
+        const { value } = parseM68kZ80Hex(last);
+        validateM68kValueForWidth(value, explicit, "value");
+        let compare: number | undefined;
+        if (eqCompare !== null) {
+          validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+          compare = eqCompare.value;
+        }
+        return makeRamEntry(regionId, addr, explicit, value, compare);
+      }
+      if (eqCompare === null) {
+        const v = parseM68kZ80Hex(mid);
+        const c = parseM68kZ80Hex(last);
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+        return makeRamEntry(regionId, addr, size, v.value, c.value);
+      }
+      throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+    };
+
+    const parts = mainPart.split(":").map((p) => p.trim());
+    const firstUpper = parts[0]?.toUpperCase() ?? "";
+    const isNamedTag =
+      firstUpper === "RAM" ||
+      firstUpper === "RIOT" ||
+      firstUpper === "CART" ||
+      firstUpper === "EXRAM";
+    const shortRegion = parts[0] === "0" ? 0 : parts[0] === "1" ? 1 : null;
+
+    if (parts.length === 3 && firstUpper === "ROM") {
+      return decodeP21RomPatch(
+        "Atari",
+        ATARI_ROM_MAX_ADDR,
+        parts[1]!,
+        parts[2]!,
+        eqCompare,
+        rawCode,
+        name,
+      );
+    }
+    if (parts.length === 4 && firstUpper === "ROM") {
+      const explicit = parseExplicitM68kWidth(parts[2]!);
+      if (explicit !== null) {
+        if (explicit !== 1) {
+          throw new Error("Atari ROM cheat width must be 8-bit (1/8/u8)");
+        }
+        return decodeP21RomPatch(
+          "Atari",
+          ATARI_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[3]!,
+          eqCompare,
+          rawCode,
+          name,
+        );
+      }
+      if (eqCompare === null) {
+        const cmp = parseM68kZ80Hex(parts[3]!);
+        return decodeP21RomPatch(
+          "Atari",
+          ATARI_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[2]!,
+          cmp,
+          rawCode,
+          name,
+        );
+      }
+      throw new Error(`Invalid width '${parts[2]}' in Atari ROM cheat (expected 8/1/u8)`);
+    }
+
+    if (parts.length === 2 && isNamedTag) {
+      if (eqCompare === null) {
+        throw new Error(`Missing value in Atari ${parts[0]} cheat '${rawCode}'`);
+      }
+      const { regionId, addr } = resolveNamedTag(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(eqCompare.len), eqCompare.value);
+    }
+    if (parts.length === 3 && isNamedTag) {
+      const { regionId, addr } = resolveNamedTag(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(regionId, addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 4 && isNamedTag) {
+      const { regionId, addr } = resolveNamedTag(parts[0]!, parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    if (parts.length === 2) {
+      const { regionId, addr } = resolveBusOrThrow(parseM68kZ80Hex(parts[0]!).value);
+      const v = parseM68kZ80Hex(parts[1]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(regionId, addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (
+      parts.length === 3 &&
+      shortRegion !== null &&
+      parseExplicitM68kWidth(parts[1]!) === null
+    ) {
+      const { regionId, addr } = resolveForRegion(shortRegion, parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(regionId, addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(regionId, addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 3) {
+      const { regionId, addr } = resolveBusOrThrow(parseM68kZ80Hex(parts[0]!).value);
+      return decodeMidLast(regionId, addr, parts[1]!, parts[2]!);
+    }
+    if (parts.length === 4) {
+      const regVal = parseM68kZ80Hex(parts[0]!).value;
+      if (regVal > 0xff) {
+        throw new Error("region_id must fit in u8");
+      }
+      const { regionId, addr } = resolveForRegion(regVal, parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(regionId, addr, parts[2]!, parts[3]!);
+    }
+
+    throw new Error(`Invalid Atari cheat syntax '${rawCode}'`);
+  }
+}
+
+/**
+ * Clean-room Atari Lynx cheat decoder matching Rust
+ * `crates/core/runtime/src/cheat_p21.rs::LynxCheatDecoder` 1:1.
+ */
+export class LynxCheatDecoder {
+  static resolveRamAddress(
+    rawAddr: number,
+  ): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    return a <= LYNX_RAM_MAX_ADDR
+      ? { regionId: LYNX_CHEAT_REGION_RAM, addr: a }
+      : null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("Atari Lynx cheat code cannot be empty");
+    }
+    const canonicalCode = trimmed.toUpperCase();
+
+    const validateAddr = (rawAddr: number): number => {
+      const a = rawAddr >>> 0;
+      if (a <= LYNX_RAM_MAX_ADDR) return a;
+      throw new Error(
+        `Atari Lynx RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0xFFFF, 64 KiB unified RAM)`,
+      );
+    };
+
+    const makeRamEntry = (
+      addr: number,
+      size: 1 | 2 | 4,
+      value: number,
+      compare?: number,
+    ): CheatEntry => ({
+      id: makeCheatId(),
+      name:
+        name?.trim() ||
+        `Atari Lynx RAM $${addr.toString(16).toUpperCase().padStart(4, "0")}`,
+      code: canonicalCode,
+      kind: "ram-write",
+      enabled: true,
+      addr: addr >>> 0,
+      size,
+      value: value >>> 0,
+      bank: LYNX_CHEAT_REGION_RAM,
+      ...(compare !== undefined ? { compare: compare >>> 0 } : {}),
+    });
+
+    if (!trimmed.includes(":")) {
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx >= 0) {
+        const lhs = trimmed.slice(0, eqIdx);
+        const rhs = trimmed.slice(eqIdx + 1);
+        if (rhs.includes("=")) {
+          throw new Error(
+            `Invalid Atari Lynx cheat '${rawCode}': unexpected multiple '=' separators`,
+          );
+        }
+        const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+      }
+
+      const dashIdx = trimmed.indexOf("-");
+      if (dashIdx >= 0) {
+        const lhs = trimmed.slice(0, dashIdx);
+        const rhs = trimmed.slice(dashIdx + 1);
+        if (rhs.includes("-")) {
+          throw new Error(`Unsupported Atari Lynx cheat format '${rawCode}'`);
+        }
+        const addr = validateAddr(parseM68kZ80Hex(lhs).value);
+        const v = parseM68kZ80Hex(rhs);
+        return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+      }
+
+      if (/^[0-9A-Fa-f]{6}$/.test(trimmed) || /^[0-9A-Fa-f]{8}$/.test(trimmed)) {
+        const raw = Number.parseInt(trimmed, 16) >>> 0;
+        const addr = validateAddr((raw >>> 8) & 0x00ffffff);
+        return makeRamEntry(addr, 1, raw & 0xff);
+      }
+
+      throw new Error(`Unsupported Atari Lynx cheat format '${rawCode}'`);
+    }
+
+    let mainPart = trimmed;
+    let eqCompare: { readonly value: number; readonly len: number } | null = null;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx >= 0) {
+      mainPart = trimmed.slice(0, eqIdx);
+      const rhs = trimmed.slice(eqIdx + 1);
+      if (rhs.includes("=") || rhs.includes(":")) {
+        throw new Error(`Invalid compare suffix in Atari Lynx cheat '${rawCode}'`);
+      }
+      eqCompare = parseM68kZ80Hex(rhs);
+    }
+
+    const decodeMidLast = (addr: number, mid: string, last: string): CheatEntry => {
+      const explicit = parseExplicitM68kWidth(mid);
+      if (explicit !== null) {
+        const { value } = parseM68kZ80Hex(last);
+        validateM68kValueForWidth(value, explicit, "value");
+        let compare: number | undefined;
+        if (eqCompare !== null) {
+          validateM68kValueForWidth(eqCompare.value, explicit, "compare");
+          compare = eqCompare.value;
+        }
+        return makeRamEntry(addr, explicit, value, compare);
+      }
+      if (eqCompare === null) {
+        const v = parseM68kZ80Hex(mid);
+        const c = parseM68kZ80Hex(last);
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, c.len));
+        return makeRamEntry(addr, size, v.value, c.value);
+      }
+      throw new Error(`Invalid width '${mid}' (expected 8/16/32 or 1/2/4)`);
+    };
+
+    const parts = mainPart.split(":").map((p) => p.trim());
+    const firstUpper = parts[0]?.toUpperCase() ?? "";
+
+    if (parts.length === 3 && firstUpper === "ROM") {
+      return decodeP21RomPatch(
+        "Atari Lynx",
+        LYNX_ROM_MAX_ADDR,
+        parts[1]!,
+        parts[2]!,
+        eqCompare,
+        rawCode,
+        name,
+      );
+    }
+    if (parts.length === 4 && firstUpper === "ROM") {
+      const explicit = parseExplicitM68kWidth(parts[2]!);
+      if (explicit !== null) {
+        if (explicit !== 1) {
+          throw new Error("Atari Lynx ROM cheat width must be 8-bit (1/8/u8)");
+        }
+        return decodeP21RomPatch(
+          "Atari Lynx",
+          LYNX_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[3]!,
+          eqCompare,
+          rawCode,
+          name,
+        );
+      }
+      if (eqCompare === null) {
+        const cmp = parseM68kZ80Hex(parts[3]!);
+        return decodeP21RomPatch(
+          "Atari Lynx",
+          LYNX_ROM_MAX_ADDR,
+          parts[1]!,
+          parts[2]!,
+          cmp,
+          rawCode,
+          name,
+        );
+      }
+      throw new Error(
+        `Invalid width '${parts[2]}' in Atari Lynx ROM cheat (expected 8/1/u8)`,
+      );
+    }
+
+    if (parts.length === 2 && firstUpper === "RAM") {
+      if (eqCompare === null) {
+        throw new Error(`Missing value in Atari Lynx RAM cheat '${rawCode}'`);
+      }
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(eqCompare.len), eqCompare.value);
+    }
+    if (parts.length === 3 && firstUpper === "RAM") {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 4 && firstUpper === "RAM") {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(addr, parts[2]!, parts[3]!);
+    }
+
+    if (parts.length === 2) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+      const v = parseM68kZ80Hex(parts[1]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 3 && parts[0] === "0" && parseExplicitM68kWidth(parts[1]!) === null) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      const v = parseM68kZ80Hex(parts[2]!);
+      if (eqCompare !== null) {
+        const size = inferM68kWidthFromHexLen(Math.max(v.len, eqCompare.len));
+        return makeRamEntry(addr, size, v.value, eqCompare.value);
+      }
+      return makeRamEntry(addr, inferM68kWidthFromHexLen(v.len), v.value);
+    }
+    if (parts.length === 3) {
+      const addr = validateAddr(parseM68kZ80Hex(parts[0]!).value);
+      return decodeMidLast(addr, parts[1]!, parts[2]!);
+    }
+    if (parts.length === 4) {
+      const regVal = parseM68kZ80Hex(parts[0]!).value;
+      if (regVal > 0xff) {
+        throw new Error("region_id must fit in u8");
+      }
+      if (regVal !== LYNX_CHEAT_REGION_RAM) {
+        throw new Error(
+          `Unsupported Atari Lynx cheat region ${regVal} (expected 0 = 64 KiB Main RAM)`,
+        );
+      }
+      const addr = validateAddr(parseM68kZ80Hex(parts[1]!).value);
+      return decodeMidLast(addr, parts[2]!, parts[3]!);
+    }
+
+    throw new Error(`Invalid Atari Lynx cheat syntax '${rawCode}'`);
   }
 }

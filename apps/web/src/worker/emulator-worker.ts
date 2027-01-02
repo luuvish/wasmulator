@@ -194,6 +194,22 @@ import {
   restoreAmigaCowOverlayFromOpfs,
   shouldPollAmigaFrameTelemetry,
 } from "./amiga-control.js";
+import {
+  dispatchColecoControlMessage,
+  getColecoRuntimeConfig,
+  recommendedColecoRewindStride,
+} from "./coleco-control.js";
+import {
+  dispatchAtariControlMessage,
+  getAtariActiveModel,
+  getAtariRuntimeConfig,
+  recommendedAtariRewindStride,
+} from "./atari-control.js";
+import {
+  dispatchLynxControlMessage,
+  getLynxRuntimeConfig,
+  recommendedLynxRewindStride,
+} from "./lynx-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -544,6 +560,12 @@ async function initSystem(slug: SystemSlug): Promise<void> {
           )
         : core.descriptor.defaultRewindStride,
     );
+  } else if (core.descriptor.slug === "coleco") {
+    rewindBuffer.setStride(recommendedColecoRewindStride());
+  } else if (core.descriptor.slug === "atari") {
+    rewindBuffer.setStride(recommendedAtariRewindStride());
+  } else if (core.descriptor.slug === "lynx") {
+    rewindBuffer.setStride(recommendedLynxRewindStride());
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -594,6 +616,10 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     c64Config: getC64RuntimeConfig(core),
     amigaConfig: getAmigaRuntimeConfig(core),
     amigaCowStats: queryAmigaCowStats(core),
+    colecoConfig: getColecoRuntimeConfig(core),
+    atariConfig: getAtariRuntimeConfig(core),
+    atariActiveModel: core.descriptor.slug === "atari" ? getAtariActiveModel(core) : undefined,
+    lynxConfig: getLynxRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -2456,6 +2482,132 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cowStats = queryAmigaCowStats(core);
         if (cowStats) {
           post({ type: "amiga-cow-stats", stats: cowStats, rewindStats: getRewindStats() });
+        }
+      }
+      break;
+    }
+
+    case "set-coleco-config":
+    case "set-coleco-region":
+    case "set-coleco-sgm":
+    case "set-coleco-video-options":
+    case "set-coleco-bios-mode":
+    case "set-coleco-controller": {
+      if (!core) return;
+      const result = dispatchColecoControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        if (
+          result.response.type === "coleco-config-updated" ||
+          result.response.type === "coleco-region-updated" ||
+          result.response.type === "coleco-sgm-updated" ||
+          result.response.type === "coleco-video-options-updated" ||
+          result.response.type === "coleco-bios-mode-updated" ||
+          result.response.type === "coleco-controller-updated"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
+      }
+      break;
+    }
+
+    case "set-atari-config":
+    case "set-atari-model":
+    case "set-atari-region":
+    case "set-atari-video-options":
+    case "set-atari-controller":
+    case "set-atari-pokey":
+    case "set-atari-hsc-enabled": {
+      if (!core) return;
+      const result = dispatchAtariControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        if (
+          result.response.type === "atari-config-updated" ||
+          result.response.type === "atari-model-updated" ||
+          result.response.type === "atari-region-updated" ||
+          result.response.type === "atari-video-options-updated" ||
+          result.response.type === "atari-controller-updated" ||
+          result.response.type === "atari-pokey-updated" ||
+          result.response.type === "atari-hsc-enabled-updated"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
+      }
+      break;
+    }
+
+    case "set-lynx-config":
+    case "set-lynx-model":
+    case "set-lynx-orientation":
+    case "set-lynx-video-options":
+    case "set-lynx-bios-mode": {
+      if (!core) return;
+      const result = dispatchLynxControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        if (
+          result.response.type === "lynx-config-updated" ||
+          result.response.type === "lynx-model-updated" ||
+          result.response.type === "lynx-orientation-updated" ||
+          result.response.type === "lynx-video-options-updated" ||
+          result.response.type === "lynx-bios-mode-updated"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
         }
       }
       break;

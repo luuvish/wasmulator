@@ -5,14 +5,19 @@
 // Korean 2-bulsik) + keyboard-capture toggle, and relative Mouse Pointer Lock controls.
 
 import {
+  DEFAULT_ATARI_CONSOLE_SWITCHES,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_N64_RUNTIME_CONFIG,
   DEFAULT_PCE_PAD_CONFIG,
+  type AtariConsoleSwitches,
+  type AtariControllerMode,
+  type ColecoControllerMode,
   type CpsPlayers,
   type CpsRotation,
   type DcMaplePorts,
   type DcMapleSlotKind,
   type KeyboardLayoutId,
+  type LynxOrientation,
   type McdPadMode,
   type MdPadMode,
   type N64ControllerPaks,
@@ -76,6 +81,12 @@ export interface InputMapperExtraState {
   readonly c64JoySwap?: boolean;
   readonly c64Mouse1351?: boolean;
   readonly amigaCd32Pad?: boolean;
+  readonly colecoController?: ColecoControllerMode;
+  readonly atariController?: AtariControllerMode;
+  readonly atariConsoleSwitches?: AtariConsoleSwitches;
+  readonly atariActiveModel?: "atari2600" | "atari7800";
+  readonly lynxOrientation?: LynxOrientation;
+  readonly lynxAutoRotateControls?: boolean;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -112,6 +123,12 @@ export class WmulInputMapperElement extends HTMLElement {
   private c64JoySwap = false;
   private c64Mouse1351 = false;
   private amigaCd32Pad = false;
+  private colecoController: ColecoControllerMode = "standard";
+  private atariController: AtariControllerMode = "joystick";
+  private atariConsoleSwitches: AtariConsoleSwitches = { ...DEFAULT_ATARI_CONSOLE_SWITCHES };
+  private atariActiveModel: "atari2600" | "atari7800" = "atari2600";
+  private lynxOrientation: LynxOrientation = "auto";
+  private lynxAutoRotateControls = true;
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -179,6 +196,24 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.amigaCd32Pad !== undefined) {
         this.amigaCd32Pad = extra.amigaCd32Pad;
+      }
+      if (extra.colecoController !== undefined) {
+        this.colecoController = extra.colecoController;
+      }
+      if (extra.atariController !== undefined) {
+        this.atariController = extra.atariController;
+      }
+      if (extra.atariConsoleSwitches !== undefined) {
+        this.atariConsoleSwitches = { ...extra.atariConsoleSwitches };
+      }
+      if (extra.atariActiveModel !== undefined) {
+        this.atariActiveModel = extra.atariActiveModel;
+      }
+      if (extra.lynxOrientation !== undefined) {
+        this.lynxOrientation = extra.lynxOrientation;
+      }
+      if (extra.lynxAutoRotateControls !== undefined) {
+        this.lynxAutoRotateControls = extra.lynxAutoRotateControls;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -754,6 +789,85 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const isColeco = this.descriptor?.slug === "coleco";
+    const colecoControlsHtml = isColeco
+      ? `
+          <div class="wmul-port-card" data-el="coleco-controls-card">
+            <h4>ColecoVision 2P Joysticks, 12-Key Keypad &amp; Roller</h4>
+            <div class="wmul-field">
+              <label for="wmul-coleco-input-controller">Controller Profile</label>
+              <select id="wmul-coleco-input-controller" class="wmul-select" data-el="coleco-input-controller">
+                <option value="standard" ${this.colecoController === "standard" ? "selected" : ""}>Standard 2-Button + 12-Key Keypad</option>
+                <option value="super-action" ${this.colecoController === "super-action" ? "selected" : ""}>Super Action (4 Fire + Spinner + Keypad)</option>
+                <option value="roller" ${this.colecoController === "roller" ? "selected" : ""}>Roller Controller (Trackball / Pointer Lock)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">2P 8-way joystick + Left/Right fire (+ Purple/Blue on Super Action) + full 12-key keypad (<code>0–9</code>, <code>*</code>, <code>#</code>). Enable the Virtual Touch Pad to open the compact toggleable <code>123</code> keypad drawer; lock mouse for Roller Controller X/Y deltas.</p>
+          </div>
+        `
+      : "";
+
+    const isAtari = this.descriptor?.slug === "atari";
+    const atariControlsHtml = isAtari
+      ? `
+          <div class="wmul-port-card" data-el="atari-controls-card">
+            <h4>Atari 2600 / 7800 Controllers, Paddles &amp; Console Switches</h4>
+            <div class="wmul-field">
+              <label for="wmul-atari-input-controller">Controller Profile</label>
+              <select id="wmul-atari-input-controller" class="wmul-select" data-el="atari-input-controller">
+                <option value="joystick" ${this.atariController === "joystick" ? "selected" : ""}>CX40 1-Button Joystick (2600 / 7800)</option>
+                <option value="proline" ${this.atariController === "proline" ? "selected" : ""}>CX24 ProLine 2-Button Joystick (7800)</option>
+                <option value="paddle" ${this.atariController === "paddle" ? "selected" : ""}>CX30 Analog Paddles (Axes / Pointer Lock)</option>
+              </select>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <button type="button" class="wmul-btn" data-atari-momentary="reset" title="Hold Atari Console Reset Switch">Console Reset</button>
+              <button type="button" class="wmul-btn" data-atari-momentary="select" title="Hold Atari Game Select Switch">Game Select</button>
+              <button type="button" class="wmul-btn" data-atari-momentary="pause7800" title="Hold Atari 7800 Pause Button"${this.atariActiveModel === "atari2600" ? ' data-atari-7800-hint="true"' : ""}>7800 Pause</button>
+            </div>
+            <label class="wmul-check wmul-mt">
+              <input type="checkbox" data-el="atari-switch-bw" ${this.atariConsoleSwitches.bwMode ? "checked" : ""} />
+              <span>TV Type: B&amp;W Mode (unchecked = Color)</span>
+            </label>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="atari-switch-left-diff" ${this.atariConsoleSwitches.leftDifficultyA ? "checked" : ""} />
+              <span>Left Difficulty: A / Pro (unchecked = B / Novice)</span>
+            </label>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="atari-switch-right-diff" ${this.atariConsoleSwitches.rightDifficultyA ? "checked" : ""} />
+              <span>Right Difficulty: A / Pro (unchecked = B / Novice)</span>
+            </label>
+            <p class="wmul-hint">Paddles stream via gamepad analog axes (P1/P2 LX/LY), keyboard stick keys, or Pointer Lock. Console switches drive <code>InputFrame.system_flags</code> directly.</p>
+          </div>
+        `
+      : "";
+
+    const isLynx = this.descriptor?.slug === "lynx";
+    const lynxControlsHtml = isLynx
+      ? `
+          <div class="wmul-port-card" data-el="lynx-controls-card">
+            <h4>Atari Lynx TATE Controls &amp; Screen-Flip (${this.lynxOrientation})</h4>
+            <div class="wmul-field">
+              <label for="wmul-lynx-input-orientation">Orientation</label>
+              <div class="wmul-row">
+                <select id="wmul-lynx-input-orientation" class="wmul-select" data-el="lynx-input-orientation">
+                  <option value="auto" ${this.lynxOrientation === "auto" ? "selected" : ""}>Auto (.lnx Header)</option>
+                  <option value="normal" ${this.lynxOrientation === "normal" ? "selected" : ""}>Normal (160×102)</option>
+                  <option value="left-90" ${this.lynxOrientation === "left-90" ? "selected" : ""}>TATE Left-90 (102×160)</option>
+                  <option value="right-90" ${this.lynxOrientation === "right-90" ? "selected" : ""}>TATE Right-90 (102×160)</option>
+                </select>
+                <button type="button" class="wmul-btn" data-el="lynx-input-rotate-btn" title="Cycle Lynx TATE Orientation (Alt+R)">Alt+R</button>
+              </div>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="lynx-input-auto-rotate" ${this.lynxAutoRotateControls ? "checked" : ""} />
+              <span>Auto-Rotate D-Pad Axes in Left-90 / Right-90 TATE Mode</span>
+            </label>
+            <p class="wmul-hint">1P D-Pad, A, B, OPT1, OPT2, PAUSE over 128B InputFrame. Hold <strong>OPT2 + PAUSE</strong> for the authentic Lynx left-handed screen-flip combo; virtual touch layout adapts automatically to Normal/TATE.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -829,6 +943,9 @@ export class WmulInputMapperElement extends HTMLElement {
         ${mcdControlsHtml}
         ${c64ControlsHtml}
         ${amigaControlsHtml}
+        ${colecoControlsHtml}
+        ${atariControlsHtml}
+        ${lynxControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -964,6 +1081,92 @@ export class WmulInputMapperElement extends HTMLElement {
       const enabled = (ev.target as HTMLInputElement).checked;
       this.amigaCd32Pad = enabled;
       this.emit("wmul:amiga-cd32-pad-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="coleco-input-controller"]')?.addEventListener("change", (ev) => {
+      const controller = (ev.target as HTMLSelectElement).value as ColecoControllerMode;
+      this.colecoController = controller;
+      this.emit("wmul:coleco-controller-change", { controller });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-input-controller"]')?.addEventListener("change", (ev) => {
+      const controller = (ev.target as HTMLSelectElement).value as AtariControllerMode;
+      this.atariController = controller;
+      this.emit("wmul:atari-controller-change", { controller });
+    });
+
+    const emitAtariSwitches = (): void => {
+      this.emit("wmul:atari-switches-change", {
+        switches: { ...this.atariConsoleSwitches },
+      });
+    };
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-switch-bw"]')?.addEventListener("change", (ev) => {
+      this.atariConsoleSwitches = {
+        ...this.atariConsoleSwitches,
+        bwMode: (ev.target as HTMLInputElement).checked,
+      };
+      emitAtariSwitches();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-switch-left-diff"]')?.addEventListener("change", (ev) => {
+      this.atariConsoleSwitches = {
+        ...this.atariConsoleSwitches,
+        leftDifficultyA: (ev.target as HTMLInputElement).checked,
+      };
+      emitAtariSwitches();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-switch-right-diff"]')?.addEventListener("change", (ev) => {
+      this.atariConsoleSwitches = {
+        ...this.atariConsoleSwitches,
+        rightDifficultyA: (ev.target as HTMLInputElement).checked,
+      };
+      emitAtariSwitches();
+    });
+
+    this.querySelectorAll<HTMLButtonElement>("[data-atari-momentary]").forEach((btn) => {
+      const sw = btn.dataset.atariMomentary as "reset" | "select" | "pause7800" | undefined;
+      if (!sw) return;
+      const press = (ev: Event): void => {
+        ev.preventDefault();
+        btn.classList.add("is-active");
+        this.emit("wmul:atari-momentary-switch", { switchName: sw, pressed: true });
+      };
+      const release = (): void => {
+        btn.classList.remove("is-active");
+        this.emit("wmul:atari-momentary-switch", { switchName: sw, pressed: false });
+      };
+      btn.addEventListener("pointerdown", press);
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointercancel", release);
+      btn.addEventListener("pointerleave", release);
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.code === "Space" || ev.code === "Enter") press(ev);
+      });
+      btn.addEventListener("keyup", release);
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-input-orientation"]')?.addEventListener("change", (ev) => {
+      const orientation = (ev.target as HTMLSelectElement).value as LynxOrientation;
+      this.lynxOrientation = orientation;
+      this.emit("wmul:lynx-orientation-change", {
+        orientation,
+        autoRotateControls: this.lynxAutoRotateControls,
+      });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="lynx-input-rotate-btn"]')?.addEventListener("click", () => {
+      this.emit("wmul:lynx-rotate-cycle");
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="lynx-input-auto-rotate"]')?.addEventListener("change", (ev) => {
+      const autoRotateControls = (ev.target as HTMLInputElement).checked;
+      this.lynxAutoRotateControls = autoRotateControls;
+      this.emit("wmul:lynx-orientation-change", {
+        orientation: this.lynxOrientation,
+        autoRotateControls,
+      });
     });
 
     this.querySelector<HTMLSelectElement>('[data-el="cps-input-players"]')?.addEventListener("change", (ev) => {

@@ -7,7 +7,13 @@ import {
   AMIGA_ADF_DD_SIZE_BYTES,
   AMIGA_ADF_HD_SIZE_BYTES,
   AMIGA_FIRMWARE_SIZES,
+  ATARI_7800_BIOS_NTSC_SIZE_BYTES,
+  ATARI_7800_BIOS_PAL_SIZE_BYTES,
+  ATARI_HSC_NVRAM_SIZE_BYTES,
+  ATARI_SAVEKEY_EEPROM_SIZE_BYTES,
   C64_FIRMWARE_SIZES,
+  COLECO_BIOS_SIZE_BYTES,
+  COLECO_EEPROM_DEFAULT_SIZE_BYTES,
   CPS_EEPROM_SIZE_BYTES,
   DC_BIOS_SIZE_BYTES,
   DC_FLASH_SIZE_BYTES,
@@ -18,6 +24,8 @@ import {
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
+  LYNX_BOOT_ROM_SIZE_BYTES,
+  LYNX_EEPROM_DEFAULT_SIZE_BYTES,
   MCD_BIOS_SIZE_BYTES,
   MCD_BRAM_CART_SIZE_BYTES,
   MCD_BRAM_INT_SIZE_BYTES,
@@ -41,11 +49,13 @@ import {
   X68K_CGROM_SIZE_BYTES,
   X68K_IPL_ROM_SIZE_BYTES,
   X68K_SCSI_ROM_SIZE_BYTES,
+  type AtariActiveModel,
   type FirmwareSlotDescriptor,
   type FirmwareStatusKind,
   type GbCartridgeHeaderInfo,
   type GbCartridgeMbcKind,
   type GbMbc3RtcState,
+  type LynxEffectiveOrientation,
   type SystemSlug,
 } from "../abi/types.js";
 import {
@@ -675,6 +685,7 @@ export class OpfsStore {
 export const PSP_MS0_LOCK_KEY = "psp-ms0";
 export const MCD_BRAM_LOCK_KEY = "mcd-bram";
 export const FMTOWNS_CMOS_LOCK_KEY = "fmtowns-cmos";
+export const ATARI_HSC_LOCK_KEY = "atari-hsc";
 
 /**
  * Normalizes a PSP Memory Stick path (`ms0:/PSP/SAVEDATA/FOO/DATA.BIN`, `ms0:PSP/...`, or
@@ -3053,5 +3064,304 @@ export function inspectAmigaMediaHeader(
     hasDosSignature,
     hasRdbSignature,
     isBootableDos: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 21: ColecoVision, Atari 2600/7800, and Atari Lynx Firmware & Media Helpers
+// ---------------------------------------------------------------------------
+
+/** Returns a concise clean-room size hint for ColecoVision optional BYO OS7 BIOS slot. */
+export function getColecoFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "coleco-bios") {
+    return "8 KiB (ColecoVision OS7 BIOS ROM, optional BYO override for Clean-Room HLE OS7)";
+  }
+  return undefined;
+}
+
+/** Validates optional local BYO ColecoVision BIOS ROM size (`8,192` B = 8 KiB). */
+export function validateColecoFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "coleco-bios" && bytes.byteLength !== COLECO_BIOS_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid ColecoVision BIOS ROM size (${bytes.byteLength} B). Expected exactly ${COLECO_BIOS_SIZE_BYTES} B (8 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for Atari 7800 optional BYO BIOS slot. */
+export function getAtariFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "a7800-bios") {
+    return "4 KiB (NTSC 7800 BIOS) or 16 KiB (PAL 7800 BIOS), optional BYO override for direct boot";
+  }
+  return undefined;
+}
+
+/** Validates optional local BYO Atari 7800 BIOS ROM size (`4,096` B NTSC or `16,384` B PAL). */
+export function validateAtariFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "a7800-bios") {
+    const len = bytes.byteLength;
+    if (
+      len !== ATARI_7800_BIOS_NTSC_SIZE_BYTES &&
+      len !== ATARI_7800_BIOS_PAL_SIZE_BYTES
+    ) {
+      return {
+        ok: false,
+        error: `Invalid Atari 7800 BIOS ROM size (${len} B). Expected ${ATARI_7800_BIOS_NTSC_SIZE_BYTES} B (4 KiB NTSC) or ${ATARI_7800_BIOS_PAL_SIZE_BYTES} B (16 KiB PAL).`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for Atari Lynx optional BYO Boot ROM slot. */
+export function getLynxFirmwareSlotHint(slotKey: string): string | undefined {
+  if (slotKey === "lynx-boot") {
+    return "512 B (Atari Lynx Boot ROM, optional BYO override for Clean-Room HLE Boot)";
+  }
+  return undefined;
+}
+
+/** Validates optional local BYO Atari Lynx Boot ROM size (`512` B). */
+export function validateLynxFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (slotKey === "lynx-boot" && bytes.byteLength !== LYNX_BOOT_ROM_SIZE_BYTES) {
+    return {
+      ok: false,
+      error: `Invalid Atari Lynx Boot ROM size (${bytes.byteLength} B). Expected exactly ${LYNX_BOOT_ROM_SIZE_BYTES} B (512 B).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Creates a clean-room erased ColecoVision serial EEPROM / SRAM save buffer (`0xFF` erased). */
+export function createFormattedColecoEeprom(
+  sizeBytes = COLECO_EEPROM_DEFAULT_SIZE_BYTES,
+): Uint8Array {
+  const out = new Uint8Array(Math.max(256, sizeBytes | 0));
+  out.fill(0xff);
+  return out;
+}
+
+/** Creates a clean-room blank 4 KiB Atari 7800 High Score Cart battery NVRAM buffer. */
+export function createFormattedAtariHscNvram(
+  sizeBytes = ATARI_HSC_NVRAM_SIZE_BYTES,
+): Uint8Array {
+  return new Uint8Array(Math.max(ATARI_HSC_NVRAM_SIZE_BYTES, sizeBytes | 0));
+}
+
+/** Creates a clean-room erased 32 KiB Atari SaveKey / AtariVox I²C 24LC256 EEPROM buffer. */
+export function createFormattedAtariSaveKeyEeprom(
+  sizeBytes = ATARI_SAVEKEY_EEPROM_SIZE_BYTES,
+): Uint8Array {
+  const out = new Uint8Array(Math.max(ATARI_SAVEKEY_EEPROM_SIZE_BYTES, sizeBytes | 0));
+  out.fill(0xff);
+  return out;
+}
+
+/** Creates a clean-room erased Atari Lynx 93C46–93C86 serial EEPROM buffer (`0xFF` erased). */
+export function createFormattedLynxEeprom(
+  sizeBytes = LYNX_EEPROM_DEFAULT_SIZE_BYTES,
+): Uint8Array {
+  const out = new Uint8Array(Math.max(128, sizeBytes | 0));
+  out.fill(0xff);
+  return out;
+}
+
+export interface ColecoMediaHeaderInspection {
+  readonly format: "col" | "megacart" | "save" | "unknown";
+  readonly hasOs7Header: boolean;
+  readonly skipBiosTitleScreen: boolean;
+  readonly isMegaCart: boolean;
+}
+
+export function inspectColecoMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): ColecoMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".sav") || lower.endsWith(".eep") || lower.endsWith(".srm")) {
+    return {
+      format: "save",
+      hasOs7Header: false,
+      skipBiosTitleScreen: false,
+      isMegaCart: false,
+    };
+  }
+  const hasAa55 = bytes.byteLength >= 2 && bytes[0] === 0xaa && bytes[1] === 0x55;
+  const has55Aa = bytes.byteLength >= 2 && bytes[0] === 0x55 && bytes[1] === 0xaa;
+  const hasOs7Header = hasAa55 || has55Aa;
+  const isMegaCart = bytes.byteLength > 32768;
+  return {
+    format:
+      isMegaCart
+        ? "megacart"
+        : hasOs7Header || lower.endsWith(".col") || lower.endsWith(".rom") || lower.endsWith(".bin")
+          ? "col"
+          : "unknown",
+    hasOs7Header,
+    skipBiosTitleScreen: has55Aa,
+    isMegaCart,
+  };
+}
+
+export interface AtariMediaHeaderInspection {
+  readonly format: "a26" | "a78" | "hsc" | "savekey" | "unknown";
+  readonly detectedModel: AtariActiveModel;
+  readonly hasA78Header: boolean;
+  readonly tvRegionHint: "ntsc" | "pal";
+  readonly hasPokey4000: boolean;
+  readonly hasPokey0450: boolean;
+  readonly hasSuperGameRam: boolean;
+}
+
+export function inspectAtariMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): AtariMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".hsc") || lower.endsWith(".nv") || lower.endsWith(".nvram")) {
+    return {
+      format: "hsc",
+      detectedModel: "atari7800",
+      hasA78Header: false,
+      tvRegionHint: "ntsc",
+      hasPokey4000: false,
+      hasPokey0450: false,
+      hasSuperGameRam: false,
+    };
+  }
+  if (lower.endsWith(".eep")) {
+    return {
+      format: "savekey",
+      detectedModel: "atari2600",
+      hasA78Header: false,
+      tvRegionHint: "ntsc",
+      hasPokey4000: false,
+      hasPokey0450: false,
+      hasSuperGameRam: false,
+    };
+  }
+  const matchAscii = (off: number, ascii: string): boolean => {
+    if (off + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[off + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  const hasA78Header = bytes.byteLength >= 128 && matchAscii(1, "ATARI7800");
+  if (hasA78Header || lower.endsWith(".a78")) {
+    const cartTypeLo = hasA78Header ? (bytes[54] ?? 0) : 0;
+    const cartTypeHi = hasA78Header ? (bytes[53] ?? 0) : 0;
+    const tvType = hasA78Header ? (bytes[57] ?? 0) : 0;
+    const tvRegionHint: "ntsc" | "pal" = (tvType & 0x01) !== 0 ? "pal" : "ntsc";
+    const hasPokey4000 = (cartTypeLo & 0x01) !== 0;
+    const hasPokey0450 = (cartTypeHi & 0x01) !== 0;
+    const hasSuperGameRam = (cartTypeLo & 0x04) !== 0;
+    return {
+      format: "a78",
+      detectedModel: "atari7800",
+      hasA78Header,
+      tvRegionHint,
+      hasPokey4000,
+      hasPokey0450,
+      hasSuperGameRam,
+    };
+  }
+  const is2600 = lower.endsWith(".a26") || lower.endsWith(".bin");
+  return {
+    format: is2600 ? "a26" : "unknown",
+    detectedModel: "atari2600",
+    hasA78Header: false,
+    tvRegionHint: "ntsc",
+    hasPokey4000: false,
+    hasPokey0450: false,
+    hasSuperGameRam: false,
+  };
+}
+
+export interface LynxMediaHeaderInspection {
+  readonly format: "lnx" | "o-bll" | "lyx" | "eeprom" | "unknown";
+  readonly hasLnxHeader: boolean;
+  readonly headerOrientation: LynxEffectiveOrientation;
+  readonly audinBankswitch: boolean;
+  readonly eepromType: number;
+}
+
+export function inspectLynxMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): LynxMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".eep") || lower.endsWith(".sav")) {
+    return {
+      format: "eeprom",
+      hasLnxHeader: false,
+      headerOrientation: "normal",
+      audinBankswitch: false,
+      eepromType: 0,
+    };
+  }
+  const hasLnxHeader =
+    bytes.byteLength >= 64 &&
+    bytes[0] === 0x4c && // 'L'
+    bytes[1] === 0x59 && // 'Y'
+    bytes[2] === 0x4e && // 'N'
+    bytes[3] === 0x58; // 'X'
+  if (hasLnxHeader) {
+    const rotByte = bytes[58] ?? 0;
+    const headerOrientation: LynxEffectiveOrientation =
+      rotByte === 1 ? "left-90" : rotByte === 2 ? "right-90" : "normal";
+    const audinBankswitch = (bytes[59] ?? 0) !== 0;
+    const eepromType = bytes[60] ?? 0;
+    return {
+      format: "lnx",
+      hasLnxHeader: true,
+      headerOrientation,
+      audinBankswitch,
+      eepromType,
+    };
+  }
+  const isBll =
+    bytes.byteLength >= 10 &&
+    bytes[0] === 0x80 &&
+    bytes[1] === 0x08 &&
+    bytes[6] === 0x42 && // 'B'
+    bytes[7] === 0x53 && // 'S'
+    bytes[8] === 0x39 && // '9'
+    bytes[9] === 0x33; // '3'
+  if (isBll || lower.endsWith(".o")) {
+    return {
+      format: "o-bll",
+      hasLnxHeader: false,
+      headerOrientation: "normal",
+      audinBankswitch: false,
+      eepromType: 0,
+    };
+  }
+  if (lower.endsWith(".lyx") || lower.endsWith(".lnx") || lower.endsWith(".bin") || lower.endsWith(".rom")) {
+    return {
+      format: "lyx",
+      hasLnxHeader: false,
+      headerOrientation: "normal",
+      audinBankswitch: false,
+      eepromType: 0,
+    };
+  }
+  return {
+    format: "unknown",
+    hasLnxHeader: false,
+    headerOrientation: "normal",
+    audinBankswitch: false,
+    eepromType: 0,
   };
 }

@@ -8,7 +8,9 @@ import {
   AMIGA_FAST_RAM_OPTIONS_MB,
   AMIGA_SLOW_RAM_OPTIONS_KB,
   DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_ATARI_RUNTIME_CONFIG,
   DEFAULT_C64_RUNTIME_CONFIG,
+  DEFAULT_COLECO_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
@@ -16,6 +18,7 @@ import {
   DEFAULT_FMTOWNS_RUNTIME_CONFIG,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_LYNX_RUNTIME_CONFIG,
   DEFAULT_MCD_RUNTIME_CONFIG,
   DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_MD_RUNTIME_CONFIG,
@@ -52,9 +55,18 @@ import {
   type AmigaRegion,
   type AmigaRuntimeConfig,
   type AmigaSlowRamKb,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariPokeyMode,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
+  type ColecoBiosMode,
+  type ColecoControllerMode,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -75,6 +87,10 @@ import {
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaVideoOptions,
+  type LynxBiosMode,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdDeinterlaceMode,
   type McdPadMode,
   type McdRegion,
@@ -188,6 +204,10 @@ export interface DisplayPanelState {
   mcdConfig?: McdRuntimeConfig;
   c64Config?: C64RuntimeConfig;
   amigaConfig?: AmigaRuntimeConfig;
+  colecoConfig?: ColecoRuntimeConfig;
+  atariConfig?: AtariRuntimeConfig;
+  atariActiveModel?: "atari2600" | "atari7800";
+  lynxConfig?: LynxRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -267,6 +287,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
     },
     c64Config: { ...DEFAULT_C64_RUNTIME_CONFIG },
     amigaConfig: { ...DEFAULT_AMIGA_RUNTIME_CONFIG },
+    colecoConfig: { ...DEFAULT_COLECO_RUNTIME_CONFIG },
+    atariConfig: { ...DEFAULT_ATARI_RUNTIME_CONFIG },
+    atariActiveModel: "atari2600",
+    lynxConfig: { ...DEFAULT_LYNX_RUNTIME_CONFIG },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -385,6 +409,11 @@ export class WmulDisplayPanelElement extends HTMLElement {
             videoOptions: { ...patch.mcdConfig.videoOptions },
           }
         : this.state.mcdConfig,
+      c64Config: patch.c64Config ? { ...patch.c64Config } : this.state.c64Config,
+      amigaConfig: patch.amigaConfig ? { ...patch.amigaConfig } : this.state.amigaConfig,
+      colecoConfig: patch.colecoConfig ? { ...patch.colecoConfig } : this.state.colecoConfig,
+      atariConfig: patch.atariConfig ? { ...patch.atariConfig } : this.state.atariConfig,
+      lynxConfig: patch.lynxConfig ? { ...patch.lynxConfig } : this.state.lynxConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -1371,6 +1400,140 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <span>CD32 7-Button Pad Mode (Port 1)</span>
           </label>
           <p class="wmul-hint">Copper/Blitter/HAM6/HAM8/EHB/DPF + 4-ch Paula DMA stereo audio + 4× ADF drives &amp; HDF0 CoW.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="coleco-video-card" hidden>
+          <h4>ColecoVision TMS9928A/29A, SGM &amp; Controller (4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-coleco-region">Video Standard</label>
+            <select id="wmul-coleco-region" class="wmul-select" data-el="coleco-region">
+              <option value="ntsc">NTSC (TMS9928A · 59.92 Hz)</option>
+              <option value="pal">PAL (TMS9929A · 49.70 Hz)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="coleco-sgm" />
+            <span>Super Game Module (SGM: 32 KiB RAM + AY-3-8910 PSG)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="coleco-sprite-limit" />
+            <span>4-Sprite/Scanline Hardware Limit (uncheck = No-Sprite-Limit)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="coleco-overscan-border" />
+            <span>Show TMS9928A Overscan Border (288×216; off = 256×192)</span>
+          </label>
+          <div class="wmul-field">
+            <label for="wmul-coleco-bios-mode">OS7 BIOS Mode</label>
+            <select id="wmul-coleco-bios-mode" class="wmul-select" data-el="coleco-bios-mode">
+              <option value="auto">Auto (Use BYO coleco-bios if loaded, else HLE OS7)</option>
+              <option value="hle">Clean-Room HLE OS7 (Zero BIOS Required)</option>
+              <option value="bios">Force BYO 8 KiB coleco-bios</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-coleco-controller">Controller Mode</label>
+            <select id="wmul-coleco-controller" class="wmul-select" data-el="coleco-controller">
+              <option value="standard">Standard 2-Button + 12-Key Keypad</option>
+              <option value="super-action">Super Action (4 Fire + Spinner + Keypad)</option>
+              <option value="roller">Roller Controller (Trackball / Pointer Lock)</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Z80A + TMS9928A/29A VDP + SN76489 PSG + optional SGM AY-3-8910. Toggle the compact 12-key keypad on the virtual touch pad.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="atari-video-card" hidden>
+          <h4>Atari 2600 (VCS) / 7800 (ProSystem) Video &amp; Hardware (4:3 DAR)</h4>
+          <p class="wmul-hint">Active Hardware: <strong data-el="atari-active-model-badge">Atari 2600 (VCS)</strong></p>
+          <div class="wmul-field">
+            <label for="wmul-atari-model">Console Model</label>
+            <select id="wmul-atari-model" class="wmul-select" data-el="atari-model">
+              <option value="auto">Auto (.a26 → 2600 / .a78 → 7800)</option>
+              <option value="atari2600">Atari 2600 (VCS · 6507 + TIA + RIOT)</option>
+              <option value="atari7800">Atari 7800 (ProSystem · 6502C + MARIA)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-atari-region">Video Standard</label>
+            <select id="wmul-atari-region" class="wmul-select" data-el="atari-region">
+              <option value="ntsc">NTSC (59.94 Hz · 128-Color TIA / 256-Color MARIA)</option>
+              <option value="pal">PAL (50.00 Hz · 256/288 Lines)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="atari-phosphor-blend" />
+            <span>2600 Phosphor Blend (Anti-Flicker Frame Decay)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="atari-artifact-colors" />
+            <span>7800 NTSC Composite Artifact Colors (320A/320C Modes)</span>
+          </label>
+          <div class="wmul-field">
+            <label for="wmul-atari-controller">Controller Profile</label>
+            <select id="wmul-atari-controller" class="wmul-select" data-el="atari-controller">
+              <option value="joystick">CX40 1-Button Joystick (2600 / 7800)</option>
+              <option value="proline">CX24 ProLine 2-Button Joystick (7800)</option>
+              <option value="paddle">CX30 Analog Paddles (Axes / Pointer Lock)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-atari-pokey">7800 Cart POKEY Audio</label>
+            <select id="wmul-atari-pokey" class="wmul-select" data-el="atari-pokey">
+              <option value="auto">Auto (.a78 Header Flags)</option>
+              <option value="off">Off (TIA Audio Only)</option>
+              <option value="4000">Force POKEY @ $4000</option>
+              <option value="0450">Force POKEY @ $0450</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="atari-hsc-enabled" />
+            <span>7800 High Score Cartridge (4 KiB Persistent OPFS NVRAM)</span>
+          </label>
+          <p class="wmul-hint">Console switches (Color/B&amp;W, Difficulty A/B, Reset, Select, 7800 Pause) are available live in the Input tab.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="lynx-video-card" hidden>
+          <h4>Atari Lynx I / II, TATE Rotation &amp; 12-Bit LCD (1:1 PAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-lynx-model">Hardware Model</label>
+            <select id="wmul-lynx-model" class="wmul-select" data-el="lynx-model">
+              <option value="lynx2">Atari Lynx II (Stereo Panning + Hardware Audio)</option>
+              <option value="lynx1">Atari Lynx I (Original Mono Hardware)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-lynx-orientation">Screen Orientation (TATE)</label>
+            <div class="wmul-row">
+              <select id="wmul-lynx-orientation" class="wmul-select" data-el="lynx-orientation">
+                <option value="auto">Auto (.lnx Header Byte 58)</option>
+                <option value="normal">Normal Landscape (160×102)</option>
+                <option value="left-90">TATE Left 90° Vertical (102×160)</option>
+                <option value="right-90">TATE Right 90° Vertical (102×160)</option>
+              </select>
+              <button type="button" class="wmul-btn" data-el="lynx-rotate-btn" title="Cycle Lynx TATE Orientation (Alt+R)">Rotate</button>
+            </div>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="lynx-auto-rotate-controls" />
+            <span>Auto-Rotate D-Pad Axes in Left-90 / Right-90 TATE Mode</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="lynx-lcd-color-correction" />
+            <span>12-Bit Lynx LCD Color Calibration (Core Native)</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="lynx-lcd-grid" />
+            <span>Lynx Passive-Matrix LCD Dot-Grid Overlay</span>
+          </label>
+          <div class="wmul-field">
+            <label for="wmul-lynx-bios-mode">Boot ROM Mode</label>
+            <select id="wmul-lynx-bios-mode" class="wmul-select" data-el="lynx-bios-mode">
+              <option value="auto">Auto (Use BYO lynx-boot if loaded, else HLE Boot)</option>
+              <option value="hle">Clean-Room HLE Boot (Zero BIOS Required)</option>
+              <option value="bios">Force BYO 512 B lynx-boot</option>
+            </select>
+          </div>
+          <p class="wmul-hint">Press <strong>Alt+R</strong> anytime to cycle Normal / Left-90 / Right-90 TATE live without resetting gameplay or rewind history.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -2518,6 +2681,173 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:amiga-cd32-pad-change", { enabled });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="coleco-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as ColecoRegion;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, region };
+      this.emit("wmul:coleco-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="coleco-sgm"]')?.addEventListener("change", (ev) => {
+      const sgm = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, sgm };
+      this.emit("wmul:coleco-sgm-change", { sgm });
+    });
+
+    const emitColecoVideoOptions = (): void => {
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.emit("wmul:coleco-video-options-change", {
+        spriteLimit: cur.spriteLimit,
+        overscanBorder: cur.overscanBorder,
+      });
+    };
+
+    this.querySelector<HTMLInputElement>('[data-el="coleco-sprite-limit"]')?.addEventListener("change", (ev) => {
+      const spriteLimit = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, spriteLimit };
+      emitColecoVideoOptions();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="coleco-overscan-border"]')?.addEventListener("change", (ev) => {
+      const overscanBorder = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, overscanBorder };
+      emitColecoVideoOptions();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="coleco-bios-mode"]')?.addEventListener("change", (ev) => {
+      const biosMode = (ev.target as HTMLSelectElement).value as ColecoBiosMode;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, biosMode };
+      this.emit("wmul:coleco-bios-mode-change", { biosMode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="coleco-controller"]')?.addEventListener("change", (ev) => {
+      const controller = (ev.target as HTMLSelectElement).value as ColecoControllerMode;
+      const cur = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      this.state.colecoConfig = { ...cur, controller };
+      this.emit("wmul:coleco-controller-change", { controller });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as AtariModel;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, model };
+      this.emit("wmul:atari-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as AtariRegion;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, region };
+      this.emit("wmul:atari-region-change", { region });
+    });
+
+    const emitAtariVideoOptions = (): void => {
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.emit("wmul:atari-video-options-change", {
+        phosphorBlend: cur.phosphorBlend,
+        artifactColors: cur.artifactColors,
+      });
+    };
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-phosphor-blend"]')?.addEventListener("change", (ev) => {
+      const phosphorBlend = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, phosphorBlend };
+      emitAtariVideoOptions();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-artifact-colors"]')?.addEventListener("change", (ev) => {
+      const artifactColors = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, artifactColors };
+      emitAtariVideoOptions();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-controller"]')?.addEventListener("change", (ev) => {
+      const controller = (ev.target as HTMLSelectElement).value as AtariControllerMode;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, controller };
+      this.emit("wmul:atari-controller-change", { controller });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-pokey"]')?.addEventListener("change", (ev) => {
+      const pokey = (ev.target as HTMLSelectElement).value as AtariPokeyMode;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, pokey };
+      this.emit("wmul:atari-pokey-change", { pokey });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-hsc-enabled"]')?.addEventListener("change", (ev) => {
+      const hscEnabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      this.state.atariConfig = { ...cur, hscEnabled };
+      this.emit("wmul:atari-hsc-change", { enabled: hscEnabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as LynxModel;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, model };
+      this.emit("wmul:lynx-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-orientation"]')?.addEventListener("change", (ev) => {
+      const orientation = (ev.target as HTMLSelectElement).value as LynxOrientation;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, orientation };
+      this.emit("wmul:lynx-orientation-change", {
+        orientation,
+        autoRotateControls: cur.autoRotateControls,
+      });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="lynx-rotate-btn"]')?.addEventListener("click", () => {
+      this.emit("wmul:lynx-rotate-cycle");
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="lynx-auto-rotate-controls"]')?.addEventListener("change", (ev) => {
+      const autoRotateControls = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, autoRotateControls };
+      this.emit("wmul:lynx-orientation-change", {
+        orientation: cur.orientation,
+        autoRotateControls,
+      });
+    });
+
+    const emitLynxVideoOptions = (): void => {
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.emit("wmul:lynx-video-options-change", {
+        lcdColorCorrection: cur.lcdColorCorrection,
+        lcdGrid: cur.lcdGrid,
+      });
+    };
+
+    this.querySelector<HTMLInputElement>('[data-el="lynx-lcd-color-correction"]')?.addEventListener("change", (ev) => {
+      const lcdColorCorrection = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, lcdColorCorrection };
+      emitLynxVideoOptions();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="lynx-lcd-grid"]')?.addEventListener("change", (ev) => {
+      const lcdGrid = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, lcdGrid };
+      emitLynxVideoOptions();
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-bios-mode"]')?.addEventListener("change", (ev) => {
+      const biosMode = (ev.target as HTMLSelectElement).value as LynxBiosMode;
+      const cur = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      this.state.lynxConfig = { ...cur, biosMode };
+      this.emit("wmul:lynx-bios-mode-change", { biosMode });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -2595,6 +2925,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isMcd = this.state.systemSlug === "mcd";
     const isC64 = this.state.systemSlug === "c64";
     const isAmiga = this.state.systemSlug === "amiga";
+    const isColeco = this.state.systemSlug === "coleco";
+    const isAtari = this.state.systemSlug === "atari";
+    const isLynx = this.state.systemSlug === "lynx";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -3094,6 +3427,73 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (cd32) cd32.checked = cfg.cd32Pad;
     }
 
+    const colecoCard = this.querySelector<HTMLElement>('[data-el="coleco-video-card"]');
+    if (colecoCard) colecoCard.hidden = !isColeco;
+    if (isColeco) {
+      const cfg = this.state.colecoConfig ?? DEFAULT_COLECO_RUNTIME_CONFIG;
+      const reg = this.querySelector<HTMLSelectElement>('[data-el="coleco-region"]');
+      if (reg) reg.value = cfg.region;
+      const sgm = this.querySelector<HTMLInputElement>('[data-el="coleco-sgm"]');
+      if (sgm) sgm.checked = cfg.sgm;
+      const spr = this.querySelector<HTMLInputElement>('[data-el="coleco-sprite-limit"]');
+      if (spr) spr.checked = cfg.spriteLimit;
+      const ov = this.querySelector<HTMLInputElement>('[data-el="coleco-overscan-border"]');
+      if (ov) ov.checked = cfg.overscanBorder;
+      const bios = this.querySelector<HTMLSelectElement>('[data-el="coleco-bios-mode"]');
+      if (bios) bios.value = cfg.biosMode;
+      const ctrl = this.querySelector<HTMLSelectElement>('[data-el="coleco-controller"]');
+      if (ctrl) ctrl.value = cfg.controller;
+    }
+
+    const atariCard = this.querySelector<HTMLElement>('[data-el="atari-video-card"]');
+    if (atariCard) atariCard.hidden = !isAtari;
+    if (isAtari) {
+      const cfg = this.state.atariConfig ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+      const activeBadge = this.querySelector<HTMLElement>('[data-el="atari-active-model-badge"]');
+      if (activeBadge) {
+        const active =
+          cfg.model === "atari7800"
+            ? "atari7800"
+            : cfg.model === "atari2600"
+              ? "atari2600"
+              : (this.state.atariActiveModel ?? "atari2600");
+        activeBadge.textContent =
+          active === "atari7800" ? "Atari 7800 (ProSystem · MARIA)" : "Atari 2600 (VCS · TIA)";
+      }
+      const mod = this.querySelector<HTMLSelectElement>('[data-el="atari-model"]');
+      if (mod) mod.value = cfg.model;
+      const reg = this.querySelector<HTMLSelectElement>('[data-el="atari-region"]');
+      if (reg) reg.value = cfg.region;
+      const phos = this.querySelector<HTMLInputElement>('[data-el="atari-phosphor-blend"]');
+      if (phos) phos.checked = cfg.phosphorBlend;
+      const art = this.querySelector<HTMLInputElement>('[data-el="atari-artifact-colors"]');
+      if (art) art.checked = cfg.artifactColors;
+      const ctrl = this.querySelector<HTMLSelectElement>('[data-el="atari-controller"]');
+      if (ctrl) ctrl.value = cfg.controller;
+      const pokey = this.querySelector<HTMLSelectElement>('[data-el="atari-pokey"]');
+      if (pokey) pokey.value = cfg.pokey;
+      const hsc = this.querySelector<HTMLInputElement>('[data-el="atari-hsc-enabled"]');
+      if (hsc) hsc.checked = cfg.hscEnabled;
+    }
+
+    const lynxCard = this.querySelector<HTMLElement>('[data-el="lynx-video-card"]');
+    if (lynxCard) lynxCard.hidden = !isLynx;
+    if (isLynx) {
+      const cfg = this.state.lynxConfig ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+      const mod = this.querySelector<HTMLSelectElement>('[data-el="lynx-model"]');
+      if (mod) mod.value = cfg.model;
+      const ori = this.querySelector<HTMLSelectElement>('[data-el="lynx-orientation"]');
+      if (ori) ori.value = cfg.orientation;
+      const rot = this.querySelector<HTMLInputElement>('[data-el="lynx-auto-rotate-controls"]');
+      if (rot) rot.checked = cfg.autoRotateControls;
+      const cc = this.querySelector<HTMLInputElement>('[data-el="lynx-lcd-color-correction"]');
+      if (cc) cc.checked = cfg.lcdColorCorrection;
+      const grid = this.querySelector<HTMLInputElement>('[data-el="lynx-lcd-grid"]');
+      if (grid) grid.checked = cfg.lcdGrid;
+      const bios = this.querySelector<HTMLSelectElement>('[data-el="lynx-bios-mode"]');
+      if (bios) bios.value = cfg.biosMode;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
     if (lcdGammaWrap) {
       lcdGammaWrap.hidden =
@@ -3118,7 +3518,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
         isFmTowns ||
         isMcd ||
         isC64 ||
-        isAmiga;
+        isAmiga ||
+        isColeco ||
+        isAtari ||
+        isLynx;
     }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');

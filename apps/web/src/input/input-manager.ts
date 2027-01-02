@@ -5,13 +5,17 @@
 // clamping, and zero-alloc 128-byte InputFrame packing.
 
 import {
+  ATARI_BUTTON_BITS,
+  ATARI_SYSTEM_FLAGS,
   AXIS_INDEX,
   BUTTON_BITS,
+  COLECO_BUTTON_BITS,
   createEmptyInputFrame,
   INPUT_AXES_PER_PORT,
   INPUT_FRAME_BYTES,
   INPUT_PORT_COUNT,
   keyboardLayoutToCode,
+  LYNX_BUTTON_BITS,
   MIC_FLAG,
   NGP_BUTTON_BITS,
   packInputFrame,
@@ -24,6 +28,8 @@ import {
 } from "../abi/input-frame.js";
 import {
   createZeroRumbleState,
+  DEFAULT_ATARI_CONSOLE_SWITCHES,
+  type AtariConsoleSwitches,
   type InputPortDescriptor,
   type KeyboardLayoutId,
   type RumbleState,
@@ -803,6 +809,91 @@ const FMTOWNS_P2_KEYS: Record<string, string> = {
   RUN: "KeyM",
 };
 
+const COLECO_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  FIRE_L: "KeyZ",
+  FIRE_R: "KeyX",
+  FIRE_PURPLE: "KeyA",
+  FIRE_BLUE: "KeyS",
+  KEY_0: "Digit0",
+  KEY_1: "Digit1",
+  KEY_2: "Digit2",
+  KEY_3: "Digit3",
+  KEY_4: "Digit4",
+  KEY_5: "Digit5",
+  KEY_6: "Digit6",
+  KEY_7: "Digit7",
+  KEY_8: "Digit8",
+  KEY_9: "Digit9",
+  KEY_STAR: "Minus",
+  KEY_HASH: "Equal",
+};
+
+const COLECO_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  FIRE_L: "KeyU",
+  FIRE_R: "KeyO",
+  FIRE_PURPLE: "KeyY",
+  FIRE_BLUE: "KeyP",
+  KEY_0: "Numpad0",
+  KEY_1: "Numpad1",
+  KEY_2: "Numpad2",
+  KEY_3: "Numpad3",
+  KEY_4: "Numpad4",
+  KEY_5: "Numpad5",
+  KEY_6: "Numpad6",
+  KEY_7: "Numpad7",
+  KEY_8: "Numpad8",
+  KEY_9: "Numpad9",
+  KEY_STAR: "NumpadMultiply",
+  KEY_HASH: "NumpadDivide",
+};
+
+const ATARI_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  SELECT: "ShiftRight",
+  START: "Enter",
+};
+
+const ATARI_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+};
+
+const ATARI_PADDLE_KEYS: AnalogKeyBindings = {
+  up: "KeyW",
+  down: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+};
+
+const LYNX_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyX",
+  B: "KeyZ",
+  OPT1: "KeyQ",
+  OPT2: "KeyE",
+  PAUSE: "Enter",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -935,7 +1026,23 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
                     ? gamepadIndex === 0
                       ? VB_P1_KEYS
                       : {}
-                    : descriptor.slug === "n64"
+                    : descriptor.slug === "coleco"
+                      ? gamepadIndex === 0
+                        ? COLECO_P1_KEYS
+                        : gamepadIndex === 1
+                          ? COLECO_P2_KEYS
+                          : {}
+                      : descriptor.slug === "atari"
+                        ? gamepadIndex === 0
+                          ? ATARI_P1_KEYS
+                          : gamepadIndex === 1
+                            ? ATARI_P2_KEYS
+                            : {}
+                        : descriptor.slug === "lynx"
+                          ? gamepadIndex === 0
+                            ? LYNX_P1_KEYS
+                            : {}
+                          : descriptor.slug === "n64"
             ? gamepadIndex === 0
               ? N64_P1_KEYS
               : gamepadIndex === 1
@@ -975,7 +1082,9 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
           ? SATURN_ANALOG_KEYS
           : descriptor.slug === "dos"
             ? DOS_ANALOG_KEYS
-            : DEFAULT_ANALOG_KEYS;
+            : descriptor.slug === "atari"
+              ? ATARI_PADDLE_KEYS
+              : DEFAULT_ANALOG_KEYS;
   return {
     systemSlug: descriptor.slug,
     ports,
@@ -1256,6 +1365,8 @@ export class InputManager {
   private micLevel = 0;
   private micFlags = 0;
   private lidClosed = false;
+  private atariConsoleSwitches: AtariConsoleSwitches = { ...DEFAULT_ATARI_CONSOLE_SWITCHES };
+  private atariMomentaryFlags = 0;
   private frameSeq = 0;
 
   private readonly frameState: InputFrameState = createEmptyInputFrame();
@@ -1336,7 +1447,54 @@ export class InputManager {
       this.micFlags = 0;
     }
     this.lidClosed = false;
+    this.atariMomentaryFlags = 0;
     this.emitChange();
+  }
+
+  /** Sets latching Atari 2600/7800 console hardware switches (`BW_MODE`, `LEFT_DIFF_A`, `RIGHT_DIFF_A`). */
+  setAtariConsoleSwitches(patch: Partial<AtariConsoleSwitches>): void {
+    this.atariConsoleSwitches = {
+      bwMode:
+        typeof patch.bwMode === "boolean" ? patch.bwMode : this.atariConsoleSwitches.bwMode,
+      leftDifficultyA:
+        typeof patch.leftDifficultyA === "boolean"
+          ? patch.leftDifficultyA
+          : this.atariConsoleSwitches.leftDifficultyA,
+      rightDifficultyA:
+        typeof patch.rightDifficultyA === "boolean"
+          ? patch.rightDifficultyA
+          : this.atariConsoleSwitches.rightDifficultyA,
+    };
+    this.emitChange();
+  }
+
+  getAtariConsoleSwitches(): AtariConsoleSwitches {
+    return { ...this.atariConsoleSwitches };
+  }
+
+  /** Sets or clears a momentary Atari console switch (`RESET`, `SELECT`, `PAUSE_7800`). */
+  setAtariMomentarySwitch(
+    flag: "reset" | "select" | "pause7800",
+    pressed: boolean,
+  ): void {
+    const bit =
+      flag === "reset"
+        ? ATARI_SYSTEM_FLAGS.RESET
+        : flag === "select"
+          ? ATARI_SYSTEM_FLAGS.SELECT
+          : ATARI_SYSTEM_FLAGS.PAUSE_7800;
+    this.atariMomentaryFlags = pressed
+      ? (this.atariMomentaryFlags | bit) & 0x003f
+      : (this.atariMomentaryFlags & ~bit) & 0x003f;
+  }
+
+  /** Computes the packed 6-bit Atari console switch bitmask (`0x003F`) for `InputFrame.systemFlags`. */
+  getAtariSystemFlags(): number {
+    let flags = this.atariMomentaryFlags & 0x003f;
+    if (this.atariConsoleSwitches.bwMode) flags |= ATARI_SYSTEM_FLAGS.BW_MODE;
+    if (this.atariConsoleSwitches.leftDifficultyA) flags |= ATARI_SYSTEM_FLAGS.LEFT_DIFF_A;
+    if (this.atariConsoleSwitches.rightDifficultyA) flags |= ATARI_SYSTEM_FLAGS.RIGHT_DIFF_A;
+    return flags & 0x003f;
   }
 
   getDescriptor(): SystemDescriptor {
@@ -2254,7 +2412,12 @@ export class InputManager {
       ((this.frameState.keyboardMatrix[C64_RESTORE_MATRIX_ROW] ?? 0) &
         (1 << C64_RESTORE_MATRIX_COL)) !==
         0;
-    this.frameState.systemFlags = c64RestoreHeld ? C64_SYSTEM_FLAG_RESTORE_NMI : 0;
+    this.frameState.systemFlags =
+      this.descriptor.slug === "atari"
+        ? this.getAtariSystemFlags()
+        : c64RestoreHeld
+          ? C64_SYSTEM_FLAG_RESTORE_NMI
+          : 0;
     void (++this.frameSeq);
 
     packInputFrame(this.frameState, this.packedBuffer, 0);
@@ -2308,6 +2471,9 @@ export class InputManager {
     const isWsGamepad = this.descriptor.slug === "ws";
     const isNgpGamepad = this.descriptor.slug === "ngp";
     const isVbGamepad = this.descriptor.slug === "vb";
+    const isColecoGamepad = this.descriptor.slug === "coleco";
+    const isAtariGamepad = this.descriptor.slug === "atari";
+    const isLynxGamepad = this.descriptor.slug === "lynx";
 
     let mask = 0;
     for (const [idx, defaultBtnName] of GAMEPAD_STANDARD_BUTTONS) {
@@ -2374,6 +2540,29 @@ export class InputManager {
           else if (idx === 14) btnName = "L_LEFT";
           else if (idx === 15) btnName = "L_RIGHT";
           else btnName = "";
+        } else if (isColecoGamepad) {
+          if (idx === 0) btnName = "FIRE_L";
+          else if (idx === 1) btnName = "FIRE_R";
+          else if (idx === 2) btnName = "FIRE_PURPLE";
+          else if (idx === 3) btnName = "FIRE_BLUE";
+          else if (idx === 8) btnName = "KEY_STAR";
+          else if (idx === 9) btnName = "KEY_1";
+          else if (idx === 4) btnName = "KEY_HASH";
+          else if (idx === 5) btnName = "KEY_0";
+          else if (idx < 12 || idx > 15) btnName = "";
+        } else if (isAtariGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 8 && portId === 0) btnName = "SELECT";
+          else if (idx === 9 && portId === 0) btnName = "START";
+          else if (idx < 12 || idx > 15) btnName = "";
+        } else if (isLynxGamepad) {
+          if (idx === 0) btnName = "A";
+          else if (idx === 1) btnName = "B";
+          else if (idx === 4 || idx === 8) btnName = "OPT1";
+          else if (idx === 5) btnName = "OPT2";
+          else if (idx === 9) btnName = "PAUSE";
+          else if (idx < 12 || idx > 15) btnName = "";
         }
         if (btnName) {
           mask |= padButtonBit(btnName, this.descriptor.slug);
@@ -2438,6 +2627,21 @@ export class InputManager {
       else if (rawRX > 0.45) mask |= VB_BUTTON_BITS.R_RIGHT;
       if (rawRY < -0.45) mask |= VB_BUTTON_BITS.R_UP;
       else if (rawRY > 0.45) mask |= VB_BUTTON_BITS.R_DOWN;
+    } else if (isColecoGamepad) {
+      if (rawLX < -0.45) mask |= COLECO_BUTTON_BITS.LEFT;
+      else if (rawLX > 0.45) mask |= COLECO_BUTTON_BITS.RIGHT;
+      if (rawLY < -0.45) mask |= COLECO_BUTTON_BITS.UP;
+      else if (rawLY > 0.45) mask |= COLECO_BUTTON_BITS.DOWN;
+    } else if (isLynxGamepad) {
+      if (rawLX < -0.45) mask |= LYNX_BUTTON_BITS.LEFT;
+      else if (rawLX > 0.45) mask |= LYNX_BUTTON_BITS.RIGHT;
+      if (rawLY < -0.45) mask |= LYNX_BUTTON_BITS.UP;
+      else if (rawLY > 0.45) mask |= LYNX_BUTTON_BITS.DOWN;
+    } else if (isAtariGamepad) {
+      if (rawLX < -0.45) mask |= ATARI_BUTTON_BITS.LEFT;
+      else if (rawLX > 0.45) mask |= ATARI_BUTTON_BITS.RIGHT;
+      if (rawLY < -0.45) mask |= ATARI_BUTTON_BITS.UP;
+      else if (rawLY > 0.45) mask |= ATARI_BUTTON_BITS.DOWN;
     } else if (!this.hasAnalogStick()) {
       if (rawLX < -0.45) mask |= BUTTON_BITS.LEFT;
       else if (rawLX > 0.45) mask |= BUTTON_BITS.RIGHT;

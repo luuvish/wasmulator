@@ -6,7 +6,9 @@ import { parseCheatCode, RamSearcher } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
   AMIGA_MEDIA_SLOT,
+  ATARI_MEDIA_SLOT,
   C64_MEDIA_SLOT,
+  COLECO_MEDIA_SLOT,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DC_VMU_LCD_HEIGHT,
@@ -18,6 +20,7 @@ import {
   FMTOWNS_MEDIA_SLOT,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  LYNX_MEDIA_SLOT,
   MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
@@ -49,11 +52,21 @@ import {
   type AmigaRegion,
   type AmigaRuntimeConfig,
   type AmigaSlowRamKb,
+  type AtariConsoleSwitches,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariPokeyMode,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
+  type ColecoBiosMode,
+  type ColecoControllerMode,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CpsBoardProfile,
   type CpsPlayers,
   type CpsRegion,
@@ -80,6 +93,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type KeyboardLayoutId,
+  type LynxBiosMode,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdPadMode,
   type McdRegion,
   type McdRuntimeConfig,
@@ -223,6 +240,7 @@ import {
 } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import { hasAmigaTelemetryChanged } from "../worker/amiga-control.js";
+import { cycleLynxOrientation } from "../worker/lynx-control.js";
 import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
@@ -260,13 +278,21 @@ import type { WmulUtilityModalElement } from "./components/wmul-utility-modal.js
 import {
   AMIGA_CONFIG_STORAGE_KEY,
   AMIGA_HLE_KICKSTART_BADGE,
+  ATARI_CONFIG_STORAGE_KEY,
+  ATARI_DIRECT_BOOT_BADGE,
+  ATARI_HSC_LOCK_KEY,
+  atariHscNvramFilename,
+  atariSaveKeyEepromFilename,
   buildAmigaServerConfigPayload,
+  buildAtariServerConfigPayload,
   buildC64ServerConfigPayload,
+  buildColecoServerConfigPayload,
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
   buildDosServerConfigPayload,
   buildFmTownsServerConfigPayload,
+  buildLynxServerConfigPayload,
   buildMcdServerConfigPayload,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
@@ -281,9 +307,14 @@ import {
   C64_CONFIG_STORAGE_KEY,
   C64_HLE_KERNAL_BADGE,
   c64EasyFlashSaveFilename,
+  COLECO_CONFIG_STORAGE_KEY,
+  COLECO_HLE_OS7_BADGE,
+  colecoSaveFilename,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
+  createInitialAtariHscSlotEntry,
+  createInitialAtariSaveKeySlotEntry,
   createInitialCpsEepromSlotEntry,
   createInitialDcVmuSlotEntries,
   createInitialFmTownsCmosSlotEntry,
@@ -301,7 +332,9 @@ import {
   fmtownsCmosFilename,
   formatAmigaCowStatsSummary,
   formatAmigaFirmwareStatus,
+  formatAtariFirmwareStatus,
   formatC64FirmwareStatus,
+  formatColecoFirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -309,6 +342,7 @@ import {
   formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatLynxFirmwareStatus,
   formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
@@ -339,6 +373,9 @@ import {
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  LYNX_CONFIG_STORAGE_KEY,
+  LYNX_HLE_BOOT_BADGE,
+  lynxEepromFilename,
   MCD_BRAM_LOCK_KEY,
   MCD_CONFIG_STORAGE_KEY,
   MCD_HLE_BIOS_BADGE,
@@ -479,19 +516,36 @@ import {
   type WsFirmwareStatusSummary,
   type WsServerConfigPatch,
   type X68kFirmwareStatusSummary,
+  resolveAtariRuntimeConfig,
+  resolveColecoRuntimeConfig,
+  resolveLynxRuntimeConfig,
+  type AtariFirmwareStatusSummary,
+  type AtariServerConfigPatch,
+  type ColecoFirmwareStatusSummary,
+  type ColecoServerConfigPatch,
+  type LynxFirmwareStatusSummary,
+  type LynxServerConfigPatch,
 } from "./shell-policy.js";
 import { ToastManager } from "./toast.js";
 
 export {
   AMIGA_CONFIG_STORAGE_KEY,
   AMIGA_HLE_KICKSTART_BADGE,
+  ATARI_CONFIG_STORAGE_KEY,
+  ATARI_DIRECT_BOOT_BADGE,
+  ATARI_HSC_LOCK_KEY,
+  atariHscNvramFilename,
+  atariSaveKeyEepromFilename,
   buildAmigaServerConfigPayload,
+  buildAtariServerConfigPayload,
   buildC64ServerConfigPayload,
+  buildColecoServerConfigPayload,
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
   buildDosServerConfigPayload,
   buildFmTownsServerConfigPayload,
+  buildLynxServerConfigPayload,
   buildMcdServerConfigPayload,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
@@ -506,9 +560,14 @@ export {
   C64_CONFIG_STORAGE_KEY,
   C64_HLE_KERNAL_BADGE,
   c64EasyFlashSaveFilename,
+  COLECO_CONFIG_STORAGE_KEY,
+  COLECO_HLE_OS7_BADGE,
+  colecoSaveFilename,
   CPS_CONFIG_STORAGE_KEY,
   CPS_DIRECT_BOOT_BADGE,
   cpsEepromFilename,
+  createInitialAtariHscSlotEntry,
+  createInitialAtariSaveKeySlotEntry,
   createInitialCpsEepromSlotEntry,
   createInitialDcVmuSlotEntries,
   createInitialFmTownsCmosSlotEntry,
@@ -526,7 +585,9 @@ export {
   fmtownsCmosFilename,
   formatAmigaCowStatsSummary,
   formatAmigaFirmwareStatus,
+  formatAtariFirmwareStatus,
   formatC64FirmwareStatus,
+  formatColecoFirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -534,6 +595,7 @@ export {
   formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatLynxFirmwareStatus,
   formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
@@ -564,6 +626,9 @@ export {
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  LYNX_CONFIG_STORAGE_KEY,
+  LYNX_HLE_BOOT_BADGE,
+  lynxEepromFilename,
   MCD_BRAM_LOCK_KEY,
   MCD_CONFIG_STORAGE_KEY,
   MCD_HLE_BIOS_BADGE,
@@ -704,6 +769,15 @@ export {
   type WsFirmwareStatusSummary,
   type WsServerConfigPatch,
   type X68kFirmwareStatusSummary,
+  resolveAtariRuntimeConfig,
+  resolveColecoRuntimeConfig,
+  resolveLynxRuntimeConfig,
+  type AtariFirmwareStatusSummary,
+  type AtariServerConfigPatch,
+  type ColecoFirmwareStatusSummary,
+  type ColecoServerConfigPatch,
+  type LynxFirmwareStatusSummary,
+  type LynxServerConfigPatch,
 };
 
 function triggerDownload(filename: string, bytes: Uint8Array): void {
@@ -815,6 +889,11 @@ export class WasmulatorApp {
   private c64Config: C64RuntimeConfig = resolveC64RuntimeConfig(null);
   private amigaConfig: AmigaRuntimeConfig = resolveAmigaRuntimeConfig(null);
   private amigaCowStats: AmigaCowStats | null = null;
+  private colecoConfig: ColecoRuntimeConfig = resolveColecoRuntimeConfig(null);
+  private atariConfig: AtariRuntimeConfig = resolveAtariRuntimeConfig(null);
+  private atariActiveModel: "atari2600" | "atari7800" = "atari2600";
+  private lynxConfig: LynxRuntimeConfig = resolveLynxRuntimeConfig(null);
+  private lynxActiveOrientation: "normal" | "left-90" | "right-90" = "normal";
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -1118,6 +1197,24 @@ export class WasmulatorApp {
     if (savedAmigaConfig) {
       this.amigaConfig = resolveAmigaRuntimeConfig(savedAmigaConfig);
     }
+    const savedColecoConfig = await this.opfs.loadJson<ColecoRuntimeConfig>(
+      COLECO_CONFIG_STORAGE_KEY,
+    );
+    if (savedColecoConfig) {
+      this.colecoConfig = resolveColecoRuntimeConfig(savedColecoConfig);
+    }
+    const savedAtariConfig = await this.opfs.loadJson<AtariRuntimeConfig>(
+      ATARI_CONFIG_STORAGE_KEY,
+    );
+    if (savedAtariConfig) {
+      this.atariConfig = resolveAtariRuntimeConfig(savedAtariConfig);
+    }
+    const savedLynxConfig = await this.opfs.loadJson<LynxRuntimeConfig>(
+      LYNX_CONFIG_STORAGE_KEY,
+    );
+    if (savedLynxConfig) {
+      this.lynxConfig = resolveLynxRuntimeConfig(savedLynxConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -1287,6 +1384,18 @@ export class WasmulatorApp {
         this.amigaCowStats = ev.amigaCowStats ?? null;
         if (this.systemSlug === "amiga") {
           this.workerClient?.setAmigaTelemetryActive(this.activePanel === "storage");
+        }
+        if (ev.colecoConfig && this.systemSlug !== "coleco") {
+          this.colecoConfig = resolveColecoRuntimeConfig(ev.colecoConfig);
+        }
+        if (ev.atariConfig && this.systemSlug !== "atari") {
+          this.atariConfig = resolveAtariRuntimeConfig(ev.atariConfig);
+        }
+        if (ev.atariActiveModel) {
+          this.atariActiveModel = ev.atariActiveModel;
+        }
+        if (ev.lynxConfig && this.systemSlug !== "lynx") {
+          this.lynxConfig = resolveLynxRuntimeConfig(ev.lynxConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -2763,6 +2872,310 @@ export class WasmulatorApp {
         this.amigaCowStats = stats;
         void this.refreshStoragePanel();
       },
+      onColecoConfigUpdated: (ev) => {
+        this.colecoConfig = resolveColecoRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onColecoRegionUpdated: (ev) => {
+        this.colecoConfig = { ...this.colecoConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onColecoSgmUpdated: (ev) => {
+        this.colecoConfig = { ...this.colecoConfig, sgm: ev.enabled };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onColecoVideoOptionsUpdated: (ev) => {
+        this.colecoConfig = {
+          ...this.colecoConfig,
+          spriteLimit: ev.spriteLimit,
+          overscanBorder: ev.overscanBorder,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+      },
+      onColecoBiosModeUpdated: (biosMode) => {
+        this.colecoConfig = { ...this.colecoConfig, biosMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+      },
+      onColecoControllerUpdated: (controller) => {
+        this.colecoConfig = { ...this.colecoConfig, controller };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          colecoConfig: this.colecoConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      },
+      onAtariConfigUpdated: (ev) => {
+        this.atariConfig = resolveAtariRuntimeConfig(ev.config);
+        this.atariActiveModel = ev.activeModel;
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+          atariActiveModel: this.atariActiveModel,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onAtariModelUpdated: (ev) => {
+        this.atariConfig = { ...this.atariConfig, model: ev.model };
+        this.atariActiveModel = ev.activeModel;
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+        };
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+          atariActiveModel: this.atariActiveModel,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onAtariRegionUpdated: (ev) => {
+        this.atariConfig = { ...this.atariConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onAtariVideoOptionsUpdated: (ev) => {
+        this.atariConfig = {
+          ...this.atariConfig,
+          phosphorBlend: ev.phosphorBlend,
+          artifactColors: ev.artifactColors,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+        });
+      },
+      onAtariControllerUpdated: (controller) => {
+        this.atariConfig = { ...this.atariConfig, controller };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      },
+      onAtariPokeyUpdated: (pokey) => {
+        this.atariConfig = { ...this.atariConfig, pokey };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+        });
+      },
+      onAtariHscEnabledUpdated: (enabled) => {
+        this.atariConfig = { ...this.atariConfig, hscEnabled: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onLynxConfigUpdated: (ev) => {
+        this.lynxConfig = resolveLynxRuntimeConfig(ev.config);
+        if (this.lynxConfig.orientation !== "auto") {
+          this.lynxActiveOrientation = this.lynxConfig.orientation;
+        }
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onLynxModelUpdated: (ev) => {
+        this.lynxConfig = { ...this.lynxConfig, model: ev.model };
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onLynxOrientationUpdated: (ev) => {
+        this.lynxConfig = {
+          ...this.lynxConfig,
+          orientation: ev.orientation,
+          autoRotateControls: ev.autoRotateControls,
+        };
+        if (ev.orientation !== "auto") {
+          this.lynxActiveOrientation = ev.orientation;
+        }
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onLynxVideoOptionsUpdated: (ev) => {
+        this.lynxConfig = {
+          ...this.lynxConfig,
+          lcdColorCorrection: ev.lcdColorCorrection,
+          lcdGrid: ev.lcdGrid,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+      },
+      onLynxBiosModeUpdated: (biosMode) => {
+        this.lynxConfig = { ...this.lynxConfig, biosMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+      },
       onMcdDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -2965,7 +3378,13 @@ export class WasmulatorApp {
                                   ? `BYO Commodore 64 ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
                                   : this.systemSlug === "amiga"
                                     ? `BYO Amiga Kickstart ROM '${uploadedFilename}' stored — click Reset to reboot with local Kickstart.`
-                                    : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                                    : this.systemSlug === "coleco"
+                                      ? `BYO ColecoVision OS7 BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
+                                      : this.systemSlug === "atari"
+                                        ? `BYO Atari 7800 BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
+                                        : this.systemSlug === "lynx"
+                                          ? `BYO Atari Lynx Boot ROM '${uploadedFilename}' stored — click Reset to reboot with local Boot ROM.`
+                                          : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -3058,6 +3477,17 @@ export class WasmulatorApp {
               const isVert = pkt.height > pkt.width;
               if (isVert !== this.wsActiveVertical) {
                 this.wsActiveVertical = isVert;
+                this.rebuildVirtualPad();
+              }
+            } else if (this.systemSlug === "lynx" && pkt.width > 0 && pkt.height > 0) {
+              const nextOri: "normal" | "left-90" | "right-90" =
+                pkt.height > pkt.width
+                  ? this.lynxConfig.orientation === "right-90"
+                    ? "right-90"
+                    : "left-90"
+                  : "normal";
+              if (nextOri !== this.lynxActiveOrientation) {
+                this.lynxActiveOrientation = nextOri;
                 this.rebuildVirtualPad();
               }
             }
@@ -3186,10 +3616,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy, MS-DOS/IBM PC, FM Towns, Mega-CD/Sega CD, Commodore 64, Amiga) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy, MS-DOS/IBM PC, FM Towns, Mega-CD/Sega CD, Commodore 64, Amiga, ColecoVision, Atari 2600/7800, Atari Lynx) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy,.exe,.com,.ima,.img,.vhd,.hd0,.cmos,.brm,.prg,.crt,.d64,.g64,.t64,.tap,.ef,.adf" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy,.exe,.com,.ima,.img,.vhd,.hd0,.cmos,.brm,.prg,.crt,.d64,.g64,.t64,.tap,.ef,.adf,.col,.a26,.a78,.hsc,.lnx,.lyx,.o" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -5490,6 +5920,315 @@ export class WasmulatorApp {
       this.rebuildVirtualPad();
       this.refreshInputPanel();
     });
+    this.root.addEventListener("wmul:coleco-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: ColecoRegion }>).detail;
+      this.colecoConfig = resolveColecoRuntimeConfig({ ...this.colecoConfig, region });
+      void this.opfs.saveJson(COLECO_CONFIG_STORAGE_KEY, this.colecoConfig);
+      this.workerClient?.setColecoRegion(this.colecoConfig.region);
+      this.forwardServerConfig({ colecoRegion: this.colecoConfig.region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        colecoConfig: this.colecoConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `ColecoVision region set to ${this.colecoConfig.region === "pal" ? "PAL (TMS9929A · 49.70 Hz)" : "NTSC (TMS9928A · 59.92 Hz)"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:coleco-sgm-change", (ev) => {
+      const { sgm } = (ev as CustomEvent<{ sgm: boolean }>).detail;
+      this.colecoConfig = resolveColecoRuntimeConfig({ ...this.colecoConfig, sgm });
+      void this.opfs.saveJson(COLECO_CONFIG_STORAGE_KEY, this.colecoConfig);
+      this.workerClient?.setColecoSgm(this.colecoConfig.sgm);
+      this.forwardServerConfig({ colecoSgm: this.colecoConfig.sgm });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        colecoConfig: this.colecoConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.colecoConfig.sgm
+          ? "ColecoVision Super Game Module enabled (32 KiB RAM + AY-3-8910)."
+          : "ColecoVision Super Game Module disabled (Standard 1 KiB RAM).",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:coleco-video-options-change", (ev) => {
+      const { spriteLimit, overscanBorder } = (
+        ev as CustomEvent<{ spriteLimit: boolean; overscanBorder: boolean }>
+      ).detail;
+      this.colecoConfig = resolveColecoRuntimeConfig({
+        ...this.colecoConfig,
+        spriteLimit,
+        overscanBorder,
+      });
+      void this.opfs.saveJson(COLECO_CONFIG_STORAGE_KEY, this.colecoConfig);
+      this.workerClient?.setColecoVideoOptions(
+        this.colecoConfig.spriteLimit,
+        this.colecoConfig.overscanBorder,
+      );
+      this.forwardServerConfig({
+        colecoSpriteLimit: this.colecoConfig.spriteLimit,
+        colecoOverscanBorder: this.colecoConfig.overscanBorder,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        colecoConfig: this.colecoConfig,
+      });
+    });
+    this.root.addEventListener("wmul:coleco-bios-mode-change", (ev) => {
+      const { biosMode } = (ev as CustomEvent<{ biosMode: ColecoBiosMode }>).detail;
+      this.colecoConfig = resolveColecoRuntimeConfig({ ...this.colecoConfig, biosMode });
+      void this.opfs.saveJson(COLECO_CONFIG_STORAGE_KEY, this.colecoConfig);
+      this.workerClient?.setColecoBiosMode(this.colecoConfig.biosMode);
+      this.forwardServerConfig({ colecoBiosMode: this.colecoConfig.biosMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        colecoConfig: this.colecoConfig,
+      });
+    });
+    this.root.addEventListener("wmul:coleco-controller-change", (ev) => {
+      const { controller } = (ev as CustomEvent<{ controller: ColecoControllerMode }>).detail;
+      this.colecoConfig = resolveColecoRuntimeConfig({ ...this.colecoConfig, controller });
+      void this.opfs.saveJson(COLECO_CONFIG_STORAGE_KEY, this.colecoConfig);
+      this.workerClient?.setColecoController(this.colecoConfig.controller);
+      this.forwardServerConfig({ colecoController: this.colecoConfig.controller });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        colecoConfig: this.colecoConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:atari-model-change", (ev) => {
+      const { model } = (ev as CustomEvent<{ model: AtariModel }>).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({ ...this.atariConfig, model });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariModel(this.atariConfig.model);
+      this.forwardServerConfig({ atariModel: this.atariConfig.model });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Atari console model set to ${
+          this.atariConfig.model === "atari7800"
+            ? "Atari 7800 (ProSystem)"
+            : this.atariConfig.model === "atari2600"
+              ? "Atari 2600 (VCS)"
+              : "Auto (.a26 / .a78)"
+        }.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:atari-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: AtariRegion }>).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({ ...this.atariConfig, region });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariRegion(this.atariConfig.region);
+      this.forwardServerConfig({ atariRegion: this.atariConfig.region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Atari region set to ${this.atariConfig.region === "pal" ? "PAL (50.00 Hz)" : "NTSC (59.94 Hz)"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:atari-video-options-change", (ev) => {
+      const { phosphorBlend, artifactColors } = (
+        ev as CustomEvent<{ phosphorBlend: boolean; artifactColors: boolean }>
+      ).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({
+        ...this.atariConfig,
+        phosphorBlend,
+        artifactColors,
+      });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariVideoOptions(
+        this.atariConfig.phosphorBlend,
+        this.atariConfig.artifactColors,
+      );
+      this.forwardServerConfig({
+        atariPhosphorBlend: this.atariConfig.phosphorBlend,
+        atariArtifactColors: this.atariConfig.artifactColors,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+    });
+    this.root.addEventListener("wmul:atari-controller-change", (ev) => {
+      const { controller } = (ev as CustomEvent<{ controller: AtariControllerMode }>).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({ ...this.atariConfig, controller });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariController(this.atariConfig.controller);
+      this.forwardServerConfig({ atariController: this.atariConfig.controller });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:atari-pokey-change", (ev) => {
+      const { pokey } = (ev as CustomEvent<{ pokey: AtariPokeyMode }>).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({ ...this.atariConfig, pokey });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariPokey(this.atariConfig.pokey);
+      this.forwardServerConfig({ atariPokey: this.atariConfig.pokey });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+    });
+    this.root.addEventListener("wmul:atari-hsc-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.atariConfig = resolveAtariRuntimeConfig({ ...this.atariConfig, hscEnabled: enabled });
+      void this.opfs.saveJson(ATARI_CONFIG_STORAGE_KEY, this.atariConfig);
+      this.workerClient?.setAtariHscEnabled(this.atariConfig.hscEnabled);
+      this.forwardServerConfig({ atariHsc: this.atariConfig.hscEnabled });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        atariConfig: this.atariConfig,
+      });
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:atari-switches-change", (ev) => {
+      const { switches } = (ev as CustomEvent<{ switches: AtariConsoleSwitches }>).detail;
+      this.input.setAtariConsoleSwitches(switches);
+      this.refreshInputPanel();
+    });
+    this.root.addEventListener("wmul:atari-momentary-switch", (ev) => {
+      const { switchName, pressed } = (
+        ev as CustomEvent<{ switchName: "reset" | "select" | "pause7800"; pressed: boolean }>
+      ).detail;
+      this.input.setAtariMomentarySwitch(switchName, pressed);
+    });
+    this.root.addEventListener("wmul:lynx-model-change", (ev) => {
+      const { model } = (ev as CustomEvent<{ model: LynxModel }>).detail;
+      this.lynxConfig = resolveLynxRuntimeConfig({ ...this.lynxConfig, model });
+      void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+      this.workerClient?.setLynxModel(this.lynxConfig.model);
+      this.forwardServerConfig({ lynxModel: this.lynxConfig.model });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        lynxConfig: this.lynxConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Atari Lynx model set to ${this.lynxConfig.model === "lynx1" ? "Lynx I (Mono)" : "Lynx II (Stereo)"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:lynx-orientation-change", (ev) => {
+      const { orientation, autoRotateControls } = (
+        ev as CustomEvent<{ orientation: LynxOrientation; autoRotateControls?: boolean }>
+      ).detail;
+      this.lynxConfig = resolveLynxRuntimeConfig({
+        ...this.lynxConfig,
+        orientation,
+        ...(autoRotateControls !== undefined ? { autoRotateControls } : {}),
+      });
+      if (this.lynxConfig.orientation !== "auto") {
+        this.lynxActiveOrientation = this.lynxConfig.orientation;
+      }
+      void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+      this.workerClient?.setLynxOrientation(
+        this.lynxConfig.orientation,
+        this.lynxConfig.autoRotateControls,
+      );
+      this.forwardServerConfig({
+        lynxOrientation: this.lynxConfig.orientation,
+        lynxAutoRotateControls: this.lynxConfig.autoRotateControls,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        lynxConfig: this.lynxConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:lynx-rotate-cycle", () => {
+      const next = cycleLynxOrientation(
+        this.lynxConfig.orientation === "auto"
+          ? this.lynxActiveOrientation
+          : this.lynxConfig.orientation,
+      );
+      this.lynxConfig = resolveLynxRuntimeConfig({ ...this.lynxConfig, orientation: next });
+      this.lynxActiveOrientation = next;
+      void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+      this.workerClient?.setLynxOrientation(
+        this.lynxConfig.orientation,
+        this.lynxConfig.autoRotateControls,
+      );
+      this.forwardServerConfig({
+        lynxOrientation: this.lynxConfig.orientation,
+        lynxAutoRotateControls: this.lynxConfig.autoRotateControls,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        lynxConfig: this.lynxConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Atari Lynx TATE orientation: ${
+          next === "left-90"
+            ? "Left 90° Vertical (102×160)"
+            : next === "right-90"
+              ? "Right 90° Vertical (102×160)"
+              : "Normal Landscape (160×102)"
+        }.`,
+        "info",
+        2000,
+      );
+    });
+    this.root.addEventListener("wmul:lynx-video-options-change", (ev) => {
+      const { lcdColorCorrection, lcdGrid } = (
+        ev as CustomEvent<{ lcdColorCorrection: boolean; lcdGrid: boolean }>
+      ).detail;
+      this.lynxConfig = resolveLynxRuntimeConfig({
+        ...this.lynxConfig,
+        lcdColorCorrection,
+        lcdGrid,
+      });
+      void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+      this.workerClient?.setLynxVideoOptions(
+        this.lynxConfig.lcdColorCorrection,
+        this.lynxConfig.lcdGrid,
+      );
+      this.forwardServerConfig({
+        lynxLcdColorCorrection: this.lynxConfig.lcdColorCorrection,
+        lynxLcdGrid: this.lynxConfig.lcdGrid,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        lynxConfig: this.lynxConfig,
+      });
+    });
+    this.root.addEventListener("wmul:lynx-bios-mode-change", (ev) => {
+      const { biosMode } = (ev as CustomEvent<{ biosMode: LynxBiosMode }>).detail;
+      this.lynxConfig = resolveLynxRuntimeConfig({ ...this.lynxConfig, biosMode });
+      void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+      this.workerClient?.setLynxBiosMode(this.lynxConfig.biosMode);
+      this.forwardServerConfig({ lynxBiosMode: this.lynxConfig.biosMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        lynxConfig: this.lynxConfig,
+      });
+    });
     this.root.addEventListener("wmul:amiga-reset-cow-overlay", async (ev) => {
       const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
       if (this.amigaCow.isReadOnly() || this.readOnlyConflict) {
@@ -6168,6 +6907,8 @@ export class WasmulatorApp {
     this.fmtownsJitStats = null;
     this.amigaCowStats = null;
     this.wsActiveVertical = false;
+    this.atariActiveModel = "atari2600";
+    this.lynxActiveOrientation = "normal";
     this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
@@ -6299,6 +7040,11 @@ export class WasmulatorApp {
     const isWsSram = this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.SRAM;
     const isNgpFlash = this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH;
     const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
+    const isColecoSave = this.systemSlug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE;
+    const isAtariHsc = this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.HSC_NVRAM;
+    const isAtariSaveKey =
+      this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+    const isLynxEeprom = this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
     const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
@@ -6345,6 +7091,8 @@ export class WasmulatorApp {
       isNgpFlash ||
       isVbSram ||
       isC64EasyFlash ||
+      isColecoSave ||
+      isLynxEeprom ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
       (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
@@ -6359,6 +7107,9 @@ export class WasmulatorApp {
       (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) ||
       (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) ||
       (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) ||
+      (this.systemSlug === "coleco" && slotId === COLECO_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) ||
+      (this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) ||
       (this.systemSlug === "pce" &&
         (slotId === PCE_MEDIA_SLOT.HUCARD || slotId === PCE_MEDIA_SLOT.CDROM_DISC))
     ) {
@@ -6370,6 +7121,8 @@ export class WasmulatorApp {
       isNeoGeoSave ||
       isFmTownsCmos ||
       isMcdBram ||
+      isAtariHsc ||
+      isAtariSaveKey ||
       (slotInfo?.writable && slotInfo.dirty)
     ) {
       await this.flushSingleFloppySlot(slotId, "eject");
@@ -6465,6 +7218,11 @@ export class WasmulatorApp {
       (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
     const isC64EasyFlash = this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH;
     const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
+    const isColecoSave = this.systemSlug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE;
+    const isAtariHsc = this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.HSC_NVRAM;
+    const isAtariSaveKey =
+      this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+    const isLynxEeprom = this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM;
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       (!bytes || bytes.byteLength === 0) &&
@@ -6483,7 +7241,10 @@ export class WasmulatorApp {
         isWsSram ||
         isNgpFlash ||
         isVbSram ||
-        isC64EasyFlash)
+        isC64EasyFlash ||
+        isColecoSave ||
+        isAtariHsc ||
+        isLynxEeprom)
     ) {
       bytes = await this.workerClient.flushBattery("manual-save");
     }
@@ -6543,7 +7304,15 @@ export class WasmulatorApp {
                                                             ? "No C64 EasyFlash flash save data available to export."
                                                             : isAmigaHdd
                                                               ? "No Amiga CoW HDF0 overlay data available to export."
-                                                              : "No disk image data available to export.",
+                                                              : isColecoSave
+                                                                ? "No ColecoVision EEPROM / MegaCart save data available to export."
+                                                                : isAtariHsc
+                                                                  ? "No Atari 7800 High Score Cart 4 KiB NVRAM data available to export."
+                                                                  : isAtariSaveKey
+                                                                    ? "No Atari SaveKey / AtariVox 32 KiB EEPROM data available to export."
+                                                                    : isLynxEeprom
+                                                                      ? "No Atari Lynx 93Cxx EEPROM save data available to export."
+                                                                      : "No disk image data available to export.",
         "warn",
       );
       return;
@@ -6587,8 +7356,14 @@ export class WasmulatorApp {
                                         ? "c64-easyflash"
                                         : isAmigaHdd
                                           ? "amiga-hdf0"
-                                          : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy|img|ima|vhd|hd0|exe|com|cmos|brm|prg|crt|d64|g64|t64|tap|ef|adf|hdf)$/i, "");
+                                          : isColecoSave
+                                            ? "coleco-save"
+                                            : isAtariSaveKey
+                                              ? "atari-savekey"
+                                              : isLynxEeprom
+                                                ? "lynx-eeprom"
+                                                : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy|img|ima|vhd|hd0|exe|com|cmos|brm|prg|crt|d64|g64|t64|tap|ef|adf|hdf|col|a26|a78|hsc|lnx|lyx|o)$/i, "");
     const name =
       isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd
         ? `${baseStem}.wcov`
@@ -6597,9 +7372,11 @@ export class WasmulatorApp {
             ? `${baseStem}.srm`
             : isPceBram
               ? `${baseStem}.brm`
-              : isCpsEeprom
+              : isCpsEeprom || isColecoSave || isAtariSaveKey || isLynxEeprom
                 ? `${baseStem}.eep`
-                : isNgpFlash
+                : isAtariHsc
+                  ? atariHscNvramFilename()
+                  : isNgpFlash
                   ? `${baseStem}.ngf`
                   : isC64EasyFlash
                     ? `${baseStem}.ef`
@@ -6688,6 +7465,8 @@ export class WasmulatorApp {
     this.fmtownsJitStats = null;
     this.amigaCowStats = null;
     this.wsActiveVertical = false;
+    this.atariActiveModel = "atari2600";
+    this.lynxActiveOrientation = "normal";
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
     this.currentFile = null;
@@ -6749,6 +7528,15 @@ export class WasmulatorApp {
         } else if (slug === "amiga") {
           await this.syncServerOpfsFirmware("amiga");
           this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
+        } else if (slug === "coleco") {
+          await this.syncServerOpfsFirmware("coleco");
+          this.forwardServerConfig(buildColecoServerConfigPayload(this.colecoConfig));
+        } else if (slug === "atari") {
+          await this.syncServerOpfsFirmware("atari");
+          this.forwardServerConfig(buildAtariServerConfigPayload(this.atariConfig));
+        } else if (slug === "lynx") {
+          await this.syncServerOpfsFirmware("lynx");
+          this.forwardServerConfig(buildLynxServerConfigPayload(this.lynxConfig));
         }
         this.syncServerDisplayCalibration();
         this.pacer.resetClock();
@@ -7005,6 +7793,15 @@ export class WasmulatorApp {
       } else if (this.systemSlug === "amiga") {
         await this.syncServerOpfsFirmware("amiga");
         this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
+      } else if (this.systemSlug === "coleco") {
+        await this.syncServerOpfsFirmware("coleco");
+        this.forwardServerConfig(buildColecoServerConfigPayload(this.colecoConfig));
+      } else if (this.systemSlug === "atari") {
+        await this.syncServerOpfsFirmware("atari");
+        this.forwardServerConfig(buildAtariServerConfigPayload(this.atariConfig));
+      } else if (this.systemSlug === "lynx") {
+        await this.syncServerOpfsFirmware("lynx");
+        this.forwardServerConfig(buildLynxServerConfigPayload(this.lynxConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
@@ -7066,6 +7863,11 @@ export class WasmulatorApp {
     const isWsSram = this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.SRAM;
     const isNgpFlash = this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH;
     const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
+    const isColecoSave = this.systemSlug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE;
+    const isAtariHsc = this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.HSC_NVRAM;
+    const isAtariSaveKey =
+      this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+    const isLynxEeprom = this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPsxMc =
       this.systemSlug === "psx" &&
@@ -7393,6 +8195,29 @@ export class WasmulatorApp {
       return;
     }
 
+    if (isAtariHsc) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const opfsKey = atariHscNvramFilename();
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded Atari 7800 High Score Cart NVRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
     if (
       isSnesSram ||
       isNdsSave ||
@@ -7407,7 +8232,10 @@ export class WasmulatorApp {
       isCpsEeprom ||
       isWsSram ||
       isNgpFlash ||
-      isVbSram
+      isVbSram ||
+      isColecoSave ||
+      isAtariSaveKey ||
+      isLynxEeprom
     ) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isGbRtcFile = isGbSave && file.name.toLowerCase().endsWith(".rtc");
@@ -7437,9 +8265,15 @@ export class WasmulatorApp {
                               ? ngpFlashFilename(this.currentMediaKey)
                               : isVbSram
                                 ? vbSramFilename(this.currentMediaKey)
-                                : isGbRtcFile
-                                  ? gbRtcSaveFilename(this.currentMediaKey)
-                                  : gbBatterySaveFilename(this.currentMediaKey);
+                                : isColecoSave
+                                  ? colecoSaveFilename(this.currentMediaKey)
+                                  : isAtariSaveKey
+                                    ? atariSaveKeyEepromFilename(this.currentMediaKey)
+                                    : isLynxEeprom
+                                      ? lynxEepromFilename(this.currentMediaKey)
+                                      : isGbRtcFile
+                                        ? gbRtcSaveFilename(this.currentMediaKey)
+                                        : gbBatterySaveFilename(this.currentMediaKey);
       this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
       if (!this.readOnlyConflict) {
         await this.opfs.writeBytes("saves", saveKey, bytes);
@@ -7482,7 +8316,13 @@ export class WasmulatorApp {
                                 ? `Loaded Neo Geo Pocket Flash Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
                                 : isVbSram
                                   ? `Loaded Virtual Boy Battery SRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
-                                  : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+                                  : isColecoSave
+                                    ? `Loaded ColecoVision EEPROM / Save '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                                    : isAtariSaveKey
+                                      ? `Loaded Atari SaveKey EEPROM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`
+                                      : isLynxEeprom
+                                        ? `Loaded Atari Lynx 93Cxx EEPROM '${file.name}' (${bytes.byteLength} B).`
+                                        : `Loaded GB/GBC Battery RAM / RTC '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
         "info",
       );
       await this.refreshStoragePanel();
@@ -7659,7 +8499,19 @@ export class WasmulatorApp {
                             "saves",
                             vbSramFilename(this.currentMediaKey),
                           )) ?? (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
-                        : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
+                        : this.systemSlug === "coleco"
+                          ? ((await this.opfs.readBytes(
+                              "saves",
+                              colecoSaveFilename(this.currentMediaKey),
+                            )) ??
+                            (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                          : this.systemSlug === "lynx"
+                            ? ((await this.opfs.readBytes(
+                                "saves",
+                                lynxEepromFilename(this.currentMediaKey),
+                              )) ??
+                              (await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`)))
+                            : await this.opfs.readBytes("saves", `${this.currentMediaKey}.sav`);
       if (savedBattery) {
         this.workerClient?.loadBattery(savedBattery);
         if (this.systemSlug === "snes") {
@@ -7805,6 +8657,26 @@ export class WasmulatorApp {
             dirty: false,
             opfsKey: vbSramFilename(this.currentMediaKey),
           });
+        } else if (this.systemSlug === "coleco") {
+          const eepName = `${file.name.replace(/\.(col|rom|bin)$/i, "")}.eep`;
+          this.mountedSlots.set(COLECO_MEDIA_SLOT.SAVE, {
+            slotId: COLECO_MEDIA_SLOT.SAVE,
+            name: eepName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: colecoSaveFilename(this.currentMediaKey),
+          });
+        } else if (this.systemSlug === "lynx") {
+          const eepName = `${file.name.replace(/\.(lnx|lyx|o|bin|rom)$/i, "")}.eep`;
+          this.mountedSlots.set(LYNX_MEDIA_SLOT.EEPROM, {
+            slotId: LYNX_MEDIA_SLOT.EEPROM,
+            name: eepName,
+            sizeBytes: savedBattery.byteLength,
+            writable: true,
+            dirty: false,
+            opfsKey: lynxEepromFilename(this.currentMediaKey),
+          });
         }
       } else if (this.systemSlug === "cps") {
         const eepEntry = createInitialCpsEepromSlotEntry(this.currentMediaKey);
@@ -7817,6 +8689,30 @@ export class WasmulatorApp {
           opfsKey: eepEntry.opfsKey,
         });
       }
+    }
+    if (this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+      const saveKeyName = atariSaveKeyEepromFilename(this.currentMediaKey);
+      const savedSaveKey = await this.opfs.readBytes("saves", saveKeyName);
+      if (savedSaveKey) {
+        this.workerClient?.mountMediaBytes(
+          ATARI_MEDIA_SLOT.SAVEKEY_EEPROM,
+          saveKeyName,
+          savedSaveKey,
+          true,
+        );
+      }
+      const saveKeyEntry = createInitialAtariSaveKeySlotEntry(
+        this.currentMediaKey,
+        savedSaveKey?.byteLength,
+      );
+      this.mountedSlots.set(saveKeyEntry.slotId, {
+        slotId: saveKeyEntry.slotId,
+        name: `${file.name.replace(/\.(a26|a78|bin)$/i, "")}.eep`,
+        sizeBytes: saveKeyEntry.sizeBytes,
+        writable: true,
+        dirty: false,
+        opfsKey: saveKeyEntry.opfsKey,
+      });
     }
     await this.refreshStoragePanel();
   }
@@ -8710,6 +9606,7 @@ export class WasmulatorApp {
     let flushedFmTownsCmos = false;
     let flushedMcdBramInt = false;
     let flushedC64EasyFlash = false;
+    let flushedAtariHsc = false;
     if (bytes) {
       const saveKey =
         (this.systemSlug === "c64"
@@ -8863,6 +9760,28 @@ export class WasmulatorApp {
             saveInfo.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(C64_MEDIA_SLOT.EASYFLASH);
+        } else if (this.systemSlug === "coleco") {
+          const saveInfo = this.mountedSlots.get(COLECO_MEDIA_SLOT.SAVE);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(COLECO_MEDIA_SLOT.SAVE);
+        } else if (this.systemSlug === "atari") {
+          flushedAtariHsc = true;
+          const hscInfo = this.mountedSlots.get(ATARI_MEDIA_SLOT.HSC_NVRAM);
+          if (hscInfo) {
+            hscInfo.dirty = false;
+            hscInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(ATARI_MEDIA_SLOT.HSC_NVRAM);
+        } else if (this.systemSlug === "lynx") {
+          const saveInfo = this.mountedSlots.get(LYNX_MEDIA_SLOT.EEPROM);
+          if (saveInfo) {
+            saveInfo.dirty = false;
+            saveInfo.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(LYNX_MEDIA_SLOT.EEPROM);
         }
       } catch (err) {
         if (isOpfsLockError(err)) {
@@ -8888,6 +9807,7 @@ export class WasmulatorApp {
         flushedFmTownsCmos,
         flushedMcdBramInt,
         flushedC64EasyFlash,
+        flushedAtariHsc,
       }),
     );
     for (const slotId of slotsToFlush) {
@@ -9023,6 +9943,10 @@ export class WasmulatorApp {
       mcdConfig: this.mcdConfig,
       c64Config: this.c64Config,
       amigaConfig: this.amigaConfig,
+      colecoConfig: this.colecoConfig,
+      atariConfig: this.atariConfig,
+      atariActiveModel: this.atariActiveModel,
+      lynxConfig: this.lynxConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -9417,6 +10341,36 @@ export class WasmulatorApp {
         this.workerClient?.reset("hard");
       }
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "coleco") {
+      this.workerClient?.setColecoConfig(this.colecoConfig);
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "atari") {
+      this.workerClient?.setAtariConfig(this.atariConfig);
+      const savedHsc = await this.opfs.readBytes("saves", atariHscNvramFilename());
+      if (savedHsc) {
+        this.workerClient?.mountMediaBytes(
+          ATARI_MEDIA_SLOT.HSC_NVRAM,
+          atariHscNvramFilename(),
+          savedHsc,
+          true,
+        );
+      }
+      const hscEntry = createInitialAtariHscSlotEntry(savedHsc?.byteLength);
+      this.mountedSlots.set(hscEntry.slotId, {
+        slotId: hscEntry.slotId,
+        name: hscEntry.name,
+        sizeBytes: hscEntry.sizeBytes,
+        writable: true,
+        dirty: false,
+        opfsKey: hscEntry.opfsKey,
+      });
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "lynx") {
+      this.workerClient?.setLynxConfig(this.lynxConfig);
+      if (this.lynxConfig.orientation !== "auto") {
+        this.lynxActiveOrientation = this.lynxConfig.orientation;
+      }
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -9535,6 +10489,13 @@ export class WasmulatorApp {
       neogeoMachineMode: this.neogeoConfig.machineMode,
       mcdPadMode: this.mcdConfig.padMode,
       amigaCd32Pad: this.amigaConfig.cd32Pad,
+      colecoController: this.colecoConfig.controller,
+      atariController: this.atariConfig.controller,
+      atariActiveModel: this.atariActiveModel,
+      lynxOrientation:
+        this.lynxConfig.orientation === "auto"
+          ? this.lynxActiveOrientation
+          : this.lynxConfig.orientation,
       wsVertical:
         this.wsConfig.orientation === "vertical" ||
         (this.wsConfig.orientation === "auto" && this.wsActiveVertical),
@@ -9592,6 +10553,10 @@ export class WasmulatorApp {
       mcdConfig: this.mcdConfig,
       c64Config: this.c64Config,
       amigaConfig: this.amigaConfig,
+      colecoConfig: this.colecoConfig,
+      atariConfig: this.atariConfig,
+      atariActiveModel: this.atariActiveModel,
+      lynxConfig: this.lynxConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.syncServerCanvases();
@@ -9632,6 +10597,12 @@ export class WasmulatorApp {
         c64JoySwap: this.c64Config.joySwap,
         c64Mouse1351: this.c64Config.mouse1351,
         amigaCd32Pad: this.amigaConfig.cd32Pad,
+        colecoController: this.colecoConfig.controller,
+        atariController: this.atariConfig.controller,
+        atariConsoleSwitches: this.input.getAtariConsoleSwitches(),
+        atariActiveModel: this.atariActiveModel,
+        lynxOrientation: this.lynxConfig.orientation,
+        lynxAutoRotateControls: this.lynxConfig.autoRotateControls,
       },
     );
   }
@@ -9744,6 +10715,9 @@ export class WasmulatorApp {
       amigaConfig: this.systemSlug === "amiga" ? this.amigaConfig : null,
       amigaCowStats: this.systemSlug === "amiga" ? this.amigaCowStats : null,
       amigaCowReadOnly: this.systemSlug === "amiga" ? this.amigaCow.isReadOnly() : false,
+      colecoConfig: this.systemSlug === "coleco" ? this.colecoConfig : null,
+      atariConfig: this.systemSlug === "atari" ? this.atariConfig : null,
+      lynxConfig: this.systemSlug === "lynx" ? this.lynxConfig : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -9791,7 +10765,13 @@ export class WasmulatorApp {
                     ? ["c64-kernal", "c64-basic", "c64-chargen", "c64-1541"]
                     : slug === "amiga"
                       ? ["amiga-kickstart"]
-                      : [];
+                      : slug === "coleco"
+                        ? ["coleco-bios"]
+                        : slug === "atari"
+                          ? ["a7800-bios"]
+                          : slug === "lynx"
+                            ? ["lynx-boot"]
+                            : [];
     if (slotKeys.length === 0) return;
     for (const slotKey of slotKeys) {
       const bytes =
@@ -9857,6 +10837,23 @@ export class WasmulatorApp {
       const isVert = ev.videoHeight > ev.videoWidth;
       if (isVert !== this.wsActiveVertical) {
         this.wsActiveVertical = isVert;
+        this.rebuildVirtualPad();
+      }
+    } else if (
+      this.systemSlug === "lynx" &&
+      typeof ev.videoWidth === "number" &&
+      typeof ev.videoHeight === "number" &&
+      ev.videoWidth > 0 &&
+      ev.videoHeight > 0
+    ) {
+      const nextOri: "normal" | "left-90" | "right-90" =
+        ev.videoHeight > ev.videoWidth
+          ? this.lynxConfig.orientation === "right-90"
+            ? "right-90"
+            : "left-90"
+          : "normal";
+      if (nextOri !== this.lynxActiveOrientation) {
+        this.lynxActiveOrientation = nextOri;
         this.rebuildVirtualPad();
       }
     }
@@ -10118,6 +11115,15 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "amiga") {
           promptEl.textContent =
             "Drop an .adf floppy or .hdf hard disk image here or click Open ROM";
+        } else if (this.systemSlug === "coleco") {
+          promptEl.textContent =
+            "Drop a .col ColecoVision cartridge ROM here or click Open ROM";
+        } else if (this.systemSlug === "atari") {
+          promptEl.textContent =
+            "Drop an .a26 Atari 2600 or .a78 Atari 7800 cartridge ROM here or click Open ROM";
+        } else if (this.systemSlug === "lynx") {
+          promptEl.textContent =
+            "Drop a .lnx / .lyx / .o Atari Lynx cartridge ROM here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -10260,7 +11266,10 @@ export class WasmulatorApp {
       FmTownsServerConfigPatch &
       McdServerConfigPatch &
       C64ServerConfigPatch &
-      AmigaServerConfigPatch,
+      AmigaServerConfigPatch &
+      ColecoServerConfigPatch &
+      AtariServerConfigPatch &
+      LynxServerConfigPatch,
   ): void {
     if (!this.serverConnected || !this.serverCore) return;
     const patch = sanitizeLocalServerConfigPatch(rawPatch);
@@ -10366,6 +11375,15 @@ export class WasmulatorApp {
       } else if (desc.slug === "amiga") {
         await this.syncServerOpfsFirmware("amiga");
         this.forwardServerConfig(buildAmigaServerConfigPayload(this.amigaConfig));
+      } else if (desc.slug === "coleco") {
+        await this.syncServerOpfsFirmware("coleco");
+        this.forwardServerConfig(buildColecoServerConfigPayload(this.colecoConfig));
+      } else if (desc.slug === "atari") {
+        await this.syncServerOpfsFirmware("atari");
+        this.forwardServerConfig(buildAtariServerConfigPayload(this.atariConfig));
+      } else if (desc.slug === "lynx") {
+        await this.syncServerOpfsFirmware("lynx");
+        this.forwardServerConfig(buildLynxServerConfigPayload(this.lynxConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({
@@ -10440,6 +11458,42 @@ export class WasmulatorApp {
           this.c64Config.joySwap
             ? "C64 Joystick Ports Swapped (Port 1 Primary · Alt+J)."
             : "C64 Joystick Port 2 Primary (Default · Alt+J).",
+          "info",
+          2000,
+        );
+      } else if (action === "lynx-rotate-tate" && !ev.repeat) {
+        ev.preventDefault();
+        const next = cycleLynxOrientation(
+          this.lynxConfig.orientation === "auto"
+            ? this.lynxActiveOrientation
+            : this.lynxConfig.orientation,
+        );
+        this.lynxConfig = resolveLynxRuntimeConfig({ ...this.lynxConfig, orientation: next });
+        this.lynxActiveOrientation = next;
+        void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
+        this.workerClient?.setLynxOrientation(
+          this.lynxConfig.orientation,
+          this.lynxConfig.autoRotateControls,
+        );
+        this.forwardServerConfig({
+          lynxOrientation: this.lynxConfig.orientation,
+          lynxAutoRotateControls: this.lynxConfig.autoRotateControls,
+        });
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          lynxConfig: this.lynxConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+        this.toast.show(
+          `Atari Lynx TATE orientation: ${
+            next === "left-90"
+              ? "Left 90° Vertical (102×160 · Alt+R)"
+              : next === "right-90"
+                ? "Right 90° Vertical (102×160 · Alt+R)"
+                : "Normal Landscape (160×102 · Alt+R)"
+          }.`,
           "info",
           2000,
         );

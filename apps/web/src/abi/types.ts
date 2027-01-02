@@ -28,6 +28,9 @@ export const enum SystemId {
   FmTowns = 24,
   C64 = 25,
   Amiga = 26,
+  Coleco = 27,
+  Atari = 28,
+  Lynx = 29,
   Sega32x = 30,
   Mcd = 31,
 }
@@ -60,7 +63,10 @@ export type SystemSlug =
   | "fmtowns"
   | "mcd"
   | "c64"
-  | "amiga";
+  | "amiga"
+  | "coleco"
+  | "atari"
+  | "lynx";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1764,6 +1770,182 @@ export interface AmigaCowStats {
   readonly totalOverlayBytes: number;
   readonly baseSizeBytes: number;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 21: ColecoVision (`coleco`, SystemId = 27),
+// Atari 2600/7800 (`atari`, SystemId = 28), and Atari Lynx (`lynx`, SystemId = 29)
+// ---------------------------------------------------------------------------
+
+export const COLECO_DISPLAY_WIDTH = 256;
+export const COLECO_DISPLAY_HEIGHT = 192;
+export const COLECO_DISPLAY_OVERSCAN_WIDTH = 288;
+export const COLECO_DISPLAY_OVERSCAN_HEIGHT = 216;
+export const COLECO_DISPLAY_MAX_WIDTH = 288;
+export const COLECO_DISPLAY_MAX_HEIGHT = 216;
+
+/** ColecoVision NTSC native frame rate: `53693175 / 896040 ≈ 59.9227 Hz`. */
+export const COLECO_NTSC_FPS = {
+  num: 53693175,
+  den: 896040,
+} as const;
+
+/** ColecoVision PAL native frame rate: `53203424 / 1070460 ≈ 49.7015 Hz`. */
+export const COLECO_PAL_FPS = {
+  num: 53203424,
+  den: 1070460,
+} as const;
+
+export const COLECO_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  SAVE: 1,
+} as const;
+
+export const COLECO_EEPROM_DEFAULT_SIZE_BYTES = 1024; // 24C08
+export const COLECO_EEPROM_24C256_SIZE_BYTES = 32768; // 24C256
+
+export const COLECO_FIRMWARE_KEYS = ["coleco-bios"] as const;
+export const COLECO_BIOS_SIZE_BYTES = 8192; // 8 KiB OS7 BIOS
+
+export type ColecoRegion = "ntsc" | "pal";
+export type ColecoBiosMode = "auto" | "hle" | "bios";
+export type ColecoControllerMode = "standard" | "super-action" | "roller";
+
+export interface ColecoRuntimeConfig {
+  readonly region: ColecoRegion;
+  readonly sgm: boolean;
+  readonly spriteLimit: boolean;
+  readonly overscanBorder: boolean;
+  readonly biosMode: ColecoBiosMode;
+  readonly controller: ColecoControllerMode;
+}
+
+export const DEFAULT_COLECO_RUNTIME_CONFIG: ColecoRuntimeConfig = {
+  region: "ntsc",
+  sgm: false,
+  spriteLimit: true,
+  overscanBorder: false,
+  biosMode: "auto",
+  controller: "standard",
+};
+
+export const ATARI_2600_DISPLAY_WIDTH = 160;
+export const ATARI_2600_ACTIVE_HEIGHT = 192;
+export const ATARI_2600_NTSC_HEIGHT = 228;
+export const ATARI_2600_PAL_HEIGHT = 256;
+export const ATARI_7800_LOW_WIDTH = 160;
+export const ATARI_7800_HIGH_WIDTH = 320;
+export const ATARI_7800_DISPLAY_HEIGHT = 240;
+export const ATARI_DISPLAY_MAX_WIDTH = 320;
+export const ATARI_DISPLAY_MAX_HEIGHT = 256;
+
+/** Atari 2600/7800 NTSC native frame rate: `60000 / 1001 ≈ 59.94 Hz`. */
+export const ATARI_NTSC_FPS = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+/** Atari 2600/7800 PAL native frame rate: `50 / 1 = 50.00 Hz`. */
+export const ATARI_PAL_FPS = {
+  num: 50,
+  den: 1,
+} as const;
+
+export const ATARI_MEDIA_SLOT = {
+  CARTRIDGE: 0,
+  HSC_NVRAM: 1,
+  SAVEKEY_EEPROM: 2,
+} as const;
+
+export const ATARI_HSC_NVRAM_SIZE_BYTES = 4096; // 4 KiB High Score Cart NVRAM
+export const ATARI_SAVEKEY_EEPROM_SIZE_BYTES = 32768; // 32 KiB 24LC256 SaveKey/AtariVox EEPROM
+
+export const ATARI_FIRMWARE_KEYS = ["a7800-bios"] as const;
+export const ATARI_7800_BIOS_NTSC_SIZE_BYTES = 4096; // 4 KiB NTSC 7800 BIOS
+export const ATARI_7800_BIOS_PAL_SIZE_BYTES = 16384; // 16 KiB PAL 7800 BIOS
+
+export type AtariModel = "auto" | "atari2600" | "atari7800";
+export type AtariActiveModel = "atari2600" | "atari7800";
+export type AtariRegion = "ntsc" | "pal";
+export type AtariControllerMode = "joystick" | "paddle" | "proline";
+export type AtariPokeyMode = "auto" | "off" | "4000" | "0450";
+
+export interface AtariConsoleSwitches {
+  readonly bwMode: boolean;
+  readonly leftDifficultyA: boolean;
+  readonly rightDifficultyA: boolean;
+}
+
+export const DEFAULT_ATARI_CONSOLE_SWITCHES: AtariConsoleSwitches = {
+  bwMode: false,
+  leftDifficultyA: false,
+  rightDifficultyA: false,
+};
+
+export interface AtariRuntimeConfig {
+  readonly model: AtariModel;
+  readonly region: AtariRegion;
+  readonly phosphorBlend: boolean;
+  readonly artifactColors: boolean;
+  readonly controller: AtariControllerMode;
+  readonly pokey: AtariPokeyMode;
+  readonly hscEnabled: boolean;
+}
+
+export const DEFAULT_ATARI_RUNTIME_CONFIG: AtariRuntimeConfig = {
+  model: "auto",
+  region: "ntsc",
+  phosphorBlend: false,
+  artifactColors: false,
+  controller: "joystick",
+  pokey: "auto",
+  hscEnabled: true,
+};
+
+export const LYNX_DISPLAY_WIDTH = 160;
+export const LYNX_DISPLAY_HEIGHT = 102;
+export const LYNX_TATE_DISPLAY_WIDTH = 102;
+export const LYNX_TATE_DISPLAY_HEIGHT = 160;
+export const LYNX_DISPLAY_MAX_WIDTH = 160;
+export const LYNX_DISPLAY_MAX_HEIGHT = 160;
+
+/** Atari Lynx nominal LCD refresh rate (`60 / 1 Hz`; programmable Mikey Timer 2). */
+export const LYNX_FPS = {
+  num: 60,
+  den: 1,
+} as const;
+
+export const LYNX_MEDIA_SLOT = {
+  CART: 0,
+  EEPROM: 1,
+} as const;
+
+export const LYNX_EEPROM_DEFAULT_SIZE_BYTES = 128; // 93C46 (128B .. 93C86 2048B)
+
+export const LYNX_FIRMWARE_KEYS = ["lynx-boot"] as const;
+export const LYNX_BOOT_ROM_SIZE_BYTES = 512; // 512 B optional BYO Boot ROM
+
+export type LynxModel = "lynx1" | "lynx2";
+export type LynxOrientation = "auto" | "normal" | "left-90" | "right-90";
+export type LynxEffectiveOrientation = "normal" | "left-90" | "right-90";
+export type LynxBiosMode = "auto" | "hle" | "bios";
+
+export interface LynxRuntimeConfig {
+  readonly model: LynxModel;
+  readonly orientation: LynxOrientation;
+  readonly autoRotateControls: boolean;
+  readonly lcdColorCorrection: boolean;
+  readonly lcdGrid: boolean;
+  readonly biosMode: LynxBiosMode;
+}
+
+export const DEFAULT_LYNX_RUNTIME_CONFIG: LynxRuntimeConfig = {
+  model: "lynx2",
+  orientation: "auto",
+  autoRotateControls: true,
+  lcdColorCorrection: true,
+  lcdGrid: false,
+  biosMode: "auto",
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -2263,6 +2445,28 @@ export interface CoreInstance {
   setAmigaFloppyTurbo?(enabled: boolean): void;
   setAmigaCd32Pad?(enabled: boolean): void;
   getAmigaCowStats?(): AmigaCowStats | null;
+  setColecoConfig?(config: ColecoRuntimeConfig): void;
+  getColecoConfig?(): ColecoRuntimeConfig;
+  setColecoRegion?(region: ColecoRegion): void;
+  setColecoSgm?(enabled: boolean): void;
+  setColecoVideoOptions?(spriteLimit: boolean, overscanBorder: boolean): void;
+  setColecoBiosMode?(biosMode: ColecoBiosMode): void;
+  setColecoController?(controller: ColecoControllerMode): void;
+  setAtariConfig?(config: AtariRuntimeConfig): void;
+  getAtariConfig?(): AtariRuntimeConfig;
+  getAtariActiveModel?(): AtariActiveModel;
+  setAtariModel?(model: AtariModel): void;
+  setAtariRegion?(region: AtariRegion): void;
+  setAtariVideoOptions?(phosphorBlend: boolean, artifactColors: boolean): void;
+  setAtariController?(controller: AtariControllerMode): void;
+  setAtariPokey?(pokey: AtariPokeyMode): void;
+  setAtariHscEnabled?(enabled: boolean): void;
+  setLynxConfig?(config: LynxRuntimeConfig): void;
+  getLynxConfig?(): LynxRuntimeConfig;
+  setLynxModel?(model: LynxModel): void;
+  setLynxOrientation?(orientation: LynxOrientation, autoRotateControls?: boolean): void;
+  setLynxVideoOptions?(lcdColorCorrection: boolean, lcdGrid: boolean): void;
+  setLynxBiosMode?(biosMode: LynxBiosMode): void;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -2326,6 +2530,9 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "mcd",
   "c64",
   "amiga",
+  "coleco",
+  "atari",
+  "lynx",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -2382,6 +2589,12 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "c64";
     case SystemId.Amiga:
       return "amiga";
+    case SystemId.Coleco:
+      return "coleco";
+    case SystemId.Atari:
+      return "atari";
+    case SystemId.Lynx:
+      return "lynx";
     case SystemId.Sega32x:
       return "32x";
     case SystemId.Mcd:
@@ -2443,6 +2656,12 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.C64;
     case "amiga":
       return SystemId.Amiga;
+    case "coleco":
+      return SystemId.Coleco;
+    case "atari":
+      return SystemId.Atari;
+    case "lynx":
+      return SystemId.Lynx;
     case "32x":
       return SystemId.Sega32x;
     case "mcd":
@@ -2712,6 +2931,29 @@ export function detectSystemFromMedia(
         return "amiga";
       }
     }
+    // Atari 7800 .a78 128-byte header magic ("ATARI7800" at offset 1)
+    if (headerBytes.byteLength >= 10 && asciiMatchAt(headerBytes, 1, "ATARI7800")) {
+      return "atari";
+    }
+    // Atari Lynx .lnx 64-byte header magic ("LYNX" at offset 0) or BLL .o executable (0x80 0x08 + "BS93")
+    if (
+      asciiMatchAt(headerBytes, 0, "LYNX") ||
+      (headerBytes.byteLength >= 10 &&
+        headerBytes[0] === 0x80 &&
+        headerBytes[1] === 0x08 &&
+        asciiMatchAt(headerBytes, 6, "BS93"))
+    ) {
+      return "lynx";
+    }
+    // ColecoVision cartridge header ($AA55 / $55AA at offset 0 on .col/.bin/.rom)
+    if (
+      (lower.endsWith(".col") || lower.endsWith(".bin") || lower.endsWith(".rom")) &&
+      headerBytes.byteLength >= 2 &&
+      ((headerBytes[0] === 0xaa && headerBytes[1] === 0x55) ||
+        (headerBytes[0] === 0x55 && headerBytes[1] === 0xaa))
+    ) {
+      return "coleco";
+    }
   }
 
   if (lower.endsWith(".cso")) return "psp";
@@ -2842,7 +3084,70 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   if (lower.endsWith(".adf")) {
     return "amiga";
   }
+  if (lower.endsWith(".col")) {
+    return "coleco";
+  }
+  if (lower.endsWith(".a26") || lower.endsWith(".a78")) {
+    return "atari";
+  }
+  if (lower.endsWith(".lnx") || lower.endsWith(".lyx") || lower.endsWith(".o")) {
+    return "lynx";
+  }
   return null;
+}
+
+/** Media slot router for ColecoVision (`coleco`): Cartridge (0) vs EEPROM/SRAM Save (1). */
+export function detectColecoMediaSlot(filename: string): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".sav") || lower.endsWith(".eep") || lower.endsWith(".srm")) {
+    return COLECO_MEDIA_SLOT.SAVE;
+  }
+  return COLECO_MEDIA_SLOT.CARTRIDGE;
+}
+
+/**
+ * Media slot router for Atari 2600/7800 (`atari`):
+ * - `.hsc`/`.nv`/`.nvram` -> `HSC_NVRAM` (1)
+ * - `.eep` -> `SAVEKEY_EEPROM` (2)
+ * - `.sav` -> name hint (`savekey`/`vox`/`eep` -> slot 2, `hsc`/`nvram` -> slot 1, else slot 1)
+ * - `.a26`/`.a78`/`.bin` -> `CARTRIDGE` (0).
+ */
+export function detectAtariMediaSlot(
+  filename: string,
+  occupiedSlots?: ReadonlySet<number>,
+): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".hsc") || lower.endsWith(".nv") || lower.endsWith(".nvram")) {
+    return ATARI_MEDIA_SLOT.HSC_NVRAM;
+  }
+  if (lower.endsWith(".eep")) {
+    return ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+  }
+  if (lower.endsWith(".sav")) {
+    if (/(?:^|[._-])(?:savekey|atarivox|vox|eep|eeprom)(?:[._-]|$)/.test(lower)) {
+      return ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+    }
+    if (/(?:^|[._-])(?:hsc|highscore|nv|nvram)(?:[._-]|$)/.test(lower)) {
+      return ATARI_MEDIA_SLOT.HSC_NVRAM;
+    }
+    if (
+      occupiedSlots?.has(ATARI_MEDIA_SLOT.HSC_NVRAM) &&
+      !occupiedSlots.has(ATARI_MEDIA_SLOT.SAVEKEY_EEPROM)
+    ) {
+      return ATARI_MEDIA_SLOT.SAVEKEY_EEPROM;
+    }
+    return ATARI_MEDIA_SLOT.HSC_NVRAM;
+  }
+  return ATARI_MEDIA_SLOT.CARTRIDGE;
+}
+
+/** Media slot router for Atari Lynx (`lynx`): Cartridge (0) vs Serial EEPROM (1). */
+export function detectLynxMediaSlot(filename: string): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".eep") || lower.endsWith(".sav")) {
+    return LYNX_MEDIA_SLOT.EEPROM;
+  }
+  return LYNX_MEDIA_SLOT.CART;
 }
 
 /**
@@ -3321,6 +3626,15 @@ export function detectMediaSlotForFilename(
   }
   if (slug === "amiga") {
     return detectAmigaMediaSlot(filename, occupiedSlots);
+  }
+  if (slug === "coleco") {
+    return detectColecoMediaSlot(filename);
+  }
+  if (slug === "atari") {
+    return detectAtariMediaSlot(filename, occupiedSlots);
+  }
+  if (slug === "lynx") {
+    return detectLynxMediaSlot(filename);
   }
   return 0;
 }

@@ -6,7 +6,9 @@
 
 import {
   AMIGA_MEDIA_SLOT,
+  ATARI_MEDIA_SLOT,
   C64_MEDIA_SLOT,
+  COLECO_MEDIA_SLOT,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DEFAULT_MSX_EXPANSION_AUDIO,
@@ -16,6 +18,7 @@ import {
   FMTOWNS_RAM_SIZES_MB,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  LYNX_MEDIA_SLOT,
   MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
@@ -39,10 +42,15 @@ import {
   type AmigaModel,
   type AmigaRegion,
   type AmigaRuntimeConfig,
+  type AtariModel,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
   type CassetteStatus,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CpsBoardProfile,
   type CpsRegion,
   type CpsRotation,
@@ -61,6 +69,9 @@ import {
   type FmTownsRuntimeConfig,
   type FmTownsScanlineMode,
   type GbHardwareProfile,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdPadMode,
   type McdRegion,
   type McdRuntimeConfig,
@@ -118,7 +129,9 @@ import { getFirmwareSlotSizeHint } from "../firmware-registry.js";
 import {
   formatAmigaCowStatsSummary,
   formatAmigaFirmwareStatus,
+  formatAtariFirmwareStatus,
   formatC64FirmwareStatus,
+  formatColecoFirmwareStatus,
   formatDcFirmwareStatus,
   formatDosCowStatsSummary,
   formatDosFirmwareStatus,
@@ -126,6 +139,7 @@ import {
   formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatLynxFirmwareStatus,
   formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
@@ -213,6 +227,9 @@ export interface StoragePanelState {
   amigaConfig?: AmigaRuntimeConfig | null;
   amigaCowStats?: AmigaCowStats | null;
   amigaCowReadOnly?: boolean;
+  colecoConfig?: ColecoRuntimeConfig | null;
+  atariConfig?: AtariRuntimeConfig | null;
+  lynxConfig?: LynxRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -319,6 +336,9 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isMcd = this.state.systemSlug === "mcd";
     const isC64 = this.state.systemSlug === "c64";
     const isAmiga = this.state.systemSlug === "amiga";
+    const isColeco = this.state.systemSlug === "coleco";
+    const isAtari = this.state.systemSlug === "atari";
+    const isLynx = this.state.systemSlug === "lynx";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -387,6 +407,15 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const amigaFwStatus = isAmiga
       ? formatAmigaFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const colecoFwStatus = isColeco
+      ? formatColecoFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const atariFwStatus = isAtari
+      ? formatAtariFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const lynxFwStatus = isLynx
+      ? formatLynxFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -1312,6 +1341,101 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const colecoRegionVal = this.state.colecoConfig?.region ?? "ntsc";
+    const colecoSgmVal = this.state.colecoConfig?.sgm ?? false;
+    const colecoConfigHtml =
+      isColeco && colecoFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="coleco-config-card">
+            <h4>ColecoVision Profile, SGM &amp; EEPROM Persistence</h4>
+            <div class="wmul-field">
+              <label for="wmul-coleco-storage-region">Video Standard</label>
+              <select id="wmul-coleco-storage-region" class="wmul-select" data-el="coleco-storage-region">
+                <option value="ntsc" ${colecoRegionVal === "ntsc" ? "selected" : ""}>NTSC (TMS9928A · 59.92 Hz)</option>
+                <option value="pal" ${colecoRegionVal === "pal" ? "selected" : ""}>PAL (TMS9929A · 49.70 Hz)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="coleco-storage-sgm" ${colecoSgmVal ? "checked" : ""} />
+              <span>Super Game Module (32 KiB RAM + AY-3-8910)</span>
+            </label>
+            <div class="wmul-hle-badge wmul-hle-badge--${colecoFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="coleco-hle-badge" role="status">
+              ${escapeHtml(colecoFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(colecoFwStatus.noticeText)}</p>
+            <p class="wmul-hint">MegaCart EEPROM / battery saves (<code>.eep</code>) persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock protection.</p>
+          </div>
+        `
+        : "";
+
+    const atariModelVal = this.state.atariConfig?.model ?? "auto";
+    const atariRegionVal = this.state.atariConfig?.region ?? "ntsc";
+    const atariHscVal = this.state.atariConfig?.hscEnabled ?? true;
+    const atariConfigHtml =
+      isAtari && atariFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="atari-config-card">
+            <h4>Atari 2600 / 7800 Hardware, High Score Cart &amp; SaveKey</h4>
+            <div class="wmul-field">
+              <label for="wmul-atari-storage-model">Console Model</label>
+              <select id="wmul-atari-storage-model" class="wmul-select" data-el="atari-storage-model">
+                <option value="auto" ${atariModelVal === "auto" ? "selected" : ""}>Auto (.a26 → 2600 / .a78 → 7800)</option>
+                <option value="atari2600" ${atariModelVal === "atari2600" ? "selected" : ""}>Atari 2600 (VCS)</option>
+                <option value="atari7800" ${atariModelVal === "atari7800" ? "selected" : ""}>Atari 7800 (ProSystem)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-atari-storage-region">Video Region</label>
+              <select id="wmul-atari-storage-region" class="wmul-select" data-el="atari-storage-region">
+                <option value="ntsc" ${atariRegionVal === "ntsc" ? "selected" : ""}>NTSC (59.94 Hz)</option>
+                <option value="pal" ${atariRegionVal === "pal" ? "selected" : ""}>PAL (50.00 Hz)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="atari-storage-hsc" ${atariHscVal ? "checked" : ""} />
+              <span>7800 High Score Cartridge (4 KiB Global OPFS NVRAM)</span>
+            </label>
+            <div class="wmul-hle-badge wmul-hle-badge--${atariFwStatus.mode === "direct-boot" ? "hle" : "lle-all"}" data-el="atari-hle-badge" role="status">
+              ${escapeHtml(atariFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(atariFwStatus.noticeText)}</p>
+            <p class="wmul-hint">7800 High Score Cart 4 KiB NVRAM (<code>atari-hsc.nv</code>) and 2600/7800 SaveKey / AtariVox 32 KiB EEPROM persist automatically to OPFS with multi-tab lock protection.</p>
+          </div>
+        `
+        : "";
+
+    const lynxModelVal = this.state.lynxConfig?.model ?? "lynx2";
+    const lynxOrientationVal = this.state.lynxConfig?.orientation ?? "auto";
+    const lynxConfigHtml =
+      isLynx && lynxFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="lynx-config-card">
+            <h4>Atari Lynx Model, TATE &amp; 93Cxx EEPROM Persistence</h4>
+            <div class="wmul-field">
+              <label for="wmul-lynx-storage-model">Hardware Model</label>
+              <select id="wmul-lynx-storage-model" class="wmul-select" data-el="lynx-storage-model">
+                <option value="lynx2" ${lynxModelVal === "lynx2" ? "selected" : ""}>Atari Lynx II (Stereo)</option>
+                <option value="lynx1" ${lynxModelVal === "lynx1" ? "selected" : ""}>Atari Lynx I (Mono)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-lynx-storage-orientation">TATE Orientation</label>
+              <select id="wmul-lynx-storage-orientation" class="wmul-select" data-el="lynx-storage-orientation">
+                <option value="auto" ${lynxOrientationVal === "auto" ? "selected" : ""}>Auto (.lnx Header Byte 58)</option>
+                <option value="normal" ${lynxOrientationVal === "normal" ? "selected" : ""}>Normal Landscape (160×102)</option>
+                <option value="left-90" ${lynxOrientationVal === "left-90" ? "selected" : ""}>TATE Left-90 (102×160)</option>
+                <option value="right-90" ${lynxOrientationVal === "right-90" ? "selected" : ""}>TATE Right-90 (102×160)</option>
+              </select>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${lynxFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="lynx-hle-badge" role="status">
+              ${escapeHtml(lynxFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(lynxFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Cartridge 93C46/93C56/93C66/93C76/93C86 EEPROM saves (<code>.eep</code>) persist automatically to OPFS with 2s debounced flush &amp; multi-tab lock guard.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -1365,7 +1489,13 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isMcd &&
                     (slot.slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL ||
                       slot.slotId === MCD_MEDIA_SLOT.BRAM_CART)) ||
-                  (isC64 && slot.slotId === C64_MEDIA_SLOT.EASYFLASH && Boolean(this.state.mediaName)));
+                  (isC64 && slot.slotId === C64_MEDIA_SLOT.EASYFLASH && Boolean(this.state.mediaName)) ||
+                  (isColeco && slot.slotId === COLECO_MEDIA_SLOT.SAVE && Boolean(this.state.mediaName)) ||
+                  (isAtari &&
+                    (slot.slotId === ATARI_MEDIA_SLOT.HSC_NVRAM ||
+                      (slot.slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM &&
+                        Boolean(this.state.mediaName)))) ||
+                  (isLynx && slot.slotId === LYNX_MEDIA_SLOT.EEPROM && Boolean(this.state.mediaName)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -1445,6 +1575,21 @@ export class WmulStoragePanelElement extends HTMLElement {
                                                                     slot.slotId === C64_MEDIA_SLOT.EASYFLASH &&
                                                                     this.state.mediaName
                                                                   ? `Auto OPFS EasyFlash Flash Save (.ef/.sav)`
+                                                                  : isColeco &&
+                                                                      slot.slotId === COLECO_MEDIA_SLOT.SAVE &&
+                                                                      this.state.mediaName
+                                                                    ? `Auto OPFS ColecoVision EEPROM / MegaCart Save (.eep)`
+                                                                    : isAtari &&
+                                                                        slot.slotId === ATARI_MEDIA_SLOT.HSC_NVRAM
+                                                                      ? `Auto OPFS 4 KiB High Score Cart NVRAM (atari-hsc.nv)`
+                                                                      : isAtari &&
+                                                                          slot.slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM &&
+                                                                          this.state.mediaName
+                                                                        ? `Auto OPFS 32 KiB SaveKey / AtariVox EEPROM (.eep)`
+                                                                        : isLynx &&
+                                                                            slot.slotId === LYNX_MEDIA_SLOT.EEPROM &&
+                                                                            this.state.mediaName
+                                                                          ? `Auto OPFS Lynx 93Cxx Cartridge EEPROM (.eep)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1899,6 +2044,36 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const colecoFwNoticeHtml =
+      isColeco && colecoFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${colecoFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="coleco-fw-hle-notice" role="status">
+            ${escapeHtml(colecoFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(colecoFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const atariFwNoticeHtml =
+      isAtari && atariFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${atariFwStatus.mode === "direct-boot" ? "hle" : "lle-all"}" data-el="atari-fw-hle-notice" role="status">
+            ${escapeHtml(atariFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(atariFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const lynxFwNoticeHtml =
+      isLynx && lynxFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${lynxFwStatus.mode === "hle" ? "hle" : "lle-all"}" data-el="lynx-fw-hle-notice" role="status">
+            ${escapeHtml(lynxFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(lynxFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1965,6 +2140,9 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${mcdConfigHtml}
         ${c64ConfigHtml}
         ${amigaConfigHtml}
+        ${colecoConfigHtml}
+        ${atariConfigHtml}
+        ${lynxConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -2017,6 +2195,9 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${mcdFwNoticeHtml}
         ${c64FwNoticeHtml}
         ${amigaFwNoticeHtml}
+        ${colecoFwNoticeHtml}
+        ${atariFwNoticeHtml}
+        ${lynxFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -2361,6 +2542,41 @@ export class WmulStoragePanelElement extends HTMLElement {
     this.querySelector<HTMLInputElement>('[data-el="amiga-storage-floppy-turbo"]')?.addEventListener("change", (ev) => {
       const enabled = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:amiga-floppy-turbo-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="coleco-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as ColecoRegion;
+      this.emit("wmul:coleco-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="coleco-storage-sgm"]')?.addEventListener("change", (ev) => {
+      const sgm = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:coleco-sgm-change", { sgm });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-storage-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as AtariModel;
+      this.emit("wmul:atari-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="atari-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as AtariRegion;
+      this.emit("wmul:atari-region-change", { region });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="atari-storage-hsc"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:atari-hsc-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-storage-model"]')?.addEventListener("change", (ev) => {
+      const model = (ev.target as HTMLSelectElement).value as LynxModel;
+      this.emit("wmul:lynx-model-change", { model });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="lynx-storage-orientation"]')?.addEventListener("change", (ev) => {
+      const orientation = (ev.target as HTMLSelectElement).value as LynxOrientation;
+      this.emit("wmul:lynx-orientation-change", { orientation });
     });
 
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {

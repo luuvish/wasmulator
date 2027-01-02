@@ -111,7 +111,13 @@ export class WmulCheatPanelElement extends HTMLElement {
                                           ? "Run a search to inspect live C64 64 KiB Main RAM ($0000–$FFFF; supports RAM:AAAA:VV & POKE <addr>,<val>; mock core stores P1 X/Y at $0000/$0001)."
                                           : this.systemSlug === "amiga"
                                             ? "Run a search to inspect live Amiga Chip ($000000–$1FFFFF), Fast ($200000–$9FFFFF), & Slow ($C00000–$D7FFFF) RAM (CHIP:/FAST:/SLOW:/24-bit AR; mock core stores P1 X/Y at $000000/$000001)."
-                                            : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                                            : this.systemSlug === "coleco"
+                                              ? "Run a search to inspect live ColecoVision Z80 RAM ($6000–$7FFF base 1 KiB + optional 32 KiB SGM; supports RAM:/SGM:AAAA:VV & ROM:AAAA:VV[:CC]; mock core stores P1 X/Y at $0000/$0001)."
+                                              : this.systemSlug === "atari"
+                                                ? "Run a search to inspect live Atari 2600 RIOT (128B $0080–$00FF) / 7800 Work RAM (4 KiB $1800–$27FF) & Cart RAM (CART:/EXRAM:AAAA:VV; mock core stores P1 X/Y at $0000/$0001)."
+                                                : this.systemSlug === "lynx"
+                                                  ? "Run a search to inspect live Atari Lynx 64 KiB 65SC02 Main RAM ($0000–$FFFF; supports AAAA:VV, RAM:AAAA:VV, & ROM:AAAAAA:VV[:CC]; mock core stores P1 X/Y at $0000/$0001)."
+                                                  : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
       this.systemSlug === "x68k" ||

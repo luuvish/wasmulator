@@ -128,7 +128,13 @@ export class WmulToolbarElement extends HTMLElement {
                                               ? "Commodore 64"
                                               : slug === "amiga"
                                                 ? "Amiga 500 / 1200"
-                                                : slug.toUpperCase();
+                                                : slug === "coleco"
+                                                  ? "ColecoVision"
+                                                  : slug === "atari"
+                                                    ? "Atari 2600 / 7800"
+                                                    : slug === "lynx"
+                                                      ? "Atari Lynx"
+                                                      : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 
@@ -415,7 +421,11 @@ export class WmulToolbarElement extends HTMLElement {
                         ? "Lock Commodore 1351 Mouse (Pointer Lock)"
                         : this.state.systemSlug === "amiga"
                           ? "Lock Amiga Bus Mouse (Pointer Lock)"
-                          : "Lock Mouse (Pointer Lock)";
+                          : this.state.systemSlug === "coleco"
+                            ? "Lock ColecoVision Roller / Spinner (Pointer Lock)"
+                            : this.state.systemSlug === "atari"
+                              ? "Lock Atari Analog Paddle Pointer (Pointer Lock)"
+                              : "Lock Mouse (Pointer Lock)";
     }
 
     const isNds = this.state.systemSlug === "nds";

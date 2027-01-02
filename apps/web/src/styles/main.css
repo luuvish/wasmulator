@@ -899,6 +899,66 @@ body {
   border-color: #ffffff;
 }
 
+.vpad-coleco-keypad-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.vpad-coleco-keypad {
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(15, 21, 32, 0.9);
+  border: 1px solid rgba(159, 176, 197, 0.45);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.vpad-keypad-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  gap: 4px;
+}
+
+.vpad-keypad-key {
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid rgba(159, 176, 197, 0.5);
+  background: rgba(22, 31, 46, 0.9);
+  color: var(--text-0);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.vpad-keypad-key.is-pressed {
+  background: var(--accent);
+  border-color: #ffffff;
+}
+
+.vpad-lynx--left90 .vpad-dpad,
+.vpad-lynx--right90 .vpad-dpad,
+.vpad-lynx--left90 .vpad-actions,
+.vpad-lynx--right90 .vpad-actions {
+  flex: 0 1 124px;
+  max-width: 28vw;
+}
+
+.vpad-lynx--left90 .vpad-center,
+.vpad-lynx--right90 .vpad-center {
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wmul-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 6px;
+}
+
 /* Toasts */
 .wmul-toast-stack {
   position: fixed;

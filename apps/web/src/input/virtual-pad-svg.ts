@@ -6,6 +6,10 @@
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
 import type {
+  AtariActiveModel,
+  AtariControllerMode,
+  ColecoControllerMode,
+  LynxEffectiveOrientation,
   McdPadMode,
   MdPadMode,
   NeoGeoMachineMode,
@@ -28,6 +32,11 @@ export interface VirtualPadOptions {
   readonly neogeoMachineMode?: NeoGeoMachineMode;
   readonly wsVertical?: boolean;
   readonly amigaCd32Pad?: boolean;
+  readonly colecoController?: ColecoControllerMode;
+  readonly colecoKeypadOpen?: boolean;
+  readonly atariController?: AtariControllerMode;
+  readonly atariActiveModel?: AtariActiveModel;
+  readonly lynxOrientation?: LynxEffectiveOrientation;
 }
 
 export interface VirtualPadHitRect {
@@ -76,6 +85,8 @@ export interface VirtualPadLayout {
   readonly octagonalGate?: boolean;
   readonly dpadStyle?: "cross" | "thumbstick-8way";
   readonly adaptiveClass?: string;
+  readonly hasColecoKeypad?: boolean;
+  readonly colecoKeypadOpen?: boolean;
   readonly primaryDpad?: VirtualPadDpadSpec;
   readonly secondaryDpad?: VirtualPadDpadSpec;
   readonly actionButtons: readonly VirtualPadButtonSpec[];
@@ -369,6 +380,107 @@ export function deriveVirtualPadLayout(
     };
   }
 
+  if (descriptor.slug === "coleco") {
+    const isSuperAction = options?.colecoController === "super-action";
+    const actionButtons: VirtualPadButtonSpec[] = isSuperAction
+      ? [
+          { id: "FIRE_PURPLE", label: "PUR", cx: 80, cy: 34, r: 20 },
+          { id: "FIRE_L", label: "L-F", cx: 34, cy: 86, r: 22 },
+          { id: "FIRE_R", label: "R-F", cx: 126, cy: 86, r: 22 },
+          { id: "FIRE_BLUE", label: "BLU", cx: 80, cy: 128, r: 20 },
+        ]
+      : [
+          { id: "FIRE_L", label: "FIRE L", cx: 50, cy: 98, r: 26 },
+          { id: "FIRE_R", label: "FIRE R", cx: 116, cy: 64, r: 26 },
+        ];
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      hasColecoKeypad: true,
+      colecoKeypadOpen: Boolean(options?.colecoKeypadOpen),
+      actionButtons,
+      centerButtons: [],
+    };
+  }
+
+  if (descriptor.slug === "atari") {
+    const ctrl = options?.atariController ?? "joystick";
+    const is7800 = options?.atariActiveModel === "atari7800";
+    if (ctrl === "paddle") {
+      return {
+        systemName: descriptor.displayName,
+        hasShoulders: false,
+        hasL2R2: false,
+        shoulderLeftId: "L",
+        shoulderRightId: "R",
+        hasAnalogStick: true,
+        hasRightAnalogStick: false,
+        actionButtons: [
+          { id: "B", label: "P2", cx: 50, cy: 98, r: 24 },
+          { id: "A", label: "FIRE", cx: 114, cy: 66, r: 28 },
+        ],
+        centerButtons: ["SELECT", "START"],
+      };
+    }
+    if (ctrl === "proline" || is7800) {
+      return {
+        systemName: descriptor.displayName,
+        hasShoulders: false,
+        hasL2R2: false,
+        shoulderLeftId: "L",
+        shoulderRightId: "R",
+        hasAnalogStick: false,
+        hasRightAnalogStick: false,
+        actionButtons: [
+          { id: "A", label: "L-F", cx: 52, cy: 96, r: 26 },
+          { id: "B", label: "R-F", cx: 118, cy: 66, r: 26 },
+        ],
+        centerButtons: ["SELECT", "START"],
+      };
+    }
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [{ id: "A", label: "FIRE", cx: 92, cy: 80, r: 34 }],
+      centerButtons: ["SELECT", "START"],
+    };
+  }
+
+  if (descriptor.slug === "lynx") {
+    const ori = options?.lynxOrientation ?? "normal";
+    const adaptiveClass =
+      ori === "left-90"
+        ? "vpad-lynx--left90"
+        : ori === "right-90"
+          ? "vpad-lynx--right90"
+          : "vpad-lynx--normal";
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      adaptiveClass,
+      actionButtons: [
+        { id: "B", label: "B", cx: 52, cy: 96, r: 26 },
+        { id: "A", label: "A", cx: 118, cy: 66, r: 28 },
+      ],
+      centerButtons: ["OPT1", "PAUSE", "OPT2"],
+    };
+  }
+
   const isMd =
     descriptor.slug === "md" ||
     descriptor.slug === "32x" ||
@@ -642,14 +754,52 @@ export function renderVirtualPadSvgMarkup(
             ? "HOME"
             : b === "HOLD"
               ? "HOLD"
-              : b === "PAUSE"
-                ? options?.smsProfile === "game-gear"
-                  ? "START"
-                  : "PAUSE/START"
-                : b;
+              : b === "START" && descriptor.slug === "atari"
+                ? options?.atariActiveModel === "atari7800"
+                  ? "PAUSE"
+                  : "RESET"
+                : b === "PAUSE"
+                  ? descriptor.slug === "lynx"
+                    ? "PAUSE"
+                    : options?.smsProfile === "game-gear"
+                      ? "START"
+                      : "PAUSE/START"
+                  : b;
       return `<button type="button" class="vpad-pill" data-btn="${b}" aria-label="${label}">${label}</button>`;
     })
     .join("");
+
+  const colecoKeypadKeys: ReadonlyArray<readonly [string, string]> = [
+    ["KEY_1", "1"],
+    ["KEY_2", "2"],
+    ["KEY_3", "3"],
+    ["KEY_4", "4"],
+    ["KEY_5", "5"],
+    ["KEY_6", "6"],
+    ["KEY_7", "7"],
+    ["KEY_8", "8"],
+    ["KEY_9", "9"],
+    ["KEY_STAR", "*"],
+    ["KEY_0", "0"],
+    ["KEY_HASH", "#"],
+  ];
+
+  const colecoKeypadDrawerHtml = layout.hasColecoKeypad
+    ? `
+      <div class="vpad-coleco-keypad-wrap">
+        <div class="vpad-coleco-keypad" data-el="coleco-keypad-drawer"${layout.colecoKeypadOpen ? "" : " hidden"}>
+          <div class="vpad-keypad-grid" role="group" aria-label="ColecoVision 12-Key Numeric Keypad">
+            ${colecoKeypadKeys
+              .map(
+                ([btnId, keyLabel]) =>
+                  `<button type="button" class="vpad-keypad-key" data-btn="${btnId}" aria-label="Keypad ${keyLabel}">${keyLabel}</button>`,
+              )
+              .join("")}
+          </div>
+        </div>
+        <button type="button" class="vpad-pill${layout.colecoKeypadOpen ? " is-pressed" : ""}" data-vpad-toggle="coleco-keypad" aria-expanded="${layout.colecoKeypadOpen ? "true" : "false"}" aria-label="Toggle 12-Key Numeric Keypad">12-Key</button>
+      </div>`
+    : "";
 
   const renderDpadSvg = (
     spec: VirtualPadDpadSpec,
@@ -744,7 +894,7 @@ export function renderVirtualPadSvgMarkup(
         ${secondaryLeftDpadSvg}
         ${analogStickSvg}
       </div>
-      <div class="vpad-center">${centerHtml}</div>
+      <div class="vpad-center">${centerHtml}${colecoKeypadDrawerHtml}</div>
       <div class="vpad-right-cluster">
         ${secondaryRightDpadSvg}
         ${rightAnalogStickSvg}
@@ -858,6 +1008,21 @@ export function bindVirtualPadPointerEvents(
   };
 
   const onDown = (ev: PointerEvent): void => {
+    if (ev.target instanceof Element) {
+      const toggleBtn = ev.target.closest<HTMLElement>('[data-vpad-toggle="coleco-keypad"]');
+      if (toggleBtn) {
+        ev.preventDefault();
+        const drawer = container.querySelector<HTMLElement>('[data-el="coleco-keypad-drawer"]');
+        if (drawer) {
+          drawer.hidden = !drawer.hidden;
+          const open = !drawer.hidden;
+          toggleBtn.classList.toggle("is-pressed", open);
+          toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        }
+        return;
+      }
+    }
+
     if (isInsideEl(ev.target, stickEl, "vpad-stick") && stickEl && stickPointerId === null) {
       ev.preventDefault();
       stickPointerId = ev.pointerId;

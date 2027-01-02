@@ -11,11 +11,21 @@ import type {
   AmigaRegion,
   AmigaRuntimeConfig,
   AmigaSlowRamKb,
+  AtariActiveModel,
+  AtariControllerMode,
+  AtariModel,
+  AtariPokeyMode,
+  AtariRegion,
+  AtariRuntimeConfig,
   C64Region,
   C64RuntimeConfig,
   C64SidModel,
   CassetteStatus,
   CheatEntry,
+  ColecoBiosMode,
+  ColecoControllerMode,
+  ColecoRegion,
+  ColecoRuntimeConfig,
   CpsBoardProfile,
   CpsPlayers,
   CpsRegion,
@@ -45,6 +55,10 @@ import type {
   GbaRuntimeConfig,
   GbaVideoOptions,
   InterlaceField,
+  LynxBiosMode,
+  LynxModel,
+  LynxOrientation,
+  LynxRuntimeConfig,
   McdPadMode,
   McdRegion,
   McdRuntimeConfig,
@@ -415,6 +429,24 @@ export type MainToWorkerMessage =
   | { type: "amiga-import-cow-overlay"; slotId: number; bytes: Uint8Array }
   | { type: "amiga-reset-cow-overlay"; slotId: number; imageName?: string }
   | { type: "set-amiga-telemetry-active"; active: boolean }
+  | { type: "set-coleco-config"; config: ColecoRuntimeConfig }
+  | { type: "set-coleco-region"; region: ColecoRegion }
+  | { type: "set-coleco-sgm"; enabled: boolean }
+  | { type: "set-coleco-video-options"; spriteLimit: boolean; overscanBorder: boolean }
+  | { type: "set-coleco-bios-mode"; biosMode: ColecoBiosMode }
+  | { type: "set-coleco-controller"; controller: ColecoControllerMode }
+  | { type: "set-atari-config"; config: AtariRuntimeConfig }
+  | { type: "set-atari-model"; model: AtariModel }
+  | { type: "set-atari-region"; region: AtariRegion }
+  | { type: "set-atari-video-options"; phosphorBlend: boolean; artifactColors: boolean }
+  | { type: "set-atari-controller"; controller: AtariControllerMode }
+  | { type: "set-atari-pokey"; pokey: AtariPokeyMode }
+  | { type: "set-atari-hsc-enabled"; enabled: boolean }
+  | { type: "set-lynx-config"; config: LynxRuntimeConfig }
+  | { type: "set-lynx-model"; model: LynxModel }
+  | { type: "set-lynx-orientation"; orientation: LynxOrientation; autoRotateControls?: boolean }
+  | { type: "set-lynx-video-options"; lcdColorCorrection: boolean; lcdGrid: boolean }
+  | { type: "set-lynx-bios-mode"; biosMode: LynxBiosMode }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -515,6 +547,10 @@ export type WorkerToMainMessage =
       c64Config?: C64RuntimeConfig;
       amigaConfig?: AmigaRuntimeConfig;
       amigaCowStats?: AmigaCowStats | null;
+      colecoConfig?: ColecoRuntimeConfig;
+      atariConfig?: AtariRuntimeConfig;
+      atariActiveModel?: AtariActiveModel;
+      lynxConfig?: LynxRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -1183,6 +1219,123 @@ export type WorkerToMainMessage =
   | {
       type: "amiga-cow-stats";
       stats: AmigaCowStats;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-config-updated";
+      config: ColecoRuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-region-updated";
+      region: ColecoRegion;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-sgm-updated";
+      enabled: boolean;
+      displayName: string;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-video-options-updated";
+      spriteLimit: boolean;
+      overscanBorder: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-bios-mode-updated";
+      biosMode: ColecoBiosMode;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "coleco-controller-updated";
+      controller: ColecoControllerMode;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-config-updated";
+      config: AtariRuntimeConfig;
+      activeModel: AtariActiveModel;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-model-updated";
+      model: AtariModel;
+      activeModel: AtariActiveModel;
+      displayName: string;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-region-updated";
+      region: AtariRegion;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-video-options-updated";
+      phosphorBlend: boolean;
+      artifactColors: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-controller-updated";
+      controller: AtariControllerMode;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-pokey-updated";
+      pokey: AtariPokeyMode;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "atari-hsc-enabled-updated";
+      enabled: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "lynx-config-updated";
+      config: LynxRuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "lynx-model-updated";
+      model: LynxModel;
+      displayName: string;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "lynx-orientation-updated";
+      orientation: LynxOrientation;
+      autoRotateControls: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "lynx-video-options-updated";
+      lcdColorCorrection: boolean;
+      lcdGrid: boolean;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "lynx-bios-mode-updated";
+      biosMode: LynxBiosMode;
       rewindStats?: RewindStats;
     }
   | {

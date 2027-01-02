@@ -9,7 +9,9 @@ import {
   cloneGbDmgPalette,
   packGbDmgPaletteRgb12,
   resolveAmigaNativeFps,
+  resolveAtariNativeFps,
   resolveC64NativeFps,
+  resolveColecoNativeFps,
   resolveDcNativeFps,
   resolveGbDmgPalette,
   resolveMcdNativeFps,
@@ -19,10 +21,13 @@ import {
 } from "../renderer/calibration.js";
 import {
   validateAmigaFirmwareBytes,
+  validateAtariFirmwareBytes,
   validateC64FirmwareBytes,
+  validateColecoFirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
+  validateLynxFirmwareBytes,
   validateGbBootRomBytes,
   validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
@@ -40,10 +45,13 @@ import {
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
   amigaProfileDisplayName,
+  atariProfileDisplayName,
   c64ProfileDisplayName,
+  colecoProfileDisplayName,
   createSystemDescriptor,
   dosProfileDisplayName,
   fmtownsProfileDisplayName,
+  lynxProfileDisplayName,
   MockCore,
   msxProfileDisplayName,
   pc88ProfileDisplayName,
@@ -53,19 +61,24 @@ import {
 } from "./mock-core.js";
 import {
   AMIGA_MEDIA_SLOT,
+  ATARI_MEDIA_SLOT,
   C64_MEDIA_SLOT,
+  COLECO_MEDIA_SLOT,
   createZeroRumbleState,
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DEFAULT_AMIGA_A1200_CONFIG,
   DEFAULT_AMIGA_A500_CONFIG,
   DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_ATARI_RUNTIME_CONFIG,
   DEFAULT_C64_RUNTIME_CONFIG,
+  DEFAULT_COLECO_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_DOS_RUNTIME_CONFIG,
   DEFAULT_FMTOWNS_RUNTIME_CONFIG,
+  DEFAULT_LYNX_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MCD_RUNTIME_CONFIG,
   DEFAULT_MCD_VIDEO_OPTIONS,
@@ -101,6 +114,7 @@ import {
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  LYNX_MEDIA_SLOT,
   MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MD_NTSC_FPS,
@@ -150,11 +164,21 @@ import {
   type AmigaRegion,
   type AmigaRuntimeConfig,
   type AmigaSlowRamKb,
+  type AtariActiveModel,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariPokeyMode,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
+  type ColecoBiosMode,
+  type ColecoControllerMode,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CoreInstance,
   type CpsBoardProfile,
   type CpsPlayers,
@@ -187,6 +211,10 @@ import {
   type GbaVideoOptions,
   type InputPortDescriptor,
   type KeyboardLayoutId,
+  type LynxBiosMode,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdPadMode,
   type McdRegion,
   type McdRuntimeConfig,
@@ -568,6 +596,53 @@ export interface WasmBridgeMachineInstance {
   set_amiga_cd32_pad?(enabled: boolean): void;
   amiga_media_slot_dirty?(slotId: number): boolean;
   amiga_cow_stats_json?(): string;
+  set_coleco_config?(
+    region: string,
+    sgm: boolean,
+    spriteLimit: boolean,
+    overscanBorder: boolean,
+    biosMode: string,
+    controller: string,
+  ): void;
+  set_coleco_region?(region: string): void;
+  set_coleco_sgm?(enabled: boolean): void;
+  set_coleco_video_options?(spriteLimit: boolean, overscanBorder: boolean): void;
+  set_coleco_bios_mode?(biosMode: string): void;
+  set_coleco_controller?(controller: string): void;
+  coleco_config_json?(): string;
+  coleco_media_slot_dirty?(slotId: number): boolean;
+  set_atari_config?(
+    model: string,
+    region: string,
+    phosphorBlend: boolean,
+    artifactColors: boolean,
+    controller: string,
+    pokey: string,
+    hscEnabled: boolean,
+  ): void;
+  set_atari_model?(model: string): void;
+  set_atari_region?(region: string): void;
+  set_atari_video_options?(phosphorBlend: boolean, artifactColors: boolean): void;
+  set_atari_controller?(controller: string): void;
+  set_atari_pokey?(pokey: string): void;
+  set_atari_hsc_enabled?(enabled: boolean): void;
+  atari_active_model?(): string;
+  atari_config_json?(): string;
+  atari_media_slot_dirty?(slotId: number): boolean;
+  set_lynx_config?(
+    model: string,
+    orientation: string,
+    autoRotateControls: boolean,
+    lcdColorCorrection: boolean,
+    lcdGrid: boolean,
+    biosMode: string,
+  ): void;
+  set_lynx_model?(model: string): void;
+  set_lynx_orientation?(orientation: string, autoRotateControls: boolean): void;
+  set_lynx_video_options?(lcdColorCorrection: boolean, lcdGrid: boolean): void;
+  set_lynx_bios_mode?(biosMode: string): void;
+  video_options_json?(): string;
+  lynx_media_slot_dirty?(slotId: number): boolean;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -730,7 +805,10 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "c64-kernal" ||
     key === "c64-basic" ||
     key === "c64-1541" ||
-    key === "amiga-kickstart"
+    key === "amiga-kickstart" ||
+    key === "coleco-bios" ||
+    key === "a7800-bios" ||
+    key === "lynx-boot"
   ) {
     return "bios";
   }
@@ -976,6 +1054,9 @@ export class WasmHybridCore implements CoreInstance {
   };
   private c64Config: C64RuntimeConfig = { ...DEFAULT_C64_RUNTIME_CONFIG };
   private amigaConfig: AmigaRuntimeConfig = { ...DEFAULT_AMIGA_RUNTIME_CONFIG };
+  private colecoConfig: ColecoRuntimeConfig = { ...DEFAULT_COLECO_RUNTIME_CONFIG };
+  private atariConfig: AtariRuntimeConfig = { ...DEFAULT_ATARI_RUNTIME_CONFIG };
+  private lynxConfig: LynxRuntimeConfig = { ...DEFAULT_LYNX_RUNTIME_CONFIG };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -1379,6 +1460,21 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateAmigaFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Amiga firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "coleco") {
+      const check = validateColecoFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid ColecoVision firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "atari") {
+      const check = validateAtariFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Atari firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "lynx") {
+      const check = validateLynxFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Atari Lynx firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -4145,6 +4241,396 @@ export class WasmHybridCore implements CoreInstance {
     }
   }
 
+  setColecoRegion(region: ColecoRegion): void {
+    const norm: ColecoRegion = region === "pal" ? "pal" : "ntsc";
+    this.colecoConfig = { ...this.colecoConfig, region: norm };
+    if (typeof this.bridge.set_coleco_region === "function") {
+      this.bridge.set_coleco_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    if (this.descriptor.slug === "coleco") {
+      const fps = resolveColecoNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: colecoProfileDisplayName(norm, this.colecoConfig.sgm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setColecoSgm(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.colecoConfig = { ...this.colecoConfig, sgm: norm };
+    this.bridge.set_coleco_sgm?.(norm);
+    if (this.descriptor.slug === "coleco") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: colecoProfileDisplayName(this.colecoConfig.region, norm),
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setColecoVideoOptions(spriteLimit: boolean, overscanBorder: boolean): void {
+    const normSprite = Boolean(spriteLimit);
+    const normOverscan = Boolean(overscanBorder);
+    this.colecoConfig = {
+      ...this.colecoConfig,
+      spriteLimit: normSprite,
+      overscanBorder: normOverscan,
+    };
+    if (typeof this.bridge.set_coleco_video_options === "function") {
+      this.bridge.set_coleco_video_options(normSprite, normOverscan);
+    } else {
+      this.bridge.set_video_options?.(normSprite, normOverscan);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setColecoBiosMode(biosMode: ColecoBiosMode): void {
+    const norm: ColecoBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.colecoConfig = { ...this.colecoConfig, biosMode: norm };
+    this.bridge.set_coleco_bios_mode?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setColecoController(controller: ColecoControllerMode): void {
+    const norm: ColecoControllerMode =
+      controller === "super-action" || controller === "roller" ? controller : "standard";
+    this.colecoConfig = { ...this.colecoConfig, controller: norm };
+    this.bridge.set_coleco_controller?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setColecoConfig(config: ColecoRuntimeConfig): void {
+    const region: ColecoRegion = config.region === "pal" ? "pal" : "ntsc";
+    const sgm = Boolean(config.sgm);
+    const spriteLimit = Boolean(config.spriteLimit);
+    const overscanBorder = Boolean(config.overscanBorder);
+    const biosMode: ColecoBiosMode =
+      config.biosMode === "hle" || config.biosMode === "bios" ? config.biosMode : "auto";
+    const controller: ColecoControllerMode =
+      config.controller === "super-action" || config.controller === "roller"
+        ? config.controller
+        : "standard";
+    this.colecoConfig = { region, sgm, spriteLimit, overscanBorder, biosMode, controller };
+    if (typeof this.bridge.set_coleco_config === "function") {
+      this.bridge.set_coleco_config(
+        region,
+        sgm,
+        spriteLimit,
+        overscanBorder,
+        biosMode,
+        controller,
+      );
+    } else {
+      if (typeof this.bridge.set_coleco_region === "function") {
+        this.bridge.set_coleco_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      this.bridge.set_coleco_sgm?.(sgm);
+      if (typeof this.bridge.set_coleco_video_options === "function") {
+        this.bridge.set_coleco_video_options(spriteLimit, overscanBorder);
+      } else {
+        this.bridge.set_video_options?.(spriteLimit, overscanBorder);
+      }
+      this.bridge.set_coleco_bios_mode?.(biosMode);
+      this.bridge.set_coleco_controller?.(controller);
+    }
+    if (this.descriptor.slug === "coleco") {
+      const fps = resolveColecoNativeFps(region);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: colecoProfileDisplayName(region, sgm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: 1,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getColecoConfig(): ColecoRuntimeConfig {
+    return { ...this.colecoConfig };
+  }
+
+  getAtariActiveModel(): AtariActiveModel {
+    if (typeof this.bridge.atari_active_model === "function") {
+      const raw = this.bridge.atari_active_model();
+      return raw === "atari7800" ? "atari7800" : "atari2600";
+    }
+    return this.atariConfig.model === "atari7800" ? "atari7800" : "atari2600";
+  }
+
+  setAtariModel(model: AtariModel): void {
+    const norm: AtariModel =
+      model === "atari2600" || model === "atari7800" ? model : "auto";
+    this.atariConfig = { ...this.atariConfig, model: norm };
+    this.bridge.set_atari_model?.(norm);
+    if (this.descriptor.slug === "atari") {
+      const active = this.getAtariActiveModel();
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, this.atariConfig.region),
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAtariRegion(region: AtariRegion): void {
+    const norm: AtariRegion = region === "pal" ? "pal" : "ntsc";
+    this.atariConfig = { ...this.atariConfig, region: norm };
+    if (typeof this.bridge.set_atari_region === "function") {
+      this.bridge.set_atari_region(norm);
+    } else {
+      this.bridge.set_region?.(norm);
+    }
+    if (this.descriptor.slug === "atari") {
+      const fps = resolveAtariNativeFps(norm);
+      const active = this.getAtariActiveModel();
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, norm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAtariVideoOptions(phosphorBlend: boolean, artifactColors: boolean): void {
+    const normPhosphor = Boolean(phosphorBlend);
+    const normArtifact = Boolean(artifactColors);
+    this.atariConfig = {
+      ...this.atariConfig,
+      phosphorBlend: normPhosphor,
+      artifactColors: normArtifact,
+    };
+    if (typeof this.bridge.set_atari_video_options === "function") {
+      this.bridge.set_atari_video_options(normPhosphor, normArtifact);
+    } else {
+      this.bridge.set_video_options?.(normPhosphor, normArtifact);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAtariController(controller: AtariControllerMode): void {
+    const norm: AtariControllerMode =
+      controller === "paddle" || controller === "proline" ? controller : "joystick";
+    this.atariConfig = { ...this.atariConfig, controller: norm };
+    this.bridge.set_atari_controller?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setAtariPokey(pokey: AtariPokeyMode): void {
+    const norm: AtariPokeyMode =
+      pokey === "off" || pokey === "4000" || pokey === "0450" ? pokey : "auto";
+    this.atariConfig = { ...this.atariConfig, pokey: norm };
+    this.bridge.set_atari_pokey?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAtariHscEnabled(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.atariConfig = { ...this.atariConfig, hscEnabled: norm };
+    this.bridge.set_atari_hsc_enabled?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setAtariConfig(config: AtariRuntimeConfig): void {
+    const model: AtariModel =
+      config.model === "atari2600" || config.model === "atari7800" ? config.model : "auto";
+    const region: AtariRegion = config.region === "pal" ? "pal" : "ntsc";
+    const phosphorBlend = Boolean(config.phosphorBlend);
+    const artifactColors = Boolean(config.artifactColors);
+    const controller: AtariControllerMode =
+      config.controller === "paddle" || config.controller === "proline"
+        ? config.controller
+        : "joystick";
+    const pokey: AtariPokeyMode =
+      config.pokey === "off" || config.pokey === "4000" || config.pokey === "0450"
+        ? config.pokey
+        : "auto";
+    const hscEnabled = Boolean(config.hscEnabled);
+    this.atariConfig = {
+      model,
+      region,
+      phosphorBlend,
+      artifactColors,
+      controller,
+      pokey,
+      hscEnabled,
+    };
+    if (typeof this.bridge.set_atari_config === "function") {
+      this.bridge.set_atari_config(
+        model,
+        region,
+        phosphorBlend,
+        artifactColors,
+        controller,
+        pokey,
+        hscEnabled,
+      );
+    } else {
+      this.bridge.set_atari_model?.(model);
+      if (typeof this.bridge.set_atari_region === "function") {
+        this.bridge.set_atari_region(region);
+      } else {
+        this.bridge.set_region?.(region);
+      }
+      if (typeof this.bridge.set_atari_video_options === "function") {
+        this.bridge.set_atari_video_options(phosphorBlend, artifactColors);
+      } else {
+        this.bridge.set_video_options?.(phosphorBlend, artifactColors);
+      }
+      this.bridge.set_atari_controller?.(controller);
+      this.bridge.set_atari_pokey?.(pokey);
+      this.bridge.set_atari_hsc_enabled?.(hscEnabled);
+    }
+    if (this.descriptor.slug === "atari") {
+      const fps = resolveAtariNativeFps(region);
+      const active = this.getAtariActiveModel();
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, region),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: 1,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getAtariConfig(): AtariRuntimeConfig {
+    return { ...this.atariConfig };
+  }
+
+  setLynxModel(model: LynxModel): void {
+    const norm: LynxModel = model === "lynx1" ? "lynx1" : "lynx2";
+    this.lynxConfig = { ...this.lynxConfig, model: norm };
+    this.bridge.set_lynx_model?.(norm);
+    if (this.descriptor.slug === "lynx") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: lynxProfileDisplayName(norm),
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setLynxOrientation(orientation: LynxOrientation, autoRotateControls?: boolean): void {
+    const normOri: LynxOrientation =
+      orientation === "normal" || orientation === "left-90" || orientation === "right-90"
+        ? orientation
+        : "auto";
+    const normAuto =
+      typeof autoRotateControls === "boolean"
+        ? autoRotateControls
+        : this.lynxConfig.autoRotateControls;
+    this.lynxConfig = {
+      ...this.lynxConfig,
+      orientation: normOri,
+      autoRotateControls: normAuto,
+    };
+    this.bridge.set_lynx_orientation?.(normOri, normAuto);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setLynxVideoOptions(lcdColorCorrection: boolean, lcdGrid: boolean): void {
+    const normCc = Boolean(lcdColorCorrection);
+    const normGrid = Boolean(lcdGrid);
+    this.lynxConfig = {
+      ...this.lynxConfig,
+      lcdColorCorrection: normCc,
+      lcdGrid: normGrid,
+    };
+    if (typeof this.bridge.set_lynx_video_options === "function") {
+      this.bridge.set_lynx_video_options(normCc, normGrid);
+    } else {
+      this.bridge.set_video_options?.(normCc, normGrid);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setLynxBiosMode(biosMode: LynxBiosMode): void {
+    const norm: LynxBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.lynxConfig = { ...this.lynxConfig, biosMode: norm };
+    this.bridge.set_lynx_bios_mode?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setLynxConfig(config: LynxRuntimeConfig): void {
+    const model: LynxModel = config.model === "lynx1" ? "lynx1" : "lynx2";
+    const orientation: LynxOrientation =
+      config.orientation === "normal" ||
+      config.orientation === "left-90" ||
+      config.orientation === "right-90"
+        ? config.orientation
+        : "auto";
+    const autoRotateControls = Boolean(config.autoRotateControls);
+    const lcdColorCorrection = Boolean(config.lcdColorCorrection);
+    const lcdGrid = Boolean(config.lcdGrid);
+    const biosMode: LynxBiosMode =
+      config.biosMode === "hle" || config.biosMode === "bios" ? config.biosMode : "auto";
+    this.lynxConfig = {
+      model,
+      orientation,
+      autoRotateControls,
+      lcdColorCorrection,
+      lcdGrid,
+      biosMode,
+    };
+    if (typeof this.bridge.set_lynx_config === "function") {
+      this.bridge.set_lynx_config(
+        model,
+        orientation,
+        autoRotateControls,
+        lcdColorCorrection,
+        lcdGrid,
+        biosMode,
+      );
+    } else {
+      this.bridge.set_lynx_model?.(model);
+      this.bridge.set_lynx_orientation?.(orientation, autoRotateControls);
+      if (typeof this.bridge.set_lynx_video_options === "function") {
+        this.bridge.set_lynx_video_options(lcdColorCorrection, lcdGrid);
+      } else {
+        this.bridge.set_video_options?.(lcdColorCorrection, lcdGrid);
+      }
+      this.bridge.set_lynx_bios_mode?.(biosMode);
+    }
+    if (this.descriptor.slug === "lynx") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: lynxProfileDisplayName(model),
+        defaultRewindStride: 1,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getLynxConfig(): LynxRuntimeConfig {
+    return { ...this.lynxConfig };
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -4253,6 +4739,33 @@ export class WasmHybridCore implements CoreInstance {
       const dirtySlots: number[] = [];
       for (const slotId of slotIds) {
         if (this.bridge.amiga_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.coleco_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.coleco_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.atari_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.atari_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.lynx_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.lynx_media_slot_dirty(slotId)) {
           dirtySlots.push(slotId);
         }
       }
@@ -4640,6 +5153,15 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "c64") {
       return this.getMediaBytes(C64_MEDIA_SLOT.EASYFLASH);
     }
+    if (this.descriptor.slug === "coleco") {
+      return this.getMediaBytes(COLECO_MEDIA_SLOT.SAVE);
+    }
+    if (this.descriptor.slug === "atari") {
+      return this.getMediaBytes(ATARI_MEDIA_SLOT.HSC_NVRAM);
+    }
+    if (this.descriptor.slug === "lynx") {
+      return this.getMediaBytes(LYNX_MEDIA_SLOT.EEPROM);
+    }
     return null;
   }
 
@@ -4745,6 +5267,21 @@ export class WasmHybridCore implements CoreInstance {
       this.bridge.mount_media(C64_MEDIA_SLOT.EASYFLASH, bytes, true);
       this.activeWritableSlotIds.add(C64_MEDIA_SLOT.EASYFLASH);
       this.mountedWritableSlots.set(C64_MEDIA_SLOT.EASYFLASH, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "coleco" && bytes.byteLength > 0) {
+      this.bridge.mount_media(COLECO_MEDIA_SLOT.SAVE, bytes, true);
+      this.activeWritableSlotIds.add(COLECO_MEDIA_SLOT.SAVE);
+      this.mountedWritableSlots.set(COLECO_MEDIA_SLOT.SAVE, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "atari" && bytes.byteLength > 0) {
+      this.bridge.mount_media(ATARI_MEDIA_SLOT.HSC_NVRAM, bytes, true);
+      this.activeWritableSlotIds.add(ATARI_MEDIA_SLOT.HSC_NVRAM);
+      this.mountedWritableSlots.set(ATARI_MEDIA_SLOT.HSC_NVRAM, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "lynx" && bytes.byteLength > 0) {
+      this.bridge.mount_media(LYNX_MEDIA_SLOT.EEPROM, bytes, true);
+      this.activeWritableSlotIds.add(LYNX_MEDIA_SLOT.EEPROM);
+      this.mountedWritableSlots.set(LYNX_MEDIA_SLOT.EEPROM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
     }
   }
@@ -4854,6 +5391,9 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   mcd: "WasmulatorMcd",
   c64: "WasmulatorC64",
   amiga: "WasmulatorAmiga",
+  coleco: "WasmulatorColeco",
+  atari: "WasmulatorAtari",
+  lynx: "WasmulatorLynx",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

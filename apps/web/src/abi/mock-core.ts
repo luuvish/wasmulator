@@ -12,10 +12,15 @@ import {
   mdCram9ToRgb888,
   pceVceGrb333ToRgb888,
   resolveAmigaNativeFps,
+  resolveAtariDisplayDimensions,
+  resolveAtariNativeFps,
   resolveC64DisplayDimensions,
   resolveC64NativeFps,
+  resolveColecoDisplayDimensions,
+  resolveColecoNativeFps,
   resolveCpsDisplayDimensions,
   resolveGbDmgPalette,
+  resolveLynxDisplayDimensions,
   resolveMcdNativeFps,
   resolveNeoGeoNativeFps,
   resolveNgpMonoPaletteRgb,
@@ -29,8 +34,12 @@ import {
 import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
+  createFormattedAtariHscNvram,
+  createFormattedAtariSaveKeyEeprom,
+  createFormattedColecoEeprom,
   createFormattedCpsEeprom,
   createFormattedFmTownsCmos,
+  createFormattedLynxEeprom,
   createFormattedMcdBram,
   createFormattedNeoGeoMemcard,
   createFormattedNeoGeoNvram,
@@ -40,10 +49,13 @@ import {
   createFormattedVbSram,
   createFormattedWsSram,
   inspectAmigaMediaHeader,
+  inspectAtariMediaHeader,
   inspectC64MediaHeader,
+  inspectColecoMediaHeader,
   inspectCpsMediaHeader,
   inspectDosMediaHeader,
   inspectFmTownsMediaHeader,
+  inspectLynxMediaHeader,
   inspectGbCartridgeHeader,
   inspectMcdMediaHeader,
   inspectMdMediaHeader,
@@ -58,10 +70,13 @@ import {
   PC98_COW_BLOCK_SIZE,
   unpackGbBatteryAndRtc,
   validateAmigaFirmwareBytes,
+  validateAtariFirmwareBytes,
   validateC64FirmwareBytes,
+  validateColecoFirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
+  validateLynxFirmwareBytes,
   validateGbBootRomBytes,
   validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
@@ -164,9 +179,13 @@ import {
   SaturnActionReplayDecoder,
 } from "./cheats.js";
 import {
+  ATARI_BUTTON_BITS,
+  ATARI_SYSTEM_FLAGS,
   AXIS_INDEX,
+  COLECO_BUTTON_BITS,
   CPS_BUTTON_BITS,
   createEmptyInputFrame,
+  LYNX_BUTTON_BITS,
   MIC_FLAG,
   NEOGEO_BUTTON_BITS,
   NGP_BUTTON_BITS,
@@ -177,6 +196,7 @@ import {
   WS_BUTTON_BITS,
 } from "./input-frame.js";
 import { rotateCpsDpadBits } from "../worker/cps-control.js";
+import { resolveLynxEffectiveOrientation, rotateLynxInputBits } from "../worker/lynx-control.js";
 import { resolveWsEffectiveVertical, rotateWsInputBits } from "../worker/ws-control.js";
 import { decodeWmlt, encodeWmlt } from "./rewind-and-containers.js";
 import {
@@ -188,6 +208,14 @@ import {
   AMIGA_FIRMWARE_SIZES,
   AMIGA_MEDIA_SLOT,
   AMIGA_PAL_FPS,
+  ATARI_2600_DISPLAY_WIDTH,
+  ATARI_2600_NTSC_HEIGHT,
+  ATARI_DISPLAY_MAX_HEIGHT,
+  ATARI_DISPLAY_MAX_WIDTH,
+  ATARI_HSC_NVRAM_SIZE_BYTES,
+  ATARI_MEDIA_SLOT,
+  ATARI_NTSC_FPS,
+  ATARI_SAVEKEY_EEPROM_SIZE_BYTES,
   C64_DISPLAY_HEIGHT,
   C64_DISPLAY_MAX_HEIGHT,
   C64_DISPLAY_MAX_WIDTH,
@@ -195,6 +223,14 @@ import {
   C64_FIRMWARE_SIZES,
   C64_MEDIA_SLOT,
   C64_PAL_FPS,
+  COLECO_BIOS_SIZE_BYTES,
+  COLECO_DISPLAY_HEIGHT,
+  COLECO_DISPLAY_MAX_HEIGHT,
+  COLECO_DISPLAY_MAX_WIDTH,
+  COLECO_DISPLAY_WIDTH,
+  COLECO_EEPROM_DEFAULT_SIZE_BYTES,
+  COLECO_MEDIA_SLOT,
+  COLECO_NTSC_FPS,
   CPS_DISPLAY_HEIGHT,
   CPS_DISPLAY_MAX_HEIGHT,
   CPS_DISPLAY_MAX_WIDTH,
@@ -217,12 +253,15 @@ import {
   DEFAULT_AMIGA_A1200_CONFIG,
   DEFAULT_AMIGA_A500_CONFIG,
   DEFAULT_AMIGA_RUNTIME_CONFIG,
+  DEFAULT_ATARI_RUNTIME_CONFIG,
   DEFAULT_C64_RUNTIME_CONFIG,
+  DEFAULT_COLECO_RUNTIME_CONFIG,
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
   DEFAULT_DOS_RUNTIME_CONFIG,
   DEFAULT_FMTOWNS_RUNTIME_CONFIG,
+  DEFAULT_LYNX_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
   DEFAULT_MCD_RUNTIME_CONFIG,
   DEFAULT_MCD_VIDEO_OPTIONS,
@@ -279,6 +318,14 @@ import {
   GBC_BOOT_ROM_SIZE_BYTES,
   GG_DISPLAY_HEIGHT,
   GG_DISPLAY_WIDTH,
+  LYNX_BOOT_ROM_SIZE_BYTES,
+  LYNX_DISPLAY_HEIGHT,
+  LYNX_DISPLAY_MAX_HEIGHT,
+  LYNX_DISPLAY_MAX_WIDTH,
+  LYNX_DISPLAY_WIDTH,
+  LYNX_EEPROM_DEFAULT_SIZE_BYTES,
+  LYNX_FPS,
+  LYNX_MEDIA_SLOT,
   MCD_BIOS_SIZE_BYTES,
   MCD_BRAM_CART_SIZE_BYTES,
   MCD_BRAM_INT_SIZE_BYTES,
@@ -409,11 +456,21 @@ import {
   type AmigaRegion,
   type AmigaRuntimeConfig,
   type AmigaSlowRamKb,
+  type AtariActiveModel,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariPokeyMode,
+  type AtariRegion,
+  type AtariRuntimeConfig,
   type C64Region,
   type C64RuntimeConfig,
   type C64SidModel,
   type CassetteStatus,
   type CheatEntry,
+  type ColecoBiosMode,
+  type ColecoControllerMode,
+  type ColecoRegion,
+  type ColecoRuntimeConfig,
   type CoreInstance,
   type CpsBoardProfile,
   type CpsPlayers,
@@ -443,6 +500,11 @@ import {
   type GbMbc3RtcState,
   type GbaVideoOptions,
   type InterlaceField,
+  type LynxBiosMode,
+  type LynxEffectiveOrientation,
+  type LynxModel,
+  type LynxOrientation,
+  type LynxRuntimeConfig,
   type McdPadMode,
   type McdRegion,
   type McdRuntimeConfig,
@@ -651,6 +713,29 @@ export function amigaProfileDisplayName(model: AmigaModel): string {
   return model === "a1200"
     ? "Commodore Amiga 1200 (AGA · 68020)"
     : "Commodore Amiga 500 (OCS/ECS · 68000)";
+}
+
+export function colecoProfileDisplayName(region: ColecoRegion, sgm: boolean): string {
+  const regLabel = region === "pal" ? "PAL" : "NTSC";
+  return sgm
+    ? `ColecoVision (${regLabel} · SGM 32K+AY)`
+    : `ColecoVision (${regLabel})`;
+}
+
+export function atariProfileDisplayName(
+  model: AtariActiveModel,
+  region: AtariRegion,
+): string {
+  const regLabel = region === "pal" ? "PAL" : "NTSC";
+  return model === "atari7800"
+    ? `Atari 7800 ProSystem (${regLabel})`
+    : `Atari 2600 VCS (${regLabel})`;
+}
+
+export function lynxProfileDisplayName(model: LynxModel): string {
+  return model === "lynx1"
+    ? "Atari Lynx I (Mono)"
+    : "Atari Lynx II (Stereo)";
 }
 
 /** Standard 24-byte ASCII signature for PC-8801 `.t88` tape container images. */
@@ -3672,6 +3757,254 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         defaultRewindStride: 1,
       };
     }
+    case "coleco": {
+      const colecoButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "FIRE_L",
+        "FIRE_R",
+        "FIRE_PURPLE",
+        "FIRE_BLUE",
+        "KEY_0",
+        "KEY_1",
+        "KEY_2",
+        "KEY_3",
+        "KEY_4",
+        "KEY_5",
+        "KEY_6",
+        "KEY_7",
+        "KEY_8",
+        "KEY_9",
+        "KEY_STAR",
+        "KEY_HASH",
+      ];
+      return {
+        id: SystemId.Coleco,
+        slug: "coleco",
+        displayName: colecoProfileDisplayName(
+          DEFAULT_COLECO_RUNTIME_CONFIG.region,
+          DEFAULT_COLECO_RUNTIME_CONFIG.sgm,
+        ),
+        nativeFpsNum: COLECO_NTSC_FPS.num,
+        nativeFpsDen: COLECO_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "TMS9918A VDP",
+            maxWidth: COLECO_DISPLAY_MAX_WIDTH,
+            maxHeight: COLECO_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Controller Port 1 (Joystick + 12-Key Keypad)",
+            device: { kind: "gamepad", buttons: colecoButtons, axes: [] },
+          },
+          {
+            portId: 1,
+            label: "Controller Port 2 (Joystick + 12-Key Keypad)",
+            device: { kind: "gamepad", buttons: colecoButtons, axes: [] },
+          },
+          {
+            portId: 2,
+            label: "Roller / Spinner Relative Pointer",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: COLECO_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge (.col/.rom/.bin)",
+            extensions: [".col", ".rom", ".bin"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: COLECO_MEDIA_SLOT.SAVE,
+            label: "Cartridge EEPROM / SRAM (.sav/.eep/.srm)",
+            extensions: [".sav", ".eep", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "coleco-bios",
+            label: "ColecoVision OS7 BIOS ROM (Optional BYO · 8 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: COLECO_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "atari": {
+      const atariP1Buttons = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "SELECT", "START"];
+      const atariP2Buttons = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"];
+      return {
+        id: SystemId.Atari,
+        slug: "atari",
+        displayName: atariProfileDisplayName("atari2600", DEFAULT_ATARI_RUNTIME_CONFIG.region),
+        nativeFpsNum: ATARI_NTSC_FPS.num,
+        nativeFpsDen: ATARI_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "TIA (2600) / MARIA (7800)",
+            maxWidth: ATARI_DISPLAY_MAX_WIDTH,
+            maxHeight: ATARI_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Player 1 Joystick / ProLine / Paddles 0–1",
+            device: { kind: "gamepad", buttons: atariP1Buttons, axes: ["LX", "LY"] },
+          },
+          {
+            portId: 1,
+            label: "Player 2 Joystick / ProLine / Paddles 2–3",
+            device: { kind: "gamepad", buttons: atariP2Buttons, axes: ["LX", "LY"] },
+          },
+          {
+            portId: 2,
+            label: "Analog Paddle Pointer (P0/P1)",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: ATARI_MEDIA_SLOT.CARTRIDGE,
+            label: "Cartridge (.a26/.a78/.bin)",
+            extensions: [".a26", ".a78", ".bin"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: ATARI_MEDIA_SLOT.HSC_NVRAM,
+            label: "7800 High Score Cart NVRAM (4 KiB · .hsc/.nv/.sav)",
+            extensions: [".hsc", ".nv", ".nvram", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: ATARI_MEDIA_SLOT.SAVEKEY_EEPROM,
+            label: "SaveKey / AtariVox I²C EEPROM (32 KiB · .eep/.sav)",
+            extensions: [".eep", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "a7800-bios",
+            label: "Atari 7800 Boot BIOS ROM (Optional BYO · 4 KiB NTSC / 16 KiB PAL)",
+            required: false,
+            hleAvailable: true,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
+    case "lynx": {
+      const lynxButtons = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "OPT1", "OPT2", "PAUSE"];
+      return {
+        id: SystemId.Lynx,
+        slug: "lynx",
+        displayName: lynxProfileDisplayName(DEFAULT_LYNX_RUNTIME_CONFIG.model),
+        nativeFpsNum: LYNX_FPS.num,
+        nativeFpsDen: LYNX_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "Mikey 12-Bit TATE LCD",
+            maxWidth: LYNX_DISPLAY_MAX_WIDTH,
+            maxHeight: LYNX_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 80,
+            aspectDen: 51,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "Atari Lynx Controls (D-Pad, A/B, OPT1/2, Pause)",
+            device: { kind: "gamepad", buttons: lynxButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: LYNX_MEDIA_SLOT.CART,
+            label: "Lynx Cartridge / Homebrew (.lnx/.lyx/.o/.bin/.rom)",
+            extensions: [".lnx", ".lyx", ".o", ".bin", ".rom"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: LYNX_MEDIA_SLOT.EEPROM,
+            label: "Serial 93Cxx EEPROM Save (.eep/.sav)",
+            extensions: [".eep", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "lynx-boot",
+            label: "Atari Lynx Boot ROM (Optional BYO · 512 B)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: LYNX_BOOT_ROM_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 1,
+      };
+    }
   }
 }
 
@@ -3846,6 +4179,15 @@ export class MockCore implements CoreInstance {
   private amigaHddBaseBytes: Uint8Array | null = null;
   private readonly amigaCowBlocks = new Map<number, Uint8Array>();
   private amigaCowDirty = false;
+  private colecoConfig: ColecoRuntimeConfig = { ...DEFAULT_COLECO_RUNTIME_CONFIG };
+  private colecoLastButtons: [number, number] = [0, 0];
+  private atariConfig: AtariRuntimeConfig = { ...DEFAULT_ATARI_RUNTIME_CONFIG };
+  private atariDetectedModel: AtariActiveModel = "atari2600";
+  private atariLastSystemFlags = 0;
+  private atariPaddleX = [0, 0, 0, 0];
+  private lynxConfig: LynxRuntimeConfig = { ...DEFAULT_LYNX_RUNTIME_CONFIG };
+  private lynxCartHeaderOrientation: LynxEffectiveOrientation = "normal";
+  private lynxLastEffectiveButtons = 0;
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -4059,6 +4401,39 @@ export class MockCore implements CoreInstance {
     } else if (slug === "amiga") {
       this.width = AMIGA_DISPLAY_WIDTH;
       this.height = AMIGA_DISPLAY_HEIGHT;
+    } else if (slug === "coleco") {
+      this.width = COLECO_DISPLAY_WIDTH;
+      this.height = COLECO_DISPLAY_HEIGHT;
+      this.mediaSlots.set(COLECO_MEDIA_SLOT.SAVE, {
+        name: "coleco-save.eep",
+        bytes: createFormattedColecoEeprom(COLECO_EEPROM_DEFAULT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "atari") {
+      this.width = ATARI_2600_DISPLAY_WIDTH;
+      this.height = ATARI_2600_NTSC_HEIGHT;
+      this.mediaSlots.set(ATARI_MEDIA_SLOT.HSC_NVRAM, {
+        name: "atari-hsc.nv",
+        bytes: createFormattedAtariHscNvram(ATARI_HSC_NVRAM_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+      this.mediaSlots.set(ATARI_MEDIA_SLOT.SAVEKEY_EEPROM, {
+        name: "atari-savekey.eep",
+        bytes: createFormattedAtariSaveKeyEeprom(ATARI_SAVEKEY_EEPROM_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "lynx") {
+      this.width = LYNX_DISPLAY_WIDTH;
+      this.height = LYNX_DISPLAY_HEIGHT;
+      this.mediaSlots.set(LYNX_MEDIA_SLOT.EEPROM, {
+        name: "lynx-save.eep",
+        bytes: createFormattedLynxEeprom(LYNX_EEPROM_DEFAULT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -4238,6 +4613,54 @@ export class MockCore implements CoreInstance {
       void inspectAmigaMediaHeader(name, copy, this.amigaHddBaseSize);
     } else if (this.descriptor.slug === "amiga") {
       void inspectAmigaMediaHeader(name, copy, totalSize ?? copy.byteLength);
+    } else if (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.CARTRIDGE) {
+      void inspectColecoMediaHeader(name, copy);
+    } else if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+      const info = inspectAtariMediaHeader(name, copy);
+      this.atariDetectedModel = info.detectedModel;
+      const activeModel = this.getAtariActiveModel();
+      const dims = resolveAtariDisplayDimensions(
+        activeModel,
+        this.atariConfig.region,
+        activeModel === "atari7800",
+      );
+      this.width = dims.width;
+      this.height = dims.height;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(activeModel, this.atariConfig.region),
+      };
+    } else if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.HSC_NVRAM) {
+      const padded = createFormattedAtariHscNvram(ATARI_HSC_NVRAM_SIZE_BYTES);
+      padded.set(copy.subarray(0, ATARI_HSC_NVRAM_SIZE_BYTES));
+      this.mediaSlots.set(ATARI_MEDIA_SLOT.HSC_NVRAM, {
+        name,
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    } else if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM) {
+      const padded = createFormattedAtariSaveKeyEeprom(ATARI_SAVEKEY_EEPROM_SIZE_BYTES);
+      padded.set(copy.subarray(0, ATARI_SAVEKEY_EEPROM_SIZE_BYTES));
+      this.mediaSlots.set(ATARI_MEDIA_SLOT.SAVEKEY_EEPROM, {
+        name,
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    } else if (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+      const info = inspectLynxMediaHeader(name, copy);
+      this.lynxCartHeaderOrientation = info.headerOrientation;
+      const dims = resolveLynxDisplayDimensions(
+        this.lynxConfig.orientation,
+        this.lynxCartHeaderOrientation,
+      );
+      this.width = dims.width;
+      this.height = dims.height;
     }
 
     if (
@@ -4250,7 +4673,9 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
       (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
-      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM)
     ) {
       this.batteryRam.fill(0);
       this.batteryRam.set(copy.subarray(0, this.batteryRam.length));
@@ -4279,6 +4704,24 @@ export class MockCore implements CoreInstance {
         this.mediaSlots.set(VB_MEDIA_SLOT.SRAM, {
           name,
           bytes: copy.byteLength > 0 ? copy : createFormattedVbSram(VB_SRAM_DEFAULT_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      } else if (this.descriptor.slug === "coleco") {
+        this.mediaSlots.set(COLECO_MEDIA_SLOT.SAVE, {
+          name,
+          bytes:
+            copy.byteLength > 0
+              ? copy
+              : createFormattedColecoEeprom(COLECO_EEPROM_DEFAULT_SIZE_BYTES),
+          writable: true,
+          dirty: false,
+        });
+      } else if (this.descriptor.slug === "lynx") {
+        this.mediaSlots.set(LYNX_MEDIA_SLOT.EEPROM, {
+          name,
+          bytes:
+            copy.byteLength > 0 ? copy : createFormattedLynxEeprom(LYNX_EEPROM_DEFAULT_SIZE_BYTES),
           writable: true,
           dirty: false,
         });
@@ -4551,7 +4994,9 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
       (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
-      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM)
     ) {
       this.batteryRam.fill(0);
       if (this.descriptor.slug === "gb") {
@@ -4559,6 +5004,30 @@ export class MockCore implements CoreInstance {
       }
       this.batteryDirty = false;
       return;
+    }
+    if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+      this.atariDetectedModel = "atari2600";
+      const activeModel = this.getAtariActiveModel();
+      const dims = resolveAtariDisplayDimensions(
+        activeModel,
+        this.atariConfig.region,
+        activeModel === "atari7800",
+      );
+      this.width = dims.width;
+      this.height = dims.height;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(activeModel, this.atariConfig.region),
+      };
+    }
+    if (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+      this.lynxCartHeaderOrientation = "normal";
+      const dims = resolveLynxDisplayDimensions(
+        this.lynxConfig.orientation,
+        this.lynxCartHeaderOrientation,
+      );
+      this.width = dims.width;
+      this.height = dims.height;
     }
     if (this.descriptor.slug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
       this.gbCartHeader = null;
@@ -4675,6 +5144,21 @@ export class MockCore implements CoreInstance {
       const check = validateAmigaFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Amiga firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "coleco") {
+      const check = validateColecoFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid ColecoVision firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "atari") {
+      const check = validateAtariFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Atari firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "lynx") {
+      const check = validateLynxFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Atari Lynx firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -6267,6 +6751,212 @@ export class MockCore implements CoreInstance {
     };
   }
 
+  setColecoRegion(region: ColecoRegion): void {
+    const norm: ColecoRegion = region === "pal" ? "pal" : "ntsc";
+    this.colecoConfig = { ...this.colecoConfig, region: norm };
+    if (this.descriptor.slug === "coleco") {
+      const fps = resolveColecoNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: colecoProfileDisplayName(norm, this.colecoConfig.sgm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  setColecoSgm(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.colecoConfig = { ...this.colecoConfig, sgm: norm };
+    if (this.descriptor.slug === "coleco") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: colecoProfileDisplayName(this.colecoConfig.region, norm),
+      };
+    }
+  }
+
+  setColecoVideoOptions(spriteLimit: boolean, overscanBorder: boolean): void {
+    const normSprite = Boolean(spriteLimit);
+    const normOverscan = Boolean(overscanBorder);
+    this.colecoConfig = {
+      ...this.colecoConfig,
+      spriteLimit: normSprite,
+      overscanBorder: normOverscan,
+    };
+    if (this.descriptor.slug === "coleco") {
+      const dims = resolveColecoDisplayDimensions(normOverscan);
+      this.width = dims.width;
+      this.height = dims.height;
+    }
+  }
+
+  setColecoBiosMode(biosMode: ColecoBiosMode): void {
+    const norm: ColecoBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.colecoConfig = { ...this.colecoConfig, biosMode: norm };
+  }
+
+  setColecoController(controller: ColecoControllerMode): void {
+    const norm: ColecoControllerMode =
+      controller === "super-action" || controller === "roller" ? controller : "standard";
+    this.colecoConfig = { ...this.colecoConfig, controller: norm };
+  }
+
+  setColecoConfig(config: ColecoRuntimeConfig): void {
+    this.setColecoRegion(config.region);
+    this.setColecoSgm(config.sgm);
+    this.setColecoVideoOptions(config.spriteLimit, config.overscanBorder);
+    this.setColecoBiosMode(config.biosMode);
+    this.setColecoController(config.controller);
+  }
+
+  getColecoConfig(): ColecoRuntimeConfig {
+    return { ...this.colecoConfig };
+  }
+
+  getAtariActiveModel(): AtariActiveModel {
+    if (this.atariConfig.model === "atari2600" || this.atariConfig.model === "atari7800") {
+      return this.atariConfig.model;
+    }
+    return this.atariDetectedModel;
+  }
+
+  setAtariModel(model: AtariModel): void {
+    const norm: AtariModel =
+      model === "atari2600" || model === "atari7800" ? model : "auto";
+    this.atariConfig = { ...this.atariConfig, model: norm };
+    if (this.descriptor.slug === "atari") {
+      const active = this.getAtariActiveModel();
+      const dims = resolveAtariDisplayDimensions(
+        active,
+        this.atariConfig.region,
+        active === "atari7800",
+      );
+      this.width = dims.width;
+      this.height = dims.height;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, this.atariConfig.region),
+      };
+    }
+  }
+
+  setAtariRegion(region: AtariRegion): void {
+    const norm: AtariRegion = region === "pal" ? "pal" : "ntsc";
+    this.atariConfig = { ...this.atariConfig, region: norm };
+    if (this.descriptor.slug === "atari") {
+      const active = this.getAtariActiveModel();
+      const fps = resolveAtariNativeFps(norm);
+      const dims = resolveAtariDisplayDimensions(active, norm, active === "atari7800");
+      this.width = dims.width;
+      this.height = dims.height;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, norm),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  setAtariVideoOptions(phosphorBlend: boolean, artifactColors: boolean): void {
+    this.atariConfig = {
+      ...this.atariConfig,
+      phosphorBlend: Boolean(phosphorBlend),
+      artifactColors: Boolean(artifactColors),
+    };
+  }
+
+  setAtariController(controller: AtariControllerMode): void {
+    const norm: AtariControllerMode =
+      controller === "paddle" || controller === "proline" ? controller : "joystick";
+    this.atariConfig = { ...this.atariConfig, controller: norm };
+  }
+
+  setAtariPokey(pokey: AtariPokeyMode): void {
+    const norm: AtariPokeyMode =
+      pokey === "off" || pokey === "4000" || pokey === "0450" ? pokey : "auto";
+    this.atariConfig = { ...this.atariConfig, pokey: norm };
+  }
+
+  setAtariHscEnabled(enabled: boolean): void {
+    this.atariConfig = { ...this.atariConfig, hscEnabled: Boolean(enabled) };
+  }
+
+  setAtariConfig(config: AtariRuntimeConfig): void {
+    this.setAtariModel(config.model);
+    this.setAtariRegion(config.region);
+    this.setAtariVideoOptions(config.phosphorBlend, config.artifactColors);
+    this.setAtariController(config.controller);
+    this.setAtariPokey(config.pokey);
+    this.setAtariHscEnabled(config.hscEnabled);
+  }
+
+  getAtariConfig(): AtariRuntimeConfig {
+    return { ...this.atariConfig };
+  }
+
+  setLynxModel(model: LynxModel): void {
+    const norm: LynxModel = model === "lynx1" ? "lynx1" : "lynx2";
+    this.lynxConfig = { ...this.lynxConfig, model: norm };
+    if (this.descriptor.slug === "lynx") {
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: lynxProfileDisplayName(norm),
+      };
+    }
+  }
+
+  setLynxOrientation(orientation: LynxOrientation, autoRotateControls?: boolean): void {
+    const normOri: LynxOrientation =
+      orientation === "normal" || orientation === "left-90" || orientation === "right-90"
+        ? orientation
+        : "auto";
+    const normAuto =
+      typeof autoRotateControls === "boolean"
+        ? autoRotateControls
+        : this.lynxConfig.autoRotateControls;
+    this.lynxConfig = {
+      ...this.lynxConfig,
+      orientation: normOri,
+      autoRotateControls: normAuto,
+    };
+    if (this.descriptor.slug === "lynx") {
+      const dims = resolveLynxDisplayDimensions(normOri, this.lynxCartHeaderOrientation);
+      this.width = dims.width;
+      this.height = dims.height;
+      this.p1X = this.p1X % this.width;
+      this.p1Y = this.p1Y % this.height;
+      this.renderCurrentSurface(0, 0);
+    }
+  }
+
+  setLynxVideoOptions(lcdColorCorrection: boolean, lcdGrid: boolean): void {
+    this.lynxConfig = {
+      ...this.lynxConfig,
+      lcdColorCorrection: Boolean(lcdColorCorrection),
+      lcdGrid: Boolean(lcdGrid),
+    };
+  }
+
+  setLynxBiosMode(biosMode: LynxBiosMode): void {
+    const norm: LynxBiosMode =
+      biosMode === "hle" || biosMode === "bios" ? biosMode : "auto";
+    this.lynxConfig = { ...this.lynxConfig, biosMode: norm };
+  }
+
+  setLynxConfig(config: LynxRuntimeConfig): void {
+    this.setLynxModel(config.model);
+    this.setLynxOrientation(config.orientation, config.autoRotateControls);
+    this.setLynxVideoOptions(config.lcdColorCorrection, config.lcdGrid);
+    this.setLynxBiosMode(config.biosMode);
+  }
+
+  getLynxConfig(): LynxRuntimeConfig {
+    return { ...this.lynxConfig };
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -6971,7 +7661,9 @@ export class MockCore implements CoreInstance {
       (this.descriptor.slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
       (this.descriptor.slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
       (this.descriptor.slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
-      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
+      (this.descriptor.slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) ||
+      (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM)
     ) {
       return new Uint8Array(this.batteryRam);
     }
@@ -7308,6 +8000,21 @@ export class MockCore implements CoreInstance {
       if (ef) {
         return new Uint8Array(ef.bytes);
       }
+    } else if (this.descriptor.slug === "coleco") {
+      const save = this.mediaSlots.get(COLECO_MEDIA_SLOT.SAVE);
+      if (save) {
+        return new Uint8Array(save.bytes);
+      }
+    } else if (this.descriptor.slug === "atari") {
+      const hsc = this.mediaSlots.get(ATARI_MEDIA_SLOT.HSC_NVRAM);
+      if (hsc) {
+        return new Uint8Array(hsc.bytes);
+      }
+    } else if (this.descriptor.slug === "lynx") {
+      const eep = this.mediaSlots.get(LYNX_MEDIA_SLOT.EEPROM);
+      if (eep) {
+        return new Uint8Array(eep.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -7472,6 +8179,37 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "coleco") {
+      const padded = createFormattedColecoEeprom(
+        Math.max(COLECO_EEPROM_DEFAULT_SIZE_BYTES, bytes.byteLength),
+      );
+      padded.set(bytes);
+      this.mediaSlots.set(COLECO_MEDIA_SLOT.SAVE, {
+        name: "coleco-save.eep",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "atari") {
+      const padded = createFormattedAtariHscNvram(ATARI_HSC_NVRAM_SIZE_BYTES);
+      padded.set(bytes.subarray(0, ATARI_HSC_NVRAM_SIZE_BYTES));
+      this.mediaSlots.set(ATARI_MEDIA_SLOT.HSC_NVRAM, {
+        name: "atari-hsc.nv",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "lynx") {
+      const padded = createFormattedLynxEeprom(
+        Math.max(LYNX_EEPROM_DEFAULT_SIZE_BYTES, bytes.byteLength),
+      );
+      padded.set(bytes);
+      this.mediaSlots.set(LYNX_MEDIA_SLOT.EEPROM, {
+        name: "lynx-save.eep",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -7542,7 +8280,10 @@ export class MockCore implements CoreInstance {
           (this.descriptor.slug === "dos" ||
             this.descriptor.slug === "fmtowns" ||
             this.descriptor.slug === "c64" ||
-            this.descriptor.slug === "amiga") &&
+            this.descriptor.slug === "amiga" ||
+            this.descriptor.slug === "coleco" ||
+            this.descriptor.slug === "atari" ||
+            this.descriptor.slug === "lynx") &&
           base >= this.wram.length
         ) {
           base = base % this.wram.length;
@@ -7648,7 +8389,11 @@ export class MockCore implements CoreInstance {
           : (p1Move & PAD_BIT.B) !== 0
             ? 3
             : 2;
-    if (this.descriptor.slug !== "ws" && this.descriptor.slug !== "vb") {
+    if (
+      this.descriptor.slug !== "ws" &&
+      this.descriptor.slug !== "vb" &&
+      this.descriptor.slug !== "lynx"
+    ) {
       if ((p1Move & PAD_BIT.LEFT) !== 0) this.p1X = (this.p1X - speed + this.width) % this.width;
       if ((p1Move & PAD_BIT.RIGHT) !== 0) this.p1X = (this.p1X + speed) % this.width;
       if ((p1Move & PAD_BIT.UP) !== 0) this.p1Y = (this.p1Y - speed + this.height) % this.height;
@@ -7926,6 +8671,45 @@ export class MockCore implements CoreInstance {
         maskMcdPad(p3),
         maskMcdPad(p4),
       ];
+    } else if (this.descriptor.slug === "coleco") {
+      this.colecoLastButtons = [p1 & 0x000fffff, p2 & 0x000fffff];
+    } else if (this.descriptor.slug === "atari") {
+      this.atariLastSystemFlags = this.decodedInput.systemFlags & 0x003f;
+      this.atariPaddleX = [
+        this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0,
+        this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0,
+        this.decodedInput.padAxes[1][AXIS_INDEX.LX] ?? 0,
+        this.decodedInput.padAxes[1][AXIS_INDEX.LY] ?? 0,
+      ];
+      if (this.atariConfig.controller === "paddle") {
+        const pxStep = Math.round((this.atariPaddleX[0]! / 32767) * 3);
+        if (pxStep !== 0) this.p1X = (this.p1X + pxStep + this.width) % this.width;
+        const p2Step = Math.round((this.atariPaddleX[2]! / 32767) * 3);
+        if (p2Step !== 0) this.p2X = (this.p2X + p2Step + this.width) % this.width;
+      }
+    } else if (this.descriptor.slug === "lynx") {
+      const effOrientation = resolveLynxEffectiveOrientation(
+        this.lynxConfig.orientation,
+        this.lynxCartHeaderOrientation,
+      );
+      const effLynx = rotateLynxInputBits(
+        p1,
+        effOrientation,
+        this.lynxConfig.autoRotateControls,
+      );
+      this.lynxLastEffectiveButtons = effLynx;
+      if ((effLynx & LYNX_BUTTON_BITS.LEFT) !== 0) {
+        this.p1X = (this.p1X - speed + this.width) % this.width;
+      }
+      if ((effLynx & LYNX_BUTTON_BITS.RIGHT) !== 0) {
+        this.p1X = (this.p1X + speed) % this.width;
+      }
+      if ((effLynx & LYNX_BUTTON_BITS.UP) !== 0) {
+        this.p1Y = (this.p1Y - speed + this.height) % this.height;
+      }
+      if ((effLynx & LYNX_BUTTON_BITS.DOWN) !== 0) {
+        this.p1Y = (this.p1Y + speed) % this.height;
+      }
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
@@ -8224,6 +9008,12 @@ export class MockCore implements CoreInstance {
         this.renderC64Screen(p1, p2);
       } else if (this.descriptor.slug === "amiga") {
         this.renderAmigaScreen(p1, p2);
+      } else if (this.descriptor.slug === "coleco") {
+        this.renderColecoScreen(this.colecoLastButtons[0], this.colecoLastButtons[1]);
+      } else if (this.descriptor.slug === "atari") {
+        this.renderAtariScreen(p1, p2);
+      } else if (this.descriptor.slug === "lynx") {
+        this.renderLynxScreen(this.lynxLastEffectiveButtons);
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -8269,7 +9059,15 @@ export class MockCore implements CoreInstance {
               ? (p1 & (NGP_BUTTON_BITS.A | NGP_BUTTON_BITS.B)) !== 0
               : this.descriptor.slug === "vb"
                 ? (p1 & (VB_BUTTON_BITS.A | VB_BUTTON_BITS.B | VB_BUTTON_BITS.L | VB_BUTTON_BITS.R)) !== 0
-                : (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
+                : this.descriptor.slug === "coleco"
+                  ? (p1 & (COLECO_BUTTON_BITS.FIRE_L | COLECO_BUTTON_BITS.FIRE_R | COLECO_BUTTON_BITS.FIRE_PURPLE | COLECO_BUTTON_BITS.FIRE_BLUE | 0x000fff00)) !== 0 ||
+                    (p2 & (COLECO_BUTTON_BITS.FIRE_L | COLECO_BUTTON_BITS.FIRE_R)) !== 0
+                  : this.descriptor.slug === "atari"
+                    ? (p1 & (ATARI_BUTTON_BITS.A | ATARI_BUTTON_BITS.B)) !== 0 ||
+                      (p2 & (ATARI_BUTTON_BITS.A | ATARI_BUTTON_BITS.B)) !== 0
+                    : this.descriptor.slug === "lynx"
+                      ? (p1 & (LYNX_BUTTON_BITS.A | LYNX_BUTTON_BITS.B)) !== 0
+                      : (p1 & (PAD_BIT.A | PAD_BIT.B)) !== 0 || (p2 & (PAD_BIT.A | PAD_BIT.B)) !== 0;
     const freqHz = (p1 & PAD_BIT.A) !== 0 ? 440 : (p1 & PAD_BIT.B) !== 0 ? 330 : 523.25;
     const phaseStep = (2 * Math.PI * freqHz) / this.sampleRate;
 
@@ -8435,6 +9233,12 @@ export class MockCore implements CoreInstance {
       this.renderC64Screen(p1, p2);
     } else if (this.descriptor.slug === "amiga") {
       this.renderAmigaScreen(p1, p2);
+    } else if (this.descriptor.slug === "coleco") {
+      this.renderColecoScreen(this.colecoLastButtons[0], this.colecoLastButtons[1]);
+    } else if (this.descriptor.slug === "atari") {
+      this.renderAtariScreen(p1, p2);
+    } else if (this.descriptor.slug === "lynx") {
+      this.renderLynxScreen(this.lynxLastEffectiveButtons);
     } else {
       this.renderTestPattern(p1, p2);
       if (this.descriptor.slug === "nds") {
@@ -11733,5 +12537,211 @@ export class MockCore implements CoreInstance {
               : [255, 255, 255];
       this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, rgb, [0, 0, 0]);
     }
+  }
+
+  /**
+   * Renders a clean-room ColecoVision TMS9918A 15-color test pattern (`256x192` active or
+   * `288x216` with overscan border), visualizing SGM mode, 12-key numeric keypad, and Roller pointer.
+   */
+  private renderColecoScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const palette: readonly [number, number, number][] = [
+      [0, 0, 0],
+      [33, 200, 66],
+      [94, 220, 120],
+      [84, 85, 237],
+      [125, 118, 252],
+      [212, 82, 77],
+      [66, 235, 245],
+      [252, 85, 84],
+      [255, 121, 120],
+      [212, 193, 84],
+      [230, 206, 128],
+      [33, 176, 59],
+      [201, 91, 186],
+      [204, 204, 204],
+      [255, 255, 255],
+    ];
+    const borderX = this.colecoConfig.overscanBorder ? 16 : 0;
+    const borderY = this.colecoConfig.overscanBorder ? 12 : 0;
+    const borderRgb = this.colecoConfig.sgm ? palette[12]! : palette[3]!;
+    const bgRgb = palette[0]!;
+    const scroll = this.frameIndex & 63;
+
+    for (let y = 0; y < h; y++) {
+      const inBorderY = y < borderY || y >= h - borderY;
+      for (let x = 0; x < w; x++) {
+        if (inBorderY || x < borderX || x >= w - borderX) {
+          this.setPixelRgb(x, y, borderRgb[0], borderRgb[1], borderRgb[2]);
+        } else {
+          const ax = x - borderX;
+          const ay = y - borderY;
+          if (ay < 20) {
+            const c = palette[Math.floor((ax * palette.length) / 256) % palette.length]!;
+            this.setPixelRgb(x, y, c[0], c[1], c[2]);
+          } else {
+            const grid = (((ax + scroll) >> 4) ^ (ay >> 4)) & 1;
+            const c = grid ? palette[3]! : bgRgb;
+            this.setPixelRgb(x, y, c[0], c[1], c[2]);
+          }
+        }
+      }
+    }
+
+    for (let k = 0; k < 12; k++) {
+      const pressed = (p1 & (1 << (8 + k))) !== 0;
+      const kx = borderX + 8 + k * 20;
+      const ky = h - borderY - 14;
+      this.drawRectRgb(kx, ky, 14, 10, pressed ? palette[10]! : palette[13]!, palette[14]!);
+    }
+
+    this.drawRectRgb(
+      this.p1X - 5,
+      this.p1Y - 5,
+      10,
+      10,
+      (p1 & COLECO_BUTTON_BITS.FIRE_L) !== 0 ? palette[7]! : palette[9]!,
+      palette[14]!,
+    );
+    this.drawRectRgb(
+      this.p2X - 5,
+      this.p2Y - 5,
+      10,
+      10,
+      (p2 & COLECO_BUTTON_BITS.FIRE_L) !== 0 ? palette[6]! : palette[2]!,
+      palette[14]!,
+    );
+    if (
+      this.colecoConfig.controller === "roller" ||
+      this.mouseButtons !== 0 ||
+      (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0
+    ) {
+      this.drawRectRgb(this.mouseX - 3, this.mouseY - 3, 7, 7, palette[14]!, palette[0]!);
+    }
+  }
+
+  /**
+   * Renders a clean-room Atari 2600 (TIA) / Atari 7800 (MARIA) test pattern supporting
+   * B&W switch tint, 2600 phosphor persistence softening, and 7800 NTSC artifact chroma tint.
+   */
+  private renderAtariScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const is7800 = this.getAtariActiveModel() === "atari7800";
+    const bw = (this.atariLastSystemFlags & ATARI_SYSTEM_FLAGS.BW_MODE) !== 0;
+    const scroll = (this.frameIndex * 2) & 63;
+
+    for (let y = 0; y < h; y++) {
+      const band = ((y + scroll) >> 4) & 7;
+      for (let x = 0; x < w; x++) {
+        let r: number;
+        let g: number;
+        let b: number;
+        if (y < 24) {
+          const hue = ((x * 16) / Math.max(1, w)) & 15;
+          r = 40 + ((hue * 19) & 0xbf);
+          g = 36 + (((hue * 37) + (is7800 ? 60 : 12)) & 0xbf);
+          b = 48 + (((hue * 53) + (this.atariConfig.region === "pal" ? 40 : 0)) & 0xbf);
+        } else {
+          const pf = (((x >> 3) + band) & 1) !== 0;
+          if (is7800) {
+            r = pf ? 44 : 18;
+            g = pf ? 72 : 24;
+            b = pf ? 148 : 52;
+            if (this.atariConfig.artifactColors && (x & 1) === 0) {
+              r = Math.min(255, r + 32);
+              b = Math.max(0, b - 18);
+            }
+          } else {
+            r = pf ? 124 : 28;
+            g = pf ? 54 : 18;
+            b = pf ? 30 : 16;
+          }
+        }
+        if (this.atariConfig.phosphorBlend) {
+          r = (r * 3 + 48) >> 2;
+          g = (g * 3 + 40) >> 2;
+          b = (b * 3 + 44) >> 2;
+        }
+        if (bw) {
+          const luma = (r * 77 + g * 150 + b * 29) >> 8;
+          r = luma;
+          g = luma;
+          b = luma;
+        }
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    this.drawRectRgb(
+      this.p1X - 4,
+      this.p1Y - 4,
+      8,
+      8,
+      (p1 & ATARI_BUTTON_BITS.A) !== 0 ? [255, 110, 64] : [255, 224, 96],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 4,
+      this.p2Y - 4,
+      8,
+      8,
+      (p2 & ATARI_BUTTON_BITS.A) !== 0 ? [96, 255, 160] : [88, 200, 255],
+      [255, 255, 255],
+    );
+  }
+
+  /**
+   * Renders a clean-room Atari Lynx `160x102` (Normal) or `102x160` (Left-90 / Right-90 TATE)
+   * 12-bit LCD test pattern with optional LCD color correction and dot-grid overlay.
+   */
+  private renderLynxScreen(effButtons: number): void {
+    const w = this.width;
+    const h = this.height;
+    const isLynx1 = this.lynxConfig.model === "lynx1";
+    const effOri = resolveLynxEffectiveOrientation(
+      this.lynxConfig.orientation,
+      this.lynxCartHeaderOrientation,
+    );
+    const scroll = this.frameIndex & 31;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const tile = (((x + scroll) >> 3) ^ (y >> 3)) & 1;
+        let r = tile ? (isLynx1 ? 42 : 34) : 16;
+        let g = tile ? (effOri === "left-90" ? 86 : effOri === "right-90" ? 64 : 74) : 28;
+        let b = tile ? (isLynx1 ? 96 : 138) : 58;
+        if (y < 14) {
+          r = 48 + ((x * 2) & 0x9f);
+          g = 92 + ((x * 3) & 0x7f);
+          b = 148 + (x & 0x5f);
+        }
+        if (this.lynxConfig.lcdColorCorrection) {
+          r = Math.min(255, Math.round(r * 0.92 + 12));
+          g = Math.min(255, Math.round(g * 0.96 + 8));
+          b = Math.min(255, Math.round(b * 0.9 + 10));
+        }
+        if (this.lynxConfig.lcdGrid && ((x & 1) === 1 || (y & 1) === 1)) {
+          r = (r * 7) >> 3;
+          g = (g * 7) >> 3;
+          b = (b * 7) >> 3;
+        }
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    this.drawRectRgb(
+      this.p1X - 4,
+      this.p1Y - 4,
+      8,
+      8,
+      (effButtons & LYNX_BUTTON_BITS.A) !== 0
+        ? [255, 112, 64]
+        : (effButtons & LYNX_BUTTON_BITS.B) !== 0
+          ? [96, 240, 160]
+          : [255, 224, 96],
+      [255, 255, 255],
+    );
   }
 }

@@ -5,8 +5,13 @@
 import {
   AMIGA_FIRMWARE_KEYS,
   AMIGA_FIRMWARE_SIZES,
+  ATARI_7800_BIOS_NTSC_SIZE_BYTES,
+  ATARI_7800_BIOS_PAL_SIZE_BYTES,
+  ATARI_FIRMWARE_KEYS,
   C64_FIRMWARE_KEYS,
   C64_FIRMWARE_SIZES,
+  COLECO_BIOS_SIZE_BYTES,
+  COLECO_FIRMWARE_KEYS,
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
@@ -14,6 +19,8 @@ import {
   DOS_FIRMWARE_SIZES,
   FMTOWNS_FIRMWARE_KEYS,
   FMTOWNS_FIRMWARE_SIZES,
+  LYNX_BOOT_ROM_SIZE_BYTES,
+  LYNX_FIRMWARE_KEYS,
   MCD_BIOS_SIZE_BYTES,
   MCD_FIRMWARE_KEYS,
   NEOGEO_BIOS_SIZE_BYTES,
@@ -37,10 +44,13 @@ import {
 import {
   classifyFirmwareSlotStatus,
   getAmigaFirmwareSlotHint,
+  getAtariFirmwareSlotHint,
   getC64FirmwareSlotHint,
+  getColecoFirmwareSlotHint,
   getDcFirmwareSlotHint,
   getDosFirmwareSlotHint,
   getFmTownsFirmwareSlotHint,
+  getLynxFirmwareSlotHint,
   getMcdFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
   getNgpFirmwareSlotHint,
@@ -50,10 +60,13 @@ import {
   getSega32xFirmwareSlotHint,
   getWsFirmwareSlotHint,
   validateAmigaFirmwareBytes,
+  validateAtariFirmwareBytes,
   validateC64FirmwareBytes,
+  validateColecoFirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
+  validateLynxFirmwareBytes,
   validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
@@ -67,9 +80,14 @@ import {
 export {
   AMIGA_FIRMWARE_KEYS,
   AMIGA_FIRMWARE_SIZES,
+  ATARI_7800_BIOS_NTSC_SIZE_BYTES,
+  ATARI_7800_BIOS_PAL_SIZE_BYTES,
+  ATARI_FIRMWARE_KEYS,
   C64_FIRMWARE_KEYS,
   C64_FIRMWARE_SIZES,
   classifyFirmwareSlotStatus,
+  COLECO_BIOS_SIZE_BYTES,
+  COLECO_FIRMWARE_KEYS,
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
@@ -78,10 +96,13 @@ export {
   FMTOWNS_FIRMWARE_KEYS,
   FMTOWNS_FIRMWARE_SIZES,
   getAmigaFirmwareSlotHint,
+  getAtariFirmwareSlotHint,
   getC64FirmwareSlotHint,
+  getColecoFirmwareSlotHint,
   getDcFirmwareSlotHint,
   getDosFirmwareSlotHint,
   getFmTownsFirmwareSlotHint,
+  getLynxFirmwareSlotHint,
   getMcdFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
   getNgpFirmwareSlotHint,
@@ -90,6 +111,8 @@ export {
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
   getWsFirmwareSlotHint,
+  LYNX_BOOT_ROM_SIZE_BYTES,
+  LYNX_FIRMWARE_KEYS,
   MCD_BIOS_SIZE_BYTES,
   MCD_FIRMWARE_KEYS,
   NEOGEO_BIOS_SIZE_BYTES,
@@ -105,10 +128,13 @@ export {
   SEGA32X_BOOT_S_SIZE_BYTES,
   SEGA32X_FIRMWARE_KEYS,
   validateAmigaFirmwareBytes,
+  validateAtariFirmwareBytes,
   validateC64FirmwareBytes,
+  validateColecoFirmwareBytes,
   validateDcFirmwareBytes,
   validateDosFirmwareBytes,
   validateFmTownsFirmwareBytes,
+  validateLynxFirmwareBytes,
   validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
@@ -222,6 +248,15 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "amiga") {
     return getAmigaFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "coleco") {
+    return getColecoFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "atari") {
+    return getAtariFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "lynx") {
+    return getLynxFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -937,6 +972,147 @@ export function formatAmigaFirmwareStatus(
     badgeText: AMIGA_HLE_KICKSTART_BADGE,
     noticeText:
       "Clean-Room HLE Kickstart boot stub handles cold reset, Autoconfig RAM, and DF0: bootblock execution for open homebrew & NDOS trackloaders with zero proprietary ROMs. Optional local BYO amiga-kickstart (256 KiB / 512 KiB) stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 21: ColecoVision, Atari 2600/7800, and Atari Lynx BYO Firmware Registries
+// ---------------------------------------------------------------------------
+
+export const COLECO_HLE_OS7_BADGE =
+  "Clean-Room HLE OS7 BIOS Active ($1F61–$1FFF Vectors + Permissive 8×8 Font)";
+
+export interface ColecoFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getColecoFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "coleco-bios",
+      label: "ColecoVision OS7 BIOS ROM (8 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: COLECO_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatColecoFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): ColecoFirmwareStatusSummary {
+  const loadedKeys = COLECO_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO ColecoVision OS7 BIOS Loaded (8 KiB)",
+      noticeText:
+        "Local BYO ColecoVision OS7 BIOS (8 KiB) is active in OPFS (strictly local, never uploaded). Clear coleco-bios below to return to Clean-Room HLE OS7 BIOS.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: COLECO_HLE_OS7_BADGE,
+    noticeText:
+      "Clean-Room HLE OS7 BIOS implements documented $1F61–$1FFF VDP/font/sound/controller/timer vectors and $AA55/$55AA cartridge boot out of the box (zero proprietary BIOS shipped). Optional local 8 KiB coleco-bios stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+export const ATARI_DIRECT_BOOT_BADGE =
+  "Direct Clean-Room Cartridge Boot Active (Zero BIOS Required for 2600 & 7800)";
+
+export interface AtariFirmwareStatusSummary {
+  readonly mode: "direct-boot" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getAtariFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "a7800-bios",
+      label: "Atari 7800 Boot BIOS ROM (4 KiB NTSC / 16 KiB PAL, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatAtariFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): AtariFirmwareStatusSummary {
+  const loadedKeys = ATARI_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Atari 7800 BIOS Loaded (a7800-bios)",
+      noticeText:
+        "Local BYO Atari 7800 BIOS (4 KiB NTSC or 16 KiB PAL) is active in OPFS (strictly local, never uploaded). Clear a7800-bios below to return to direct clean-room cartridge boot.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "direct-boot",
+    badgeText: ATARI_DIRECT_BOOT_BADGE,
+    noticeText:
+      "Both Atari 2600 (.a26/.bin) and Atari 7800 (.a78) cartridges boot directly with zero proprietary BIOS bytes shipped. Optional local BYO a7800-bios (4 KiB NTSC / 16 KiB PAL) stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+export const LYNX_HLE_BOOT_BADGE =
+  "Clean-Room HLE Lynx Boot Active (Direct .lnx / .o RAM Loader · Zero Keys)";
+
+export interface LynxFirmwareStatusSummary {
+  readonly mode: "hle" | "byo";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getLynxFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "lynx-boot",
+      label: "Atari Lynx Boot ROM (512 B, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: LYNX_BOOT_ROM_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatLynxFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): LynxFirmwareStatusSummary {
+  const loadedKeys = LYNX_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length > 0) {
+    return {
+      mode: "byo",
+      badgeText: "BYO Atari Lynx Boot ROM Loaded (512 B)",
+      noticeText:
+        "Local BYO Atari Lynx Boot ROM (512 B) is active in OPFS (strictly local, never uploaded; zero proprietary decryption keys). Clear lynx-boot below to return to Clean-Room HLE Boot.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "hle",
+    badgeText: LYNX_HLE_BOOT_BADGE,
+    noticeText:
+      "Clean-Room HLE Lynx Boot loads .lnx and .o/.lyx cartridge directories directly into 64 KiB RAM with exact post-boot Mikey/Suzy state (zero proprietary Boot ROMs or cryptographic keys shipped). Optional local 512 B lynx-boot stays strictly in OPFS.",
     loadedKeys,
   };
 }

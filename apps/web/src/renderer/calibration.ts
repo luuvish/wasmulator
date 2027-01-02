@@ -6,6 +6,14 @@
 import {
   AMIGA_NTSC_FPS,
   AMIGA_PAL_FPS,
+  ATARI_2600_DISPLAY_WIDTH,
+  ATARI_2600_NTSC_HEIGHT,
+  ATARI_2600_PAL_HEIGHT,
+  ATARI_7800_DISPLAY_HEIGHT,
+  ATARI_7800_HIGH_WIDTH,
+  ATARI_7800_LOW_WIDTH,
+  ATARI_NTSC_FPS,
+  ATARI_PAL_FPS,
   C64_DISPLAY_ACTIVE_HEIGHT,
   C64_DISPLAY_ACTIVE_WIDTH,
   C64_DISPLAY_NTSC_BORDERS_HEIGHT,
@@ -14,6 +22,12 @@ import {
   C64_DISPLAY_PAL_BORDERS_WIDTH,
   C64_NTSC_FPS,
   C64_PAL_FPS,
+  COLECO_DISPLAY_HEIGHT,
+  COLECO_DISPLAY_OVERSCAN_HEIGHT,
+  COLECO_DISPLAY_OVERSCAN_WIDTH,
+  COLECO_DISPLAY_WIDTH,
+  COLECO_NTSC_FPS,
+  COLECO_PAL_FPS,
   CPS_DISPLAY_HEIGHT,
   CPS_DISPLAY_WIDTH,
   CPS_FPS,
@@ -27,6 +41,11 @@ import {
   FMTOWNS_FPS_NTSC,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
+  LYNX_DISPLAY_HEIGHT,
+  LYNX_DISPLAY_WIDTH,
+  LYNX_FPS,
+  LYNX_TATE_DISPLAY_HEIGHT,
+  LYNX_TATE_DISPLAY_WIDTH,
   MCD_NTSC_FPS,
   MCD_PAL_FPS,
   NEOGEO_AES_FPS,
@@ -56,8 +75,14 @@ import {
   type AmigaDeinterlaceMode,
   type AmigaModel,
   type AmigaRegion,
+  type AtariActiveModel,
+  type AtariControllerMode,
+  type AtariModel,
+  type AtariRegion,
   type C64Region,
   type C64SidModel,
+  type ColecoControllerMode,
+  type ColecoRegion,
   type CpsBoardProfile,
   type CpsRotation,
   type DcCableKind,
@@ -70,6 +95,9 @@ import {
   type GbDmgPalettePreset,
   type GbRgbTriple,
   type InterlaceField,
+  type LynxEffectiveOrientation,
+  type LynxModel,
+  type LynxOrientation,
   type McdDeinterlaceMode,
   type McdRegion,
   type NdsDualScreenLayout,
@@ -403,6 +431,24 @@ export function createCalibrationForSystem(
         overscanCrop: false,
         lcdColorCorrection: false,
         deinterlace: "weave",
+        ...overrides,
+      };
+    case "coleco":
+    case "atari":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "lynx":
+      // Atari Lynx 12-bit LCD color correction & dot-grid execute natively inside Mikey via set_lynx_video_options
+      return {
+        ...base,
+        parMode: "1:1",
+        overscanCrop: false,
+        lcdColorCorrection: false,
         ...overrides,
       };
     case "nes":
@@ -2074,5 +2120,268 @@ export function describeAmigaDisplayMode(
     nativeFpsNum: fps.num,
     nativeFpsDen: fps.den,
     label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 21: ColecoVision, Atari 2600/7800, and Atari Lynx Display Calibration
+// ---------------------------------------------------------------------------
+
+export interface ColecoDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly region: ColecoRegion;
+  readonly sgm: boolean;
+  readonly spriteLimit: boolean;
+  readonly overscanBorder: boolean;
+  readonly controller: ColecoControllerMode;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves ColecoVision TMS9918A native refresh rate: NTSC (`59.9227 Hz`) / PAL (`49.7015 Hz`). */
+export function resolveColecoNativeFps(
+  region: ColecoRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "pal" ? COLECO_PAL_FPS : COLECO_NTSC_FPS;
+}
+
+/** Resolves ColecoVision active pixel dimensions (`256×192` active or `288×216` with overscan border). */
+export function resolveColecoDisplayDimensions(
+  overscanBorder: boolean,
+): { readonly width: number; readonly height: number } {
+  return overscanBorder
+    ? {
+        width: COLECO_DISPLAY_OVERSCAN_WIDTH,
+        height: COLECO_DISPLAY_OVERSCAN_HEIGHT,
+      }
+    : {
+        width: COLECO_DISPLAY_WIDTH,
+        height: COLECO_DISPLAY_HEIGHT,
+      };
+}
+
+export function describeColecoDisplayMode(options?: {
+  readonly region?: ColecoRegion;
+  readonly sgm?: boolean;
+  readonly spriteLimit?: boolean;
+  readonly overscanBorder?: boolean;
+  readonly controller?: ColecoControllerMode;
+}): ColecoDisplayModeInfo {
+  const region: ColecoRegion = options?.region === "pal" ? "pal" : "ntsc";
+  const sgm = Boolean(options?.sgm);
+  const spriteLimit = options?.spriteLimit ?? true;
+  const overscanBorder = Boolean(options?.overscanBorder);
+  const controller: ColecoControllerMode =
+    options?.controller === "super-action" || options?.controller === "roller"
+      ? options.controller
+      : "standard";
+  const dims = resolveColecoDisplayDimensions(overscanBorder);
+  const fps = resolveColecoNativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    region === "pal" ? "PAL" : "NTSC",
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (sgm) flags.push("SGM 32K+AY");
+  if (!spriteLimit) flags.push("No Sprite Limit");
+  if (overscanBorder) flags.push("Overscan");
+  return {
+    width: dims.width,
+    height: dims.height,
+    region,
+    sgm,
+    spriteLimit,
+    overscanBorder,
+    controller,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface AtariDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly model: AtariActiveModel;
+  readonly region: AtariRegion;
+  readonly phosphorBlend: boolean;
+  readonly artifactColors: boolean;
+  readonly controller: AtariControllerMode;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves Atari 2600/7800 native refresh rate: NTSC (`59.94 Hz`) / PAL (`50.00 Hz`). */
+export function resolveAtariNativeFps(
+  region: AtariRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "pal" ? ATARI_PAL_FPS : ATARI_NTSC_FPS;
+}
+
+/**
+ * Resolves Atari 2600/7800 active pixel dimensions:
+ * - Atari 2600: `160×228` NTSC / `160×256` PAL
+ * - Atari 7800: `160×240` (`160A/B`) or `320×240` (`320A–D`)
+ */
+export function resolveAtariDisplayDimensions(
+  model: AtariModel | AtariActiveModel,
+  region: AtariRegion,
+  hiRes320 = false,
+): { readonly width: number; readonly height: number } {
+  if (model === "atari7800") {
+    return {
+      width: hiRes320 ? ATARI_7800_HIGH_WIDTH : ATARI_7800_LOW_WIDTH,
+      height: ATARI_7800_DISPLAY_HEIGHT,
+    };
+  }
+  return {
+    width: ATARI_2600_DISPLAY_WIDTH,
+    height: region === "pal" ? ATARI_2600_PAL_HEIGHT : ATARI_2600_NTSC_HEIGHT,
+  };
+}
+
+export function describeAtariDisplayMode(options?: {
+  readonly model?: AtariActiveModel;
+  readonly region?: AtariRegion;
+  readonly hiRes320?: boolean;
+  readonly phosphorBlend?: boolean;
+  readonly artifactColors?: boolean;
+  readonly controller?: AtariControllerMode;
+}): AtariDisplayModeInfo {
+  const model: AtariActiveModel = options?.model === "atari7800" ? "atari7800" : "atari2600";
+  const region: AtariRegion = options?.region === "pal" ? "pal" : "ntsc";
+  const phosphorBlend = Boolean(options?.phosphorBlend);
+  const artifactColors = Boolean(options?.artifactColors);
+  const controller: AtariControllerMode =
+    options?.controller === "paddle" || options?.controller === "proline"
+      ? options.controller
+      : "joystick";
+  const dims = resolveAtariDisplayDimensions(model, region, Boolean(options?.hiRes320));
+  const fps = resolveAtariNativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    model === "atari7800" ? "7800 MARIA" : "2600 TIA",
+    region === "pal" ? "PAL" : "NTSC",
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (phosphorBlend) flags.push("Phosphor");
+  if (artifactColors && model === "atari7800") flags.push("NTSC Artifact");
+  return {
+    width: dims.width,
+    height: dims.height,
+    model,
+    region,
+    phosphorBlend,
+    artifactColors,
+    controller,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+export interface LynxDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly model: LynxModel;
+  readonly orientation: LynxOrientation;
+  readonly effectiveOrientation: LynxEffectiveOrientation;
+  readonly isVertical: boolean;
+  readonly aspectLabel: "80:51" | "51:80";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/**
+ * Resolves Atari Lynx active pixel dimensions (`160×102` landscape `80:51` or
+ * `102×160` Left-90° / Right-90° TATE `51:80`, `1:1` PAR).
+ */
+export function resolveLynxDisplayDimensions(
+  orientation: LynxOrientation,
+  cartHeaderOrientation: LynxEffectiveOrientation = "normal",
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly aspectLabel: "80:51" | "51:80";
+  readonly effectiveOrientation: LynxEffectiveOrientation;
+  readonly isVertical: boolean;
+} {
+  const effectiveOrientation: LynxEffectiveOrientation =
+    orientation === "normal" || orientation === "left-90" || orientation === "right-90"
+      ? orientation
+      : cartHeaderOrientation;
+  const isVertical = effectiveOrientation === "left-90" || effectiveOrientation === "right-90";
+  if (isVertical) {
+    return {
+      width: LYNX_TATE_DISPLAY_WIDTH,
+      height: LYNX_TATE_DISPLAY_HEIGHT,
+      aspectLabel: "51:80",
+      effectiveOrientation,
+      isVertical: true,
+    };
+  }
+  return {
+    width: LYNX_DISPLAY_WIDTH,
+    height: LYNX_DISPLAY_HEIGHT,
+    aspectLabel: "80:51",
+    effectiveOrientation: "normal",
+    isVertical: false,
+  };
+}
+
+export function describeLynxDisplayMode(options?: {
+  readonly model?: LynxModel;
+  readonly orientation?: LynxOrientation;
+  readonly cartHeaderOrientation?: LynxEffectiveOrientation;
+  readonly autoRotateControls?: boolean;
+  readonly lcdColorCorrection?: boolean;
+  readonly lcdGrid?: boolean;
+}): LynxDisplayModeInfo {
+  const model: LynxModel = options?.model === "lynx1" ? "lynx1" : "lynx2";
+  const orientation: LynxOrientation =
+    options?.orientation === "normal" ||
+    options?.orientation === "left-90" ||
+    options?.orientation === "right-90"
+      ? options.orientation
+      : "auto";
+  const dims = resolveLynxDisplayDimensions(
+    orientation,
+    options?.cartHeaderOrientation ?? "normal",
+  );
+  const flags: string[] = [
+    model === "lynx1" ? "Lynx I Mono" : "Lynx II Stereo",
+    dims.effectiveOrientation === "left-90"
+      ? "TATE Left-90°"
+      : dims.effectiveOrientation === "right-90"
+        ? "TATE Right-90°"
+        : "Normal",
+    dims.aspectLabel,
+  ];
+  if (dims.isVertical && options?.autoRotateControls !== false) {
+    flags.push("Auto-Rotate D-Pad");
+  }
+  if (options?.lcdColorCorrection !== false) flags.push("LCD Color");
+  if (options?.lcdGrid) flags.push("Dot-Grid");
+  return {
+    width: dims.width,
+    height: dims.height,
+    model,
+    orientation,
+    effectiveOrientation: dims.effectiveOrientation,
+    isVertical: dims.isVertical,
+    aspectLabel: dims.aspectLabel,
+    nativeFpsNum: LYNX_FPS.num,
+    nativeFpsDen: LYNX_FPS.den,
+    label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
   };
 }
