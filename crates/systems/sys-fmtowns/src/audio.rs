@@ -35,6 +35,12 @@ pub struct FmTownsAudioState {
     pub ym2612: OpnSnapshot,
     pub rf5c68: Rf5c68Snapshot,
     pub elec_vol: [u8; 8],
+    #[serde(default = "default_elec_vol_mask")]
+    pub elec_vol_en: u8,
+    #[serde(default = "default_elec_vol_mask")]
+    pub elec_vol_c32: u8,
+    #[serde(default)]
+    pub elec_vol_data_latch: u8,
     pub elec_vol_idx: u8,
     pub mute_reg: u8,
     pub irq_status: u8,
@@ -53,12 +59,25 @@ pub struct FmTownsAudioState {
     pub resampler: DrcResamplerSnapshot,
 }
 
+#[inline]
+const fn default_elec_vol_mask() -> u8 {
+    0xFF
+}
+
 /// Complete FM Towns audio engine mixing YM2612 + RF5C68 + CD-DA + PIT Beeper -> 48 kHz DRC.
 pub struct FmTownsAudio {
     pub ym2612: OpnChip,
     pub rf5c68: Rf5c68,
-    /// Towns Electronic Volume mixer (`$04E0`..`$04E3`: CD-DA L/R, FM/PCM gain, Mic/Line).
+    /// Fujitsu MB87078 Electronic Volume 6-bit per-channel attenuation (`0..=63`, `63` = 0 dB).
+    /// Ch 0/1 = Line L/R, Ch 2/3 = CD-DA L/R, Ch 4/5 = FM/PCM L/R, Ch 6/7 = Aux L/R.
     pub elec_vol: [u8; 8],
+    /// Per-channel MB87078 output enable bitmask (`bit i = 1` unmuted, `0` muted).
+    pub elec_vol_en: u8,
+    /// Per-channel MB87078 `C32` range bitmask (`bit i = 1` 0 dB range, `0` = -32 dB attenuation).
+    pub elec_vol_c32: u8,
+    /// Data byte staged via `$04E0` and latched into the selected channel on `$04E1` (`C0` bit 5).
+    pub elec_vol_data_latch: u8,
+    /// Last control byte written to `$04E1` (channel / `C32` / `EN` / `C0`).
     pub elec_vol_idx: u8,
     /// Sound mute / line control (`$04E7`/`$04E8`).
     pub mute_reg: u8,
@@ -66,9 +85,9 @@ pub struct FmTownsAudio {
     pub irq_status: u8,
     /// `$04EA` Sound IRQ mask (`bit 0` = enable FM IRQ, `bit 1` = enable PCM IRQ).
     pub irq_mask: u8,
-    /// `$04EB` PCM channel IRQ status.
+    /// `$04EB` PCM channel IRQ status (bits `7..0` = RF5C68 channels `7..0` loop/end events).
     pub pcm_irq_status: u8,
-    /// `$04EC` PCM channel IRQ mask.
+    /// `$04EC` PCM channel IRQ mask (bits `7..0` = enable RF5C68 channel IRQ).
     pub pcm_irq_mask: u8,
 
     /// Exact integer Bresenham accumulator stepping CPU cycles -> 50 kHz native samples.
@@ -77,7 +96,7 @@ pub struct FmTownsAudio {
     pub cdda_accum: u64,
     pub cdda_hold_l: f32,
     pub cdda_hold_r: f32,
-    /// PIT #0 Ch1 beeper phase accumulator (`0.0..1.0`).
+    /// PIT #0 Ch2 beeper phase accumulator (`0.0..1.0`).
     pub beep_phase: f32,
 
     /// 1st-order stereo DC-blocking filter state.
@@ -104,6 +123,9 @@ impl FmTownsAudio {
             ym2612: OpnChip::new(OpnVariant::Ym2612, FMTOWNS_YM2612_CLOCK_HZ),
             rf5c68: Rf5c68::new_fmtowns_8mhz(),
             elec_vol: [0x3F; 8], // Maximum default gain
+            elec_vol_en: 0xFF,   // All channels unmuted by default
+            elec_vol_c32: 0xFF,  // 0 dB normal attenuation range
+            elec_vol_data_latch: 0x3F,
             elec_vol_idx: 0,
             mute_reg: 0x00,
             irq_status: 0,
@@ -135,6 +157,9 @@ impl FmTownsAudio {
         self.rf5c68.reset();
         self.rf5c68.set_clock_hz(RF5C68_FMTOWNS_CLOCK_8MHZ);
         self.elec_vol = [0x3F; 8];
+        self.elec_vol_en = 0xFF;
+        self.elec_vol_c32 = 0xFF;
+        self.elec_vol_data_latch = 0x3F;
         self.elec_vol_idx = 0;
         self.mute_reg = 0x00;
         self.irq_status = 0;
@@ -154,12 +179,31 @@ impl FmTownsAudio {
         self.resampler.reset();
     }
 
+    /// Computes linear gain (`0.0..=1.0`) for MB87078 channel `ch` (`0..8`), honoring `EN` mute
+    /// and `C32` (-32 dB attenuation) bits.
+    #[inline]
+    pub fn elec_vol_gain(&self, ch: usize) -> f32 {
+        if ch >= 8 {
+            return 1.0;
+        }
+        let bit = 1u8 << ch;
+        if (self.elec_vol_en & bit) == 0 {
+            return 0.0;
+        }
+        let base = f32::from(self.elec_vol[ch].min(63)) * (1.0 / 63.0);
+        if (self.elec_vol_c32 & bit) == 0 {
+            base * 0.025
+        } else {
+            base
+        }
+    }
+
     /// Reads FM Towns YM2612 (`$04D8..$04DE`), Electronic Volume/IRQ (`$04E0..$04EC`),
     /// or RF5C68 direct I/O mirror (`$04F0..$04FF`).
     pub fn read_io(&self, port: u16) -> u8 {
         match port {
             0x04D8 | 0x04DA | 0x04DC | 0x04DE => self.ym2612.read_status(),
-            0x04E0 => self.elec_vol[usize::from(self.elec_vol_idx & 7)],
+            0x04E0 => self.elec_vol_data_latch,
             0x04E1 => self.elec_vol_idx,
             0x04E7 | 0x04E8 => self.mute_reg,
             0x04E9 => {
@@ -183,26 +227,68 @@ impl FmTownsAudio {
         let mut io = NoIoPorts;
         match port {
             0x04D8 => self.ym2612.write_addr_port0(val),
-            0x04DA => self.ym2612.write_data_port0(val, &mut io),
-            0x04DC => self.ym2612.write_addr_port1(val),
-            0x04DE => self.ym2612.write_data_port1(val, &mut io),
-            0x04E0 => {
-                let idx = usize::from(self.elec_vol_idx & 7);
-                self.elec_vol[idx] = val & 0x3F;
+            0x04DA => {
+                self.ym2612.write_data_port0(val, &mut io);
+                if self.ym2612.irq_pending() {
+                    self.irq_status |= 0x01;
+                } else {
+                    self.irq_status &= !0x01;
+                }
             }
-            0x04E1 => self.elec_vol_idx = val & 0x07,
+            0x04DC => self.ym2612.write_addr_port1(val),
+            0x04DE => {
+                self.ym2612.write_data_port1(val, &mut io);
+                if self.ym2612.irq_pending() {
+                    self.irq_status |= 0x01;
+                } else {
+                    self.irq_status &= !0x01;
+                }
+            }
+            // Authentic Fujitsu MB87078 Electronic Volume:
+            // `$04E0` stages 6-bit volume data (`0..=63`);
+            // `$04E1` selects channel (`bits 1..0` + `bit 4` chip select -> `0..7`),
+            // updates `C32` (`bit 2`), `EN` unmute (`bit 3`), and latches staged data when `C0` (`bit 5`) is set.
+            0x04E0 => {
+                self.elec_vol_data_latch = val & 0x3F;
+            }
+            0x04E1 => {
+                self.elec_vol_idx = val;
+                let ch = usize::from((val & 0x03) | ((val & 0x10) >> 2));
+                let bit = 1u8 << ch;
+                if (val & 0x04) != 0 {
+                    self.elec_vol_c32 |= bit;
+                } else {
+                    self.elec_vol_c32 &= !bit;
+                }
+                if (val & 0x08) != 0 {
+                    self.elec_vol_en |= bit;
+                } else {
+                    self.elec_vol_en &= !bit;
+                }
+                if (val & 0x20) != 0 {
+                    self.elec_vol[ch] = self.elec_vol_data_latch & 0x3F;
+                }
+            }
             0x04E7 | 0x04E8 => self.mute_reg = val,
             0x04E9 => {
                 self.irq_status &= !val;
+                if (val & 0x02) != 0 {
+                    self.pcm_irq_status = 0;
+                }
             }
             0x04EA => self.irq_mask = val & 0x03,
             0x04EB => {
                 self.pcm_irq_status &= !val;
-                if self.pcm_irq_status == 0 {
+                if (self.pcm_irq_status & self.pcm_irq_mask) == 0 {
                     self.irq_status &= !0x02;
                 }
             }
-            0x04EC => self.pcm_irq_mask = val,
+            0x04EC => {
+                self.pcm_irq_mask = val;
+                if (self.pcm_irq_status & self.pcm_irq_mask) == 0 {
+                    self.irq_status &= !0x02;
+                }
+            }
             0x04F0..=0x04F8 => self.rf5c68.write_reg((port - 0x04F0) as u8, val),
             _ => {}
         }
@@ -235,8 +321,11 @@ impl FmTownsAudio {
         }
 
         let mut io = NoIoPorts;
-        let cdda_gain_l = f32::from(self.elec_vol[0].min(63)) * (1.0 / 63.0);
-        let cdda_gain_r = f32::from(self.elec_vol[1].min(63)) * (1.0 / 63.0);
+        // Authentic FM Towns MB87078 wiring: Ch 2/3 = CD-DA L/R, Ch 4/5 = FM/PCM L/R.
+        let cdda_gain_l = self.elec_vol_gain(2);
+        let cdda_gain_r = self.elec_vol_gain(3);
+        let fmpcm_gain_l = self.elec_vol_gain(4);
+        let fmpcm_gain_r = self.elec_vol_gain(5);
         let muted = (self.mute_reg & 0x01) != 0;
         let beep_step = if beeper_hz > 15.0 && beeper_hz < 20_000.0 {
             beeper_hz / (FMTOWNS_NATIVE_AUDIO_RATE_HZ as f32)
@@ -262,7 +351,7 @@ impl FmTownsAudio {
                 self.cdda_hold_r = f32::from(cr) * (1.0 / 32_768.0);
             }
 
-            // 4. PIT Ch1 hardware beeper
+            // 4. PIT #0 Ch2 hardware beeper
             let beep = if beep_step > 0.0 {
                 self.beep_phase += beep_step;
                 if self.beep_phase >= 1.0 {
@@ -281,8 +370,12 @@ impl FmTownsAudio {
                 (0.0f32, 0.0f32)
             } else {
                 (
-                    fm_l * 0.55 + pcm_l * 0.65 + self.cdda_hold_l * cdda_gain_l * 0.55 + beep,
-                    fm_r * 0.55 + pcm_r * 0.65 + self.cdda_hold_r * cdda_gain_r * 0.55 + beep,
+                    (fm_l * 0.55 + pcm_l * 0.65) * fmpcm_gain_l
+                        + self.cdda_hold_l * cdda_gain_l * 0.55
+                        + beep,
+                    (fm_r * 0.55 + pcm_r * 0.65) * fmpcm_gain_r
+                        + self.cdda_hold_r * cdda_gain_r * 0.55
+                        + beep,
                 )
             };
 
@@ -303,6 +396,16 @@ impl FmTownsAudio {
 
         if self.ym2612.irq_pending() {
             self.irq_status |= 0x01;
+        } else {
+            self.irq_status &= !0x01;
+        }
+
+        // Wire Ricoh RF5C68 `$FF` loop sentinel / 4 KiB bank-wrap events into `$04EB` & `$04E9` bit 1
+        let loop_events = self.rf5c68.take_loop_event_mask();
+        let masked_pcm = loop_events & self.pcm_irq_mask;
+        if masked_pcm != 0 {
+            self.pcm_irq_status |= masked_pcm;
+            self.irq_status |= 0x02;
         }
         self.irq_pending()
     }
@@ -336,6 +439,9 @@ impl FmTownsAudio {
             ym2612: self.ym2612.save_snapshot(),
             rf5c68: self.rf5c68.save_snapshot(),
             elec_vol: self.elec_vol,
+            elec_vol_en: self.elec_vol_en,
+            elec_vol_c32: self.elec_vol_c32,
+            elec_vol_data_latch: self.elec_vol_data_latch,
             elec_vol_idx: self.elec_vol_idx,
             mute_reg: self.mute_reg,
             irq_status: self.irq_status,
@@ -359,7 +465,10 @@ impl FmTownsAudio {
         self.ym2612.load_snapshot(&st.ym2612);
         self.rf5c68.load_snapshot(&st.rf5c68);
         self.elec_vol = st.elec_vol;
-        self.elec_vol_idx = st.elec_vol_idx & 7;
+        self.elec_vol_en = st.elec_vol_en;
+        self.elec_vol_c32 = st.elec_vol_c32;
+        self.elec_vol_data_latch = st.elec_vol_data_latch & 0x3F;
+        self.elec_vol_idx = st.elec_vol_idx;
         self.mute_reg = st.mute_reg;
         self.irq_status = st.irq_status;
         self.irq_mask = st.irq_mask;

@@ -18,8 +18,8 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
     BlockStorage, Breakpoint, BreakpointKind, CheatKind, CheatTable, CoreError, CpuTraceRecord,
-    DebugProbe, FrameContext, FrameStats, InterlaceField, Machine, PixelFormat, ResetKind,
-    SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
+    DebugInspector, DebugProbe, FrameContext, FrameStats, InterlaceField, Machine, PixelFormat,
+    ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 #[cfg(feature = "native-jit")]
 use wasmulator_cpu_x86::NativeJitExecutor;
@@ -239,16 +239,22 @@ impl FmTownsMachine {
     }
 
     /// Enables or disables opt-in Stage 2A `jit-wasm` execution (default `false`).
+    /// Does not disable Stage 2B Cranelift `use_native_jit` on native hosts (`WH-13a`).
     pub fn set_use_wasm_jit(&mut self, enabled: bool) {
-        self.config.use_wasm_jit = enabled;
         #[cfg(feature = "jit-wasm")]
         {
+            self.config.use_wasm_jit = enabled;
             self.wasm_jit.set_enabled(enabled);
             if enabled {
                 self.wasm_jit.invalidate_all();
             }
+            self.stage1.invalidate_all();
         }
-        self.stage1.invalidate_all();
+        #[cfg(not(feature = "jit-wasm"))]
+        {
+            let _ = enabled;
+            self.config.use_wasm_jit = false;
+        }
     }
 
     #[inline]
@@ -375,9 +381,20 @@ impl FmTownsMachine {
         self.bus.storage.scsi.cow_stats().to_json_string()
     }
 
-    /// Returns locked camelCase JSON Stage 2A `jit-wasm` telemetry (`#12`):
+    /// Returns locked camelCase JSON JIT telemetry (`#12`, `WH-13b`):
     /// `{"enabled":bool,"blocksCompiled":u64,"blocksExecuted":u64,"smcInvalidations":u64,"bailouts":u64}`.
     pub fn jit_stats_json(&self) -> String {
+        #[cfg(feature = "native-jit")]
+        if self.use_native_jit {
+            let ns = self.native_jit.stats();
+            return format!(
+                "{{\"enabled\":true,\"blocksCompiled\":{},\"blocksExecuted\":{},\"smcInvalidations\":{},\"bailouts\":{}}}",
+                ns.native_cache.blocks_compiled,
+                ns.jit_hits,
+                ns.native_cache.smc_invalidations,
+                ns.native_cache.bailouts
+            );
+        }
         #[cfg(feature = "jit-wasm")]
         {
             let st = self.wasm_jit.jit_stats();
@@ -398,7 +415,8 @@ impl FmTownsMachine {
         }
     }
 
-    /// Stages a companion `.cue` track file (`name`, `bytes`) prior to [`Self::load_cue_manifest`].
+    /// Stages a companion `.cue` track file (`name`, `bytes`) prior to [`Self::load_cue_manifest`]
+    /// or [`Self::swap_cue_manifest`].
     pub fn mount_cue_track(&mut self, name: String, bytes: Vec<u8>) {
         self.bus.storage.cdc.stage_cue_track(name, bytes);
     }
@@ -406,6 +424,16 @@ impl FmTownsMachine {
     /// Parses a `.cue` manifest using previously staged track files and mounts it into CD-ROM slot `0`.
     pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
         self.bus.storage.cdc.load_cue_manifest(cue_text)?;
+        if let Ok(disc) = self.bus.storage.cdc.tray.active_disc() {
+            self.media_fingerprints[usize::from(media_slots::CDROM)] = disc.disc_fingerprint();
+        }
+        Ok(())
+    }
+
+    /// Parses a `.cue` manifest using previously staged track files and hot-swaps CD-ROM slot `0`
+    /// without resetting CPU or guest RAM (`WH-05`).
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        self.bus.storage.cdc.swap_cue_manifest(cue_text)?;
         if let Ok(disc) = self.bus.storage.cdc.tray.active_disc() {
             self.media_fingerprints[usize::from(media_slots::CDROM)] = disc.disc_fingerprint();
         }
@@ -444,7 +472,28 @@ impl FmTownsMachine {
     fn sync_dma_smc(&mut self) {
         if self.bus.dma_smc_dirty {
             self.bus.dma_smc_dirty = false;
-            self.invalidate_all_executors();
+            if self.bus.smc_dirty_all {
+                self.bus.smc_dirty_all = false;
+                self.bus.smc_dirty_range = None;
+                self.cpu.mark_smc_all();
+            } else if let Some((start, end)) = self.bus.smc_dirty_range.take() {
+                let len = end.saturating_sub(start).max(1);
+                self.cpu.mark_smc_range(start, len);
+            } else {
+                self.cpu.mark_smc_all();
+            }
+        }
+        if self.cpu.has_dirty_pages() {
+            if self.cpu.dirty_overflow {
+                self.invalidate_all_executors();
+            } else {
+                let count = usize::from(self.cpu.dirty_page_count);
+                for i in 0..count {
+                    let page = self.cpu.dirty_pages[i];
+                    self.invalidate_page_executors(page);
+                }
+            }
+            self.cpu.clear_dirty_pages();
         }
     }
 
@@ -466,6 +515,34 @@ impl FmTownsMachine {
         }
         self.stage1
             .execute_block(&mut self.cpu, &mut self.bus, max_cycles)
+    }
+
+    /// Executes `target_cycles` while honoring mid-slice `X86Bus::should_yield` returns for
+    /// DMA/HLE SMC invalidation, soft resets, and on-demand timer/HSYNC catch-up (`FMT-02`, `FMT-04`).
+    fn execute_cpu_slice(&mut self, target_cycles: u32) -> u32 {
+        if target_cycles == 0 {
+            return 0;
+        }
+        let mut elapsed = 0u32;
+        let mut zero_iters = 0u32;
+        while elapsed < target_cycles {
+            let rem = target_cycles - elapsed;
+            let ran = self.execute_cpu_block(rem);
+            self.bus.time_sync_yield = false;
+            elapsed = elapsed.saturating_add(ran);
+            self.sync_dma_smc();
+            if ran > 0 {
+                self.bus.step_devices(ran);
+                zero_iters = 0;
+            } else {
+                zero_iters += 1;
+                if zero_iters > 64 {
+                    break;
+                }
+            }
+            self.handle_soft_reset_if_pending();
+        }
+        elapsed
     }
 
     fn handle_soft_reset_if_pending(&mut self) {
@@ -534,6 +611,10 @@ impl Machine for FmTownsMachine {
         }
     }
 
+    fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
+        Some(self)
+    }
+
     fn reset(&mut self, kind: ResetKind) {
         let hard = matches!(kind, ResetKind::Hard);
         self.cpu = X86State::new(self.config.profile.cpu_model());
@@ -546,6 +627,10 @@ impl Machine for FmTownsMachine {
         }
         self.invalidate_all_executors();
         self.bus.dma_smc_dirty = false;
+        self.bus.smc_dirty_all = false;
+        self.bus.smc_dirty_range = None;
+        self.bus.time_sync_yield = false;
+        self.cpu.clear_dirty_pages();
         self.bus.video.render_frame();
     }
 
@@ -558,43 +643,62 @@ impl Machine for FmTownsMachine {
             .apply_matrix(ctx.input.keyboard_matrix, ctx.input.keyboard_layout)
         {
             self.bus.chipset.pic.raise_irq(irq::KEYBOARD);
+        } else {
+            self.bus.chipset.pic.lower_irq(irq::KEYBOARD);
         }
         self.bus.chipset.gameport.apply_input(ctx.input);
 
-        // 2. Execute 1 video frame in 4 raster slices:
-        //    - Slice 0: top active scanline (0)
-        //    - Slice 1: mid-screen HSYNC line-compare target (`crtc_regs[31]`)
-        //    - Slice 2: VSYNC entry (`active_height`, runs double-buffered 1024-sprite transfer + IRQ11!)
-        //    - Slice 3: VBlank tail (`active_height + 20`)
+        // 2. Execute 1 video frame with per-scanline stepping (`525` lines 31 kHz / `262` lines 15 kHz),
+        //    Active + HBlank sub-slices (cycle-accurate `hsync_active`), per-scanline latching/rendering
+        //    for mid-frame raster splits, unclamped VBlank line-compare IRQs, and >15 kHz YM2612/PIT IRQ
+        //    precision (`FMT-04`, `FMT-02`).
         let total_budget = self.config.profile.cycles_per_frame();
-        let slice_budget = (total_budget / 4).max(1);
-        let vis_h = self.bus.video.active_height;
-        let cmp_line = self.bus.video.crtc_regs[31].min(vis_h.saturating_sub(1));
-        let slice_lines = [0u16, cmp_line, vis_h, vis_h.saturating_add(20)];
+        let total_lines = self.bus.video.total_scanlines().max(1);
+        let latched_dims = (self.bus.video.active_width, self.bus.video.active_height);
 
-        let mut total_cycles = 0u64;
-        for (idx, &line) in slice_lines.iter().enumerate() {
-            let target = if idx == 3 {
-                total_budget.saturating_sub(slice_budget * 3)
-            } else {
-                slice_budget
-            };
-            if self.bus.video.advance_scanline(line, target) {
+        let mut frame_cycles_run = 0u32;
+        for line in 0..total_lines {
+            let line_start =
+                ((u64::from(line) * u64::from(total_budget)) / u64::from(total_lines)) as u32;
+            let line_end =
+                ((u64::from(line + 1) * u64::from(total_budget)) / u64::from(total_lines)) as u32;
+            let line_budget = line_end.saturating_sub(line_start).max(1);
+            let active_end = line_start + ((line_budget * 4) / 5).max(1);
+
+            if self.bus.video.begin_scanline(line, line_budget) {
                 self.bus.chipset.pic.raise_irq(irq::VSYNC);
             }
-            let executed = self.execute_cpu_block(target);
-            self.bus.step_devices(executed);
-            self.handle_soft_reset_if_pending();
-            total_cycles = total_cycles.wrapping_add(u64::from(executed));
+
+            // Phase A: Active display (~80% of scanline, hsync_active = false)
+            let active_target = active_end.saturating_sub(frame_cycles_run);
+            if active_target > 0 {
+                let ran = self.execute_cpu_slice(active_target);
+                frame_cycles_run = frame_cycles_run.saturating_add(ran);
+            }
+
+            // Latch & render this visible scanline at end of Active display (mid-frame raster splits!)
+            if ctx.present_video && line < self.bus.video.active_height {
+                self.bus.video.render_scanline(line as usize);
+            }
+
+            // Phase B: HBlank / HSYNC (~20% of scanline, hsync_active = true)
+            let hblank_target = line_end.saturating_sub(frame_cycles_run);
+            if hblank_target > 0 {
+                let ran = self.execute_cpu_slice(hblank_target);
+                frame_cycles_run = frame_cycles_run.saturating_add(ran);
+            }
         }
 
-        // 3. Advance deterministic frame counter & Ricoh RF5C01 calendar clock (60 fps)
+        // 3. Advance deterministic frame counter & OKI MSM58321 calendar clock (60 fps)
         self.frame_number = self.frame_number.wrapping_add(1);
         self.bus.chipset.rtc.tick_frame(60);
 
-        // 4. Render & present dual-layer CRTC + 1024-Sprite RGBA8888 output
+        // 4. Present dual-layer CRTC + 1024-Sprite RGBA8888 output
         if ctx.present_video {
-            self.bus.video.render_frame();
+            // If CRTC dimensions changed mid-frame, do one full clean render at the new dimensions
+            if (self.bus.video.active_width, self.bus.video.active_height) != latched_dims {
+                self.bus.video.render_frame();
+            }
             self.present_current_framebuffer(ctx);
         }
 
@@ -602,8 +706,8 @@ impl Machine for FmTownsMachine {
         let audio_frames = self.bus.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 
         Ok(FrameStats {
-            cycles_executed: total_cycles,
-            instructions_executed: total_cycles / 4,
+            cycles_executed: u64::from(frame_cycles_run),
+            instructions_executed: u64::from(frame_cycles_run) / 4,
             frame_number: self.frame_number,
             audio_frames_produced: audio_frames,
             gpu_command_bytes: 0,
@@ -629,9 +733,7 @@ impl Machine for FmTownsMachine {
                 hit_breakpoint: None,
             });
         }
-        let executed = self.execute_cpu_block(cycles);
-        self.bus.step_devices(executed);
-        self.handle_soft_reset_if_pending();
+        let executed = self.execute_cpu_slice(cycles);
         Ok(StepStats {
             cycles_executed: executed,
             instructions_executed: (executed / 4).max(1),
@@ -648,16 +750,15 @@ impl Machine for FmTownsMachine {
         self.sync_dma_smc();
         let pc_before = self.cpu.effective_eip();
         let lin_pc = self.cpu.segs[seg::CS].base.wrapping_add(pc_before);
-        let opcode = self.bus.peek8(lin_pc);
+        let phys_pc = self
+            .cpu
+            .translate_linear_peek(&self.bus, lin_pc)
+            .unwrap_or(lin_pc);
+        let opcode = self.bus.peek8(phys_pc);
 
         let res = self.cpu.step_one_budgeted(&mut self.bus, u32::MAX);
-        if self.cpu.dirty_overflow {
-            self.invalidate_all_executors();
-        } else {
-            for i in 0..usize::from(self.cpu.dirty_page_count) {
-                self.invalidate_page_executors(self.cpu.dirty_pages[i]);
-            }
-        }
+        self.bus.time_sync_yield = false;
+        self.sync_dma_smc();
         self.bus.step_devices(res.cycles);
         self.handle_soft_reset_if_pending();
 
@@ -902,11 +1003,34 @@ impl Machine for FmTownsMachine {
         let bus_sec: FmTownsBusState = reader.read_section_exact_version("BUS", 1)?;
         let sched_sec: FmTownsSchedulerState = reader.read_section_exact_version("SCHEDULER", 1)?;
 
+        // Validate exact sparse MAIN_RAM length before mutating live machine state (`FMT-21`)
+        let normalized_cfg = sched_sec.config.normalized();
+        let expected_max_chunks = normalized_cfg.ram_bytes() / RAM_CHUNK_BYTES;
+        let mut expected_touched_chunks = 0usize;
+        for chunk in 0..expected_max_chunks {
+            let word = chunk >> 6;
+            if word < RAM_TOUCHED_WORDS
+                && word < bus_sec.ram_touched.len()
+                && (bus_sec.ram_touched[word] & (1u64 << (chunk & 63))) != 0
+            {
+                expected_touched_chunks += 1;
+            }
+        }
+        let expected_touched_bytes = expected_touched_chunks * RAM_CHUNK_BYTES;
+        if b_ram.len() != expected_touched_bytes {
+            return Err(CoreError::InvalidState(format!(
+                "invalid FM Towns MAIN_RAM savestate size: got {} bytes, expected {} bytes for {} touched chunks",
+                b_ram.len(),
+                expected_touched_bytes,
+                expected_touched_chunks
+            )));
+        }
+
         // Commit restored guest state atomically (preserving host JIT preference cleanly)
         let host_wasm_jit = self.config.use_wasm_jit;
         let restored_cfg = FmTownsConfig {
             use_wasm_jit: host_wasm_jit,
-            ..sched_sec.config.normalized()
+            ..normalized_cfg
         };
         self.config = restored_cfg;
         self.bus.reconfigure(restored_cfg);
@@ -926,10 +1050,8 @@ impl Machine for FmTownsMachine {
                 && (self.bus.ram_touched[word] & (1u64 << (chunk & 63))) != 0
             {
                 let start = chunk * RAM_CHUNK_BYTES;
-                if cursor + RAM_CHUNK_BYTES <= b_ram.len() {
-                    self.bus.ram[start..start + RAM_CHUNK_BYTES]
-                        .copy_from_slice(&b_ram[cursor..cursor + RAM_CHUNK_BYTES]);
-                }
+                self.bus.ram[start..start + RAM_CHUNK_BYTES]
+                    .copy_from_slice(&b_ram[cursor..cursor + RAM_CHUNK_BYTES]);
                 cursor += RAM_CHUNK_BYTES;
             }
         }
@@ -950,6 +1072,10 @@ impl Machine for FmTownsMachine {
         self.bus.storage.load_state(&storage_sec)?;
         self.bus.dirty_pages = [u64::MAX; DIRTY_PAGE_WORDS];
         self.bus.dma_smc_dirty = false;
+        self.bus.smc_dirty_all = false;
+        self.bus.smc_dirty_range = None;
+        self.bus.time_sync_yield = false;
+        self.cpu.clear_dirty_pages();
         self.invalidate_all_executors();
 
         // Immediately re-render framebuffer so Rewind & paused loads show exact pixels!

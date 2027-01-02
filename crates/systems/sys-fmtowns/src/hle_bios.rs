@@ -17,7 +17,6 @@
 
 use wasmulator_cdrom_drive::USER_DATA_SIZE;
 use wasmulator_cpu_x86::{cr0, eflags, reg, seg, DescriptorTableReg, SegmentReg, X86Bus, X86State};
-use wasmulator_jis_font::{ank_8x16_row, decode_jis_row};
 
 use crate::bus::FmTownsBus;
 use crate::smoke_rom::{
@@ -170,21 +169,36 @@ fn init_real_mode_ivt(bus: &mut FmTownsBus) {
 
 /// Attempts IPL boot from mounted CD-ROM, FDD0/FDD1, or SCSI HDD0.
 /// Returns `true` if external bootable media was loaded into guest RAM and CPU state set.
+///
+/// Authentic FM Towns `"IPL4"` boot contract (`FMT-17`):
+/// - CD-ROM: loads 16 sectors (`32 KiB`) at `$000B_0000`, sets `AX = 0x0001`, `BX = 0x0000`, `DX = 0x00C0`
+/// - FDD0/1: loads 4 sectors at `$000B_0000`, sets `AX = 0x0002`, `BX = unit`, `DX = unit`
+/// - SCSI HDD0: loads 4 sectors at `$000B_0000`, sets `AX = 0x0008`, `BX = 0x0000`, `DX = 0x0080`
 fn try_boot_mounted_media(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     // 1. CD-ROM Boot (Slot 0): Check sector 0 for FM Towns `"IPL4"` header
     if bus.storage.cdc.has_disc() {
         let mut sec0 = [0u8; USER_DATA_SIZE];
         if bus.storage.cdc.read_sector_2048(0, &mut sec0).is_ok() && &sec0[0..4] == b"IPL4" {
             bus.write_ram_slice(0x000B_0000, &sec0);
-            // Load up to 3 additional boot sectors (`1..=3`) if present
-            for s in 1..4u32 {
+            // Authentic Towns IPL loads 16 CD-ROM sectors (32 KiB) at $000B_0000..$000B_7FFF
+            for s in 1..16u32 {
                 let mut sec = [0u8; USER_DATA_SIZE];
                 if bus.storage.cdc.read_sector_2048(s, &mut sec).is_ok() {
                     bus.write_ram_slice(0x000B_0000 + s * (USER_DATA_SIZE as u32), &sec);
+                } else {
+                    break;
                 }
             }
             init_real_mode_ivt(bus);
-            setup_real_mode_entry(cpu, 0xB000, 0x0004, 0x00C0, bus.config.profile.has_fpu());
+            setup_real_mode_entry(
+                cpu,
+                0xB000,
+                0x0004,
+                0x0001,
+                0x0000,
+                0x00C0,
+                bus.config.profile.has_fpu(),
+            );
             return true;
         }
     }
@@ -199,12 +213,45 @@ fn try_boot_mounted_media(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
             && sec.len() >= 512
         {
             if &sec[0..4] == b"IPL4" {
+                let sec_len = sec.len() as u32;
                 bus.write_ram_slice(0x000B_0000, &sec);
+                // Authentic Towns IPL loads 4 FDD sectors starting at C=0, H=0, R=1
+                let geom = bus
+                    .storage
+                    .fdc
+                    .disk_geometry(drv)
+                    .unwrap_or(wasmulator_fdc_disk::GEOM_FMTOWNS_1230K);
+                let spt = geom.sectors_per_track.max(1);
+                let sides = geom.sides.max(1);
+                let (mut c, mut h, mut r) = (0u8, 0u8, 2u8);
+                for s in 1..4u32 {
+                    if r > spt {
+                        r = 1;
+                        h += 1;
+                        if h >= sides {
+                            h = 0;
+                            c = c.wrapping_add(1);
+                        }
+                    }
+                    let mut next = Vec::new();
+                    if bus
+                        .storage
+                        .hle_fdd_read_sector(drv, c, h, r, &mut next)
+                        .is_ok()
+                    {
+                        bus.write_ram_slice(0x000B_0000 + s * sec_len, &next);
+                    } else {
+                        break;
+                    }
+                    r += 1;
+                }
                 init_real_mode_ivt(bus);
                 setup_real_mode_entry(
                     cpu,
                     0xB000,
                     0x0004,
+                    0x0002,
+                    drv as u16,
                     drv as u16,
                     bus.config.profile.has_fpu(),
                 );
@@ -217,6 +264,8 @@ fn try_boot_mounted_media(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                     cpu,
                     0x0000,
                     0x7C00,
+                    0x0002,
+                    drv as u16,
                     drv as u16,
                     bus.config.profile.has_fpu(),
                 );
@@ -228,17 +277,43 @@ fn try_boot_mounted_media(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     // 3. SCSI HDD0 Boot (Slot 3): Check LBA 0 for `"IPL4"` or `0x55AA`
     if bus.storage.scsi.is_mounted() {
         let mut sec = Vec::new();
-        if bus.storage.scsi.read_sectors(0, 1, &mut sec).is_ok() && sec.len() >= 512 {
+        if bus.storage.scsi.read_sectors(0, 1, &mut sec).is_ok() && sec.len() >= 256 {
             if &sec[0..4] == b"IPL4" {
-                bus.write_ram_slice(0x000B_0000, &sec);
+                let mut boot_sectors = Vec::new();
+                if bus
+                    .storage
+                    .scsi
+                    .read_sectors(0, 4, &mut boot_sectors)
+                    .is_ok()
+                {
+                    bus.write_ram_slice(0x000B_0000, &boot_sectors);
+                } else {
+                    bus.write_ram_slice(0x000B_0000, &sec);
+                }
                 init_real_mode_ivt(bus);
-                setup_real_mode_entry(cpu, 0xB000, 0x0004, 0x0080, bus.config.profile.has_fpu());
+                setup_real_mode_entry(
+                    cpu,
+                    0xB000,
+                    0x0004,
+                    0x0008,
+                    0x0000,
+                    0x0080,
+                    bus.config.profile.has_fpu(),
+                );
                 return true;
             }
-            if sec[510] == 0x55 && sec[511] == 0xAA {
+            if sec.len() >= 512 && sec[510] == 0x55 && sec[511] == 0xAA {
                 bus.write_ram_slice(0x0000_7C00, &sec);
                 init_real_mode_ivt(bus);
-                setup_real_mode_entry(cpu, 0x0000, 0x7C00, 0x0080, bus.config.profile.has_fpu());
+                setup_real_mode_entry(
+                    cpu,
+                    0x0000,
+                    0x7C00,
+                    0x0008,
+                    0x0000,
+                    0x0080,
+                    bus.config.profile.has_fpu(),
+                );
                 return true;
             }
         }
@@ -247,7 +322,15 @@ fn try_boot_mounted_media(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     false
 }
 
-fn setup_real_mode_entry(cpu: &mut X86State, cs: u16, ip: u16, dx: u16, has_fpu: bool) {
+fn setup_real_mode_entry(
+    cpu: &mut X86State,
+    cs: u16,
+    ip: u16,
+    ax: u16,
+    bx: u16,
+    dx: u16,
+    has_fpu: bool,
+) {
     cpu.cr0 = if has_fpu { cr0::ET | cr0::MP } else { cr0::EM };
     cpu.segs[seg::CS] = SegmentReg::new_real_code(cs);
     cpu.segs[seg::DS] = SegmentReg::new_real(cs);
@@ -256,6 +339,8 @@ fn setup_real_mode_entry(cpu: &mut X86State, cs: u16, ip: u16, dx: u16, has_fpu:
     cpu.segs[seg::FS] = SegmentReg::new_real(0x0000);
     cpu.segs[seg::GS] = SegmentReg::new_real(0x0000);
     cpu.eip = u32::from(ip);
+    cpu.set_reg32(reg::EAX, u32::from(ax));
+    cpu.set_reg32(reg::EBX, u32::from(bx));
     cpu.set_reg32(reg::ESP, 0x7000);
     cpu.set_reg32(reg::EDX, u32::from(dx));
     cpu.eflags = eflags::RESERVED1 | eflags::IF;
@@ -359,9 +444,9 @@ pub fn init_hle_bios_and_boot(
 // Clean-Room HLE Towns BIOS Interrupt & Trap Handlers (`on_bios_int` / `on_pm_int`)
 // ============================================================================
 
-/// Helper to read a caller's pointer in either 32-bit flat PM (`reg32`) or real mode (`seg:off`).
+/// Helper to compute a caller's linear pointer in either 32-bit flat PM (`reg32`) or real mode (`seg:off`).
 #[inline]
-fn caller_phys_ptr(cpu: &X86State, seg_idx: usize, off_reg: usize) -> u32 {
+fn caller_linear_ptr(cpu: &X86State, seg_idx: usize, off_reg: usize) -> u32 {
     if cpu.is_pm() && !cpu.is_v86() && cpu.cs_is_32() {
         cpu.segs[seg_idx].base.wrapping_add(cpu.reg32(off_reg))
     } else {
@@ -369,6 +454,70 @@ fn caller_phys_ptr(cpu: &X86State, seg_idx: usize, off_reg: usize) -> u32 {
             .base
             .wrapping_add(u32::from(cpu.reg16(off_reg)))
     }
+}
+
+/// Writes `data` to guest linear address `linear_base`, translating through 386 page tables
+/// (`CR0.PG` / `CR3`) when paging is enabled (`FMT-17`) and marking SMC dirty pages (`FMT-02`).
+fn write_guest_linear_bytes(
+    cpu: &mut X86State,
+    bus: &mut FmTownsBus,
+    linear_base: u32,
+    data: &[u8],
+) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    if !cpu.is_paging() {
+        bus.write_ram_slice(linear_base, data);
+        cpu.mark_smc_range(linear_base, data.len() as u32);
+        return true;
+    }
+    let mut done = 0usize;
+    while done < data.len() {
+        let cur_lin = linear_base.wrapping_add(done as u32);
+        let Some(phys) = cpu.translate_linear_peek(bus, cur_lin) else {
+            return false;
+        };
+        let page_rem = 4096usize - ((cur_lin & 0xFFF) as usize);
+        let take = page_rem.min(data.len() - done);
+        bus.write_ram_slice(phys, &data[done..done + take]);
+        cpu.mark_smc_range(phys, take as u32);
+        done += take;
+    }
+    true
+}
+
+/// Reads `out.len()` bytes from guest linear address `linear_base`, translating through 386 page
+/// tables (`CR0.PG` / `CR3`) when paging is enabled (`FMT-17`).
+fn read_guest_linear_bytes(
+    cpu: &X86State,
+    bus: &FmTownsBus,
+    linear_base: u32,
+    out: &mut [u8],
+) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if !cpu.is_paging() {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = bus.peek8(linear_base.wrapping_add(i as u32));
+        }
+        return true;
+    }
+    let mut done = 0usize;
+    while done < out.len() {
+        let cur_lin = linear_base.wrapping_add(done as u32);
+        let Some(phys) = cpu.translate_linear_peek(bus, cur_lin) else {
+            return false;
+        };
+        let page_rem = 4096usize - ((cur_lin & 0xFFF) as usize);
+        let take = page_rem.min(out.len() - done);
+        for j in 0..take {
+            out[done + j] = bus.peek8(phys.wrapping_add(j as u32));
+        }
+        done += take;
+    }
+    true
 }
 
 /// Handles `INT vector` in real mode (`on_bios_int`) or 32-bit protected mode (`on_pm_int`).
@@ -463,17 +612,89 @@ fn handle_int90_input(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     }
 }
 
-/// `INT 91h`: FM Towns Video, CRTC, and Embedded `jis-font` Kanji Render BIOS.
-/// - `AH = 0x00`: Blit 16×16 JIS X 0208 Kanji glyph (`BX = JIS code`, `CX = x`, `DX = y`, `AL = 8bpp color` on Page 0)
-/// - `AH = 0x01`: Blit 8×16 ANK ASCII/Kana glyph (`BL = char`, `CX = x`, `DX = y`, `AL = 8bpp color` on Page 0)
+/// Plots 1 pixel onto CRTC Page 0 (handling `Color16`, `Color256`, and `Color32768` across both
+/// 2-layer and 1-layer interleaved VRAM, `FMT-09`, `FMT-22`).
+#[allow(clippy::too_many_arguments)]
+fn plot_int91_pixel(
+    bus: &mut FmTownsBus,
+    single_512k: bool,
+    p0_depth: PageDepth,
+    stride: usize,
+    vram_lim: usize,
+    px: usize,
+    py: usize,
+    color: u8,
+) {
+    let write_byte = |b: &mut FmTownsBus, off: usize, val: u8| {
+        if single_512k {
+            b.video.write_vram_1layer(off, val);
+        } else {
+            b.video.vram[off] = val;
+        }
+    };
+    let read_byte = |b: &FmTownsBus, off: usize| -> u8 {
+        if single_512k {
+            b.video.read_vram_1layer(off)
+        } else {
+            b.video.vram[off]
+        }
+    };
+
+    match p0_depth {
+        PageDepth::Color16 => {
+            let off = py * stride + (px >> 1);
+            if off < vram_lim {
+                let prev = read_byte(bus, off);
+                let nib = color & 0x0F;
+                let next = if (px & 1) == 0 {
+                    (prev & 0xF0) | nib
+                } else {
+                    (prev & 0x0F) | (nib << 4)
+                };
+                write_byte(bus, off, next);
+            }
+        }
+        PageDepth::Color256 => {
+            let off = py * stride + px;
+            if off < vram_lim {
+                write_byte(bus, off, color);
+            }
+        }
+        PageDepth::Color32768 => {
+            let off = py * stride + px * 2;
+            if off + 1 < vram_lim {
+                let rgb = bus.video.palette_rgb[usize::from(color)];
+                let grb = crate::video::pack_grb555(rgb[0] >> 3, rgb[1] >> 3, rgb[2] >> 3, false);
+                let [lo, hi] = grb.to_le_bytes();
+                write_byte(bus, off, lo);
+                write_byte(bus, off + 1, hi);
+            }
+        }
+        PageDepth::Disabled => {}
+    }
+}
+
+/// `INT 91h`: FM Towns Video, CRTC, and Embedded/BYO `FMT_FNT.ROM` Kanji Render BIOS.
+/// - `AH = 0x00`: Blit 16×16 JIS X 0208 Kanji glyph (`BX = JIS code`, `CX = x`, `DX = y`, `AL = color` on Page 0)
+/// - `AH = 0x01`: Blit 8×16 ANK ASCII/Kana glyph (`BL = char`, `CX = x`, `DX = y`, `AL = color` on Page 0)
 /// - `AH = 0x02`: Query active CRTC dimensions (`AX = width`, `BX = height`)
 fn handle_int91_video_kanji(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     let func = cpu.reg8(4); // AH
     let color = cpu.reg8(0); // AL
-    let stride =
-        (usize::from(bus.video.crtc_regs[19]) * 4).max(usize::from(bus.video.active_width));
-    let single_512k = (bus.video.crtc_regs[28] & 0x0010) != 0;
-    let p0_depth = PageDepth::from_bits(bus.video.crtc_regs[28]);
+    let single_512k = bus.video.is_single_layer();
+    let p0_depth = PageDepth::from_bits(bus.video.crtc_regs[28] >> 2);
+    let unit = if single_512k { 8usize } else { 4usize };
+    let lo_bytes = usize::from(bus.video.crtc_regs[20]) * unit;
+    let width = usize::from(bus.video.active_width);
+    let stride = if lo_bytes == 0 {
+        match p0_depth {
+            PageDepth::Color16 => (width / 2).max(1),
+            PageDepth::Color256 | PageDepth::Disabled => width.max(1),
+            PageDepth::Color32768 => (width * 2).max(2),
+        }
+    } else {
+        lo_bytes
+    };
     let vram_lim = if single_512k {
         VRAM_BYTES
     } else {
@@ -483,35 +704,30 @@ fn handle_int91_video_kanji(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     match func {
         0x00 => {
             let jis = cpu.reg16(reg::BX);
+            let jis_hi = (jis >> 8) as u8;
+            let jis_lo = (jis & 0xFF) as u8;
             let x0 = usize::from(cpu.reg16(reg::CX));
             let y0 = usize::from(cpu.reg16(reg::DX));
             for row in 0..16usize {
-                let (left, right) = decode_jis_row(jis, row as u8).unwrap_or((0, 0));
+                let left = bus
+                    .video
+                    .read_kanji_port_byte(jis_hi, jis_lo, row as u8, false);
+                let right = bus
+                    .video
+                    .read_kanji_port_byte(jis_hi, jis_lo, row as u8, true);
                 let bits = (u16::from(left) << 8) | u16::from(right);
                 for col in 0..16usize {
                     if (bits & (0x8000u16 >> col)) != 0 {
-                        let px = x0 + col;
-                        let py = y0 + row;
-                        if p0_depth == PageDepth::Color256 {
-                            let off = py * stride + px;
-                            if off < vram_lim {
-                                bus.video.vram[off] = color;
-                            }
-                        } else if p0_depth == PageDepth::Color32768 {
-                            let off = py * stride + px * 2;
-                            if off + 1 < vram_lim {
-                                let rgb = bus.video.palette_rgb[usize::from(color)];
-                                let grb = crate::video::pack_grb555(
-                                    rgb[0] >> 3,
-                                    rgb[1] >> 3,
-                                    rgb[2] >> 3,
-                                    false,
-                                );
-                                let [lo, hi] = grb.to_le_bytes();
-                                bus.video.vram[off] = lo;
-                                bus.video.vram[off + 1] = hi;
-                            }
-                        }
+                        plot_int91_pixel(
+                            bus,
+                            single_512k,
+                            p0_depth,
+                            stride,
+                            vram_lim,
+                            x0 + col,
+                            y0 + row,
+                            color,
+                        );
                     }
                 }
             }
@@ -524,17 +740,19 @@ fn handle_int91_video_kanji(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
             let x0 = usize::from(cpu.reg16(reg::CX));
             let y0 = usize::from(cpu.reg16(reg::DX));
             for row in 0..16usize {
-                let bits = ank_8x16_row(ch, row as u8);
+                let bits = bus.video.read_ank16_row(ch, row as u8);
                 for col in 0..8usize {
                     if (bits & (0x80u8 >> col)) != 0 {
-                        let px = x0 + col;
-                        let py = y0 + row;
-                        if p0_depth == PageDepth::Color256 {
-                            let off = py * stride + px;
-                            if off < vram_lim {
-                                bus.video.vram[off] = color;
-                            }
-                        }
+                        plot_int91_pixel(
+                            bus,
+                            single_512k,
+                            p0_depth,
+                            stride,
+                            vram_lim,
+                            x0 + col,
+                            y0 + row,
+                            color,
+                        );
                     }
                 }
             }
@@ -567,7 +785,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
         0x05 => {
             let lba = cpu.reg32(reg::ECX);
             let count = cpu.reg16(reg::DX).clamp(1, 32);
-            let dst = caller_phys_ptr(cpu, seg::ES, reg::EDI);
+            let dst = caller_linear_ptr(cpu, seg::ES, reg::EDI);
             let mut ok = true;
             let mut offset = 0u32;
 
@@ -575,8 +793,9 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                 0xC0 => {
                     let mut sec = [0u8; USER_DATA_SIZE];
                     for i in 0..u32::from(count) {
-                        if bus.storage.cdc.read_sector_2048(lba + i, &mut sec).is_ok() {
-                            bus.write_ram_slice(dst.wrapping_add(offset), &sec);
+                        if bus.storage.cdc.read_sector_2048(lba + i, &mut sec).is_ok()
+                            && write_guest_linear_bytes(cpu, bus, dst.wrapping_add(offset), &sec)
+                        {
                             offset = offset.wrapping_add(USER_DATA_SIZE as u32);
                         } else {
                             ok = false;
@@ -589,7 +808,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                     let geom = bus
                         .storage
                         .fdc
-                        .drive_geometry(drv)
+                        .disk_geometry(drv)
                         .unwrap_or(wasmulator_fdc_disk::GEOM_FMTOWNS_1230K);
                     let spt = u32::from(geom.sectors_per_track.max(1));
                     let sides = u32::from(geom.sides.max(1));
@@ -603,8 +822,8 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                             .storage
                             .hle_fdd_read_sector(drv, cyl, head, rec, &mut sec)
                             .is_ok()
+                            && write_guest_linear_bytes(cpu, bus, dst.wrapping_add(offset), &sec)
                         {
-                            bus.write_ram_slice(dst.wrapping_add(offset), &sec);
                             offset = offset.wrapping_add(sec.len() as u32);
                         } else {
                             ok = false;
@@ -620,7 +839,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                         .read_sectors(u64::from(lba), u32::from(count), &mut buf)
                         .is_ok()
                     {
-                        bus.write_ram_slice(dst, &buf);
+                        ok = write_guest_linear_bytes(cpu, bus, dst, &buf);
                     } else {
                         ok = false;
                     }
@@ -640,7 +859,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
         0x06 => {
             let lba = cpu.reg32(reg::ECX);
             let count = cpu.reg16(reg::DX).clamp(1, 32);
-            let src = caller_phys_ptr(cpu, seg::ES, reg::EDI);
+            let src = caller_linear_ptr(cpu, seg::ES, reg::EDI);
             let mut ok = true;
 
             match dev {
@@ -649,16 +868,17 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                     let geom = bus
                         .storage
                         .fdc
-                        .drive_geometry(drv)
+                        .disk_geometry(drv)
                         .unwrap_or(wasmulator_fdc_disk::GEOM_FMTOWNS_1230K);
-                    let sec_len = usize::from(geom.sector_size.max(512));
+                    let sec_len = usize::from(geom.sector_size.max(128));
                     let spt = u32::from(geom.sectors_per_track.max(1));
                     let sides = u32::from(geom.sides.max(1));
                     let mut buf = vec![0u8; sec_len];
                     for i in 0..u32::from(count) {
                         let base = src.wrapping_add(i * (sec_len as u32));
-                        for (j, slot) in buf.iter_mut().enumerate() {
-                            *slot = bus.peek8(base.wrapping_add(j as u32));
+                        if !read_guest_linear_bytes(cpu, bus, base, &mut buf) {
+                            ok = false;
+                            break;
                         }
                         let cur = lba + i;
                         let rec = ((cur % spt) + 1) as u8;
@@ -679,18 +899,16 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                         bus.storage
                             .scsi
                             .hdd_geom
-                            .map_or(512, |g| g.sector_size.max(512)),
+                            .map_or(512, |g| g.sector_size.max(256)),
                     );
                     let total = usize::from(count) * sec_len;
                     let mut buf = vec![0u8; total];
-                    for (j, slot) in buf.iter_mut().enumerate() {
-                        *slot = bus.peek8(src.wrapping_add(j as u32));
-                    }
-                    if bus
-                        .storage
-                        .scsi
-                        .write_sectors(u64::from(lba), &buf)
-                        .is_err()
+                    if !read_guest_linear_bytes(cpu, bus, src, &mut buf)
+                        || bus
+                            .storage
+                            .scsi
+                            .write_sectors(u64::from(lba), &buf)
+                            .is_err()
                     {
                         ok = false;
                     }
@@ -713,6 +931,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
                 bus.storage.cdc.cdda_end_lba = cpu.reg32(reg::EDX).max(bus.storage.cdc.cdda_lba);
                 bus.storage.cdc.cdda_playing = true;
                 bus.storage.cdc.cdda_paused = false;
+                bus.storage.cdc.cdda_sample_idx = 0;
                 bus.storage.cdc.cdda_sector_valid = false;
                 cpu.set_reg8(4, 0x00);
                 cpu.eflags &= !eflags::CF;
@@ -737,7 +956,7 @@ fn handle_int93_storage(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     }
 }
 
-/// `INT 96h`: FM Towns Ricoh RF5C01 RTC, 8 KiB CMOS RAM, and Hardware Info BIOS.
+/// `INT 96h`: FM Towns OKI MSM58321 RTC, 8 KiB CMOS RAM, and Hardware Info BIOS.
 /// - `AH = 0x00`: Read RTC BCD date/time -> writes 7 bytes to `ES:EDI` (`[YY,MM,DD,DOW,HH,MI,SS]`)
 /// - `AH = 0x01`: Read CMOS byte (`BX = offset`) -> `AL`
 /// - `AH = 0x02`: Write CMOS byte (`BX = offset`, `AL = val`)
@@ -747,9 +966,12 @@ fn handle_int96_rtc_cmos_sys(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     match func {
         0x00 => {
             let bcd = bus.chipset.rtc.to_bcd_bytes();
-            let dst = caller_phys_ptr(cpu, seg::ES, reg::EDI);
-            bus.write_ram_slice(dst, &bcd);
-            cpu.set_reg8(4, 0x00);
+            let dst = caller_linear_ptr(cpu, seg::ES, reg::EDI);
+            if write_guest_linear_bytes(cpu, bus, dst, &bcd) {
+                cpu.set_reg8(4, 0x00);
+            } else {
+                cpu.set_reg8(4, 0x80);
+            }
             true
         }
         0x01 => {
@@ -834,26 +1056,44 @@ fn handle_int13_compat(cpu: &mut X86State, bus: &mut FmTownsBus) -> bool {
     }
     if func == 0x02 {
         // Real-mode CHS FDD sector read (DL=drive, CH=cyl, DH=head, CL=sec, AL=count, ES:BX=buf)
+        // Wraps seamlessly across sectors_per_track -> heads -> cylinders (`FMT-17`).
         let drv = usize::from(cpu.reg8(2) & 1); // DL
-        let cyl = cpu.reg8(5); // CH
-        let head = cpu.reg8(6); // DH
-        let sec = cpu.reg8(1) & 0x3F; // CL
+        let mut cur_cyl = cpu.reg8(5); // CH
+        let mut cur_head = cpu.reg8(6); // DH
+        let mut cur_sec = (cpu.reg8(1) & 0x3F).max(1); // CL
         let count = cpu.reg8(0).max(1); // AL
-        let dst = caller_phys_ptr(cpu, seg::ES, reg::EBX);
+        let dst = caller_linear_ptr(cpu, seg::ES, reg::EBX);
+        let geom = bus
+            .storage
+            .fdc
+            .disk_geometry(drv)
+            .unwrap_or(wasmulator_fdc_disk::GEOM_FMTOWNS_1230K);
+        let spt = geom.sectors_per_track.max(1);
+        let sides = geom.sides.max(1);
+
         let mut buf = Vec::new();
         let mut off = 0u32;
-        for i in 0..count {
+        for _ in 0..count {
             if bus
                 .storage
-                .hle_fdd_read_sector(drv, cyl, head, sec + i, &mut buf)
+                .hle_fdd_read_sector(drv, cur_cyl, cur_head, cur_sec, &mut buf)
                 .is_ok()
+                && write_guest_linear_bytes(cpu, bus, dst.wrapping_add(off), &buf)
             {
-                bus.write_ram_slice(dst.wrapping_add(off), &buf);
                 off = off.wrapping_add(buf.len() as u32);
             } else {
                 cpu.set_reg8(4, 0x04);
                 cpu.eflags |= eflags::CF;
                 return true;
+            }
+            cur_sec += 1;
+            if cur_sec > spt {
+                cur_sec = 1;
+                cur_head += 1;
+                if cur_head >= sides {
+                    cur_head = 0;
+                    cur_cyl = cur_cyl.wrapping_add(1);
+                }
             }
         }
         cpu.set_reg8(4, 0x00);

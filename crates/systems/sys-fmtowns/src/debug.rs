@@ -318,8 +318,8 @@ impl DebugInspector for FmTownsMachine {
     fn inspect_video_state(&self) -> VideoDebugSnapshot {
         let v = &self.bus.video;
         let a = &self.bus.audio;
-        let p0_depth = PageDepth::from_bits(v.crtc_regs[28]);
-        let p1_depth = PageDepth::from_bits(v.crtc_regs[28] >> 2);
+        let p0_depth = PageDepth::from_bits(v.crtc_regs[28] >> 2);
+        let p1_depth = PageDepth::from_bits(v.crtc_regs[28] >> 4);
         let zoom = v.crtc_regs[27];
         let cow = self.bus.storage.scsi.cow_stats();
 
@@ -327,14 +327,14 @@ impl DebugInspector for FmTownsMachine {
             VideoLayerInfo {
                 id: 0,
                 name: format!("CRTC Page 0 ({p0_depth:?})"),
-                enabled: v.show_page0 && (v.vout_regs[0] & 0x01) != 0,
+                enabled: v.show_page0 && (v.vout_regs[0] & 0x05) != 0,
                 width: v.active_width,
                 height: v.active_height,
             },
             VideoLayerInfo {
                 id: 1,
                 name: format!("CRTC Page 1 ({p1_depth:?})"),
-                enabled: v.show_page1 && (v.vout_regs[0] & 0x02) != 0,
+                enabled: v.show_page1 && (v.vout_regs[0] & 0x0A) != 0,
                 width: v.active_width,
                 height: v.active_height,
             },

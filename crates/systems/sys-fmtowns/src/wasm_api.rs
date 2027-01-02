@@ -124,6 +124,17 @@ impl WasmulatorFmTowns {
         Ok(())
     }
 
+    /// Parses a `.cue` manifest using previously staged track files and hot-swaps CD-ROM slot `0`
+    /// without resetting CPU or guest RAM (`WH-05`).
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .swap_cue_manifest(cue_text)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
+    }
+
     /// Hot-swaps an in-memory FM Towns CD-ROM disc in slot `0` without resetting RAM.
     pub fn swap_disc(&mut self, bytes: &[u8], _writable: bool) -> Result<(), String> {
         let storage = Box::new(MemoryBlockStorage::new_read_only(bytes.to_vec()));
@@ -168,12 +179,14 @@ impl WasmulatorFmTowns {
     }
 
     /// Unmounts an optional local BYO firmware slot (`fmtowns-sys`, `fmtowns-dos`, `fmtowns-f20`,
-    /// `fmtowns-fnt`), seamlessly reverting to clean-room HLE Towns BIOS & embedded `jis-font`.
+    /// `fmtowns-fnt`), seamlessly reverting to clean-room HLE Towns BIOS & embedded `jis-font`
+    /// and clearing rewind history (`WH-04b`).
     pub fn clear_firmware(&mut self, slot_id: &str) -> Result<(), JsValue> {
         self.bridge_mut()
             .machine_mut()
             .clear_firmware(slot_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.bridge_mut().clear_rewind();
         let _ = self.bridge_mut().memory_epoch();
         Ok(())
     }

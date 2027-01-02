@@ -21,22 +21,40 @@
 //!   (20-dot) with seamless override when BYO `fmtowns-fnt` / `fmtowns-f20` are mounted.
 
 use serde::{Deserialize, Serialize};
-use wasmulator_jis_font::{ank_8x16_row, ank_8x8_row, decode_jis_row};
+use wasmulator_jis_font::{
+    decode_jis_row, fmtowns_font16_read, fmtowns_jis_to_rom_offset, FMTOWNS_ANK16_ROM_OFFSET,
+};
 
 use crate::profile::{
-    FmTownsScanlineMode, FMTOWNS_MAX_HEIGHT, FMTOWNS_MAX_WIDTH, FMTOWNS_TOTAL_LINES_31K,
+    FmTownsScanlineMode, FMTOWNS_MAX_HEIGHT, FMTOWNS_MAX_WIDTH, FMTOWNS_TOTAL_LINES_15K,
+    FMTOWNS_TOTAL_LINES_31K,
 };
 
 /// Total FM Towns VRAM size (`512 KiB`: `256 KiB` Page 0 + `256 KiB` Page 1).
 pub const VRAM_BYTES: usize = 512 * 1024;
 /// Size of one VRAM page (`256 KiB`).
 pub const VRAM_PAGE_BYTES: usize = 256 * 1024;
+/// FMR low-1MiB Character VRAM (`$000C_8000..=$000C_8FFF`, `4 KiB`).
+pub const CVRAM_BYTES: usize = 4 * 1024;
 /// Total FM Towns Sprite RAM size (`128 KiB`: `8 KiB` attribute table + `120 KiB` patterns/palettes).
 pub const SPRITE_RAM_BYTES: usize = 128 * 1024;
 /// Maximum number of hardware 16×16 sprites (`1,024`).
 pub const MAX_SPRITES: usize = 1024;
 /// Maximum RGBA8888 framebuffer byte capacity (`640 × 480 × 4`).
 pub const MAX_FB_BYTES: usize = (FMTOWNS_MAX_WIDTH as usize) * (FMTOWNS_MAX_HEIGHT as usize) * 4;
+
+/// Maps an offset inside the 1-layer 512 KiB VRAM view (`$8010_0000..=$8017_FFFF`) into the
+/// physical 2-layer Bank 0 / Bank 1 VRAM backing array (`$8000_0000..=$8007_FFFF`) via authentic
+/// FM Towns 32-bit dword interleaving:
+/// - dwords `0, 2, 4, ...` (`off & 4 == 0`) map to Bank 0 (`0x00000..=0x3FFFF`)
+/// - dwords `1, 3, 5, ...` (`off & 4 == 4`) map to Bank 1 (`0x40000..=0x7FFFF`).
+#[inline]
+pub const fn vram_1layer_to_2layer_offset(off: usize) -> usize {
+    let masked = off & (VRAM_BYTES - 1);
+    let bank = (masked & 4) << 16; // 0x00000 or 0x40000
+    let within = ((masked >> 1) & !3) | (masked & 3);
+    bank | within
+}
 
 /// Per-page FM Towns color bit depth.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +124,10 @@ pub struct FmTownsVideoState {
     pub palette_index: u8,
     pub palette_rgb: Vec<u8>, // 256 * 3 = 768 bytes
     pub scanline: u16,
+    #[serde(default)]
+    pub scanline_cycle_pos: u32,
+    #[serde(default = "default_scanline_cycles")]
+    pub scanline_total_cycles: u32,
     pub vsync_active: bool,
     pub hsync_active: bool,
     pub vsync_irq_flag: bool,
@@ -113,12 +135,21 @@ pub struct FmTownsVideoState {
     pub scanline_mode: FmTownsScanlineMode,
     pub active_width: u16,
     pub active_height: u16,
+    #[serde(default)]
+    pub cvram: Vec<u8>,
+}
+
+#[inline]
+const fn default_scanline_cycles() -> u32 {
+    1048
 }
 
 /// Complete Dual-Layer FM Towns CRTC + 1024-Sprite engine + embedded Kanji ROM provider.
 pub struct FmTownsVideo {
-    /// `512 KiB` VRAM (Page 0: `$00000..$3FFFF`, Page 1: `$40000..$7FFFF`).
+    /// `512 KiB` VRAM (Page 0 / Bank 0: `$00000..$3FFFF`, Page 1 / Bank 1: `$40000..$7FFFF`).
     pub vram: Vec<u8>,
+    /// `4 KiB` FMR low-1MiB Character VRAM (`$000C_8000..=$000C_8FFF`).
+    pub cvram: Vec<u8>,
     /// `128 KiB` Sprite RAM (`$00000..$01FFF` 1024 attributes + `$02000..$1FFFF` patterns & palettes).
     pub sprite_ram: Vec<u8>,
     /// Optional local BYO `fmtowns-fnt` 16-dot Kanji Font ROM (`256 KiB`).
@@ -138,7 +169,7 @@ pub struct FmTownsVideo {
     /// Double-buffered Page 1 sprite buffer indices (`0` = `$40000..$5FFFF`, `1` = `$60000..$7FFFF`).
     pub sprite_draw_page: u8,
     pub sprite_disp_page: u8,
-    /// Remaining sprite transfer busy cycles (`> 0` reports busy on Sprite reg 4 bit 0).
+    /// Remaining sprite transfer busy cycles (`> 0` reports busy on Sprite status bit 0).
     pub sprite_busy_cycles: u32,
     /// Number of hardware sprites rendered during the most recent transfer.
     pub sprites_rendered_last: u16,
@@ -150,6 +181,8 @@ pub struct FmTownsVideo {
 
     /// Raster timing & IRQ state.
     pub scanline: u16,
+    pub scanline_cycle_pos: u32,
+    pub scanline_total_cycles: u32,
     pub vsync_active: bool,
     pub hsync_active: bool,
     pub vsync_irq_flag: bool,
@@ -172,6 +205,7 @@ impl FmTownsVideo {
     pub fn new(scanline_mode: FmTownsScanlineMode) -> Self {
         let mut v = Self {
             vram: vec![0u8; VRAM_BYTES],
+            cvram: vec![0u8; CVRAM_BYTES],
             sprite_ram: vec![0u8; SPRITE_RAM_BYTES],
             byo_fnt: None,
             byo_f20: None,
@@ -189,6 +223,8 @@ impl FmTownsVideo {
             palette_index: 0,
             palette_rgb: [[0; 3]; 256],
             scanline: 0,
+            scanline_cycle_pos: 0,
+            scanline_total_cycles: 1048,
             vsync_active: false,
             hsync_active: false,
             vsync_irq_flag: false,
@@ -207,22 +243,45 @@ impl FmTownsVideo {
 
     pub fn reset(&mut self) {
         self.vram.fill(0);
+        self.cvram.fill(0);
         self.sprite_ram.fill(0);
         self.crtc_index = 0;
         self.crtc_regs = [0u16; 32];
-        // Default crisp 320x240 dual-layer mode (Page 0 = 256-color, Page 1 = 32,768-color sprites)
-        // CRTC R19/R23 = line stride in bytes/4 -> 320 B (80) for P0, 512 B (128) for P1 RGB555
-        self.crtc_regs[19] = 80; // FO0 = 320 bytes/line (8bpp)
-        self.crtc_regs[23] = 128; // FO1 = 512 bytes/line (256px * 2B GRB555 sprite buffer)
-        self.crtc_regs[27] = 0x0000; // Zoom 1x/1x on both pages
-        self.crtc_regs[28] = 0x800E; // START=1, Page 0=256-color (2), Page 1=32768-color (3)
-        self.crtc_regs[29] = 0x0001; // Mode 1 = 320x240
+        // Authentic FM Towns 320x240 dual-layer CRTC defaults:
+        // Page 0 = 256-color (8bpp, LO0=80 -> 320 B/line), Page 1 = 32,768-color sprites (LO1=128 -> 512 B/line)
+        self.crtc_regs[4] = 0x031F; // HST = 799
+        self.crtc_regs[8] = if self.scanline_mode == FmTownsScanlineMode::Khz15 {
+            0x020B // VST = 523 half-lines -> 262 lines (15 kHz)
+        } else {
+            0x0419 // VST = 1049 half-lines -> 525 lines (31 kHz)
+        };
+        self.crtc_regs[9] = 0x0129; // HDS0
+        self.crtc_regs[10] = 0x03A9; // HDE0 (640 clocks / div 2 = 320 px)
+        self.crtc_regs[11] = 0x0129; // HDS1
+        self.crtc_regs[12] = 0x03A9; // HDE1
+        self.crtc_regs[13] = 0x0024; // VDS0
+        self.crtc_regs[14] = 0x0204; // VDE0 (480 half-lines = 240 lines)
+        self.crtc_regs[15] = 0x0024; // VDS1
+        self.crtc_regs[16] = 0x0204; // VDE1
+        self.crtc_regs[17] = 0; // FA0
+        self.crtc_regs[18] = 0; // HAJ0
+        self.crtc_regs[19] = 0; // FO0
+        self.crtc_regs[20] = 80; // LO0 = 320 bytes/line (80 * 4)
+        self.crtc_regs[21] = 0; // FA1
+        self.crtc_regs[22] = 0; // HAJ1
+        self.crtc_regs[23] = 0; // FO1
+        self.crtc_regs[24] = 128; // LO1 = 512 bytes/line (128 * 4, 256px * 2B GRB555)
+        self.crtc_regs[27] = 0x0000; // ZOOM 1x/1x on both pages
+                                     // CR0 (R28): START=1 (0x8000), CL1=3 (32768-color, bits 5..4), CL0=2 (256-color, bits 3..2), SCSEL=2 (2-layer, bits 1..0)
+        self.crtc_regs[28] = 0x803A;
+        // CR1 (R29): CLKSEL=1, CLKDIV=1 (/2 -> 640 / 2 = 320 px)
+        self.crtc_regs[29] = 0x0005;
         self.crtc_regs[30] = 0x0004; // VSYNC IRQ enable
         self.crtc_regs[31] = 120; // Default line compare mid-screen
 
         self.vout_index = 0;
         self.vout_regs = [0u8; 8];
-        // Page 0 + Page 1 enabled, Page 1 (sprites) in front of Page 0, transparency keying on both
+        // VOUT0: bits 3..0 = SDOUT (P0+P1 enabled in 15k/31k), bit 4 = PRTY (1 = Page 1 in front of Page 0)
         self.vout_regs[0] = 0x1F;
 
         self.sprite_index = 0;
@@ -237,6 +296,8 @@ impl FmTownsVideo {
         self.init_default_palette();
 
         self.scanline = 0;
+        self.scanline_cycle_pos = 0;
+        self.scanline_total_cycles = 1048;
         self.vsync_active = false;
         self.hsync_active = false;
         self.vsync_irq_flag = false;
@@ -244,6 +305,18 @@ impl FmTownsVideo {
         self.active_width = 320;
         self.active_height = 240;
         self.framebuffer.fill(0);
+    }
+
+    /// Reads 1 byte from 1-layer interleaved VRAM space (`$8010_0000..=$8017_FFFF`).
+    #[inline]
+    pub fn read_vram_1layer(&self, off: usize) -> u8 {
+        self.vram[vram_1layer_to_2layer_offset(off)]
+    }
+
+    /// Writes 1 byte into 1-layer interleaved VRAM space (`$8010_0000..=$8017_FFFF`).
+    #[inline]
+    pub fn write_vram_1layer(&mut self, off: usize, val: u8) {
+        self.vram[vram_1layer_to_2layer_offset(off)] = val;
     }
 
     fn init_default_palette(&mut self) {
@@ -386,16 +459,22 @@ impl FmTownsVideo {
             self.crtc_regs[30] = val & 0x000C;
         } else {
             self.crtc_regs[idx] = val;
-            if idx == 28 || idx == 29 {
+            if matches!(idx, 8..=16 | 27..=29) {
                 self.refresh_active_resolution();
             }
         }
     }
 
+    /// Reads Sprite Controller register (`$0450`/`$0452`):
+    /// - Reg 0: `INDEX[7:0]`
+    /// - Reg 1: `SPEN` (bit 7), `DP` (bit 4), `INDEX[9:8]` (bits 1..0)
+    /// - Reg 2/3: `HOFS[7:0]` / `HOFS[8]`
+    /// - Reg 4/5: `VOFS[7:0]` / `VOFS[8]`
+    /// - Reg 6: `DISP`/`DP` status (`bit 0` = busy, `bit 4` = display page `DP`, `bit 7` = `SPEN`)
     fn read_sprite_reg(&self, idx: u8) -> u8 {
         match idx & 7 {
-            4 => {
-                // Status: bit 0 = transfer busy, bit 4 = display page (0 or 1), bit 7 = SPEN
+            1 => (self.sprite_regs[1] & 0x8F) | ((self.sprite_disp_page & 1) << 4),
+            6 => {
                 let busy = u8::from(self.sprite_busy_cycles > 0);
                 let spen = self.sprite_regs[1] & 0x80;
                 busy | ((self.sprite_disp_page & 1) << 4) | spen
@@ -407,40 +486,91 @@ impl FmTownsVideo {
     fn write_sprite_reg(&mut self, idx: u8, val: u8) {
         let i = usize::from(idx & 7);
         self.sprite_regs[i] = val;
-        // Reg 1 bit 7 (`SPEN`) enables hardware sprite transfer; Reg 6 bit 0 triggers immediate transfer
-        if i == 6 && (val & 0x01) != 0 && (self.sprite_regs[1] & 0x80) != 0 {
-            self.execute_sprite_transfer();
+        // Reg 6: DISP/DP control (bit 0 triggers immediate transfer when SPEN=1; bit 4 manual DP when auto-flip off)
+        if i == 6 {
+            if (self.sprite_regs[1] & 0x10) != 0 {
+                self.sprite_disp_page = (val >> 4) & 1;
+            }
+            if (val & 0x01) != 0 && (self.sprite_regs[1] & 0x80) != 0 {
+                self.execute_sprite_transfer();
+            }
         }
     }
 
-    /// Resolves active CRTC resolution from `CR0` (`R28`) & `CR1` (`R29`).
-    pub fn refresh_active_resolution(&mut self) {
-        let single_640x480 = (self.crtc_regs[28] & 0x0010) != 0;
-        let (w, h) = if single_640x480 {
-            (640u16, 480u16)
+    /// Returns total raster lines per frame derived from CRTC `R8` (`VST`, half-lines) or active mode
+    /// (`525` for 31 kHz, `262` for 15 kHz).
+    #[inline]
+    pub fn total_scanlines(&self) -> u16 {
+        let vst = self.crtc_regs[8];
+        if vst >= 400 {
+            vst.div_ceil(2).clamp(240, 625)
+        } else if self.active_height <= 240 && self.scanline_mode == FmTownsScanlineMode::Khz15 {
+            FMTOWNS_TOTAL_LINES_15K
         } else {
-            match self.crtc_regs[29] & 0x0007 {
-                0 => (256, 240),
-                1 => (320, 240),
-                2 => (512, 240),
-                3 => (640, 400),
-                4 => (640, 480),
-                _ => (320, 240),
-            }
-        };
-        self.active_width = w.min(FMTOWNS_MAX_WIDTH);
-        self.active_height = h.min(FMTOWNS_MAX_HEIGHT);
+            FMTOWNS_TOTAL_LINES_31K
+        }
     }
 
-    /// Advances raster line & sprite transfer busy timer; returns `true` if CRTC IRQ11 fires.
-    pub fn advance_scanline(&mut self, line: u16, cycles: u32) -> bool {
-        self.scanline = line % FMTOWNS_TOTAL_LINES_31K;
-        self.sprite_busy_cycles = self.sprite_busy_cycles.saturating_sub(cycles);
+    /// Returns `true` when CRTC `CR0` (`R28`) selects 1-layer 512 KiB interleaved VRAM (`SCSEL == 1`).
+    #[inline]
+    pub const fn is_single_layer(&self) -> bool {
+        (self.crtc_regs[28] & 0x0003) == 1
+    }
+
+    /// Resolves active CRTC resolution from authentic `R9..R16` (`HDS/HDE/VDS/VDE`),
+    /// `R28` (`CR0` `SCSEL`), and `R29` (`CR1` clock divider).
+    pub fn refresh_active_resolution(&mut self) {
+        let single_512k = self.is_single_layer();
+        let clk_div = ((self.crtc_regs[29] >> 2) & 0x000F) + 1;
+
+        let h_span0 = self.crtc_regs[10].saturating_sub(self.crtc_regs[9]);
+        let h_span1 = self.crtc_regs[12].saturating_sub(self.crtc_regs[11]);
+        let h_span = if single_512k || h_span0 >= h_span1 {
+            h_span0
+        } else {
+            h_span1
+        };
+
+        let v_span0 = self.crtc_regs[14].saturating_sub(self.crtc_regs[13]);
+        let v_span1 = self.crtc_regs[16].saturating_sub(self.crtc_regs[15]);
+        let v_span = if single_512k || v_span0 >= v_span1 {
+            v_span0
+        } else {
+            v_span1
+        };
+
+        let w = if h_span > 0 {
+            (h_span / clk_div).clamp(256, FMTOWNS_MAX_WIDTH)
+        } else if single_512k {
+            640
+        } else {
+            320
+        };
+        let h = if v_span > 0 {
+            (v_span / 2).clamp(200, FMTOWNS_MAX_HEIGHT)
+        } else if single_512k {
+            480
+        } else {
+            240
+        };
+        self.active_width = w;
+        self.active_height = h;
+    }
+
+    /// Enters raster scanline `line` with budget `line_total_cycles` CPU cycles;
+    /// runs VSYNC double-buffered sprite transfer on `line == active_height` and checks
+    /// VSYNC / HSYNC line-compare IRQs (across both active display and VBlank!).
+    /// Returns `true` if CRTC IRQ11 fires.
+    pub fn begin_scanline(&mut self, line: u16, line_total_cycles: u32) -> bool {
+        let total = self.total_scanlines().max(1);
+        self.scanline = line % total;
+        self.scanline_cycle_pos = 0;
+        self.scanline_total_cycles = line_total_cycles.max(1);
 
         let vis_lines = self.active_height;
         let entering_vsync = self.scanline == vis_lines;
         self.vsync_active = self.scanline >= vis_lines;
-        self.hsync_active = (self.scanline & 1) != 0;
+        self.hsync_active = false;
 
         let mut irq_fired = false;
 
@@ -455,7 +585,7 @@ impl FmTownsVideo {
             }
         }
 
-        // HSYNC raster line-compare IRQ
+        // HSYNC raster line-compare IRQ (unclamped: fires in both active display and VBlank!)
         let compare_line = self.crtc_regs[31];
         if (self.crtc_regs[30] & 0x0008) != 0 && self.scanline == compare_line {
             self.hsync_irq_flag = true;
@@ -463,6 +593,23 @@ impl FmTownsVideo {
         }
 
         irq_fired
+    }
+
+    /// Advances intra-scanline cycle counter (`hsync_active` asserts during last 20% HBlank)
+    /// and sprite busy timer by `cycles` CPU cycles.
+    #[inline]
+    pub fn advance_cycles(&mut self, cycles: u32) {
+        self.sprite_busy_cycles = self.sprite_busy_cycles.saturating_sub(cycles);
+        self.scanline_cycle_pos = self.scanline_cycle_pos.saturating_add(cycles);
+        let hsync_start = (self.scanline_total_cycles * 4) / 5;
+        self.hsync_active = self.scanline_cycle_pos >= hsync_start;
+    }
+
+    /// Convenience helper combining [`Self::begin_scanline`] and [`Self::advance_cycles`].
+    pub fn advance_scanline(&mut self, line: u16, cycles: u32) -> bool {
+        let fired = self.begin_scanline(line, cycles.max(1));
+        self.advance_cycles(cycles);
+        fired
     }
 
     // ------------------------------------------------------------------------
@@ -489,13 +636,13 @@ impl FmTownsVideo {
 
         // FM Towns sprite count control:
         // Reg 0 + Reg 1 bits 1..0 gives the 10-bit starting index (`start_idx = 1024 - count`).
-        // Writing start_idx = 0 renders all 1,024 sprites (`0..1024`).
-        // Writing start_idx = 1024 - N renders N sprites (`1024-N..1024`).
+        // Authentic global offsets: HOFS in Reg 2 (`[7:0]`) & Reg 3 (`bit 0`),
+        // VOFS in Reg 4 (`[7:0]`) & Reg 5 (`bit 0`).
         let start_idx = (usize::from(self.sprite_regs[0])
             | (usize::from(self.sprite_regs[1] & 0x03) << 8))
             .min(MAX_SPRITES);
         let x_ofs = i32::from(self.sprite_regs[2]) | (i32::from(self.sprite_regs[3] & 0x01) << 8);
-        let y_ofs = i32::from(self.sprite_regs[5]) | (i32::from(self.sprite_regs[3] & 0x02) << 7);
+        let y_ofs = i32::from(self.sprite_regs[4]) | (i32::from(self.sprite_regs[5] & 0x01) << 8);
 
         let mut drawn = 0u16;
         for idx in start_idx..MAX_SPRITES {
@@ -505,8 +652,9 @@ impl FmTownsVideo {
             let attr = u16::from_le_bytes([self.sprite_ram[off + 4], self.sprite_ram[off + 5]]);
             let color = u16::from_le_bytes([self.sprite_ram[off + 6], self.sprite_ram[off + 7]]);
 
-            // Bit 12 of `color` (`0x1000` SPYS) or completely zero entry skips drawing
-            if (color & 0x1000) != 0 || (raw_x == 0 && raw_y == 0 && attr == 0 && color == 0) {
+            // Authentic FM Towns COL bit 13 (`0x2000` SPYS) hides/skips the sprite.
+            // (Do not skip all-zero entries: sprite #0 direct-color at (0,0) is valid!)
+            if (color & 0x2000) != 0 {
                 continue;
             }
 
@@ -517,7 +665,7 @@ impl FmTownsVideo {
                 sx = (sx + x_ofs) & 0x01FF;
                 sy = (sy + y_ofs) & 0x01FF;
             }
-            // Sign-extend 9-bit coordinates (`256..511` -> `-256..-1` for smooth left/top clipping)
+            // Sign-extend 9-bit coordinates (`384..511` -> `-128..-1` for smooth left/top clipping)
             if sx >= 384 {
                 sx -= 512;
             }
@@ -525,41 +673,47 @@ impl FmTownsVideo {
                 sy -= 512;
             }
 
+            // Authentic FM Towns ATTR layout:
+            // bits 9..0  = Pattern index (`0..1023`)
+            // bit 10     = SUX (half-X scale: 8 px wide)
+            // bit 11     = SUY (half-Y scale: 8 px tall)
+            // bits 14..12 = ROT[2:0] (3-bit orientation: bit 0 H-flip, bit 1 V-flip, bit 2 transpose)
+            // bit 15     = OFFS (add HOFS/VOFS)
             let pat = usize::from(attr & 0x03FF);
-            let h_flip = (attr & 0x0400) != 0;
-            let v_flip = (attr & 0x0800) != 0;
-            let swap_xy = (attr & 0x1000) != 0;
-            let half_scale = (attr & 0x2000) != 0;
+            let sux = (attr & 0x0400) != 0;
+            let suy = (attr & 0x0800) != 0;
+            let rot = ((attr >> 12) & 0x07) as u8;
             let is_16color = (color & 0x8000) != 0;
             let pal_base = (usize::from(color & 0x0FFF) * 32) & (SPRITE_RAM_BYTES - 32);
 
-            let dim = if half_scale { 8i32 } else { 16i32 };
-            let step = if half_scale { 2i32 } else { 1i32 };
+            let dim_x = if sux { 8i32 } else { 16i32 };
+            let step_x = if sux { 2i32 } else { 1i32 };
+            let dim_y = if suy { 8i32 } else { 16i32 };
+            let step_y = if suy { 2i32 } else { 1i32 };
 
-            for py in 0..dim {
+            for py in 0..dim_y {
                 let dst_y = sy + py;
                 if !(0..256).contains(&dst_y) {
                     continue;
                 }
-                let src_y0 = (py * step) as usize;
+                let src_y0 = (py * step_y) as usize;
                 let row_dst_base = dst_base + (dst_y as usize) * 512;
 
-                for px in 0..dim {
+                for px in 0..dim_x {
                     let dst_x = sx + px;
                     if !(0..256).contains(&dst_x) {
                         continue;
                     }
-                    let src_x0 = (px * step) as usize;
+                    let src_x0 = (px * step_x) as usize;
 
-                    let (mut tx, mut ty) = if swap_xy {
-                        (src_y0, src_x0)
-                    } else {
-                        (src_x0, src_y0)
-                    };
-                    if h_flip {
+                    let (mut tx, mut ty) = (src_x0, src_y0);
+                    if (rot & 0x04) != 0 {
+                        core::mem::swap(&mut tx, &mut ty);
+                    }
+                    if (rot & 0x01) != 0 {
                         tx = 15 - tx;
                     }
-                    if v_flip {
+                    if (rot & 0x02) != 0 {
                         ty = 15 - ty;
                     }
 
@@ -615,15 +769,26 @@ impl FmTownsVideo {
     }
 
     // ------------------------------------------------------------------------
-    // Dual-Layer CRTC Software Compositor (Zoom 1×..=16×, 16/256/32768-color)
+    // Dual-Layer CRTC Software Compositor (Per-Scanline, Zoom 1×..=16×, 16/256/32768-color)
     // ------------------------------------------------------------------------
+
+    #[inline]
+    fn default_line_stride(width: usize, depth: PageDepth) -> usize {
+        match depth {
+            PageDepth::Color16 => (width / 2).max(1),
+            PageDepth::Color256 | PageDepth::Disabled => width.max(1),
+            PageDepth::Color32768 => (width * 2).max(2),
+        }
+    }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn sample_page_pixel(
         &self,
-        page_base: usize,
-        page_mask: usize,
+        bank_base: usize,
+        bank_mask: usize,
+        start_rel: usize,
+        single_layer_interleaved: bool,
         depth: PageDepth,
         stride_bytes: usize,
         x: usize,
@@ -631,11 +796,20 @@ impl FmTownsVideo {
         key_transparent: bool,
         pal16_offset: usize,
     ) -> Option<[u8; 4]> {
+        let read_byte = |rel_off: usize| -> u8 {
+            if single_layer_interleaved {
+                self.read_vram_1layer(rel_off)
+            } else {
+                self.vram[bank_base | (rel_off & bank_mask)]
+            }
+        };
         match depth {
             PageDepth::Disabled => None,
             PageDepth::Color16 => {
-                let addr = (page_base + y * stride_bytes + (x >> 1)) & page_mask;
-                let byte = self.vram[addr];
+                let rel = start_rel
+                    .wrapping_add(y * stride_bytes)
+                    .wrapping_add(x >> 1);
+                let byte = read_byte(rel);
                 let idx = if (x & 1) == 0 { byte & 0x0F } else { byte >> 4 };
                 if key_transparent && idx == 0 {
                     return None;
@@ -644,8 +818,8 @@ impl FmTownsVideo {
                 Some([rgb[0], rgb[1], rgb[2], 0xFF])
             }
             PageDepth::Color256 => {
-                let addr = (page_base + y * stride_bytes + x) & page_mask;
-                let idx = self.vram[addr];
+                let rel = start_rel.wrapping_add(y * stride_bytes).wrapping_add(x);
+                let idx = read_byte(rel);
                 if key_transparent && idx == 0 {
                     return None;
                 }
@@ -653,23 +827,31 @@ impl FmTownsVideo {
                 Some([rgb[0], rgb[1], rgb[2], 0xFF])
             }
             PageDepth::Color32768 => {
-                let addr = (page_base + y * stride_bytes + x * 2) & (page_mask & !1);
-                let px = u16::from_le_bytes([self.vram[addr], self.vram[addr + 1]]);
+                let rel = start_rel.wrapping_add(y * stride_bytes).wrapping_add(x * 2) & !1;
+                let lo = read_byte(rel);
+                let hi = read_byte(rel.wrapping_add(1));
+                let px = u16::from_le_bytes([lo, hi]);
                 grb555_to_rgba(px, key_transparent)
             }
         }
     }
 
-    /// Renders the complete current dual-layer FM Towns CRTC frame into `self.framebuffer`.
-    pub fn render_frame(&mut self) {
-        self.refresh_active_resolution();
+    /// Renders a single scanline `y` (`0..active_height`) into `self.framebuffer` using the
+    /// live CRTC, VideoOut, Sprite, and Palette register state (supports mid-frame raster splits!).
+    pub fn render_scanline(&mut self, y: usize) {
         let width = self.active_width as usize;
         let height = self.active_height as usize;
-        let fb_len = width * height * 4;
+        if y >= height || width == 0 {
+            return;
+        }
+        let row_off = y * width * 4;
+        if row_off + width * 4 > self.framebuffer.len() {
+            return;
+        }
 
-        // If CRTC display start bit is clear, emit clean opaque black frame
+        // If CRTC display start bit (R28 bit 15) is clear, emit clean opaque black scanline
         if (self.crtc_regs[28] & 0x8000) == 0 {
-            for px in self.framebuffer[..fb_len].chunks_exact_mut(4) {
+            for px in self.framebuffer[row_off..row_off + width * 4].chunks_exact_mut(4) {
                 px[0] = 0;
                 px[1] = 0;
                 px[2] = 0;
@@ -678,19 +860,20 @@ impl FmTownsVideo {
             return;
         }
 
-        let single_512k = (self.crtc_regs[28] & 0x0010) != 0;
+        let single_512k = self.is_single_layer();
+        // Authentic FM Towns VideoOut Reg 0 ($0448=0, $044A):
+        // bits 3..0 = SDOUT (bit 0/2 = Page 0 enable 15k/31k, bit 1/3 = Page 1 enable 15k/31k),
+        // bit 4 = PRTY (0 = Page 0 in front, 1 = Page 1 in front).
         let vout0 = self.vout_regs[0];
-        let p0_en = self.show_page0 && (vout0 & 0x01) != 0;
-        let p1_en = !single_512k && self.show_page1 && (vout0 & 0x02) != 0;
-        let p1_front = (vout0 & 0x04) != 0;
-        let p0_key = (vout0 & 0x08) != 0;
-        let p1_key = (vout0 & 0x10) != 0;
+        let p0_en = self.show_page0 && (vout0 & 0x05) != 0;
+        let p1_en = !single_512k && self.show_page1 && (vout0 & 0x0A) != 0;
+        let p1_front = (vout0 & 0x10) != 0;
 
-        let p0_depth = PageDepth::from_bits(self.crtc_regs[28]);
+        let p0_depth = PageDepth::from_bits(self.crtc_regs[28] >> 2);
         let p1_depth = if single_512k {
             PageDepth::Disabled
         } else {
-            PageDepth::from_bits(self.crtc_regs[28] >> 2)
+            PageDepth::from_bits(self.crtc_regs[28] >> 4)
         };
 
         // Independent horizontal/vertical integer page zoom (`1..=16`) from CRTC R27
@@ -700,43 +883,71 @@ impl FmTownsVideo {
         let hz1 = usize::from((zoom_reg >> 8) & 0x0F) + 1;
         let vz1 = usize::from((zoom_reg >> 12) & 0x0F) + 1;
 
-        // Independent X/Y scroll & stride from CRTC R17..R24
-        let p0_start = usize::from(self.crtc_regs[17]) * 4;
+        // Authentic CRTC addressing:
+        // R17/R21 = FA0/FA1 (frame start), R18/R22 = HAJ0/HAJ1 (fine H-scroll),
+        // R20/R24 = LO0/LO1 (line pitch in 4B units for 2-layer, 8B units for 1-layer).
+        // Never clamp stride up to `width * bpp` (breaks 2x zoomed modes!); guard only `stride == 0`.
+        let unit0 = if single_512k { 8usize } else { 4usize };
+        let p0_start = usize::from(self.crtc_regs[17]) * unit0;
         let p0_scroll_x = usize::from(self.crtc_regs[18]);
-        let p0_stride = (usize::from(self.crtc_regs[19]) * 4).max(match p0_depth {
-            PageDepth::Color16 => width / 2,
-            PageDepth::Color256 => width,
-            PageDepth::Color32768 => width * 2,
-            PageDepth::Disabled => width,
-        });
-        let p0_scroll_y = usize::from(self.crtc_regs[20]);
+        let p0_lo_bytes = usize::from(self.crtc_regs[20]) * unit0;
+        let p0_stride = if p0_lo_bytes == 0 {
+            Self::default_line_stride(width, p0_depth)
+        } else {
+            p0_lo_bytes
+        };
 
-        // When hardware sprite engine is enabled (`SPEN`), Page 1 reads from active sprite display page
+        // Hardware sprite engine (`SPEN`): selects Page 1 128 KiB display half (`sprite_disp_page`)
+        // WITHOUT zeroing CRTC Page 1 scroll (`FA1`/`HAJ1`) or stride (`LO1`).
         let spen = self.show_sprites && (self.sprite_regs[1] & 0x80) != 0;
-        let p1_base = if spen {
-            VRAM_PAGE_BYTES + usize::from(self.sprite_disp_page & 1) * (128 * 1024)
+        let (p1_bank_base, p1_bank_mask) = if spen {
+            (
+                VRAM_PAGE_BYTES + usize::from(self.sprite_disp_page & 1) * (128 * 1024),
+                (128 * 1024) - 1,
+            )
         } else {
-            VRAM_PAGE_BYTES + (usize::from(self.crtc_regs[21]) * 4)
+            (VRAM_PAGE_BYTES, VRAM_PAGE_BYTES - 1)
         };
-        let p1_scroll_x = if spen {
+        let p1_start_rel = usize::from(self.crtc_regs[21]) * 4;
+        let p1_scroll_x = usize::from(self.crtc_regs[22]);
+        let p1_lo_bytes = usize::from(self.crtc_regs[24]) * 4;
+        let p1_stride = if p1_lo_bytes == 0 {
+            if spen {
+                512
+            } else {
+                Self::default_line_stride(width, p1_depth)
+            }
+        } else {
+            p1_lo_bytes
+        };
+
+        // Page 1 screen window offset from HDS1/HDE1/VDS1/VDE1 relative to Page 0 origin
+        let clk_div = usize::from(((self.crtc_regs[29] >> 2) & 0x000F) + 1);
+        let p1_x_start =
+            if self.crtc_regs[12] > self.crtc_regs[11] && self.crtc_regs[11] >= self.crtc_regs[9] {
+                usize::from(self.crtc_regs[11] - self.crtc_regs[9]) / clk_div
+            } else {
+                0
+            };
+        let p1_x_end =
+            if self.crtc_regs[12] > self.crtc_regs[11] && self.crtc_regs[12] >= self.crtc_regs[9] {
+                (usize::from(self.crtc_regs[12] - self.crtc_regs[9]) / clk_div).min(width)
+            } else {
+                width
+            };
+        let p1_y_start = if self.crtc_regs[16] > self.crtc_regs[15]
+            && self.crtc_regs[15] >= self.crtc_regs[13]
+        {
+            usize::from(self.crtc_regs[15] - self.crtc_regs[13]) / 2
+        } else {
             0
-        } else {
-            usize::from(self.crtc_regs[22])
         };
-        let p1_stride = if spen {
-            512 // 256px * 2B GRB555 sprite buffer
+        let p1_y_end = if self.crtc_regs[16] > self.crtc_regs[15]
+            && self.crtc_regs[16] >= self.crtc_regs[13]
+        {
+            (usize::from(self.crtc_regs[16] - self.crtc_regs[13]) / 2).min(height)
         } else {
-            (usize::from(self.crtc_regs[23]) * 4).max(match p1_depth {
-                PageDepth::Color16 => width / 2,
-                PageDepth::Color256 => width,
-                PageDepth::Color32768 => width * 2,
-                PageDepth::Disabled => width,
-            })
-        };
-        let p1_scroll_y = if spen {
-            0
-        } else {
-            usize::from(self.crtc_regs[24])
+            height
         };
 
         let p0_mask = if single_512k {
@@ -744,150 +955,146 @@ impl FmTownsVideo {
         } else {
             VRAM_PAGE_BYTES - 1
         };
-        let p1_mask = VRAM_BYTES - 1;
         let pal0_off = usize::from(self.vout_regs[1] & 0x0F) * 16;
         let pal1_off = usize::from((self.vout_regs[1] >> 4) & 0x0F) * 16;
         let bg = self.palette_rgb[0];
         let bg_rgba = [bg[0], bg[1], bg[2], 0xFF];
 
-        let scanline_mode = self.scanline_mode;
+        let sy0 = y / vz0;
+        let p1_row_active = p1_en && y >= p1_y_start && y < p1_y_end;
+        let sy1 = y.saturating_sub(p1_y_start) / vz1;
+        let eff_p1_depth = if spen {
+            PageDepth::Color32768
+        } else {
+            p1_depth
+        };
 
-        for y in 0..height {
-            let sy0 = p0_scroll_y + (y / vz0);
-            let sy1 = p1_scroll_y + (y / vz1);
-            let row_off = y * width * 4;
+        // Front layer always keys transparency so back layer shows through transparent pixels
+        let p0_key = !p1_front && p1_en;
+        let p1_key = p1_front || spen;
 
-            // Optional CRT scanline factor (256 = 100%)
-            let scan_mul: u16 = match scanline_mode {
-                FmTownsScanlineMode::Off => 256,
-                FmTownsScanlineMode::Khz15 => {
-                    if (y & 1) == 1 {
-                        184 // ~72% authentic 15 kHz arcade CRT scanline gap
-                    } else {
-                        256
-                    }
+        let scan_mul: u16 = match self.scanline_mode {
+            FmTownsScanlineMode::Off => 256,
+            FmTownsScanlineMode::Khz15 => {
+                if (y & 1) == 1 {
+                    184
+                } else {
+                    256
                 }
-                FmTownsScanlineMode::Khz31 => {
-                    if (y & 1) == 1 {
-                        224 // ~87.5% crisp 31 kHz VGA CRT micro-scanline
-                    } else {
-                        256
-                    }
+            }
+            FmTownsScanlineMode::Khz31 => {
+                if (y & 1) == 1 {
+                    224
+                } else {
+                    256
                 }
+            }
+        };
+
+        let mut zx0 = 0usize;
+        let mut sx0 = p0_scroll_x;
+        let mut zx1 = 0usize;
+        let mut sx1 = p1_scroll_x;
+
+        for x in 0..width {
+            let c0 = if p0_en {
+                self.sample_page_pixel(
+                    0,
+                    p0_mask,
+                    p0_start,
+                    single_512k,
+                    p0_depth,
+                    p0_stride,
+                    sx0,
+                    sy0,
+                    p0_key,
+                    pal0_off,
+                )
+            } else {
+                None
             };
 
-            let mut zx0 = 0usize;
-            let mut sx0 = p0_scroll_x;
-            let mut zx1 = 0usize;
-            let mut sx1 = p1_scroll_x;
-
-            for x in 0..width {
-                let c0 = if p0_en {
+            let c1 = if p1_row_active && x >= p1_x_start && x < p1_x_end {
+                let in_sprite_bounds = !spen || (sx1 < 256 && sy1 < 256);
+                let px1 = if in_sprite_bounds {
                     self.sample_page_pixel(
-                        p0_start, p0_mask, p0_depth, p0_stride, sx0, sy0, p0_key, pal0_off,
-                    )
-                } else {
-                    None
-                };
-
-                let c1 = if p1_en && (!spen || (sx1 < 256 && sy1 < 256)) {
-                    let eff_p1_depth = if spen {
-                        PageDepth::Color32768
-                    } else {
-                        p1_depth
-                    };
-                    self.sample_page_pixel(
-                        p1_base,
-                        p1_mask,
+                        p1_bank_base,
+                        p1_bank_mask,
+                        p1_start_rel,
+                        false,
                         eff_p1_depth,
                         p1_stride,
                         sx1,
                         sy1,
-                        p1_key || spen,
+                        p1_key,
                         pal1_off,
                     )
                 } else {
                     None
                 };
-
-                let mut px = if p1_front {
-                    c1.or(c0).unwrap_or(bg_rgba)
-                } else {
-                    c0.or(c1).unwrap_or(bg_rgba)
-                };
-
-                if scan_mul < 256 {
-                    px[0] = ((u16::from(px[0]) * scan_mul) >> 8) as u8;
-                    px[1] = ((u16::from(px[1]) * scan_mul) >> 8) as u8;
-                    px[2] = ((u16::from(px[2]) * scan_mul) >> 8) as u8;
-                }
-
-                let dst = row_off + x * 4;
-                self.framebuffer[dst] = px[0];
-                self.framebuffer[dst + 1] = px[1];
-                self.framebuffer[dst + 2] = px[2];
-                self.framebuffer[dst + 3] = 0xFF;
-
-                zx0 += 1;
-                if zx0 >= hz0 {
-                    zx0 = 0;
-                    sx0 += 1;
-                }
                 zx1 += 1;
                 if zx1 >= hz1 {
                     zx1 = 0;
                     sx1 += 1;
                 }
+                px1
+            } else {
+                None
+            };
+
+            let mut px = if p1_front {
+                c1.or(c0).unwrap_or(bg_rgba)
+            } else {
+                c0.or(c1).unwrap_or(bg_rgba)
+            };
+
+            if scan_mul < 256 {
+                px[0] = ((u16::from(px[0]) * scan_mul) >> 8) as u8;
+                px[1] = ((u16::from(px[1]) * scan_mul) >> 8) as u8;
+                px[2] = ((u16::from(px[2]) * scan_mul) >> 8) as u8;
+            }
+
+            let dst = row_off + x * 4;
+            self.framebuffer[dst] = px[0];
+            self.framebuffer[dst + 1] = px[1];
+            self.framebuffer[dst + 2] = px[2];
+            self.framebuffer[dst + 3] = 0xFF;
+
+            zx0 += 1;
+            if zx0 >= hz0 {
+                zx0 = 0;
+                sx0 += 1;
             }
         }
     }
 
+    /// Renders the complete current dual-layer FM Towns CRTC frame into `self.framebuffer`.
+    pub fn render_frame(&mut self) {
+        self.refresh_active_resolution();
+        let height = self.active_height as usize;
+        for y in 0..height {
+            self.render_scanline(y);
+        }
+    }
+
     // ------------------------------------------------------------------------
-    // Embedded `wasmulator-jis-font` Kanji Font ROM Windows (`$C210_0000` / `$C208_0000`)
+    // Embedded `wasmulator-jis-font` Kanji Font ROM Windows (`$C210_0000` / `$C218_0000`)
     // ------------------------------------------------------------------------
 
     /// Reads 1 byte from the 256 KiB 16-dot Kanji/ANK Font ROM window (`$C210_0000..=$C213_FFFF`).
     ///
-    /// Uses optional BYO `fmtowns-fnt` if mounted; otherwise decodes live from embedded
-    /// `wasmulator-jis-font`:
-    /// - `0x00000..=0x3CFFF`: 16×16 JIS X 0208 Kanji (`32` bytes/glyph, indexed by `(ku - 1) * 94 + (ten - 1)`
-    ///   at offset `idx * 32`, 2 bytes per row big-endian bit order).
-    /// - `0x3D000..=0x3D7FF`: 8×8 ANK font (`256 × 8` bytes).
-    /// - `0x3D800..=0x3E7FF`: 8×16 ANK font (`256 × 16` bytes).
+    /// Uses optional BYO `fmtowns-fnt` if mounted; otherwise decodes live via authentic
+    /// FM Towns 32-column block addressing (`wasmulator_jis_font::fmtowns_font16_read`).
     #[inline]
     pub fn read_font16_rom(&self, offset: usize) -> u8 {
         let off = offset & 0x3_FFFF;
         if let Some(byo) = self.byo_fnt.as_ref() {
             return byo.get(off).copied().unwrap_or(0);
         }
-        if (0x3D000..0x3D800).contains(&off) {
-            let rel = off - 0x3D000;
-            return ank_8x8_row((rel >> 3) as u8, (rel & 7) as u8);
-        }
-        if (0x3D800..0x3E800).contains(&off) {
-            let rel = off - 0x3D800;
-            return ank_8x16_row((rel >> 4) as u8, (rel & 15) as u8);
-        }
-        // 16x16 JIS X 0208 Kanji table (`32` bytes per glyph)
-        let glyph_idx = off >> 5;
-        let row = ((off >> 1) & 15) as u8;
-        let is_right = (off & 1) != 0;
-        let ku = (glyph_idx / 94) + 1;
-        let ten = (glyph_idx % 94) + 1;
-        if ku <= 94 {
-            let jis = (((ku + 0x20) as u16) << 8) | ((ten + 0x20) as u16);
-            let (left, right) = decode_jis_row(jis, row).unwrap_or((0, 0));
-            if is_right {
-                right
-            } else {
-                left
-            }
-        } else {
-            0
-        }
+        fmtowns_font16_read(off as u32)
     }
 
-    /// Reads 1 byte from the 512 KiB 20-dot Kanji Font ROM window (`$C208_0000..=$C20F_FFFF`).
+    /// Reads 1 byte from the 512 KiB 20-dot Kanji Font ROM window (`$C218_0000..=$C21F_FFFF`).
     ///
     /// Uses optional BYO `fmtowns-f20` if mounted; otherwise synthesizes centered 20-dot
     /// bitmaps from embedded 16×16 `wasmulator-jis-font` (`64` bytes/glyph).
@@ -919,16 +1126,25 @@ impl FmTownsVideo {
         }
     }
 
-    /// Reads 1 row byte from the Kanji I/O port interface (`$FF96` left / `$FF97` right).
+    /// Reads 1 row byte from the Kanji I/O port (`$FF96` left / `$FF97` right) or low-1MiB
+    /// `$000C_A000..=$000C_A01F` window, routing through `fmtowns_jis_to_rom_offset` +
+    /// `read_font16_rom` so mounted BYO `fmtowns-fnt` is honored 100%.
     #[inline]
     pub fn read_kanji_port_byte(&self, jis_hi: u8, jis_lo: u8, row: u8, right: bool) -> u8 {
         let jis = (u16::from(jis_hi & 0x7F) << 8) | u16::from(jis_lo & 0x7F);
-        let (l, r) = decode_jis_row(jis, row & 15).unwrap_or((0, 0));
-        if right {
-            r
-        } else {
-            l
-        }
+        let Some(base) = fmtowns_jis_to_rom_offset(jis) else {
+            return 0;
+        };
+        let off = (base as usize) + (usize::from(row & 15) * 2) + usize::from(right);
+        self.read_font16_rom(off)
+    }
+
+    /// Reads 1 row byte of an 8×16 ANK glyph (`$3D800 + ch * 16 + row`), honoring BYO `fmtowns-fnt`.
+    #[inline]
+    pub fn read_ank16_row(&self, ch: u8, row: u8) -> u8 {
+        let off =
+            (FMTOWNS_ANK16_ROM_OFFSET as usize) + usize::from(ch) * 16 + usize::from(row & 15);
+        self.read_font16_rom(off)
     }
 
     // ------------------------------------------------------------------------
@@ -955,6 +1171,8 @@ impl FmTownsVideo {
             palette_index: self.palette_index,
             palette_rgb: pal,
             scanline: self.scanline,
+            scanline_cycle_pos: self.scanline_cycle_pos,
+            scanline_total_cycles: self.scanline_total_cycles,
             vsync_active: self.vsync_active,
             hsync_active: self.hsync_active,
             vsync_irq_flag: self.vsync_irq_flag,
@@ -962,6 +1180,7 @@ impl FmTownsVideo {
             scanline_mode: self.scanline_mode,
             active_width: self.active_width,
             active_height: self.active_height,
+            cvram: self.cvram.clone(),
         }
     }
 
@@ -987,13 +1206,18 @@ impl FmTownsVideo {
             }
         }
         self.scanline = st.scanline;
+        self.scanline_cycle_pos = st.scanline_cycle_pos;
+        self.scanline_total_cycles = st.scanline_total_cycles.max(1);
         self.vsync_active = st.vsync_active;
         self.hsync_active = st.hsync_active;
         self.vsync_irq_flag = st.vsync_irq_flag;
         self.hsync_irq_flag = st.hsync_irq_flag;
         self.scanline_mode = st.scanline_mode;
         self.active_width = st.active_width.clamp(256, FMTOWNS_MAX_WIDTH);
-        self.active_height = st.active_height.clamp(240, FMTOWNS_MAX_HEIGHT);
+        self.active_height = st.active_height.clamp(200, FMTOWNS_MAX_HEIGHT);
+        self.cvram.fill(0);
+        let cn = st.cvram.len().min(CVRAM_BYTES);
+        self.cvram[..cn].copy_from_slice(&st.cvram[..cn]);
     }
 }
 
@@ -1019,15 +1243,17 @@ mod tests {
         }
         assert!(ank_nonzero >= 8);
 
-        // Embedded 16x16 JIS Kanji & 20-dot Kanji ROM windows return non-zero bitmaps
+        // Authentic FM Towns FMT_FNT.ROM 32-column JIS offsets (`0x3021` -> 0x08020, `0x4959` -> 0x16720)
+        assert_eq!(fmtowns_jis_to_rom_offset(0x3021), Some(0x08020));
+        assert_eq!(fmtowns_jis_to_rom_offset(0x4959), Some(0x16720));
         let mut jis16_nonzero = 0usize;
-        let mut jis20_nonzero = 0usize;
-        let idx = 15 * 94 + 28; // Ku 16 Ten 29
         for i in 0..32usize {
-            if v.read_font16_rom(idx * 32 + i) != 0 {
+            if v.read_font16_rom(0x08020 + i) != 0 {
                 jis16_nonzero += 1;
             }
         }
+        let mut jis20_nonzero = 0usize;
+        let idx = 15 * 94 + 28;
         for i in 0..64usize {
             if v.read_font20_rom(idx * 64 + i) != 0 {
                 jis20_nonzero += 1;

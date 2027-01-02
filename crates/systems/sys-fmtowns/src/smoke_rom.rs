@@ -330,8 +330,9 @@ pub fn build_synthetic_smoke_program(
         a.store32_imm(smoke_addrs::FPU_RESULT, 0);
     }
 
-    // 5. Read 32 bytes directly from embedded `jis-font` Kanji ROM (`$C210_0000+`) -> checksum
-    a.mov_esi(0xC210_0000 + 32 * (15 * 94 + 28)); // Ku 16 Ten 29 ("亜" Level-1 Kanji)
+    // 5. Read 32 bytes directly from embedded `jis-font` Kanji ROM (`$C210_0000+`) at authentic
+    //    FM Towns `FMT_FNT.ROM` 32-column JIS offset (`0x3021` "亜" -> `0x08020`) -> checksum
+    a.mov_esi(0xC210_0000 + 0x08020);
     a.mov_ecx(8);
     a.emit(&[0x31, 0xC0]); // XOR EAX, EAX
     let kanji_loop = a.pos();
@@ -341,38 +342,63 @@ pub fn build_synthetic_smoke_program(
     a.jnz_back(kanji_loop);
     a.store32_eax(smoke_addrs::KANJI_CHECKSUM);
 
-    // 6. Configure CRTC mode, dual-layer palette, and background VRAM (`$8000_0000+`)
+    // 6. Configure authentic FM Towns CRTC (`R4..R31`) & VideoOut (`$0448/$044A`),
+    //    dual-layer palette, and background VRAM (`$8000_0000` 2-layer / `$8010_0000` 1-layer)
     let hi_res = matches!(scenario, FmTownsSmokeScenario::Profile20HiColor640x480Jis);
     if hi_res {
-        // 640x480 single-page 256-color (512 KiB VRAM) + embedded `jis-font` Kanji showcase
-        a.set_crtc(17, 0);
-        a.set_crtc(18, 0);
-        a.set_crtc(19, 160); // 640 bytes/line (160 * 4)
-        a.set_crtc(20, 0);
+        // Authentic 640x480 1-layer 256-color (512 KiB interleaved `$8010_0000`) + Kanji showcase
+        a.set_crtc(4, 0x031F); // HST = 799
+        a.set_crtc(8, 0x0419); // VST = 1049 half-lines (525 lines 31 kHz)
+        a.set_crtc(9, 0x008A); // HDS0
+        a.set_crtc(10, 0x030A); // HDE0 (640 clocks / div 1 = 640 px)
+        a.set_crtc(13, 0x0046); // VDS0
+        a.set_crtc(14, 0x0406); // VDE0 (960 half-lines = 480 lines)
+        a.set_crtc(17, 0); // FA0
+        a.set_crtc(18, 0); // HAJ0
+        a.set_crtc(19, 0); // FO0
+        a.set_crtc(20, 80); // LO0 = 80 * 8 = 640 bytes/line (1-layer mode!)
         a.set_crtc(27, 0x0000); // 1x zoom
-        a.set_crtc(28, 0x8012); // START=1, SCSEL=1 (single 512 KiB 640x480), Page 0 = 256-color
-        a.set_crtc(29, 0x0004); // 640x480
+        a.set_crtc(28, 0x8029); // CR0: START=1, CL1=2, CL0=2 (256-color), SCSEL=1 (1-layer 512 KiB)
+        a.set_crtc(29, 0x0002); // CR1: 25.175 MHz, CLKDIV=0 (/1 -> 640 px)
         a.set_crtc(30, 0x0004); // VSYNC IRQ enable
-        a.set_vout(0, 0x01); // Page 0 enabled
+        a.set_vout(0, 0x04); // VOUT0: Page 0 enabled (31 kHz), PRTY=0
         a.set_sprite_reg(1, 0x00); // Sprites off in single-page 640x480 mode
     } else {
-        // 320x240 dual-layer CRTC: Page 0 (256-color scrolling backdrop) + Page 1 (RGB555 1024-Sprite buffer)
-        a.set_crtc(17, 0);
-        a.set_crtc(18, 0);
-        a.set_crtc(19, 80); // 320 bytes/line
-        a.set_crtc(20, 0);
-        a.set_crtc(23, 128); // 512 bytes/line (256px * 2B RGB555)
+        // Authentic 320x240 dual-layer CRTC: Page 0 (256-color scrolling backdrop) + Page 1 (RGB555 1024-Sprite buffer)
+        let vst = if matches!(scenario, FmTownsSmokeScenario::Profile16DualLayer15Khz) {
+            0x020Bu16 // 523 half-lines = 262 lines (15 kHz)
+        } else {
+            0x0419u16 // 1049 half-lines = 525 lines (31 kHz)
+        };
+        a.set_crtc(4, 0x031F); // HST = 799
+        a.set_crtc(8, vst);
+        a.set_crtc(9, 0x0129); // HDS0
+        a.set_crtc(10, 0x03A9); // HDE0 (640 clocks / div 2 = 320 px)
+        a.set_crtc(11, 0x0129); // HDS1
+        a.set_crtc(12, 0x03A9); // HDE1
+        a.set_crtc(13, 0x0024); // VDS0
+        a.set_crtc(14, 0x0204); // VDE0 (480 half-lines = 240 lines)
+        a.set_crtc(15, 0x0024); // VDS1
+        a.set_crtc(16, 0x0204); // VDE1
+        a.set_crtc(17, 0); // FA0
+        a.set_crtc(18, 0); // HAJ0
+        a.set_crtc(19, 0); // FO0
+        a.set_crtc(20, 80); // LO0 = 80 * 4 = 320 bytes/line
+        a.set_crtc(21, 0); // FA1
+        a.set_crtc(22, 0); // HAJ1
+        a.set_crtc(23, 0); // FO1
+        a.set_crtc(24, 128); // LO1 = 128 * 4 = 512 bytes/line (256px * 2B RGB555)
         let zoom_val = if matches!(scenario, FmTownsSmokeScenario::Profile16DualLayer15Khz) {
             0x0011u16 // 2x horizontal + 2x vertical integer page zoom on Page 0!
         } else {
             0x0000u16
         };
         a.set_crtc(27, zoom_val);
-        a.set_crtc(28, 0x800E); // START=1, P0=256-color, P1=32768-color
-        a.set_crtc(29, 0x0001); // 320x240
+        a.set_crtc(28, 0x803A); // CR0: START=1, CL1=3 (32768-color), CL0=2 (256-color), SCSEL=2 (2-layer)
+        a.set_crtc(29, 0x0005); // CR1: CLKDIV=1 (/2 -> 640 / 2 = 320 px)
         a.set_crtc(30, 0x000C); // VSYNC + HSYNC line-compare IRQ enable
         a.set_crtc(31, 120); // Line compare Y=120
-        a.set_vout(0, 0x1F); // P0+P1 enabled, P1 in front, transparency keying enabled
+        a.set_vout(0, 0x1F); // VOUT0: P0+P1 enabled, PRTY=1 (Page 1 in front of Page 0)
     }
 
     // Program vibrant 24-bit Towns analog palette accents
@@ -385,13 +411,13 @@ pub fn build_synthetic_smoke_program(
     a.set_pal(6, 0xFF, 0x55, 0x66);
     a.set_pal(7, 0xF0, 0xF4, 0xFF);
 
-    // Fill Page 0 VRAM (`$8000_0000+`) with deterministic 256-color bands & checkerboard pattern
-    let vram_dwords = if hi_res {
-        (640 * 480) / 4
+    // Fill VRAM (`$8010_0000` in 1-layer 640x480 mode, `$8000_0000` in 2-layer 320x240 mode)
+    let (vram_base, vram_dwords) = if hi_res {
+        (0x8010_0000u32, (640 * 480) / 4)
     } else {
-        (320 * 240) / 4
+        (0x8000_0000u32, (320 * 240) / 4)
     };
-    a.mov_edi(0x8000_0000);
+    a.mov_edi(vram_base);
     a.mov_ecx(vram_dwords);
     a.mov_ebx(0);
     let fill_loop = a.pos();
@@ -502,12 +528,20 @@ pub fn build_synthetic_smoke_program(
             let sx = (24 + i * 26) as u16;
             let sy = (64 + (i & 3) * 28) as u16;
             let (attr, color) = if (i & 1) == 0 {
-                // 16-color indexed sprite (`CTBL=1`, palette 256), alternating H/V flip & half-scale
-                let flags = ((i & 2) << 9) | if i == 6 { 0x2000 } else { 0 };
-                (80u16 | (flags as u16), 0x8000 | 256)
+                // 16-color indexed sprite (`CTBL=1`, palette 256), authentic ROT (`bits 14..12`) & SUX|SUY (`0x0C00`)
+                let flags = if i == 2 {
+                    0x1000u16 // ROT=1 (H-flip)
+                } else if i == 4 {
+                    0x2000u16 // ROT=2 (V-flip)
+                } else if i == 6 {
+                    0x0C00u16 // SUX | SUY (half-scale 8x8)
+                } else {
+                    0u16
+                };
+                (80u16 | flags, 0x8000 | 256)
             } else {
                 // Direct 32,768-color GRB555 sprite (`CTBL=0`)
-                (40u16 | if i == 5 { 0x0400 } else { 0 }, 0x0000)
+                (40u16 | if i == 5 { 0x1000 } else { 0 }, 0x0000)
             };
             a.store16_imm(attr_base, sx);
             a.store16_imm(attr_base + 2, sy);
@@ -590,10 +624,11 @@ pub fn build_synthetic_smoke_program(
     a.set_ym_p0(0xA0, 0x69); // F-Num low
     a.set_ym_p0(0x28, 0xF0); // Key ON all 4 operators on Channel 0!
 
-    // Configure PIT #0 Ch0 periodic timer (~60 Hz)
+    // Configure PIT #0 Ch0 periodic timer (~60 Hz) and enable Timer 0 IRQ0 via `$0060` bit 0
     a.out8(0x0046, 0x36); // Ch0 LSB/MSB Mode 3
     a.out8(0x0040, 0x00);
     a.out8(0x0040, 0x14); // 5120 -> 307200 / 5120 = 60 Hz
+    a.out8(0x0060, 0x01); // Enable PIT0 Ch0 -> IRQ0 (`FMT-13`)
 
     // Initialize cursor & frame counter
     a.store32_imm(smoke_addrs::FRAME_COUNT, 0);
@@ -691,10 +726,10 @@ pub fn build_synthetic_smoke_program(
         a.emit32(0x8100_0000 + 1016 * 8); // MOV WORD [SPR1016.X], AX
         a.store32_eax(smoke_addrs::CURSOR_X);
     } else {
-        // In 640x480 hi-color mode, animate a live horizontal progress indicator bar in VRAM
+        // In 640x480 1-layer mode, animate a live horizontal progress indicator bar in `$8010_0000` VRAM
         a.emit(&[0x25, 0xFF, 0x01, 0x00, 0x00]); // AND EAX, 0x1FF
         a.emit(&[0x8D, 0xB8]);
-        a.emit32(0x8000_0000 + 48 * 640 + 16); // LEA EDI, [EAX + VRAM_BAR]
+        a.emit32(0x8010_0000 + 48 * 640 + 16); // LEA EDI, [EAX + VRAM_BAR]
         a.emit(&[0xC7, 0x07]);
         a.emit32(0x0E0E_0E0E); // MOV DWORD [EDI], bright yellow pixels
     }

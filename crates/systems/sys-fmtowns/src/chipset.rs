@@ -68,6 +68,10 @@ pub struct Pic8259 {
 
 impl Pic8259 {
     pub const fn new(vector_base: u8, default_imr: u8) -> Self {
+        Self::with_cascade(vector_base, default_imr, 0, 0x01)
+    }
+
+    pub const fn with_cascade(vector_base: u8, default_imr: u8, icw3: u8, icw4: u8) -> Self {
         Self {
             irr: 0,
             isr: 0,
@@ -75,10 +79,10 @@ impl Pic8259 {
             vector_base,
             icw_step: 0,
             icw1: 0x11,
-            icw3: 0,
-            icw4: 0x01,
+            icw3,
+            icw4,
             read_isr: false,
-            auto_eoi: false,
+            auto_eoi: (icw4 & 0x02) != 0,
         }
     }
 
@@ -101,6 +105,13 @@ impl Pic8259 {
         let highest_pending = pending.trailing_zeros() as u8;
         if self.isr != 0 {
             let highest_in_service = self.isr.trailing_zeros() as u8;
+            // Intel 8259A ICW4 bit 4 (SFNM): allow higher-priority Slave IRQs to preempt
+            // even while the Master cascade line (`icw3` bitmask) is already in-service.
+            let sfnm = (self.icw4 & 0x10) != 0;
+            let is_cascade = (self.icw3 & (1u8 << highest_pending)) != 0;
+            if sfnm && is_cascade && highest_pending == highest_in_service {
+                return Some(highest_pending);
+            }
             if highest_pending >= highest_in_service {
                 return None;
             }
@@ -202,12 +213,13 @@ impl Default for DualPic {
 
 impl DualPic {
     pub const fn new() -> Self {
-        // Default Towns BIOS PIC configuration: Master base 0x40, Slave base 0x48.
+        // Default Towns BIOS PIC configuration: Master base 0x40 (ICW3=0x80 cascade on IR7,
+        // ICW4=0x1D buffered Master + SFNM + 8086), Slave base 0x48 (ICW3=0x07, ICW4=0x09).
         // Unmask IRQ0 (Timer), IRQ1 (Kbd), IRQ6 (FDC), IRQ7 (Slave) on master;
         // unmask IRQ8 (SCSI), IRQ9 (CDC), IRQ11 (VSYNC), IRQ13 (Sound) on slave.
         Self {
-            master: Pic8259::new(0x40, 0x3C),
-            slave: Pic8259::new(0x48, 0xD4),
+            master: Pic8259::with_cascade(0x40, 0x3C, 0x80, 0x1D),
+            slave: Pic8259::with_cascade(0x48, 0xD4, 0x07, 0x09),
         }
     }
 
@@ -323,8 +335,10 @@ impl PitChannel {
         self.rw_mode = rw;
         self.mode = (val >> 1) & 7;
         self.bcd = (val & 1) != 0;
+        self.latched = false;
         self.read_hi = false;
         self.write_hi = false;
+        self.running = false; // Intel 8253 halts channel until count is loaded
         self.out_high = self.mode != 0;
     }
 
@@ -394,7 +408,15 @@ impl PitChannel {
             u32::from(self.counter)
         };
         if ticks < cur {
-            self.counter = (cur - ticks) as u16;
+            let next = cur - ticks;
+            self.counter = (next & 0xFFFF) as u16;
+            if matches!(self.mode, 3 | 7) {
+                // Mode 3 square wave: HIGH for first ceil(N/2) ticks, LOW for floor(N/2) ticks
+                // so a full HIGH->LOW->HIGH cycle completes every `period` clocks (exact f = clk/N).
+                self.out_high = next > (period / 2);
+            } else if matches!(self.mode, 2 | 6) {
+                self.out_high = next != 1;
+            }
             false
         } else {
             let rem = (ticks - cur) % period;
@@ -405,8 +427,11 @@ impl PitChannel {
                     self.out_high = true;
                     self.running = false;
                 }
-                2 | 3 | 6 | 7 => {
-                    self.out_high = !self.out_high;
+                2 | 6 => {
+                    self.out_high = next != 1;
+                }
+                3 | 7 => {
+                    self.out_high = next > (period / 2);
                 }
                 _ => {
                     self.out_high = true;
@@ -478,13 +503,13 @@ impl Pit8253 {
         (c0, c1, c2)
     }
 
-    /// Computes active Channel 1 beeper frequency in Hz (or `0.0` if stopped).
+    /// Computes active Channel 2 (`$0044`) beeper frequency in Hz (or `0.0` if stopped).
     #[inline]
     pub fn beeper_freq_hz(&self) -> f32 {
-        if !self.ch[1].running {
+        if !self.ch[2].running {
             return 0.0;
         }
-        let div = self.ch[1].effective_reload();
+        let div = self.ch[2].effective_reload();
         if div == 0 {
             0.0
         } else {
@@ -607,6 +632,11 @@ impl Upd71071Dmac {
     }
 
     pub fn read_port(&mut self, port: u16) -> u8 {
+        self.read_port_with_drq(port, 0)
+    }
+
+    /// Reads uPD71071 DMAC port with live peripheral DRQ flags in `live_drq_nibble` (bits `3..0` -> Status bits `7..4`).
+    pub fn read_port_with_drq(&mut self, port: u16, live_drq_nibble: u8) -> u8 {
         let idx = usize::from(self.selected_ch & 3);
         let c = self.ch[idx];
         let count = if self.base_view {
@@ -632,7 +662,7 @@ impl Upd71071Dmac {
             0x00A9 => (self.device_ctrl >> 8) as u8,
             0x00AA => c.mode,
             0x00AB => {
-                let st = self.status;
+                let st = (self.status & 0x0F) | ((live_drq_nibble & 0x0F) << 4);
                 // Reading Status clears latched TC flags (bits 0..3)
                 self.status &= 0xF0;
                 st
@@ -720,10 +750,11 @@ impl Upd71071Dmac {
 }
 
 // ============================================================================
-// Ricoh RF5C01 (RP5C15) Real-Time Clock ($0070 Data / $0080 Strobe)
+// OKI MSM58321 Real-Time Clock ($0070 Data / $0080 Strobe)
 // ============================================================================
 
-/// Deterministic Ricoh RF5C01 / RP5C15 calendar RTC (epoch `1993-04-01 00:00:00` Thu).
+/// Deterministic FM Towns OKI MSM58321 calendar RTC (epoch `1993-04-01 00:00:00` Thu).
+/// (Retains struct name `RtcRf5c01` for public API stability.)
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtcRf5c01 {
     pub year: u8,   // 0..=99 (93 -> 1993)
@@ -737,7 +768,16 @@ pub struct RtcRf5c01 {
     pub mode_reg: u8,
     pub reg_addr: u8,
     pub data_latch: u8,
+    #[serde(default)]
+    pub read_latch: u8,
+    #[serde(default = "default_true")]
+    pub hour_24: bool,
     pub bank1_regs: [u8; 13],
+}
+
+#[inline]
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for RtcRf5c01 {
@@ -760,9 +800,11 @@ impl RtcRf5c01 {
             minute: 0,
             second: 0,
             frame_accum: 0,
-            mode_reg: 0x08, // Timer enable bit 3 set, Bank 0
+            mode_reg: 0x08, // Timer enable bit 3 set
             reg_addr: 0,
             data_latch: 0,
+            read_latch: 0,
+            hour_24: true,
             bank1_regs: bank1,
         }
     }
@@ -822,85 +864,86 @@ impl RtcRf5c01 {
         }
     }
 
-    /// Reads 4-bit BCD register `reg` (`0..=15`) according to current mode bank.
+    /// Reads 4-bit OKI MSM58321 BCD register `reg` (`0..=15`, no bank switching at `0x0D`).
     pub fn read_reg(&self, reg: u8) -> u8 {
-        let r = reg & 0x0F;
-        match r {
-            0x0D => self.mode_reg & 0x0F,
-            0x0E | 0x0F => 0,
-            _ if (self.mode_reg & 0x01) != 0 => self.bank1_regs[usize::from(r)] & 0x0F,
+        match reg & 0x0F {
             0x00 => self.second % 10,
             0x01 => self.second / 10,
             0x02 => self.minute % 10,
             0x03 => self.minute / 10,
             0x04 => self.hour % 10,
-            0x05 => self.hour / 10,
+            // OKI MSM58321 reg 0x05: bits 1..0 = hour tens, bit 3 (0x08) = 24-hour mode flag
+            0x05 => (self.hour / 10) | if self.hour_24 { 0x08 } else { 0x00 },
             0x06 => self.dow & 0x07,
             0x07 => self.day % 10,
-            0x08 => self.day / 10,
+            0x08 => (self.day / 10) | ((self.year % 4) << 2),
             0x09 => self.month % 10,
             0x0A => self.month / 10,
             0x0B => self.year % 10,
             0x0C => self.year / 10,
+            0x0D..=0x0F => 0,
             _ => 0,
         }
     }
 
-    /// Writes 4-bit BCD value to register `reg` (`0..=15`).
+    /// Writes 4-bit OKI MSM58321 BCD value to register `reg` (`0..=15`).
     pub fn write_reg(&mut self, reg: u8, val: u8) {
-        let r = reg & 0x0F;
         let nib = val & 0x0F;
-        match r {
-            0x0D => self.mode_reg = nib,
-            0x0E => {}
-            0x0F => {
-                if (nib & 0x01) != 0 {
-                    self.frame_accum = 0;
-                }
-            }
-            _ if (self.mode_reg & 0x01) != 0 => {
-                self.bank1_regs[usize::from(r)] = nib;
-            }
+        match reg & 0x0F {
             0x00 => self.second = ((self.second / 10) * 10 + nib.min(9)).min(59),
-            0x01 => self.second = (nib.min(5) * 10 + (self.second % 10)).min(59),
+            0x01 => self.second = ((nib & 0x07).min(5) * 10 + (self.second % 10)).min(59),
             0x02 => self.minute = ((self.minute / 10) * 10 + nib.min(9)).min(59),
-            0x03 => self.minute = (nib.min(5) * 10 + (self.minute % 10)).min(59),
+            0x03 => self.minute = ((nib & 0x07).min(5) * 10 + (self.minute % 10)).min(59),
             0x04 => self.hour = ((self.hour / 10) * 10 + nib.min(9)).min(23),
-            0x05 => self.hour = (nib.min(2) * 10 + (self.hour % 10)).min(23),
-            0x06 => self.dow = nib % 7,
+            0x05 => {
+                self.hour_24 = (nib & 0x08) != 0;
+                let tens = (nib & 0x03).min(2);
+                self.hour = (tens * 10 + (self.hour % 10)).min(23);
+            }
+            0x06 => self.dow = (nib & 0x07) % 7,
             0x07 => self.day = ((self.day / 10) * 10 + nib.min(9)).clamp(1, 31),
-            0x08 => self.day = (nib.min(3) * 10 + (self.day % 10)).clamp(1, 31),
+            0x08 => self.day = ((nib & 0x03).min(3) * 10 + (self.day % 10)).clamp(1, 31),
             0x09 => self.month = ((self.month / 10) * 10 + nib.min(9)).clamp(1, 12),
-            0x0A => self.month = (nib.min(1) * 10 + (self.month % 10)).clamp(1, 12),
+            0x0A => self.month = ((nib & 0x01) * 10 + (self.month % 10)).clamp(1, 12),
             0x0B => self.year = ((self.year / 10) * 10 + nib.min(9)).min(99),
             0x0C => self.year = (nib.min(9) * 10 + (self.year % 10)).min(99),
+            0x0F if (nib & 0x01) != 0 => {
+                self.frame_accum = 0;
+            }
             _ => {}
         }
     }
 
-    /// Reads FM Towns port `$0070` (lower nibble = selected RTC register data).
+    /// Reads FM Towns port `$0070` (lower nibble = latched OKI MSM58321 register data).
     #[inline]
     pub fn read_data_port(&self) -> u8 {
-        self.read_reg(self.reg_addr) & 0x0F
+        self.read_latch & 0x0F
     }
 
-    /// Writes FM Towns port `$0070` (latches nibble for subsequent `$0080` strobe).
+    /// Writes FM Towns port `$0070` (stages 4-bit address or data nibble for `$0080` strobe).
     #[inline]
     pub fn write_data_port(&mut self, val: u8) {
         self.data_latch = val & 0x0F;
     }
 
-    /// Writes FM Towns port `$0080` (RTC register select/write control strobe).
+    /// Writes FM Towns port `$0080` (authentic OKI MSM58321 CS/Address/Read/Write control):
     ///
-    /// - `bit 7` (`0x80`): Address Latch Enable (latches `data_latch` into `reg_addr`)
-    /// - `bit 2` (`0x04`): Write Strobe (writes `data_latch` into `reg_addr`)
-    /// - `bit 1` (`0x02`): Read Strobe
+    /// - `bit 7` (`0x80`): Chip Select (`CS`) — must be `1` for any operation
+    /// - `bit 0` (`0x01`): Address Write (`0x81` = `CS | ADDR_WRITE` latches `reg_addr`)
+    /// - `bit 1` (`0x02`): Read Strobe (`0x82` = `CS | READ` latches `read_reg(reg_addr)` into `$0070`)
+    /// - `bit 2` (`0x04`): Write Strobe (`0x84` = `CS | WRITE` writes `data_latch` to `reg_addr`)
     pub fn write_ctrl_port(&mut self, val: u8) {
-        if (val & 0x80) != 0 {
+        if (val & 0x80) == 0 {
+            return;
+        }
+        if (val & 0x01) != 0 {
             self.reg_addr = self.data_latch & 0x0F;
         }
         if (val & 0x04) != 0 {
             self.write_reg(self.reg_addr, self.data_latch);
+        }
+        if (val & 0x02) != 0 {
+            self.read_latch = self.read_reg(self.reg_addr) & 0x0F;
         }
     }
 
@@ -960,9 +1003,11 @@ impl FmTownsKeyboard {
     }
 
     /// Computes active modifier bits for FM Towns keyboard packet byte 0:
-    /// bit 2 = SHIFT (`0x53`), bit 3 = CTRL (`0x52`), bit 4 = ALT (`0x56`).
+    /// bit 2 = SHIFT (`0x53`), bit 3 = CTRL (`0x52`).
+    /// Bit 4 (`0x10`) is strictly reserved for Break/Release; ALT (`0x56`) selects the
+    /// New-JIS/ALT header base (`0xC0` Make / `0xD0` Break instead of `0xA0` / `0xB0`).
     #[inline]
-    fn modifier_bits(matrix: &[u8; 16]) -> u8 {
+    fn modifier_bits(matrix: &[u8; 16]) -> (u8, bool) {
         let mut m = 0u8;
         let is_set = |sc: u8| -> bool { (matrix[(sc >> 3) as usize] & (1u8 << (sc & 7))) != 0 };
         if is_set(0x53) {
@@ -971,17 +1016,17 @@ impl FmTownsKeyboard {
         if is_set(0x52) {
             m |= 0x08; // CTRL
         }
-        if is_set(0x56) {
-            m |= 0x10; // ALT
-        }
-        m
+        let alt = is_set(0x56); // ALT / New-JIS extended prefix
+        (m, alt)
     }
 
     /// Diffs the 16×8 keyboard matrix and enqueues 2-byte FM Towns make/break scan packets.
-    /// Returns `true` if a new keyboard IRQ1 should be raised.
+    /// Returns `true` if keyboard IRQ1 should be asserted (either new packet or residual FIFO bytes).
     pub fn apply_matrix(&mut self, matrix: [u8; 16], layout: u8) -> bool {
         self.layout = layout;
-        let mods = Self::modifier_bits(&matrix);
+        let (mods, alt) = Self::modifier_bits(&matrix);
+        let make_base = if alt { 0xC0u8 } else { 0xA0u8 };
+        let break_base = if alt { 0xD0u8 } else { 0xB0u8 };
         let mut raised = false;
         for (row, &row_bits) in matrix.iter().enumerate() {
             let diff = row_bits ^ self.prev_matrix[row];
@@ -994,7 +1039,11 @@ impl FmTownsKeyboard {
                     let sc = ((row << 3) | col) as u8;
                     let pressed = (row_bits & bit) != 0;
                     if self.fifo.len() < 62 {
-                        let header = if pressed { 0xA0 | mods } else { 0xB0 | mods };
+                        let header = if pressed {
+                            make_base | mods
+                        } else {
+                            break_base | mods
+                        };
                         self.fifo.push_back(header);
                         self.fifo.push_back(sc & 0x7F);
                         raised = true;
@@ -1003,10 +1052,11 @@ impl FmTownsKeyboard {
             }
         }
         self.prev_matrix = matrix;
-        if raised && self.irq_enabled {
+        if (raised || !self.fifo.is_empty()) && self.irq_enabled {
             self.irq_pending = true;
             true
         } else {
+            self.irq_pending = false;
             false
         }
     }
@@ -1050,6 +1100,8 @@ impl FmTownsKeyboard {
         self.irq_enabled = (val & 0x01) != 0;
         if !self.irq_enabled {
             self.irq_pending = false;
+        } else if !self.fifo.is_empty() {
+            self.irq_pending = true;
         }
     }
 
@@ -1078,13 +1130,22 @@ pub struct FmTownsGameport {
     pub mouse_dy: i16,
     /// Bus Mouse buttons (`bit 0` = Left, `bit 1` = Right).
     pub mouse_buttons: u8,
-    /// Last value written to `$04D6` COM/Strobe output register.
+    /// Last value written to `$04D6` 6-bit COM/Strobe output register (`bits 5..0`).
     pub com_out: u8,
     /// Mouse 4-nibble readout phase (`0=X_hi, 1=X_lo, 2=Y_hi, 3=Y_lo`).
     pub mouse_phase: u8,
     /// Latched 8-bit mouse deltas for current 4-nibble readout sequence.
     pub mouse_latched_x: i8,
     pub mouse_latched_y: i8,
+    /// Optional explicit Bus Mouse port (`Some(0)` = Port 1, `Some(1)` = Port 2, `None` = auto).
+    #[serde(default)]
+    pub mouse_port: Option<u8>,
+    /// Port currently active in a COM-strobed Bus Mouse readout sequence (`Some(0)` or `Some(1)`).
+    #[serde(default)]
+    pub mouse_strobe_port: Option<u8>,
+    /// Whether host pointer input has reported active relative mouse events.
+    #[serde(default)]
+    pub mouse_seen_active: bool,
 }
 
 impl FmTownsGameport {
@@ -1098,11 +1159,33 @@ impl FmTownsGameport {
             mouse_phase: 0,
             mouse_latched_x: 0,
             mouse_latched_y: 0,
+            mouse_port: None,
+            mouse_strobe_port: None,
+            mouse_seen_active: false,
         }
     }
 
     pub fn reset(&mut self) {
+        let port = self.mouse_port;
         *self = Self::new();
+        self.mouse_port = port;
+    }
+
+    /// Explicitly binds the 2-button FM Towns Bus Mouse to Port 1 (`Some(0)`), Port 2 (`Some(1)`),
+    /// or automatic COM-strobe detection (`None`).
+    #[inline]
+    pub fn set_mouse_port(&mut self, port: Option<u8>) {
+        self.mouse_port = port.filter(|&p| p < 2);
+        self.mouse_strobe_port = None;
+        self.mouse_phase = 0;
+    }
+
+    #[inline]
+    const fn has_mouse_activity(&self) -> bool {
+        self.mouse_seen_active
+            || self.mouse_dx != 0
+            || self.mouse_dy != 0
+            || self.mouse_buttons != 0
     }
 
     /// Updates pad and relative mouse states from canonical 128-byte [`InputFrame`].
@@ -1118,16 +1201,23 @@ impl FmTownsGameport {
             .saturating_add(input.pointer_y)
             .clamp(-127, 127);
         self.mouse_buttons = input.pointer_buttons & 0x03;
+        if input.pointer_x != 0
+            || input.pointer_y != 0
+            || (input.pointer_buttons & 0x03) != 0
+            || (input.pointer_flags & 0x01) != 0
+        {
+            self.mouse_seen_active = true;
+        }
     }
 
     /// Encodes one 6-button Towns Pad port byte (active-low bits `0..5`).
     ///
     /// - When `extended == false` (`COM = 0`):
     ///   - `bit 0`: UP, `bit 1`: DOWN, `bit 2`: LEFT, `bit 3`: RIGHT, `bit 4`: A, `bit 5`: B
-    ///   - `SELECT` pulls LEFT+RIGHT low simultaneously (`bits 2 & 3 = 0`)
-    ///   - `RUN` (`START`) pulls UP+DOWN low simultaneously (`bits 0 & 1 = 0`)
+    ///   - `SELECT` pulls UP+DOWN low simultaneously (`bits 0 & 1 = 0`, `!0x03`)
+    ///   - `RUN` (`START`) pulls LEFT+RIGHT low simultaneously (`bits 2 & 3 = 0`, `!0x0C`)
     /// - When `extended == true` (`COM = 1`, 6-button Towns Pad extra buttons):
-    ///   - `bit 0`: Z, `bit 1`: Y, `bit 2`: X, `bit 3`: C (`R | L`), `bit 4`: A, `bit 5`: B
+    ///   - `bit 0`: Z, `bit 1`: Y, `bit 2`: X, `bit 3`: C (`button_bits::R` only), `bit 4`: A, `bit 5`: B
     #[inline]
     pub const fn encode_pad_byte(bits: u32, extended: bool) -> u8 {
         let mut out = 0x3Fu8; // Active-low 6-bit pad lines (bits 7..6 = 0)
@@ -1145,10 +1235,10 @@ impl FmTownsGameport {
                 out &= !0x08;
             }
             if (bits & button_bits::SELECT) != 0 {
-                out &= !0x0C; // LEFT + RIGHT
+                out &= !0x03; // UP + DOWN (authentic FM Towns SELECT diode)
             }
             if (bits & button_bits::START) != 0 {
-                out &= !0x03; // UP + DOWN (RUN)
+                out &= !0x0C; // LEFT + RIGHT (authentic FM Towns RUN diode)
             }
             if (bits & button_bits::A) != 0 {
                 out &= !0x10;
@@ -1166,8 +1256,8 @@ impl FmTownsGameport {
             if (bits & button_bits::X) != 0 {
                 out &= !0x04;
             }
-            if (bits & (button_bits::R | button_bits::L)) != 0 {
-                out &= !0x08;
+            if (bits & button_bits::R) != 0 {
+                out &= !0x08; // C strictly maps to button_bits::R (not L)
             }
             if (bits & button_bits::A) != 0 {
                 out &= !0x10;
@@ -1179,20 +1269,18 @@ impl FmTownsGameport {
         out
     }
 
-    /// Reads Port 1 (`$04D0`): Player 1 Towns Pad (or 2-button Bus Mouse when Mouse strobe active).
+    /// Reads Port 1 (`$04D0`): Player 1 Towns Pad or COM-strobed 2-button Bus Mouse.
     pub fn read_port1(&self) -> u8 {
-        // When bit 0 of com_out is low and bit 4 toggles mouse mode, or standard pad readout:
-        if (self.com_out & 0x40) != 0 {
-            // Explicit Bus Mouse nibble readout on Port 1
+        if self.mouse_port == Some(0) || self.mouse_strobe_port == Some(0) {
             return self.read_mouse_nibble();
         }
         let extended = (self.com_out & 0x10) != 0;
         Self::encode_pad_byte(self.pads[0], extended)
     }
 
-    /// Reads Port 2 (`$04D2`): Player 2 Towns Pad (or Bus Mouse when Mouse strobe bit 7 set).
+    /// Reads Port 2 (`$04D2`): Player 2 Towns Pad or COM-strobed 2-button Bus Mouse.
     pub fn read_port2(&self) -> u8 {
-        if (self.com_out & 0x80) != 0 {
+        if self.mouse_port == Some(1) || self.mouse_strobe_port == Some(1) {
             return self.read_mouse_nibble();
         }
         let extended = (self.com_out & 0x20) != 0;
@@ -1218,22 +1306,59 @@ impl FmTownsGameport {
         btns | nib
     }
 
-    /// Writes `$04D6` COM/Strobe register (selects 6-button extended phase & advances mouse latch).
+    /// Writes `$04D6` 6-bit COM/Strobe register (`bits 5..0`: P1/P2 OUT0-1 + P1 COM bit 4 + P2 COM bit 5).
+    ///
+    /// Supports genuine FM Towns `COM`-strobed 4-nibble Bus Mouse readout on Port 1 (`bit 4`) or
+    /// Port 2 (`bit 5`) without requiring non-existent bits 6/7.
     pub fn write_com(&mut self, val: u8) {
-        let prev_strobe = (self.com_out & 0x10) != 0;
-        let next_strobe = (val & 0x10) != 0;
-        let prev_mouse = (self.com_out & 0xC0) != 0;
-        let next_mouse = (val & 0xC0) != 0;
-        if next_mouse && !prev_mouse {
-            self.mouse_latched_x = self.mouse_dx.clamp(-127, 127) as i8;
-            self.mouse_latched_y = self.mouse_dy.clamp(-127, 127) as i8;
-            self.mouse_dx = 0;
-            self.mouse_dy = 0;
-            self.mouse_phase = 0;
-        } else if next_mouse && prev_strobe != next_strobe {
-            self.mouse_phase = (self.mouse_phase + 1) & 3;
+        let v = val & 0x3F;
+        let prev_c1 = (self.com_out & 0x10) != 0;
+        let next_c1 = (v & 0x10) != 0;
+        let prev_c2 = (self.com_out & 0x20) != 0;
+        let next_c2 = (v & 0x20) != 0;
+        let c1_toggled = prev_c1 != next_c1;
+        let c2_toggled = prev_c2 != next_c2;
+
+        let strobe_port: Option<u8> = match self.mouse_port {
+            Some(0) if c1_toggled => Some(0),
+            Some(1) if c2_toggled => Some(1),
+            Some(_) => None,
+            None => {
+                // Real Towns Bus Mouse drivers assert OUT0/OUT1 (`0x03` P1 / `0x0C` P2, e.g. `0x0F`/`0x1F`
+                // or `0x0F`/`0x2F`) or toggle a single port's COM line while that port's pad is idle.
+                if c1_toggled
+                    && !c2_toggled
+                    && ((v & 0x03) == 0x03 || (self.pads[0] == 0 && self.has_mouse_activity()))
+                {
+                    Some(0)
+                } else if c2_toggled
+                    && !c1_toggled
+                    && ((v & 0x0C) == 0x0C || (self.pads[1] == 0 && self.has_mouse_activity()))
+                {
+                    Some(1)
+                } else {
+                    if c1_toggled && c2_toggled && (v & 0x0F) == 0 {
+                        // Simultaneous dual-port 6-button pad strobe (`0x00 <-> 0x30`)
+                        self.mouse_strobe_port = None;
+                    }
+                    None
+                }
+            }
+        };
+
+        if let Some(port) = strobe_port {
+            if self.mouse_strobe_port != Some(port) || self.mouse_phase >= 3 {
+                self.mouse_latched_x = self.mouse_dx.clamp(-127, 127) as i8;
+                self.mouse_latched_y = self.mouse_dy.clamp(-127, 127) as i8;
+                self.mouse_dx = 0;
+                self.mouse_dy = 0;
+                self.mouse_phase = 0;
+                self.mouse_strobe_port = Some(port);
+            } else {
+                self.mouse_phase = (self.mouse_phase + 1) & 3;
+            }
         }
-        self.com_out = val;
+        self.com_out = v;
     }
 
     /// Consumes and returns accumulated `(dx, dy, buttons)` for HLE Towns Mouse BIOS (`INT 90h`).
@@ -1266,13 +1391,21 @@ pub struct FmTownsChipset {
     pub soft_reset_requested: bool,
     /// `$0028` NMI mask (`bit 0 = 1` enables NMI).
     pub nmi_mask: u8,
-    /// `$0060` Timer IRQ0 & Beeper control (`bit 0` = Timer0 IRQ flag, `bit 7` = Timer0 IRQ enable, `bit 2` = Beeper enable).
+    /// `$0060` Timer IRQ0 & Beeper control written by guest:
+    /// `bit 0` = Timer 0 (PIT0 Ch0) IRQ0 enable, `bit 1` = Timer 1 (PIT0 Ch1) IRQ0 enable,
+    /// `bit 2` = Beeper enable (PIT0 Ch2 `$0044`).
     pub timer_ctrl_60: u8,
-    /// `$0404` Low-memory VRAM/BIOS window control (`bit 7 = 1` maps VRAM/BIOS in 1 MiB space).
+    /// Latched Timer 0/1 IRQ status flags readable on `$0060` bits `0..1` (cleared on `$0060` bit 7 write).
+    #[serde(default)]
+    pub timer_status_60: u8,
+    /// `$0404` Low-memory VRAM/BIOS window control (`bit 7 = 0` maps FMR window `$C0000..$DFFFF`, `1` = Main RAM).
     pub sys_mem_ctrl_404: u8,
-    /// `$0480` Boot ROM / VRAM low-window switch (`bit 0 = 0` maps BIOS at `$F8000..$FFFFF`, `1` = RAM).
+    /// `$0480` Boot ROM switch (`bit 0 = 0` maps top 32 KiB `FMT_SYS.ROM` at `$F8000..$FFFFF`, `1` = Main RAM).
     pub rom_vram_ctrl_480: u8,
-    /// `$0484` System wait / A20 gate control (`true` by default on 386DX FM Towns).
+    /// `$0484` 32 KiB Dictionary ROM bank select (`val & 0x0F`, mapped at `$000D_0000..$000D_7FFF`).
+    #[serde(default)]
+    pub dict_bank: u8,
+    /// FM Towns 386DX A20 gate (always `true` on real hardware; retained for SaveState compatibility).
     pub a20_enabled: bool,
     /// Free-running 1 µs counter (`$0026/$0027`, increments at 1 MHz).
     pub free_run_us: u16,
@@ -1301,9 +1434,11 @@ impl FmTownsChipset {
             profile,
             soft_reset_requested: false,
             nmi_mask: 0,
-            timer_ctrl_60: 0x80, // Timer0 IRQ enabled, beeper off
-            sys_mem_ctrl_404: 0x80,
-            rom_vram_ctrl_480: 0x00, // Boot ROM mirrored at $F8000..$FFFFF at reset
+            timer_ctrl_60: 0x00, // Timer 0/1 IRQ & beeper disabled at hardware reset
+            timer_status_60: 0x00,
+            sys_mem_ctrl_404: 0x00, // Low-1MiB FMR VRAM/IO window active at reset (bit 7 = 0)
+            rom_vram_ctrl_480: 0x00, // Boot ROM mirrored at $F8000..$FFFFF at reset (bit 0 = 0)
+            dict_bank: 0x00,
             a20_enabled: true,
             free_run_us: 0,
             free_run_accum: 0,
@@ -1353,9 +1488,11 @@ impl FmTownsChipset {
         self.gameport.reset();
         self.soft_reset_requested = false;
         self.nmi_mask = 0;
-        self.timer_ctrl_60 = 0x80;
-        self.sys_mem_ctrl_404 = 0x80;
+        self.timer_ctrl_60 = 0x00;
+        self.timer_status_60 = 0x00;
+        self.sys_mem_ctrl_404 = 0x00;
         self.rom_vram_ctrl_480 = 0x00;
+        self.dict_bank = 0x00;
         self.a20_enabled = true;
         self.free_run_us = 0;
         self.free_run_accum = 0;
@@ -1392,12 +1529,44 @@ impl FmTownsChipset {
         self.cmos_dirty = false;
     }
 
+    /// Reads `$0060` Timer status (`bit 0` = Timer 0 IRQ flag, `bit 1` = Timer 1 IRQ flag,
+    /// `bit 2` = beeper gate, `bit 3` = Timer 0 IRQ enable, `bit 4` = Timer 1 IRQ enable).
+    #[inline]
+    pub const fn read_timer_ctrl_60(&self) -> u8 {
+        (self.timer_status_60 & 0x03)
+            | (self.timer_ctrl_60 & 0x04)
+            | ((self.timer_ctrl_60 & 0x03) << 3)
+    }
+
+    /// Writes `$0060` Timer Control:
+    /// - `bit 0` (`0x01`): Timer 0 (PIT0 Ch0) IRQ0 enable
+    /// - `bit 1` (`0x02`): Timer 1 (PIT0 Ch1) IRQ0 enable
+    /// - `bit 2` (`0x04`): Beeper enable (PIT0 Ch2 `$0044`)
+    /// - `bit 7` (`0x80`): Clear/acknowledge latched Timer 0/1 IRQ0 flags
+    pub fn write_timer_ctrl_60(&mut self, val: u8) {
+        if (val & 0x80) != 0 {
+            self.timer_status_60 &= !0x03;
+            self.pic.lower_irq(irq::TIMER);
+        }
+        self.timer_ctrl_60 = val & 0x07;
+        let active = (self.timer_status_60 & self.timer_ctrl_60 & 0x03) != 0;
+        if active {
+            self.pic.raise_irq(irq::TIMER);
+        } else {
+            self.pic.lower_irq(irq::TIMER);
+        }
+    }
+
     /// Steps PIT #0, PIT #1, and the 1 µs free-running counter by `cpu_cycles`.
     pub fn step_cycles(&mut self, cpu_cycles: u32) {
         let clock = self.profile.cpu_clock_hz();
-        let (t0_irq, _t1, _t2) = self.pit0.step_cpu_cycles(cpu_cycles, clock);
-        if t0_irq && (self.timer_ctrl_60 & 0x80) != 0 {
-            self.timer_ctrl_60 |= 0x01;
+        let (t0_irq, t1_irq, _t2) = self.pit0.step_cpu_cycles(cpu_cycles, clock);
+        if t0_irq && (self.timer_ctrl_60 & 0x01) != 0 {
+            self.timer_status_60 |= 0x01;
+            self.pic.raise_irq(irq::TIMER);
+        }
+        if t1_irq && (self.timer_ctrl_60 & 0x02) != 0 {
+            self.timer_status_60 |= 0x02;
             self.pic.raise_irq(irq::TIMER);
         }
         let _ = self.pit1.step_cpu_cycles(cpu_cycles, clock);
@@ -1410,7 +1579,7 @@ impl FmTownsChipset {
         self.free_run_us = self.free_run_us.wrapping_add(us);
     }
 
-    /// Returns active PIT #0 Ch1 beeper frequency in Hz when enabled via `$0060 bit 2`.
+    /// Returns active PIT #0 Ch2 (`$0044`) beeper frequency in Hz when enabled via `$0060 bit 2`.
     #[inline]
     pub fn active_beeper_hz(&self) -> f32 {
         if (self.timer_ctrl_60 & 0x04) != 0 {
@@ -1437,11 +1606,11 @@ mod tests {
         pic.raise_irq(irq::TIMER); // IRQ0 -> Master line 0 -> vector 0x40
         assert_eq!(pic.ack_irq(), Some(0x40));
 
-        // 2. PIT Ch1 beeper frequency calculation
+        // 2. PIT Ch2 ($0044) beeper frequency calculation
         let mut pit = Pit8253::new();
-        pit.write_ctrl(0x76); // Ch1 LSB/MSB Mode 3
-        pit.write_ch(1, 0x33);
-        pit.write_ch(1, 0x01); // divider 307 -> ~1000.65 Hz
+        pit.write_ctrl(0xB6); // Ch2 LSB/MSB Mode 3
+        pit.write_ch(2, 0x33);
+        pit.write_ch(2, 0x01); // divider 307 -> ~1000.65 Hz
         assert!((pit.beeper_freq_hz() - 1000.65).abs() < 2.0);
 
         // 3. uPD71071 32-bit address & auto-init reload
@@ -1460,10 +1629,11 @@ mod tests {
         dmac.set_tc(1);
         assert_eq!(dmac.ch[1].cur_addr, 0x8002_1000); // Auto-init reloaded!
 
-        // 4. Ricoh RF5C01 deterministic RTC register read/write & date rollover
+        // 4. OKI MSM58321 deterministic RTC register read/write & date rollover
         let mut rtc = RtcRf5c01::new();
         rtc.write_data_port(0x0B); // Year low nibble register
-        rtc.write_ctrl_port(0x80); // Address latch
+        rtc.write_ctrl_port(0x81); // CS | Address Write
+        rtc.write_ctrl_port(0x82); // CS | Read
         assert_eq!(rtc.read_data_port(), 3); // 1993 -> '3'
         for _ in 0..60 {
             rtc.tick_frame(60);
@@ -1481,20 +1651,21 @@ mod tests {
         assert_eq!(kbd.read_data(), 0xB0); // Break header
         assert_eq!(kbd.read_data(), 0x01);
 
-        // 6. Bus Mouse 4-nibble readout
+        // 6. Bus Mouse genuine COM-strobed 4-nibble readout (pure 6-bit $04D6, no bits 6/7!)
         let mut gp = FmTownsGameport::new();
         let mut inp = InputFrame::neutral();
         inp.pointer_x = 0x3A;
         inp.pointer_y = -16; // 0xF0
         inp.pointer_buttons = 0x01; // Left
         gp.apply_input(&inp);
-        gp.write_com(0x40); // Latch mouse on port 1 (phase 0 = X_hi)
+        gp.write_com(0x0F); // Idle COM=0, OUT=1
+        gp.write_com(0x1F); // COM1 0->1: latch mouse on port 1 (phase 0 = X_hi)
         assert_eq!(gp.read_port1(), 0x23); // Left low (bit 4=0, bit 5=1) | 0x3
-        gp.write_com(0x50); // Toggle strobe -> phase 1 (X_lo)
+        gp.write_com(0x0F); // COM1 1->0 -> phase 1 (X_lo)
         assert_eq!(gp.read_port1(), 0x2A);
-        gp.write_com(0x40); // Phase 2 (Y_hi = 0xF)
+        gp.write_com(0x1F); // COM1 0->1 -> phase 2 (Y_hi = 0xF)
         assert_eq!(gp.read_port1(), 0x2F);
-        gp.write_com(0x50); // Phase 3 (Y_lo = 0x0)
+        gp.write_com(0x0F); // COM1 1->0 -> phase 3 (Y_lo = 0x0)
         assert_eq!(gp.read_port1(), 0x20);
     }
 }

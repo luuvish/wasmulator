@@ -189,7 +189,7 @@ fn descriptor_profiles_and_byo_firmware_contracts() {
     m.mount_firmware(firmware_ids::FNT, vec![0xCC; firmware_sizes::FNT_BYTES])
         .unwrap();
     assert_eq!(m.bus().peek8(0xC200_0000), 0xAA);
-    assert_eq!(m.bus().peek8(0xC208_0000), 0xBB);
+    assert_eq!(m.bus().peek8(0xC218_0000), 0xBB);
     assert_eq!(m.bus().peek8(0xC210_0000), 0xCC);
     assert_eq!(m.bus().peek8(0xFFFC_0000), 0x90);
 
@@ -304,11 +304,11 @@ fn crtc_dual_layer_zoom_priority_and_1024_sprites() {
     bus.video.write_io(0x0440, 27);
     bus.video.write_crtc_data16(0x0033); // HZ0 = 4x (3+1), VZ0 = 4x (3+1), Page 1 = 1x/1x
     bus.video.write_io(0x0440, 28);
-    bus.video.write_crtc_data16(0x800D); // START=1, Page 0=16-color (1), Page 1=32768-color (3)
+    bus.video.write_crtc_data16(0x8036); // START=1, CL1=3 (32768-color), CL0=1 (16-color), SCSEL=2 (2-layer)
     bus.video.write_io(0x0440, 29);
-    bus.video.write_crtc_data16(0x0001); // 320x240
-    bus.video.write_io(0x0440, 19);
-    bus.video.write_crtc_data16(40); // 160 bytes/line (4bpp)
+    bus.video.write_crtc_data16(0x0005); // CLKSEL=1, CLKDIV=1 -> 320x240
+    bus.video.write_io(0x0440, 20);
+    bus.video.write_crtc_data16(40); // LO0 = 160 bytes/line (40 * 4, 4bpp)
 
     // Set palette index 1 = pure red, index 2 = pure green
     bus.video.write_io(0xFD90, 1);
@@ -351,15 +351,15 @@ fn crtc_dual_layer_zoom_priority_and_1024_sprites() {
     assert_eq!(bus.video.sprites_rendered_last, 1024);
     assert!(bus.video.sprite_busy_cycles > 50_000);
 
-    // Priority: Page 1 (sprites) in front -> (0,0) is blue
+    // Priority: Page 1 (sprites) in front (`VOUT0 bit 4 PRTY = 1`) -> (0,0) is blue
     bus.video.write_io(0x0448, 0);
     bus.video.write_io(0x044A, 0x1F);
     bus.video.render_frame();
     assert_eq!(&bus.video.framebuffer[0..4], &[0x00, 0x00, 0xFF, 0xFF]);
 
-    // Flip layer priority: Page 0 in front (`VOUT0 bit 2 = 0`) -> 4x zoom makes (0..4, 0) red and (4..8, 0) green!
+    // Flip layer priority: Page 0 in front (`VOUT0 bit 4 PRTY = 0`) -> 4x zoom makes (0..4, 0) red and (4..8, 0) green!
     bus.video.write_io(0x0448, 0);
-    bus.video.write_io(0x044A, 0x1B);
+    bus.video.write_io(0x044A, 0x0F);
     bus.video.render_frame();
     assert_eq!(&bus.video.framebuffer[0..4], &[0xFF, 0x00, 0x00, 0xFF]);
     assert_eq!(
@@ -395,11 +395,13 @@ fn storage_cdc_cdda_fdd_cow_scsi_and_cmos_roundtrip() {
         bus.io_write8(0x00AA, 0x04); // I/O -> Mem byte mode
         bus.io_write8(0x00AF, 0x07); // Unmask Ch3 (bit 3 = 0)
 
-        // CDC Read Mode 1 from 00:02:00 (LBA 0) to 00:02:00
+        // CDC Read Mode 1 from 00:02:00 (LBA 0) to 00:02:00 (enable DMA + arm $04C6 bit 4)
+        bus.io_write8(0x04C0, 0x03); // Enable IRQ + DMA
         for &p in &[0x00u8, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00] {
             bus.io_write8(0x04C4, p);
         }
         bus.io_write8(0x04C2, 0x02); // Read Mode 1
+        bus.io_write8(0x04C6, 0x10); // Arm CDC DMA transfer
         assert_eq!(bus.read_ram_u32(0x0005_0000), u32::from_le_bytes(*b"IPL4"));
 
         // Start Red Book CD-DA playback on Track 2 (LBA 20..29 -> MSF 00:02:20 .. 00:02:29)
@@ -452,11 +454,12 @@ fn storage_cdc_cdda_fdd_cow_scsi_and_cmos_roundtrip() {
     assert!(stats_clean.contains("\"mounted\":true"));
     assert!(stats_clean.contains("\"dirtyBlocks\":0"));
 
-    // Write LBA 2 via SCSI WRITE(10) on I/O ports `$0C30..$0C34`
+    // Write LBA 2 via SCSI WRITE(10) on authentic FM Towns SCSI ports `$0C30`/`$0C32`
     {
         let bus = m.bus_mut();
-        bus.io_write8(0x0C34, 0x00); // Target 0
-        bus.io_write8(0x0C32, 0x01); // Select -> Command phase
+        bus.io_write8(0x0C30, 0x81); // Host ID 7 (0x80) | Target 0 (0x01)
+        bus.io_write8(0x0C32, 0x04); // Assert SEL (bit 2)
+        bus.io_write8(0x0C32, 0x00); // Release SEL -> Command phase
         let cdb_w10 = [0x2Au8, 0, 0, 0, 0, 2, 0, 0, 1, 0]; // WRITE(10) LBA=2 count=1
         for b in cdb_w10 {
             bus.io_write8(0x0C30, b);
@@ -745,14 +748,16 @@ fn cheats_and_debug_inspector_work_end_to_end() {
     assert_eq!(vsnap.layers.len(), 3);
     assert_eq!(vsnap.palettes_rgba.len(), 256);
 
-    // 3. Verify 6-button Towns Pad encoding covers all bits in 0x0080_0FFF
+    // 3. Verify 6-button Towns Pad encoding covers all bits in 0x0080_0FFF (`FMT-15`)
     let p_norm = wasmulator_fmtowns::FmTownsGameport::encode_pad_byte(
-        button_bits::UP | button_bits::A | button_bits::SELECT,
+        button_bits::LEFT | button_bits::A | button_bits::SELECT,
         false,
     );
-    assert_eq!(p_norm & 0x01, 0); // UP low
-    assert_eq!(p_norm & 0x0C, 0); // SELECT -> LEFT+RIGHT low
+    assert_eq!(p_norm & 0x03, 0); // SELECT -> UP+DOWN active-low (`!0x03`)
+    assert_eq!(p_norm & 0x04, 0); // LEFT low
     assert_eq!(p_norm & 0x10, 0); // A low
+    let p_run = wasmulator_fmtowns::FmTownsGameport::encode_pad_byte(button_bits::START, false);
+    assert_eq!(p_run & 0x0C, 0); // START/RUN -> LEFT+RIGHT active-low (`!0x0C`)
     let p_ext = wasmulator_fmtowns::FmTownsGameport::encode_pad_byte(
         button_bits::Z | button_bits::Y | button_bits::X | button_bits::R,
         true,

@@ -182,7 +182,7 @@ impl FmTownsProfile {
         match self {
             Self::FmTowns16 => "FM Towns (16 MHz 386DX)",
             Self::FmTowns20 => "FM Towns II (20 MHz 386DX)",
-            Self::FmTowns33 => "FM Towns II (33 MHz 486DX)",
+            Self::FmTowns33 => "FM Towns II (33 MHz 386DX)",
         }
     }
 }
@@ -305,7 +305,7 @@ pub mod firmware_sizes {
     pub const SYS_BYTES: usize = 256 * 1024;
     /// `FMT_DOS.ROM` (512 KiB, `$C200_0000..=$C207_FFFF`).
     pub const DOS_BYTES: usize = 512 * 1024;
-    /// `FMT_F20.ROM` (512 KiB, `$C208_0000..=$C20F_FFFF`, 20-dot Kanji).
+    /// `FMT_F20.ROM` (512 KiB, `$C218_0000..=$C21F_FFFF`, 20-dot Kanji).
     pub const F20_BYTES: usize = 512 * 1024;
     /// `FMT_FNT.ROM` (256 KiB, `$C210_0000..=$C213_FFFF`, 16-dot Kanji).
     pub const FNT_BYTES: usize = 256 * 1024;
@@ -541,4 +541,4 @@ pub static FMTOWNS_DESCRIPTOR_20: SystemDescriptor =
 
 /// Canonical default static descriptor for `SystemId::FmTowns` (`FmTowns33`).
 pub static FMTOWNS_DESCRIPTOR: SystemDescriptor =
-    make_fmtowns_descriptor("FM Towns II (33 MHz 486DX)", 8);
+    make_fmtowns_descriptor("FM Towns II (33 MHz 386DX)", 8);

@@ -73,8 +73,9 @@ pub use storage::{
     TownsCdc, TownsCdcSnapshot, TownsScsi, TownsScsiSnapshot,
 };
 pub use video::{
-    grb555_to_rgba, pack_grb555, FmTownsVideo, FmTownsVideoState, PageDepth, MAX_FB_BYTES,
-    MAX_SPRITES, SPRITE_RAM_BYTES, VRAM_BYTES, VRAM_PAGE_BYTES,
+    grb555_to_rgba, pack_grb555, vram_1layer_to_2layer_offset, FmTownsVideo, FmTownsVideoState,
+    PageDepth, CVRAM_BYTES, MAX_FB_BYTES, MAX_SPRITES, SPRITE_RAM_BYTES, VRAM_BYTES,
+    VRAM_PAGE_BYTES,
 };
 
 #[cfg(feature = "wasm")]
