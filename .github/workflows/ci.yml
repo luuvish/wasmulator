@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 21-25 requires adding only one entry here.
+          # Adding Phases 22-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -1208,6 +1208,111 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "coleco",
+                  "label": "ColecoVision",
+                  "crate": "wasmulator-coleco",
+                  "crate_path": "crates/systems/sys-coleco",
+                  "feature": "sys-coleco",
+                  "wasm_name": "wasmulator-coleco.wasm",
+                  "wasm_artifact": "wasmulator-coleco-wasm",
+                  "max_gzip_bytes": 307200,
+                  "suite_manifest": "tests/suites/coleco.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 53693175.0 / 896040.0,
+                  "min_realtime_x": 30,
+                  # External permissive ColecoVision suites (`pvcollib` / `sjasmplus` clean-room tests)
+                  # are documented for source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/coleco.toml run offline via clean-room HLE OS7 BIOS + synthetic workload.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-sound-psg",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-z80",
+                      "crates/chips/sound-sn76489",
+                      "crates/chips/sound-psg",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-z80",
+                      "wasmulator-sound-sn76489",
+                      "wasmulator-sound-psg",
+                      "wasmulator-coleco",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "atari",
+                  "label": "Atari 2600/7800",
+                  "crate": "wasmulator-atari",
+                  "crate_path": "crates/systems/sys-atari",
+                  "feature": "sys-atari",
+                  "wasm_name": "wasmulator-atari.wasm",
+                  "wasm_artifact": "wasmulator-atari-wasm",
+                  "max_gzip_bytes": 358400,
+                  "suite_manifest": "tests/suites/atari.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60000.0 / 1001.0,
+                  "min_realtime_x": 20,
+                  # External permissive Atari 2600/7800 suites (`cc65` / `av-test-roms` clean-room tests)
+                  # are documented for source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/atari.toml run offline via clean-room synthetic 2600/7800 workloads.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-6502",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-6502",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-6502",
+                      "wasmulator-atari",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "lynx",
+                  "label": "Atari Lynx",
+                  "crate": "wasmulator-lynx",
+                  "crate_path": "crates/systems/sys-lynx",
+                  "feature": "sys-lynx",
+                  "wasm_name": "wasmulator-lynx.wasm",
+                  "wasm_artifact": "wasmulator-lynx-wasm",
+                  "max_gzip_bytes": 358400,
+                  "suite_manifest": "tests/suites/lynx.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 60.0,
+                  "min_realtime_x": 20,
+                  # External permissive Atari Lynx suites (`cc65` clean-room tests)
+                  # are documented for source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/lynx.toml run offline via clean-room HLE Boot + synthetic workload.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-6502",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-6502",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-6502",
+                      "wasmulator-lynx",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -1265,6 +1370,20 @@ jobs:
                   "apps/web/src/worker/amiga-control.ts",
                   "apps/web/src/input/amiga-keyboard.ts",
               ),
+              "coleco": (
+                  "crates/chips/cpu-z80/*",
+                  "crates/chips/sound-sn76489/*",
+                  "crates/chips/sound-psg/*",
+                  "apps/web/src/worker/coleco-control.ts",
+              ),
+              "atari": (
+                  "crates/chips/cpu-6502/*",
+                  "apps/web/src/worker/atari-control.ts",
+              ),
+              "lynx": (
+                  "crates/chips/cpu-6502/*",
+                  "apps/web/src/worker/lynx-control.ts",
+              ),
           }
 
           SHARED_EXACT = {
@@ -1307,6 +1426,9 @@ jobs:
               "crates/chips/sound-sid/",
               "crates/systems/sys-c64/",
               "crates/systems/sys-amiga/",
+              "crates/systems/sys-coleco/",
+              "crates/systems/sys-atari/",
+              "crates/systems/sys-lynx/",
               "apps/web/src/server/",
           )
 
