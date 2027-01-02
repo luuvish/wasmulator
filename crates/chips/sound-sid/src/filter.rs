@@ -320,62 +320,87 @@ impl SidFilter {
         self.vhp
     }
 
+    /// Cached angular cutoff frequency coefficient `w0` in Q20 (for hoisted batch stepping).
+    #[inline(always)]
+    pub(crate) const fn w0_q20(&self) -> i32 {
+        self.w0_q20
+    }
+
+    /// Cached damping factor `1/Q` in Q12 for `IS_6581`.
+    #[inline(always)]
+    pub(crate) const fn damping_q12<const IS_6581: bool>(&self) -> i64 {
+        let res_idx = ((self.res_filt >> 4) & 0x0F) as usize;
+        if IS_6581 {
+            DAMPING_6581_Q12[res_idx]
+        } else {
+            DAMPING_8580_Q12[res_idx]
+        }
+    }
+
+    /// Extract integrator state triple `(vlp, vbp, vhp)` for register-resident batch stepping.
+    #[inline(always)]
+    pub(crate) const fn states(&self) -> (i64, i64, i64) {
+        (self.vlp, self.vbp, self.vhp)
+    }
+
+    /// Write back integrator state triple `(vlp, vbp, vhp)` after register-resident batch stepping.
+    #[inline(always)]
+    pub(crate) fn set_states(&mut self, vlp: i64, vbp: i64, vhp: i64) {
+        self.vlp = vlp;
+        self.vbp = vbp;
+        self.vhp = vhp;
+    }
+
     // -------------------------------------------------------------------------
     // Per-cycle analog-modeled SVF step
     // -------------------------------------------------------------------------
 
-    /// Step the multimode State-Variable Filter by one Φ2 cycle for `input` and return the
-    /// combined selected `LP`/`BP`/`HP` output.
-    #[inline]
-    pub(crate) fn step_cycle(&mut self, input: i32, model: SidModel) -> i32 {
+    /// Register-resident model-specialized single-cycle SVF step for tight batch loops.
+    #[inline(always)]
+    pub(crate) fn step_regs<const IS_6581: bool>(
+        input: i32,
+        damp: i64,
+        w0_base: i64,
+        mode: u8,
+        vlp_state: &mut i64,
+        vbp_state: &mut i64,
+        vhp_state: &mut i64,
+    ) -> i32 {
+        if input == 0 && *vlp_state == 0 && *vbp_state == 0 && *vhp_state == 0 {
+            return 0;
+        }
+
         let x = i64::from(input) << FILTER_FRAC_BITS;
-        let res_idx = usize::from((self.res_filt >> 4) & 0x0F);
+        let (lp_q12, bp_q12, hp_q12) = if IS_6581 {
+            let mod_shift = (*vlp_state >> FILTER_FRAC_BITS).clamp(-65_536, 65_536);
+            let w0_eff = (w0_base + ((w0_base * mod_shift) >> 19)).clamp(1, i64::from(MAX_W0_Q20));
 
-        let (lp_q12, bp_q12, hp_q12) = match model {
-            SidModel::Mos6581 => {
-                // Warm nonlinear NMOS SVF:
-                // - Linear unbounded bandpass damping guarantees unconditional BIBO stability.
-                // - Asymmetric Padé soft saturation on integrator drives adds authentic warmth.
-                // - Subtle signal-dependent cutoff modulation models FET gate-source bias shift.
-                let damp = DAMPING_6581_Q12[res_idx];
-                let mod_shift = (self.vlp >> FILTER_FRAC_BITS).clamp(-65_536, 65_536);
-                let w0_base = i64::from(self.w0_q20);
-                let w0_eff =
-                    (w0_base + ((w0_base * mod_shift) >> 19)).clamp(1, i64::from(MAX_W0_Q20));
+            let vhp = x - *vlp_state - ((*vbp_state * damp) >> FILTER_FRAC_BITS);
+            let vhp_nl = soft_sat_6581(vhp);
+            let vbp = (*vbp_state + ((vhp_nl * w0_eff) >> W0_FRAC_BITS))
+                .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
+            let vbp_nl = soft_sat_6581(vbp);
+            let vlp = (*vlp_state + ((vbp_nl * w0_eff) >> W0_FRAC_BITS))
+                .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
 
-                let vhp = x - self.vlp - ((self.vbp * damp) >> FILTER_FRAC_BITS);
-                let vhp_nl = soft_sat_6581(vhp);
-                let vbp = (self.vbp + ((vhp_nl * w0_eff) >> W0_FRAC_BITS))
-                    .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
-                let vbp_nl = soft_sat_6581(vbp);
-                let vlp = (self.vlp + ((vbp_nl * w0_eff) >> W0_FRAC_BITS))
-                    .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
+            *vhp_state = vhp_nl;
+            *vbp_state = vbp;
+            *vlp_state = vlp;
+            (vlp, vbp_nl, vhp_nl)
+        } else {
+            let vhp = (x - *vlp_state - ((*vbp_state * damp) >> FILTER_FRAC_BITS))
+                .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
+            let vbp = (*vbp_state + ((vhp * w0_base) >> W0_FRAC_BITS))
+                .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
+            let vlp = (*vlp_state + ((vbp * w0_base) >> W0_FRAC_BITS))
+                .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
 
-                self.vhp = vhp_nl;
-                self.vbp = vbp;
-                self.vlp = vlp;
-                (vlp, vbp_nl, vhp_nl)
-            }
-            SidModel::Mos8580 => {
-                // Clean linear HMOS-II symplectic SVF.
-                let damp = DAMPING_8580_Q12[res_idx];
-                let w0 = i64::from(self.w0_q20);
-
-                let vhp = (x - self.vlp - ((self.vbp * damp) >> FILTER_FRAC_BITS))
-                    .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
-                let vbp = (self.vbp + ((vhp * w0) >> W0_FRAC_BITS))
-                    .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
-                let vlp = (self.vlp + ((vbp * w0) >> W0_FRAC_BITS))
-                    .clamp(-STATE_CLAMP_Q12, STATE_CLAMP_Q12);
-
-                self.vhp = vhp;
-                self.vbp = vbp;
-                self.vlp = vlp;
-                (vlp, vbp, vhp)
-            }
+            *vhp_state = vhp;
+            *vbp_state = vbp;
+            *vlp_state = vlp;
+            (vlp, vbp, vhp)
         };
 
-        let mode = self.mode_vol;
         let mut out_q12: i64 = 0;
         if (mode & reg::FILTER_LP) != 0 {
             out_q12 += lp_q12;
@@ -389,6 +414,41 @@ impl SidFilter {
         }
 
         (out_q12 >> FILTER_FRAC_BITS).clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32
+    }
+
+    /// Step the multimode State-Variable Filter by one Φ2 cycle for `input` and return the
+    /// combined selected `LP`/`BP`/`HP` output.
+    #[inline]
+    pub(crate) fn step_cycle(&mut self, input: i32, model: SidModel) -> i32 {
+        let w0 = i64::from(self.w0_q20);
+        let mode = self.mode_vol;
+        let mut vlp = self.vlp;
+        let mut vbp = self.vbp;
+        let mut vhp = self.vhp;
+        let out = match model {
+            SidModel::Mos6581 => Self::step_regs::<true>(
+                input,
+                self.damping_q12::<true>(),
+                w0,
+                mode,
+                &mut vlp,
+                &mut vbp,
+                &mut vhp,
+            ),
+            SidModel::Mos8580 => Self::step_regs::<false>(
+                input,
+                self.damping_q12::<false>(),
+                w0,
+                mode,
+                &mut vlp,
+                &mut vbp,
+                &mut vhp,
+            ),
+        };
+        self.vlp = vlp;
+        self.vbp = vbp;
+        self.vhp = vhp;
+        out
     }
 
     // -------------------------------------------------------------------------

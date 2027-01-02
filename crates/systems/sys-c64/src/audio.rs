@@ -59,16 +59,25 @@ impl C64Audio {
         self.sid.set_digi_boost(digi_boost);
     }
 
-    /// Steps the SID by **1 exact Φ2 clock cycle** and buffers any emitted `96 kHz` sample.
+    /// Steps the SID by `cycles` exact Φ2 clock cycles and buffers any emitted `96 kHz` samples.
     #[inline]
-    pub fn step_cycle(&mut self) {
+    pub fn step_cycles(&mut self, cycles: u32) {
+        if cycles == 0 {
+            return;
+        }
         let out = &mut self.pending_samples;
         self.sid
-            .step_cycles_to_rate_f32(1, C64_SID_INTERMEDIATE_RATE_HZ, |sample| {
+            .step_cycles_to_rate_f32(cycles, C64_SID_INTERMEDIATE_RATE_HZ, |sample| {
                 if out.len() < 4096 {
                     out.push(sample);
                 }
             });
+    }
+
+    /// Steps the SID by **1 exact Φ2 clock cycle** and buffers any emitted `96 kHz` sample.
+    #[inline]
+    pub fn step_cycle(&mut self) {
+        self.step_cycles(1);
     }
 
     /// Flushes all buffered intermediate SID samples through the 16-tap SIMD Sinc [`DrcResampler`]

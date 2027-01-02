@@ -83,6 +83,25 @@ impl PlaMapping {
     }
 }
 
+const fn build_pla_table() -> [PlaMapping; 32] {
+    let mut table = [PlaMapping::decode(false, false, false, false, false); 32];
+    let mut i = 0usize;
+    while i < 32 {
+        table[i] = PlaMapping::decode(
+            (i & 0x01) != 0,
+            (i & 0x02) != 0,
+            (i & 0x04) != 0,
+            (i & 0x08) != 0,
+            (i & 0x10) != 0,
+        );
+        i += 1;
+    }
+    table
+}
+
+/// Precomputed 32-state MOS 906114-01 PLA lookup table indexed by `(exrom<<4)|(game<<3)|port[2:0]`.
+const PLA_TABLE: [PlaMapping; 32] = build_pla_table();
+
 /// Active HLE Kernal logical file / IEC channel state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HleKernalIoState {
@@ -174,6 +193,11 @@ pub struct C64Bus {
     pub dirty_pages: [u64; 2],
     pub total_cycles: u64,
     pub pending_auto_boot_pc: Option<u16>,
+
+    // Lazy cycle-exact catch-up accumulators (flushed on MMIO access, event horizon, & API boundaries)
+    cia_pending: u32,
+    cia_limit: u32,
+    sid_pending: u32,
 }
 
 impl C64Bus {
@@ -215,8 +239,12 @@ impl C64Bus {
             dirty_pages: [u64::MAX, u64::MAX],
             total_cycles: 0,
             pending_auto_boot_pc: None,
+            cia_pending: 0,
+            cia_limit: 1,
+            sid_pending: 0,
         };
         bus.drive1541.enabled = config.true_drive_1541;
+        bus.rearm_cia_limit();
         bus
     }
 
@@ -251,6 +279,66 @@ impl C64Bus {
         self.restore_pressed = false;
         self.dirty_pages = [u64::MAX, u64::MAX];
         self.pending_auto_boot_pc = None;
+        self.cia_pending = 0;
+        self.sid_pending = 0;
+        self.rearm_cia_limit();
+    }
+
+    /// Recomputes the CIA event horizon (`cia_limit >= 1`) so lazy CIA stepping wakes on the
+    /// exact cycle any timer, TOD tick, IRQ pipeline, or NMI edge transition can occur.
+    #[inline]
+    pub(crate) fn rearm_cia_limit(&mut self) {
+        if self.nmi_line() != self.nmi_prev_line {
+            self.cia_limit = 1;
+            return;
+        }
+        let clock_hz = self.config.region.clock_hz();
+        let tod_hz = self.config.region.tod_hz();
+        let e1 = self.cia1.cycles_until_event(clock_hz, tod_hz);
+        let e2 = self.cia2.cycles_until_event(clock_hz, tod_hz);
+        self.cia_limit = e1.min(e2).max(1);
+    }
+
+    /// Catches up both CIA 6526 chips across any pending lazy cycles and latches NMI edges.
+    #[cold]
+    #[inline(never)]
+    pub fn flush_cias(&mut self) {
+        let n = self.cia_pending;
+        if n > 0 {
+            self.cia_pending = 0;
+            let clock_hz = self.config.region.clock_hz();
+            let tod_hz = self.config.region.tod_hz();
+            self.cia1.step_cycles(n, clock_hz, tod_hz);
+            self.cia2.step_cycles(n, clock_hz, tod_hz);
+            let nmi_now = self.nmi_line();
+            if nmi_now && !self.nmi_prev_line {
+                self.nmi_edge_latched = true;
+            }
+            self.nmi_prev_line = nmi_now;
+            self.rearm_cia_limit();
+        }
+    }
+
+    /// Catches up the SID audio synthesizer across any pending lazy cycles.
+    #[inline]
+    pub fn flush_sid(&mut self) {
+        let n = self.sid_pending;
+        if n > 0 {
+            self.sid_pending = 0;
+            self.audio.step_cycles(n);
+        }
+    }
+
+    /// Flushes all pending lazy CIA and SID cycles (invoked before SaveState, audio flush,
+    /// config changes, and public `Machine` step boundaries).
+    #[inline]
+    pub fn flush_all(&mut self) {
+        if self.cia_pending > 0 {
+            self.flush_cias();
+        }
+        if self.sid_pending > 0 {
+            self.flush_sid();
+        }
     }
 
     /// Computes effective MOS 6510 `$01` port pin state (accounting for external pull-ups & tape sense).
@@ -266,11 +354,11 @@ impl C64Bus {
     /// Decodes active MOS 906114-01 PLA memory mapping from `$01` and cartridge `EXROM`/`GAME`.
     #[inline]
     pub fn pla(&self) -> PlaMapping {
-        let port = self.effective_cpu_port();
-        let loram = (port & 0x01) != 0;
-        let hiram = (port & 0x02) != 0;
-        let charen = (port & 0x04) != 0;
-        PlaMapping::decode(loram, hiram, charen, self.cart.game, self.cart.exrom)
+        let port_low3 = (self.cpu_port_data | !self.cpu_port_ddr) & 0x07;
+        let idx = usize::from(port_low3)
+            | (usize::from(self.cart.game) << 3)
+            | (usize::from(self.cart.exrom) << 4);
+        PLA_TABLE[idx]
     }
 
     /// Active 16 KiB VIC-II bank base address (`$0000`, `$4000`, `$8000`, or `$C000`) from CIA2 PA0..1.
@@ -348,6 +436,11 @@ impl C64Bus {
         self.restore_pressed = input
             .matrix_key_pressed(C64_RESTORE_MATRIX_ROW, C64_RESTORE_MATRIX_COL)
             || (input.system_flags & C64_SYSTEM_FLAG_RESTORE_NMI) != 0;
+        if self.cia_pending > 0 {
+            self.flush_cias();
+        } else {
+            self.rearm_cia_limit();
+        }
 
         // 2P Digital Joysticks (active-low bits 0..4: Up, Down, Left, Right, Fire)
         let pad_to_joy = |buttons: u32| -> u8 {
@@ -461,12 +554,23 @@ impl C64Bus {
     fn read_io(&mut self, addr: u16) -> u8 {
         match addr {
             0xD000..=0xD3FF => self.vic.read((addr & 0x3F) as u8),
-            0xD400..=0xD7FF => self.audio.sid.read((addr & 0x1F) as u8),
+            0xD400..=0xD7FF => {
+                let reg = (addr & 0x1F) as u8;
+                // POTX ($19) and POTY ($1A) are host-driven and independent of SID cycle stepping.
+                if reg != wasmulator_sound_sid::reg::POTX && reg != wasmulator_sound_sid::reg::POTY
+                {
+                    self.flush_sid();
+                }
+                self.audio.sid.read(reg)
+            }
             0xD800..=0xDBFF => {
                 (self.color_ram[usize::from(addr & 0x03FF)] & 0x0F)
                     | (self.vic.last_bus_byte & 0xF0)
             }
             0xDC00..=0xDCFF => {
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
                 let (ext_pa, ext_pb) = evaluate_cia1_ports(
                     self.cia1.port_a_output(),
                     self.cia1.port_b_output(),
@@ -474,11 +578,18 @@ impl C64Bus {
                     self.joy1_active_low,
                     &self.kbd_matrix,
                 );
-                self.cia1.read((addr & 0x0F) as u8, ext_pa, ext_pb)
+                let val = self.cia1.read((addr & 0x0F) as u8, ext_pa, ext_pb);
+                self.rearm_cia_limit();
+                val
             }
             0xDD00..=0xDDFF => {
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
                 let ext_pa = self.cia2_ext_pa();
-                self.cia2.read((addr & 0x0F) as u8, ext_pa, 0xFF)
+                let val = self.cia2.read((addr & 0x0F) as u8, ext_pa, 0xFF);
+                self.rearm_cia_limit();
+                val
             }
             0xDE00..=0xDEFF => self.cart.read_io1((addr & 0xFF) as u8),
             0xDF00..=0xDFFF => self.cart.read_io2((addr & 0xFF) as u8),
@@ -490,24 +601,58 @@ impl C64Bus {
     fn peek_io(&self, addr: u16) -> u8 {
         match addr {
             0xD000..=0xD3FF => self.vic.peek((addr & 0x3F) as u8),
-            0xD400..=0xD7FF => self.audio.sid.read((addr & 0x1F) as u8),
+            0xD400..=0xD7FF => {
+                let reg = (addr & 0x1F) as u8;
+                if self.sid_pending > 0
+                    && reg != wasmulator_sound_sid::reg::POTX
+                    && reg != wasmulator_sound_sid::reg::POTY
+                {
+                    let mut sid = self.audio.sid.clone();
+                    sid.step_cycles(self.sid_pending);
+                    sid.read(reg)
+                } else {
+                    self.audio.sid.read(reg)
+                }
+            }
             0xD800..=0xDBFF => {
                 (self.color_ram[usize::from(addr & 0x03FF)] & 0x0F)
                     | (self.vic.last_bus_byte & 0xF0)
             }
             0xDC00..=0xDCFF => {
+                let cia1 = if self.cia_pending > 0 {
+                    let mut c = self.cia1.clone();
+                    c.step_cycles(
+                        self.cia_pending,
+                        self.config.region.clock_hz(),
+                        self.config.region.tod_hz(),
+                    );
+                    c
+                } else {
+                    self.cia1.clone()
+                };
                 let (ext_pa, ext_pb) = evaluate_cia1_ports(
-                    self.cia1.port_a_output(),
-                    self.cia1.port_b_output(),
+                    cia1.port_a_output(),
+                    cia1.port_b_output(),
                     self.joy2_active_low,
                     self.joy1_active_low,
                     &self.kbd_matrix,
                 );
-                self.cia1.peek((addr & 0x0F) as u8, ext_pa, ext_pb)
+                cia1.peek((addr & 0x0F) as u8, ext_pa, ext_pb)
             }
-            0xDD00..=0xDDFF => self
-                .cia2
-                .peek((addr & 0x0F) as u8, self.cia2_ext_pa(), 0xFF),
+            0xDD00..=0xDDFF => {
+                let ext_pa = self.cia2_ext_pa();
+                if self.cia_pending > 0 {
+                    let mut c = self.cia2.clone();
+                    c.step_cycles(
+                        self.cia_pending,
+                        self.config.region.clock_hz(),
+                        self.config.region.tod_hz(),
+                    );
+                    c.peek((addr & 0x0F) as u8, ext_pa, 0xFF)
+                } else {
+                    self.cia2.peek((addr & 0x0F) as u8, ext_pa, 0xFF)
+                }
+            }
             0xDE00..=0xDEFF => self.cart.read_io1((addr & 0xFF) as u8),
             0xDF00..=0xDFFF => self.cart.read_io2((addr & 0xFF) as u8),
             _ => 0xFF,
@@ -519,10 +664,25 @@ impl C64Bus {
         self.dirty_pages[0] |= 1u64 << 16;
         match addr {
             0xD000..=0xD3FF => self.vic.write((addr & 0x3F) as u8, val),
-            0xD400..=0xD7FF => self.audio.sid.write((addr & 0x1F) as u8, val),
+            0xD400..=0xD7FF => {
+                self.flush_sid();
+                self.audio.sid.write((addr & 0x1F) as u8, val);
+            }
             0xD800..=0xDBFF => self.color_ram[usize::from(addr & 0x03FF)] = val & 0x0F,
-            0xDC00..=0xDCFF => self.cia1.write((addr & 0x0F) as u8, val),
-            0xDD00..=0xDDFF => self.cia2.write((addr & 0x0F) as u8, val),
+            0xDC00..=0xDCFF => {
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
+                self.cia1.write((addr & 0x0F) as u8, val);
+                self.rearm_cia_limit();
+            }
+            0xDD00..=0xDDFF => {
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
+                self.cia2.write((addr & 0x0F) as u8, val);
+                self.rearm_cia_limit();
+            }
             0xDE00..=0xDEFF => self.cart.write_io1((addr & 0xFF) as u8, val),
             0xDF00..=0xDFFF => self.cart.write_io2((addr & 0xFF) as u8, val),
             _ => {}
@@ -564,6 +724,7 @@ impl C64Bus {
 
         match cpu.pc {
             hle_trap::RESET_BOOT => {
+                self.flush_all();
                 init_hle_kernal_state(
                     &mut self.ram,
                     &mut self.color_ram,
@@ -572,6 +733,7 @@ impl C64Bus {
                     &mut self.cia2,
                     self.config.region,
                 );
+                self.rearm_cia_limit();
                 self.dirty_pages = [u64::MAX, u64::MAX];
 
                 // 1. Check cartridge CBM80 autostart signature at `$8004..=$8008`
@@ -624,8 +786,10 @@ impl C64Bus {
                 clear_screen(&mut self.ram, &mut self.color_ram, 0x0E);
             }
             hle_trap::IOINIT => {
+                self.cia_pending = 0;
                 self.cia1.reset();
                 self.cia2.reset();
+                self.rearm_cia_limit();
             }
             hle_trap::RAMTAS => {
                 self.ram[0x0002..0x0100].fill(0);
@@ -875,11 +1039,19 @@ impl C64Bus {
             hle_trap::IRQ_DEFAULT => {
                 increment_jiffy_clock(&mut self.ram);
                 // Acknowledge CIA1 interrupt latch
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
                 let _ = self.cia1.read(cia_reg::ICR, 0xFF, 0xFF);
+                self.rearm_cia_limit();
             }
             hle_trap::NMI_DEFAULT => {
                 // Acknowledge CIA2 interrupt latch
+                if self.cia_pending > 0 {
+                    self.flush_cias();
+                }
                 let _ = self.cia2.read(cia_reg::ICR, 0xFF, 0xFF);
+                self.rearm_cia_limit();
             }
             _ => {}
         }
@@ -901,20 +1073,45 @@ impl C64Bus {
     }
 
     pub fn save_state(&self) -> C64BusState {
+        let (cia1, cia2, nmi_prev_line, nmi_edge_latched) = if self.cia_pending > 0 {
+            let mut c1 = self.cia1.clone();
+            let mut c2 = self.cia2.clone();
+            let clock_hz = self.config.region.clock_hz();
+            let tod_hz = self.config.region.tod_hz();
+            c1.step_cycles(self.cia_pending, clock_hz, tod_hz);
+            c2.step_cycles(self.cia_pending, clock_hz, tod_hz);
+            let nmi_now = c2.irq_out || self.restore_pressed;
+            let edge = self.nmi_edge_latched || (nmi_now && !self.nmi_prev_line);
+            (c1, c2, nmi_now, edge)
+        } else {
+            (
+                self.cia1.clone(),
+                self.cia2.clone(),
+                self.nmi_prev_line,
+                self.nmi_edge_latched,
+            )
+        };
+        let audio_state = if self.sid_pending > 0 {
+            let mut a = self.audio.clone();
+            a.step_cycles(self.sid_pending);
+            a.save_state()
+        } else {
+            self.audio.save_state()
+        };
         C64BusState {
             cpu_port_ddr: self.cpu_port_ddr,
             cpu_port_data: self.cpu_port_data,
             color_ram: self.color_ram.to_vec(),
             vic: self.vic.save_state(),
-            cia1: self.cia1.clone(),
-            cia2: self.cia2.clone(),
-            audio: self.audio.save_state(),
+            cia1,
+            cia2,
+            audio: audio_state,
             cart: self.cart.save_state(),
             drive1541: self.drive1541.save_state(),
             tape: self.tape.save_state(),
             hle_io: self.hle_io.clone(),
-            nmi_prev_line: self.nmi_prev_line,
-            nmi_edge_latched: self.nmi_edge_latched,
+            nmi_prev_line,
+            nmi_edge_latched,
             restore_pressed: self.restore_pressed,
             mouse_x_accum: self.mouse_x_accum,
             mouse_y_accum: self.mouse_y_accum,
@@ -954,53 +1151,31 @@ impl C64Bus {
         self.joy2_active_low = s.joy2_active_low;
         self.total_cycles = s.total_cycles;
         self.dirty_pages = [u64::MAX, u64::MAX];
+        self.cia_pending = 0;
+        self.sid_pending = 0;
+        self.rearm_cia_limit();
         Ok(())
     }
-}
 
-impl Bus6502 for C64Bus {
-    #[inline]
-    fn on_cycle(&mut self) {
-        self.total_cycles = self.total_cycles.wrapping_add(1);
-        let clock_hz = self.config.region.clock_hz();
-        let tod_hz = self.config.region.tod_hz();
-
-        // 1. Step VIC-II (renders 8 px, updates badlines, sprite DMA, raster IRQ, BA line)
-        let bank = (!self.cia2.port_a_output()) & 0x03;
-        let ultimax = self.cart.exrom && !self.cart.game;
-        let ram = &self.ram;
-        let chargen = &self.chargen_rom;
-        let cart = &self.cart;
-        let color_ram = &self.color_ram;
-        self.vic.step_cycle(
-            |addr14| {
-                let a = addr14 & 0x3FFF;
-                if ultimax && a >= 0x3000 {
-                    return cart.read_romh(0x1000 | (a & 0x0FFF));
+    /// Steps optional active slow peripherals (`.tap` datasette and cycle-synced 1541 drive).
+    #[cold]
+    #[inline(never)]
+    fn step_slow_peripherals(&mut self) {
+        // Datasette `.tap` pulses -> CIA1 FLAG falling edge
+        if self.tape.playing {
+            let tape_motor_on = (self.effective_cpu_port() & 0x20) == 0;
+            if self.tape.step_tap_cycle(tape_motor_on) {
+                if self.cia_pending > 0 {
+                    self.flush_cias();
                 }
-                if (bank == 0 || bank == 2) && (0x1000..0x2000).contains(&a) {
-                    return chargen[usize::from(a & 0x0FFF)];
-                }
-                ram[(usize::from(bank) << 14) | usize::from(a)]
-            },
-            color_ram,
-        );
-
-        // 2. Step Dual CIA 6526 (CIA1 -> IRQ, CIA2 -> NMI)
-        self.cia1.step_cycle(clock_hz, tod_hz);
-        self.cia2.step_cycle(clock_hz, tod_hz);
-
-        // 3. Step Datasette `.tap` pulses -> CIA1 FLAG falling edge
-        let tape_motor_on = (self.effective_cpu_port() & 0x20) == 0;
-        if self.tape.step_tap_cycle(tape_motor_on) {
-            self.cia1.pulse_flag();
+                self.cia1.pulse_flag();
+                self.rearm_cia_limit();
+            }
         }
 
-        // 4. Step MOS 6581 / 8580 SID audio chip
-        self.audio.step_cycle();
-
-        // 5. Step cycle-synced 1541 floppy drive (when enabled)
+        // Cycle-synced 1541 floppy drive
         if self.drive1541.enabled {
+            let clock_hz = self.config.region.clock_hz();
             let pa_out = self.cia2.port_a_output();
             let c64_atn_low = (pa_out & 0x08) != 0;
             let c64_clk_low = (pa_out & 0x10) != 0;
@@ -1013,13 +1188,51 @@ impl Bus6502 for C64Bus {
                 &self.disk,
             );
         }
+    }
+}
 
-        // 6. Track rising NMI edges mid-instruction for exact NMI hijacking & zero missed edges
-        let nmi_now = self.nmi_line();
-        if nmi_now && !self.nmi_prev_line {
-            self.nmi_edge_latched = true;
+impl Bus6502 for C64Bus {
+    #[inline]
+    fn on_cycle(&mut self) {
+        self.total_cycles = self.total_cycles.wrapping_add(1);
+
+        // 1. Step VIC-II (renders 8 px, updates badlines, sprite DMA, raster IRQ, BA line)
+        let bank = (!self.cia2.port_a_output()) & 0x03;
+        let bank_base = usize::from(bank) << 14;
+        let shadow_chargen = (bank & 1) == 0;
+        let ultimax = self.cart.exrom && !self.cart.game;
+        let ram = &self.ram;
+        let chargen = &self.chargen_rom;
+        let cart = &self.cart;
+        let color_ram = &self.color_ram;
+        self.vic.step_cycle(
+            #[inline(always)]
+            |addr14| {
+                let a = usize::from(addr14 & 0x3FFF);
+                if ultimax && a >= 0x3000 {
+                    return cart.read_romh(0x1000 | ((a as u16) & 0x0FFF));
+                }
+                if shadow_chargen && (a & 0x3000) == 0x1000 {
+                    return chargen[a & 0x0FFF];
+                }
+                ram[(bank_base | a) & 0xFFFF]
+            },
+            color_ram,
+        );
+
+        // 2. Lazy Event-Horizon Dual CIA 6526 catch-up (CIA1 -> IRQ, CIA2 -> NMI)
+        self.cia_pending += 1;
+        if self.cia_pending >= self.cia_limit {
+            self.flush_cias();
         }
-        self.nmi_prev_line = nmi_now;
+
+        // 3. Lazy Batch SID catch-up (flushed on $D400..$D7FF access and frame/step boundary)
+        self.sid_pending += 1;
+
+        // 4. Zero-overhead idle check for optional `.tap` datasette & cycle-synced 1541 drive
+        if self.tape.playing || self.drive1541.enabled {
+            self.step_slow_peripherals();
+        }
     }
 
     #[inline]
@@ -1034,17 +1247,15 @@ impl Bus6502 for C64Bus {
 
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        // Fast path for non-Ultimax low 32 KiB RAM (`$0002..=$7FFF`, covers ~85% of 6510 fetches)
+        if (0x0002..0x8000).contains(&addr) && (!self.cart.exrom || self.cart.game) {
+            return self.ram[usize::from(addr)];
+        }
         match addr {
             0x0000 => self.cpu_port_ddr,
             0x0001 => self.effective_cpu_port(),
             0x0002..=0x0FFF => self.ram[usize::from(addr)],
-            0x1000..=0x7FFF => {
-                if self.pla().ultimax {
-                    self.vic.last_bus_byte
-                } else {
-                    self.ram[usize::from(addr)]
-                }
-            }
+            0x1000..=0x7FFF => self.vic.last_bus_byte,
             0x8000..=0x9FFF => {
                 if self.pla().roml_at_8000 {
                     self.cart.read_roml(addr & 0x1FFF)
@@ -1065,7 +1276,7 @@ impl Bus6502 for C64Bus {
                 }
             }
             0xC000..=0xCFFF => {
-                if self.pla().ultimax {
+                if self.cart.exrom && !self.cart.game {
                     self.vic.last_bus_byte
                 } else {
                     self.ram[usize::from(addr)]
@@ -1096,6 +1307,10 @@ impl Bus6502 for C64Bus {
 
     #[inline]
     fn write(&mut self, addr: u16, val: u8) {
+        if (0x0002..0x8000).contains(&addr) && (!self.cart.exrom || self.cart.game) {
+            self.write_ram_byte(addr, val);
+            return;
+        }
         match addr {
             0x0000 => {
                 self.cpu_port_ddr = val;
@@ -1107,7 +1322,7 @@ impl Bus6502 for C64Bus {
             }
             0x0002..=0x0FFF => self.write_ram_byte(addr, val),
             0x1000..=0x7FFF | 0xC000..=0xCFFF => {
-                if !self.pla().ultimax {
+                if !self.cart.exrom || self.cart.game {
                     self.write_ram_byte(addr, val);
                 }
             }

@@ -416,7 +416,7 @@ impl SidVoice {
     ///
     /// Returns `true` if this voice's phase accumulator MSB (bit 23) transitioned `0 -> 1`,
     /// which triggers hard sync on the modulated voice.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn step_oscillator(&mut self) -> bool {
         if (self.control & reg::CTRL_TEST) != 0 {
             self.phase = 0;
@@ -427,18 +427,20 @@ impl SidVoice {
         let next = prev.wrapping_add(u32::from(self.freq)) & SID_PHASE_MASK;
         self.phase = next;
 
+        let rising = (!prev) & next;
+
         // Rising edge of accumulator bit 19 clocks the 23-bit noise LFSR (taps 22 & 17).
-        if (prev & SID_PHASE_NOISE_CLK_MASK) == 0 && (next & SID_PHASE_NOISE_CLK_MASK) != 0 {
+        if (rising & SID_PHASE_NOISE_CLK_MASK) != 0 {
             let sr = self.noise_lfsr;
             let bit0 = ((sr >> 22) ^ (sr >> 17)) & 1;
             self.noise_lfsr = ((sr << 1) | bit0) & SID_NOISE_LFSR_MASK;
         }
 
-        (prev & SID_PHASE_MSB_MASK) == 0 && (next & SID_PHASE_MSB_MASK) != 0
+        (rising & SID_PHASE_MSB_MASK) != 0
     }
 
     /// Apply hard sync reset if `SYNC` is enabled (and `TEST` is clear) when modulator MSB rises.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apply_hard_sync(&mut self, modulator_msb_rising: bool) {
         if modulator_msb_rising
             && (self.control & reg::CTRL_SYNC) != 0
@@ -450,7 +452,7 @@ impl SidVoice {
 
     /// Extract the 12-bit unsigned noise output from the 8 tapped 23-bit LFSR bits
     /// (`20, 18, 14, 11, 9, 5, 2, 0` placed in bits `11..=4`, bits `3..=0` = `0`).
-    #[inline]
+    #[inline(always)]
     pub(crate) const fn noise_from_lfsr(sr: u32) -> u16 {
         (((sr & (1 << 20)) >> 9)
             | ((sr & (1 << 18)) >> 8)
@@ -462,22 +464,14 @@ impl SidVoice {
             | ((sr & (1 << 0)) << 4)) as u16
     }
 
-    /// Compute the 12-bit waveform output (including 6581 vs 8580 combined waveform physics and
-    /// noise-combination LFSR writeback) and return the signed envelope-scaled output.
-    #[inline]
-    pub(crate) fn evaluate_output(&mut self, mod_phase: u32, model: SidModel) -> i32 {
-        let wave_sel = (self.control >> 4) & 0x0F;
-        if wave_sel == 0 {
-            self.waveform_output = 0;
-            self.last_output = 0;
-            return 0;
-        }
-
+    /// Cold path for combined waveforms (`0x3`, `0x5`, `0x6`, `0x7`, `0x9..=0xF`) including
+    /// noise-combination LFSR lockup writeback.
+    #[cold]
+    #[inline(never)]
+    fn evaluate_combined_wave(&mut self, wave_sel: u8, mod_phase: u32, model: SidModel) -> u16 {
         let phase = self.phase;
         let test = (self.control & reg::CTRL_TEST) != 0;
 
-        // Triangle: 11-bit folded ramp in bits 11..=1 (bit 0 always 0), optionally ring-modulated
-        // by XORing MSB with the modulating voice's phase accumulator MSB.
         let tri = {
             let msb = if (self.control & reg::CTRL_RING) != 0 {
                 (phase ^ mod_phase) & SID_PHASE_MSB_MASK
@@ -487,31 +481,13 @@ impl SidVoice {
             let folded = if msb != 0 { !phase } else { phase };
             ((folded >> 11) & 0x0FFE) as u16
         };
-
-        // Sawtooth: upper 12 bits of the 24-bit phase accumulator.
         let saw = ((phase >> 12) & 0x0FFF) as u16;
-
-        // Pulse: 0xFFF when TEST is active or upper 12 bits >= 12-bit PW, else 0x000.
         let pulse_high = test || saw >= self.pw;
 
-        let out_12: u16 = match wave_sel {
-            // Single pure waveforms
-            0x1 => tri,
-            0x2 => saw,
-            0x4 => {
-                if pulse_high {
-                    0x0FFF
-                } else {
-                    0x0000
-                }
-            }
-            0x8 => Self::noise_from_lfsr(self.noise_lfsr),
-            // Non-noise combined waveforms (distinct 6581 NMOS vs 8580 HMOS-II bitline curves)
+        match wave_sel {
             0x3 | 0x5 | 0x6 | 0x7 => {
                 Self::combined_non_noise(wave_sel, tri, saw, pulse_high, model)
             }
-            // Noise combined with any other waveform: shared-bus pulldown attenuates output and
-            // writes zeros back into the 8 tapped LFSR bits (authentic SID noise LFSR lockup).
             _ => {
                 let other_sel = wave_sel & 0x07;
                 let other = match other_sel {
@@ -561,6 +537,47 @@ impl SidVoice {
                     SidModel::Mos8580 => noise & other,
                 }
             }
+        }
+    }
+
+    /// Compute the 12-bit waveform output (including 6581 vs 8580 combined waveform physics and
+    /// noise-combination LFSR writeback) and return the signed envelope-scaled output.
+    #[inline(always)]
+    pub(crate) fn evaluate_output(&mut self, mod_phase: u32, model: SidModel) -> i32 {
+        let wave_sel = (self.control >> 4) & 0x0F;
+        if wave_sel == 0 {
+            self.waveform_output = 0;
+            self.last_output = 0;
+            return 0;
+        }
+
+        let phase = self.phase;
+        let out_12: u16 = match wave_sel {
+            // Pure Sawtooth
+            0x2 => ((phase >> 12) & 0x0FFF) as u16,
+            // Pure Pulse
+            0x4 => {
+                let saw = ((phase >> 12) & 0x0FFF) as u16;
+                if (self.control & reg::CTRL_TEST) != 0 || saw >= self.pw {
+                    0x0FFF
+                } else {
+                    0x0000
+                }
+            }
+            // Pure Triangle (optionally ring-modulated)
+            0x1 => {
+                let msb = if (self.control & reg::CTRL_RING) != 0 {
+                    (phase ^ mod_phase) & SID_PHASE_MSB_MASK
+                } else {
+                    phase & SID_PHASE_MSB_MASK
+                };
+                let folded = if msb != 0 { !phase } else { phase };
+                ((folded >> 11) & 0x0FFE) as u16
+            }
+            // Pure Noise
+            0x8 => Self::noise_from_lfsr(self.noise_lfsr),
+            // Combined waveforms (cold path)
+            _ => self.evaluate_combined_wave(wave_sel, mod_phase, model),
         };
 
         self.waveform_output = out_12;
@@ -649,20 +666,21 @@ impl SidVoice {
         }
     }
 
-    /// Advance the authentic ADSR envelope generator (15-bit LFSR rate counter + exponential
-    /// decay/release counter) by one Φ2 clock cycle.
-    #[inline]
-    pub(crate) fn step_envelope(&mut self) {
+    /// Return the current 15-bit LFSR comparator target for the active ADSR phase.
+    #[inline(always)]
+    pub(crate) const fn current_rate_target(&self) -> u16 {
         let rate_idx = match self.env_state {
-            EnvelopeState::Attack => self.attack(),
-            EnvelopeState::Decay => self.decay(),
-            EnvelopeState::Release => self.release(),
+            EnvelopeState::Attack => (self.ad >> 4) & 0x0F,
+            EnvelopeState::Decay => self.ad & 0x0F,
+            EnvelopeState::Release => self.sr & 0x0F,
         };
+        ADSR_RATE_LFSR_TARGETS[rate_idx as usize]
+    }
 
-        self.rate_counter = adsr_lfsr15_step(self.rate_counter);
-        if self.rate_counter != ADSR_RATE_LFSR_TARGETS[usize::from(rate_idx)] {
-            return;
-        }
+    /// Cold handler invoked only when the 15-bit ADSR rate-counter LFSR reaches its target.
+    #[cold]
+    #[inline(never)]
+    fn step_envelope_on_match(&mut self) {
         self.rate_counter = ADSR_RATE_LFSR_RESET;
 
         match self.env_state {
@@ -720,6 +738,29 @@ impl SidVoice {
                 }
                 self.update_exp_period();
             }
+        }
+    }
+
+    /// Advance the authentic ADSR envelope generator using a hoisted `rate_target` register.
+    #[inline(always)]
+    pub(crate) fn step_envelope_with_target(&mut self, rate_target: &mut u16) {
+        let next_rc = adsr_lfsr15_step(self.rate_counter);
+        self.rate_counter = next_rc;
+        if next_rc == *rate_target {
+            self.step_envelope_on_match();
+            *rate_target = self.current_rate_target();
+        }
+    }
+
+    /// Advance the authentic ADSR envelope generator (15-bit LFSR rate counter + exponential
+    /// decay/release counter) by one Φ2 clock cycle.
+    #[inline(always)]
+    pub(crate) fn step_envelope(&mut self) {
+        let target = self.current_rate_target();
+        let next_rc = adsr_lfsr15_step(self.rate_counter);
+        self.rate_counter = next_rc;
+        if next_rc == target {
+            self.step_envelope_on_match();
         }
     }
 

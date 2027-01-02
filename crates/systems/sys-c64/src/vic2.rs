@@ -60,6 +60,35 @@ pub mod irq_bits {
 /// Maximum RGBA8888 framebuffer size (`384 × 272 × 4 = 417,792` bytes).
 pub const VIC_FB_PIXELS: usize = (C64_MAX_WIDTH as usize) * (C64_MAX_HEIGHT as usize);
 
+/// Precomputed bitmask of sprites (`0..8`) asserting `BA` low on each scanline cycle.
+const fn build_sprite_ba_table<const CPL: usize>() -> [u8; CPL] {
+    let mut table = [0u8; CPL];
+    let mut cyc = 0usize;
+    while cyc < CPL {
+        let mut mask = 0u8;
+        let mut s = 0usize;
+        while s < 8 {
+            let start = 55 + s * 2;
+            let end = start + 5;
+            let c_wrap = if cyc < 15 && start >= 55 {
+                cyc + CPL
+            } else {
+                cyc
+            };
+            if c_wrap >= start && c_wrap < end {
+                mask |= 1u8 << s;
+            }
+            s += 1;
+        }
+        table[cyc] = mask;
+        cyc += 1;
+    }
+    table
+}
+
+const SPRITE_BA_PAL: [u8; 63] = build_sprite_ba_table::<63>();
+const SPRITE_BA_NTSC: [u8; 65] = build_sprite_ba_table::<65>();
+
 /// Mathematical 16-color PAL 6569 RGBA8888 palette (derived from PAL YUV luma/chroma angles).
 pub const PALETTE_PAL_RGBA: [[u8; 4]; 16] = [
     [0x00, 0x00, 0x00, 0xFF], // 0: Black
@@ -221,6 +250,15 @@ pub struct Vic2 {
     /// Internal `384 × 272` color-index framebuffer (`0..=15`) rendered live every cycle.
     /// Converted cleanly to RGBA8888 (cropped or full borders) on frame presentation.
     pub fb_indices: Box<[u8; VIC_FB_PIXELS]>,
+
+    // Derived non-serialized hot-path caches (rebuilt on reset/load_state/set_region/line start)
+    spr_dma_mask: u8,
+    spr_display_mask: u8,
+    spr_shifting_mask: u8,
+    /// Bit `col_block` (`0..48`) is set when at least one unactivated displayed sprite starts in
+    /// visible cycle `12 + col_block`, enabling an O(1) sprite-overlap skip per cycle.
+    spr_start_cycle_bits: u64,
+    cur_row_offset: Option<usize>,
 }
 
 impl Default for Vic2 {
@@ -270,9 +308,65 @@ impl Vic2 {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
+            spr_dma_mask: 0,
+            spr_display_mask: 0,
+            spr_shifting_mask: 0,
+            spr_start_cycle_bits: 0,
+            cur_row_offset: None,
         };
         vic.reset();
         vic
+    }
+
+    #[inline]
+    fn rebuild_spr_start_cycle_bits(&mut self) {
+        if self.spr_display_mask == 0 {
+            self.spr_start_cycle_bits = 0;
+            return;
+        }
+        let cpl_x8 = self.region.cycles_per_line() * 8;
+        let wrap_start = cpl_x8 - 8;
+        let mut bits = 0u64;
+        let mut m = self.spr_display_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if !self.spr_shift_active[s] {
+                let sx = self.sprite_x(s);
+                if sx >= wrap_start && sx < cpl_x8 {
+                    bits |= 1u64 << 0;
+                } else if sx < 47 * 8 {
+                    let col_block = usize::from(sx >> 3) + 1;
+                    bits |= 1u64 << col_block;
+                }
+            }
+        }
+        self.spr_start_cycle_bits = bits;
+    }
+
+    #[inline]
+    fn rebuild_caches(&mut self) {
+        let mut dma = 0u8;
+        let mut disp = 0u8;
+        let mut shifting = 0u8;
+        for i in 0..8 {
+            if self.spr_dma[i] {
+                dma |= 1u8 << i;
+            }
+            if self.spr_display[i] {
+                disp |= 1u8 << i;
+                if self.spr_shift_active[i]
+                    && (self.spr_shift[i] != 0 || self.spr_mc_color_latch[i] != 0)
+                {
+                    shifting |= 1u8 << i;
+                }
+            }
+        }
+        self.spr_dma_mask = dma;
+        self.spr_display_mask = disp;
+        self.spr_shifting_mask = shifting;
+        self.rebuild_spr_start_cycle_bits();
+        self.cur_row_offset = self.visible_fb_y().map(|y| y * usize::from(C64_MAX_WIDTH));
     }
 
     pub fn reset(&mut self) {
@@ -316,10 +410,13 @@ impl Vic2 {
         self.last_bus_byte = 0xFF;
         self.frame_complete = false;
         self.fb_indices.fill(0x0E);
+        self.rebuild_caches();
     }
 
     pub fn set_region(&mut self, region: C64Region) {
         self.region = region;
+        self.rebuild_spr_start_cycle_bits();
+        self.cur_row_offset = self.visible_fb_y().map(|y| y * usize::from(C64_MAX_WIDTH));
     }
 
     pub fn save_state(&self) -> Vic2State {
@@ -402,6 +499,7 @@ impl Vic2 {
         self.ba_low = s.ba_low;
         self.last_bus_byte = s.last_bus_byte;
         self.frame_complete = s.frame_complete;
+        self.rebuild_caches();
     }
 
     /// True if VIC-II is asserting IRQ to MOS 6510.
@@ -607,6 +705,10 @@ impl Vic2 {
             }
             0x00..=0x2E => {
                 self.regs[usize::from(r)] = val;
+                if r <= reg::MSBX && self.spr_display_mask != 0 && (r == reg::MSBX || (r & 1) == 0)
+                {
+                    self.rebuild_spr_start_cycle_bits();
+                }
             }
             _ => {}
         }
@@ -638,199 +740,227 @@ impl Vic2 {
         }
     }
 
-    /// Advance the VIC-II by **one exact Φ2 clock cycle** (8 pixels), using static-dispatch
-    /// closure `vic_read(addr14)` for VIC-II's 14-bit bank address space and `color_ram` (`1 KiB`).
-    #[inline]
-    pub fn step_cycle<F>(&mut self, mut vic_read: F, color_ram: &[u8; 1024])
-    where
-        F: FnMut(u16) -> u8,
-    {
-        let cycles_per_line = self.region.cycles_per_line();
-        let lines_per_frame = self.region.lines_per_frame();
-        let cyc = self.cycle;
+    /// Handles scanline start (`cyc == 0`), outlined to keep `step_cycle` compact.
+    #[inline(never)]
+    fn handle_line_start(&mut self) {
+        if self.raster == 0 {
+            self.vcbase = 0;
+            self.den_latched = false;
+        }
+        if self.raster == 0xF8 {
+            self.den_latched = false;
+        }
+        self.badline = false;
+        self.evaluate_badline();
+        // Reset horizontal pixel XSCROLL pipeline & sprite shifters at line start
+        let bg0 = self.regs[usize::from(reg::B0C)] & 0x0F;
+        self.xscroll_pipe_color = [bg0; 8];
+        self.xscroll_pipe_fg = [false; 8];
+        self.spr_shift_active = [false; 8];
+        self.spr_x_exp_toggle = [false; 8];
+        self.spr_mc_toggle = [false; 8];
+        self.spr_mc_color_latch = [0; 8];
+        self.spr_shifting_mask = 0;
+        self.rebuild_spr_start_cycle_bits();
+        self.cur_row_offset = self.visible_fb_y().map(|y| y * usize::from(C64_MAX_WIDTH));
 
-        // 1. Line start (cycle 0)
-        if cyc == 0 {
-            if self.raster == 0 {
-                self.vcbase = 0;
-                self.den_latched = false;
-            }
-            if self.raster == 0xF8 {
-                self.den_latched = false;
-            }
-            self.badline = false;
-            self.evaluate_badline();
-            // Reset horizontal pixel XSCROLL pipeline & sprite shifters at line start
-            let bg0 = self.regs[usize::from(reg::B0C)] & 0x0F;
-            self.xscroll_pipe_color = [bg0; 8];
-            self.xscroll_pipe_fg = [false; 8];
-            self.spr_shift_active = [false; 8];
-            self.spr_x_exp_toggle = [false; 8];
-            self.spr_mc_toggle = [false; 8];
-            self.spr_mc_color_latch = [0; 8];
-
-            // Check raster IRQ at cycle 0 of each scanline
-            if self.raster == self.raster_irq_line {
-                self.irq_latch |= irq_bits::RASTER;
-            }
-
-            // Top/bottom vertical border flip-flop updates at start of line
-            if self.raster == self.top_border_line() && self.den() {
-                self.vert_border_ff = false;
-            }
-            if self.raster == self.bottom_border_line() {
-                self.vert_border_ff = true;
-            }
+        // Check raster IRQ at cycle 0 of each scanline
+        if self.raster == self.raster_irq_line {
+            self.irq_latch |= irq_bits::RASTER;
         }
 
-        // Continuously re-check badline condition across active fetch cycles (supports FLI/FLD)
-        if cyc <= 54 {
-            self.evaluate_badline();
+        // Top/bottom vertical border flip-flop updates at start of line
+        if self.raster == self.top_border_line() && self.den() {
+            self.vert_border_ff = false;
         }
+        if self.raster == self.bottom_border_line() {
+            self.vert_border_ff = true;
+        }
+    }
 
-        // 2. Cycle 14: load VC = VCBASE; if badline, reset RC = 0 and enter display state
-        if cyc == 14 {
-            self.vc = self.vcbase;
-            if self.badline {
-                self.rc = 0;
-                self.display_state = true;
+    /// Handles sprite Y-expansion & DMA trigger checks at cycle 55.
+    #[inline(never)]
+    fn handle_cycle_55(&mut self) {
+        let y_exp = self.regs[usize::from(reg::SPR_Y_EXP)];
+        if self.spr_dma_mask != 0 && y_exp != 0 {
+            let mut m = self.spr_dma_mask & y_exp;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.spr_y_exp_ff[i] = !self.spr_y_exp_ff[i];
             }
         }
-
-        // 3. c-access (cycles 15..=54): fetch 40-col video matrix + color RAM on badline
-        if self.badline && (15..=54).contains(&cyc) {
-            let col = usize::from(cyc - 15);
-            let vm_addr = self.video_matrix_offset().wrapping_add(self.vc & 0x03FF) & 0x3FFF;
-            let ch = vic_read(vm_addr);
-            let cr = color_ram[usize::from(self.vc & 0x03FF)] & 0x0F;
-            self.c_data[col] = ch;
-            self.c_color[col] = cr;
-            self.last_bus_byte = ch;
-        }
-
-        // 4. Sprite DMA checks & sprite data fetches (cycles 55..=62 and 0..=11)
-        if cyc == 55 {
-            // Evaluate Y-expansion flip-flop for active DMA sprites
-            let y_exp = self.regs[usize::from(reg::SPR_Y_EXP)];
-            for i in 0..8 {
-                if self.spr_dma[i] && (y_exp & (1u8 << i)) != 0 {
-                    self.spr_y_exp_ff[i] = !self.spr_y_exp_ff[i];
-                }
-            }
-            // Start DMA for enabled sprites whose Y coordinate matches current raster
-            let en = self.regs[usize::from(reg::SPR_EN)];
+        let en = self.regs[usize::from(reg::SPR_EN)];
+        let candidates = en & !self.spr_dma_mask;
+        if candidates != 0 {
             let r_lo = (self.raster & 0xFF) as u8;
-            for i in 0..8 {
-                if !self.spr_dma[i] && (en & (1u8 << i)) != 0 && self.sprite_y(i) == r_lo {
+            let mut m = candidates;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.sprite_y(i) == r_lo {
                     self.spr_dma[i] = true;
+                    self.spr_dma_mask |= 1u8 << i;
                     self.spr_mc_base[i] = 0;
                     self.spr_y_exp_ff[i] = (y_exp & (1u8 << i)) == 0;
                 }
             }
         }
+    }
 
-        if cyc == 58 {
-            // Advance display/row counters
-            if self.rc == 7 {
-                self.display_state = false;
-                self.vcbase = self.vc;
-            }
-            if self.display_state || self.badline {
-                self.rc = (self.rc + 1) & 7;
-            }
+    /// Handles row counter advance & sprite DMA pointer/data fetches at cycle 58.
+    #[inline]
+    fn handle_cycle_58<F>(&mut self, vic_read: &mut F)
+    where
+        F: FnMut(u16) -> u8,
+    {
+        // Advance display/row counters
+        if self.rc == 7 {
+            self.display_state = false;
+            self.vcbase = self.vc;
+        }
+        if self.display_state || self.badline {
+            self.rc = (self.rc + 1) & 7;
+        }
 
-            // Sprite display activation & MC counter load for next scanline
-            let en = self.regs[usize::from(reg::SPR_EN)];
-            let r_lo = (self.raster & 0xFF) as u8;
-            for i in 0..8 {
-                self.spr_mc[i] = self.spr_mc_base[i];
-                if self.spr_dma[i] && (en & (1u8 << i)) != 0 && self.sprite_y(i) == r_lo {
+        // Fast path when zero sprites have DMA active
+        if self.spr_dma_mask == 0 {
+            self.spr_mc = self.spr_mc_base;
+            if self.spr_display_mask != 0 {
+                self.spr_display = [false; 8];
+                self.spr_display_mask = 0;
+                self.spr_shifting_mask = 0;
+                self.spr_start_cycle_bits = 0;
+            }
+            self.spr_shift = [0; 8];
+            return;
+        }
+
+        // Sprite display activation & MC counter load for next scanline
+        let en = self.regs[usize::from(reg::SPR_EN)];
+        let r_lo = (self.raster & 0xFF) as u8;
+        let mut disp_mask = 0u8;
+        for i in 0..8 {
+            self.spr_mc[i] = self.spr_mc_base[i];
+            if self.spr_dma[i] {
+                if (en & (1u8 << i)) != 0 && self.sprite_y(i) == r_lo {
                     self.spr_display[i] = true;
                 }
-                if !self.spr_dma[i] {
-                    self.spr_display[i] = false;
+                if self.spr_display[i] {
+                    disp_mask |= 1u8 << i;
                 }
+            } else {
+                self.spr_display[i] = false;
             }
+        }
+        self.spr_display_mask = disp_mask;
 
-            // Fetch 24-bit shift data for every DMA-active sprite from current video matrix pointer
-            let ptr_base = self.video_matrix_offset().wrapping_add(0x03F8) & 0x3FFF;
-            for i in 0..8 {
-                if self.spr_dma[i] {
-                    let ptr = vic_read((ptr_base + i as u16) & 0x3FFF);
-                    let base = u16::from(ptr) << 6;
-                    let mc = u16::from(self.spr_mc[i]);
-                    let b0 = vic_read((base + mc) & 0x3FFF);
-                    let b1 = vic_read((base + ((mc + 1) & 63)) & 0x3FFF);
-                    let b2 = vic_read((base + ((mc + 2) & 63)) & 0x3FFF);
-                    self.spr_shift[i] =
-                        (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-                    self.last_bus_byte = b2;
-                    if self.spr_y_exp_ff[i] {
-                        self.spr_mc_base[i] = self.spr_mc_base[i].wrapping_add(3);
-                        if self.spr_mc_base[i] >= 63 {
-                            self.spr_dma[i] = false;
-                        }
+        // Fetch 24-bit shift data for every DMA-active sprite from current video matrix pointer
+        let ptr_base = self.video_matrix_offset().wrapping_add(0x03F8) & 0x3FFF;
+        for i in 0..8 {
+            if self.spr_dma[i] {
+                let ptr = vic_read((ptr_base + i as u16) & 0x3FFF);
+                let base = u16::from(ptr) << 6;
+                let mc = u16::from(self.spr_mc[i]);
+                let b0 = vic_read((base + mc) & 0x3FFF);
+                let b1 = vic_read((base + ((mc + 1) & 63)) & 0x3FFF);
+                let b2 = vic_read((base + ((mc + 2) & 63)) & 0x3FFF);
+                self.spr_shift[i] = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+                self.last_bus_byte = b2;
+                if self.spr_y_exp_ff[i] {
+                    self.spr_mc_base[i] = self.spr_mc_base[i].wrapping_add(3);
+                    if self.spr_mc_base[i] >= 63 {
+                        self.spr_dma[i] = false;
+                        self.spr_dma_mask &= !(1u8 << i);
                     }
-                } else {
-                    self.spr_shift[i] = 0;
                 }
+            } else {
+                self.spr_shift[i] = 0;
             }
         }
 
-        // 5. Compute BA / RDY bus-stall line for MOS 6510:
-        //    - Badline: BA pulled low cycles 12..=54 (40 c-access cycles + 3-cycle lead-in)
-        //    - Sprite DMA: BA pulled low for active sprites during cycles 55..=62 / 0..=11
-        let badline_ba = self.badline && (12..=54).contains(&cyc);
-        let sprite_ba = self.compute_sprite_ba(cyc);
-        self.ba_low = badline_ba || sprite_ba;
+        // Refresh active shifting & start-cycle caches for cycles 58..=59 on the current scanline
+        let mut shifting = 0u8;
+        let mut m = self.spr_display_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.spr_shift_active[i]
+                && (self.spr_shift[i] != 0 || self.spr_mc_color_latch[i] != 0)
+            {
+                shifting |= 1u8 << i;
+            }
+        }
+        self.spr_shifting_mask = shifting;
+        self.rebuild_spr_start_cycle_bits();
+    }
 
-        // 6. Visible 8-pixel rendering across cycles 12..=59 (`384` px = 48 cycles × 8 px)
-        if (12..=59).contains(&cyc) {
-            let fb_y = self.visible_fb_y();
-            let col_block = usize::from(cyc - 12); // 0..48 (0..4 left, 4..44 active, 44..48 right)
+    /// Computes exact 8-pixel output through the XSCROLL delay pipeline and updates the
+    /// pipeline state in O(1) without per-pixel `copy_within`.
+    #[inline]
+    fn shift_xscroll_8px(
+        &mut self,
+        raw_colors: [u8; 8],
+        raw_fg: [bool; 8],
+        xscroll: usize,
+    ) -> ([u8; 8], [bool; 8]) {
+        let (out_c, out_fg) = if xscroll == 0 {
+            (raw_colors, raw_fg)
+        } else {
+            let d = 8 - xscroll; // 1..=7
+            let mut oc = [0u8; 8];
+            let mut ofg = [false; 8];
+            for sub in 0..=d {
+                oc[sub] = self.xscroll_pipe_color[d - sub];
+                ofg[sub] = self.xscroll_pipe_fg[d - sub];
+            }
+            for sub in (d + 1)..8 {
+                oc[sub] = raw_colors[sub - (d + 1)];
+                ofg[sub] = raw_fg[sub - (d + 1)];
+            }
+            (oc, ofg)
+        };
+        self.xscroll_pipe_color = [
+            raw_colors[7],
+            raw_colors[6],
+            raw_colors[5],
+            raw_colors[4],
+            raw_colors[3],
+            raw_colors[2],
+            raw_colors[1],
+            raw_colors[0],
+        ];
+        self.xscroll_pipe_fg = [
+            raw_fg[7], raw_fg[6], raw_fg[5], raw_fg[4], raw_fg[3], raw_fg[2], raw_fg[1], raw_fg[0],
+        ];
+        (out_c, out_fg)
+    }
 
-            // Perform g-access for active columns `16..=55` (`col = 0..40`) or idle ghostbyte
-            let (raw_colors, raw_fg) = if (16..=55).contains(&cyc) {
-                let col = usize::from(cyc - 16);
-                self.fetch_and_decode_8px(col, &mut vic_read)
-            } else {
-                // Outside active 40-column window: idle ghostbyte when borders are open!
-                let ghost_addr = if (self.ctrl1() & 0x40) != 0 {
-                    0x39FF
-                } else {
-                    0x3FFF
-                };
-                let ghost = vic_read(ghost_addr);
-                self.last_bus_byte = ghost;
-                let bg0 = self.regs[usize::from(reg::B0C)] & 0x0F;
-                let mut cols = [bg0; 8];
-                let mut fgs = [false; 8];
-                for bit in 0..8 {
-                    let set = (ghost & (0x80 >> bit)) != 0;
-                    cols[bit] = if set { 0 } else { bg0 };
-                    fgs[bit] = set;
-                }
-                (cols, fgs)
-            };
+    /// Slow-path 8-pixel renderer for cycles containing active sprites or horizontal border edges.
+    ///
+    /// Sprite loops are inverted (outer loop per active sprite in priority order 0..7, inner loop
+    /// keeping `shift` and toggles register-resident) while border-edge and collision updates run
+    /// in exact left-to-right sub-pixel order `0..8`.
+    #[inline(never)]
+    fn render_8px_with_sprites_or_border(
+        &mut self,
+        bg_colors: [u8; 8],
+        bg_fgs: [bool; 8],
+        base_fb_x: usize,
+        start_spr_x: u16,
+        cycle_spr_mask: u8,
+        has_border_edge: bool,
+    ) {
+        let border_col = self.regs[usize::from(reg::EC)] & 0x0F;
+        let row_offset = self.cur_row_offset;
 
-            let xscroll = self.xscroll();
+        // Fast border-edge-only path (no sprites active in this 8-pixel cycle)
+        if cycle_spr_mask == 0 {
             let left_x: i32 = if self.csel() { 24 } else { 31 };
             let right_x: i32 = if self.csel() { 344 } else { 335 };
-            let border_col = self.regs[usize::from(reg::EC)] & 0x0F;
-            let spr_pri = self.regs[usize::from(reg::SPR_PRI)];
-            let spr_mc = self.regs[usize::from(reg::SPR_MC)];
-            let spr_x_exp = self.regs[usize::from(reg::SPR_X_EXP)];
-            let mm0 = self.regs[usize::from(reg::MM0)] & 0x0F;
-            let mm1 = self.regs[usize::from(reg::MM1)] & 0x0F;
-            let row_offset = fb_y.map(|y| y * usize::from(C64_MAX_WIDTH));
-            let base_fb_x = col_block * 8;
-
-            for sub in 0..8 {
-                let fb_x = base_fb_x + sub;
-                // VIC-II horizontal coordinate matching sprite X (`24` = active col 0)
-                let vic_x: i32 = (fb_x as i32) - 8;
-
-                // Horizontal border flip-flop compare (exact CSEL border-open logic!)
+            let mut out_px = [0u8; 8];
+            for sub in 0..8usize {
+                let vic_x: i32 = ((base_fb_x + sub) as i32) - 8;
                 if vic_x == right_x {
                     self.main_border_ff = true;
                 }
@@ -845,147 +975,364 @@ impl Vic2 {
                         self.main_border_ff = false;
                     }
                 }
-
-                // Shift pixel through 8-pixel XSCROLL pipeline
-                let (bg_col, bg_is_fg) = if (16..=55).contains(&cyc) {
-                    let out_col = if xscroll == 0 {
-                        raw_colors[sub]
-                    } else {
-                        self.xscroll_pipe_color[8 - xscroll]
-                    };
-                    let out_fg = if xscroll == 0 {
-                        raw_fg[sub]
-                    } else {
-                        self.xscroll_pipe_fg[8 - xscroll]
-                    };
-                    // Advance shift pipeline
-                    self.xscroll_pipe_color.copy_within(0..7, 1);
-                    self.xscroll_pipe_fg.copy_within(0..7, 1);
-                    self.xscroll_pipe_color[0] = raw_colors[sub];
-                    self.xscroll_pipe_fg[0] = raw_fg[sub];
-                    (out_col, out_fg)
+                out_px[sub] = if self.main_border_ff {
+                    border_col
                 } else {
-                    (raw_colors[sub], raw_fg[sub])
+                    bg_colors[sub]
                 };
+            }
+            if let Some(off) = row_offset {
+                self.fb_indices[off + base_fb_x..off + base_fb_x + 8].copy_from_slice(&out_px);
+            }
+            return;
+        }
 
-                // Evaluate all 8 hardware sprites at this `vic_x`
-                let sprite_x_coord = if vic_x < 0 {
-                    (vic_x + i32::from(cycles_per_line) * 8) as u16
-                } else {
-                    vic_x as u16
-                };
+        // Evaluate active sprites outer-looped by sprite index (ascending priority 0..7)
+        let spr_pri = self.regs[usize::from(reg::SPR_PRI)];
+        let spr_mc = self.regs[usize::from(reg::SPR_MC)];
+        let spr_x_exp = self.regs[usize::from(reg::SPR_X_EXP)];
+        let mm0 = self.regs[usize::from(reg::MM0)] & 0x0F;
+        let mm1 = self.regs[usize::from(reg::MM1)] & 0x0F;
 
-                let mut winning_spr: Option<(usize, u8)> = None;
-                let mut spr_collision_mask: u8 = 0;
+        let mut px_col_mask = [0u8; 8];
+        let mut px_win_color = [0u8; 8];
+        let mut px_win_behind = [false; 8];
 
-                for s in 0..8 {
-                    if !self.spr_display[s] {
-                        continue;
-                    }
-                    if !self.spr_shift_active[s] && self.sprite_x(s) == sprite_x_coord {
-                        self.spr_shift_active[s] = true;
-                        self.spr_x_exp_toggle[s] = false;
-                        self.spr_mc_toggle[s] = false;
-                        self.spr_mc_color_latch[s] = 0;
-                    }
-                    if !self.spr_shift_active[s] {
-                        continue;
-                    }
+        let mut mask = cycle_spr_mask;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let bit_mask = 1u8 << s;
+            let is_mc = (spr_mc & bit_mask) != 0;
+            let is_x_exp = (spr_x_exp & bit_mask) != 0;
+            let behind_fg = (spr_pri & bit_mask) != 0;
+            let s_col = self.regs[usize::from(reg::S0C) + s] & 0x0F;
 
-                    let bit_mask = 1u8 << s;
-                    let is_mc = (spr_mc & bit_mask) != 0;
-                    let is_x_exp = (spr_x_exp & bit_mask) != 0;
+            let start_sub = if self.spr_shift_active[s] {
+                0usize
+            } else {
+                let delta = self.sprite_x(s).wrapping_sub(start_spr_x) as usize;
+                self.spr_shift_active[s] = true;
+                self.spr_x_exp_toggle[s] = false;
+                self.spr_mc_toggle[s] = false;
+                self.spr_mc_color_latch[s] = 0;
+                delta
+            };
 
-                    let spr_pixel_color = if is_mc {
-                        if !self.spr_x_exp_toggle[s] && !self.spr_mc_toggle[s] {
-                            let pair = ((self.spr_shift[s] >> 22) & 0x03) as u8;
-                            self.spr_mc_color_latch[s] = pair;
+            let mut shift = self.spr_shift[s];
+            if !is_mc && !is_x_exp {
+                // Common fast case: hires non-expanded sprite
+                for sub in start_sub..8 {
+                    let bit_set = (shift & 0x0080_0000) != 0;
+                    shift <<= 1;
+                    if bit_set {
+                        if px_col_mask[sub] == 0 {
+                            px_win_color[sub] = s_col;
+                            px_win_behind[sub] = behind_fg;
                         }
-                        let pair = self.spr_mc_color_latch[s];
-                        let advance_bit = if is_x_exp {
-                            self.spr_x_exp_toggle[s] = !self.spr_x_exp_toggle[s];
-                            !self.spr_x_exp_toggle[s]
+                        px_col_mask[sub] |= bit_mask;
+                    }
+                }
+            } else if !is_mc {
+                // Hires X-expanded sprite
+                let mut x_tog = self.spr_x_exp_toggle[s];
+                for sub in start_sub..8 {
+                    let bit_set = (shift & 0x0080_0000) != 0;
+                    x_tog = !x_tog;
+                    if !x_tog {
+                        shift <<= 1;
+                    }
+                    if bit_set {
+                        if px_col_mask[sub] == 0 {
+                            px_win_color[sub] = s_col;
+                            px_win_behind[sub] = behind_fg;
+                        }
+                        px_col_mask[sub] |= bit_mask;
+                    }
+                }
+                self.spr_x_exp_toggle[s] = x_tog;
+            } else {
+                // Multicolor sprite (normal or X-expanded)
+                let mut x_tog = self.spr_x_exp_toggle[s];
+                let mut mc_tog = self.spr_mc_toggle[s];
+                let mut mc_latch = self.spr_mc_color_latch[s];
+                for sub in start_sub..8 {
+                    if !x_tog && !mc_tog {
+                        mc_latch = ((shift >> 22) & 0x03) as u8;
+                    }
+                    let pair = mc_latch;
+                    let advance_bit = if is_x_exp {
+                        x_tog = !x_tog;
+                        !x_tog
+                    } else {
+                        true
+                    };
+                    if advance_bit {
+                        mc_tog = !mc_tog;
+                        if !mc_tog {
+                            shift <<= 2;
+                        }
+                    }
+                    let scol = match pair {
+                        0 => continue,
+                        1 => mm0,
+                        2 => s_col,
+                        _ => mm1,
+                    };
+                    if px_col_mask[sub] == 0 {
+                        px_win_color[sub] = scol;
+                        px_win_behind[sub] = behind_fg;
+                    }
+                    px_col_mask[sub] |= bit_mask;
+                }
+                self.spr_x_exp_toggle[s] = x_tog;
+                self.spr_mc_toggle[s] = mc_tog;
+                self.spr_mc_color_latch[s] = mc_latch;
+            }
+            self.spr_shift[s] = shift;
+            if shift != 0 || self.spr_mc_color_latch[s] != 0 {
+                self.spr_shifting_mask |= bit_mask;
+            } else {
+                self.spr_shifting_mask &= !bit_mask;
+            }
+        }
+
+        // Composite & evaluate collisions in exact sub-pixel order 0..8
+        let left_x: i32 = if self.csel() { 24 } else { 31 };
+        let right_x: i32 = if self.csel() { 344 } else { 335 };
+        let mut out_px = [0u8; 8];
+
+        for sub in 0..8usize {
+            if has_border_edge {
+                let vic_x: i32 = ((base_fb_x + sub) as i32) - 8;
+                if vic_x == right_x {
+                    self.main_border_ff = true;
+                }
+                if vic_x == left_x {
+                    if self.raster == self.bottom_border_line() {
+                        self.vert_border_ff = true;
+                    }
+                    if self.raster == self.top_border_line() && self.den() {
+                        self.vert_border_ff = false;
+                    }
+                    if !self.vert_border_ff {
+                        self.main_border_ff = false;
+                    }
+                }
+            }
+
+            let spr_collision_mask = px_col_mask[sub];
+            let bg_col = bg_colors[sub];
+            let bg_is_fg = bg_fgs[sub];
+
+            if spr_collision_mask != 0 {
+                if (spr_collision_mask & (spr_collision_mask - 1)) != 0 {
+                    let was_zero = self.spr_spr_col == 0;
+                    self.spr_spr_col |= spr_collision_mask;
+                    if was_zero {
+                        self.irq_latch |= irq_bits::SPR_SPR;
+                    }
+                }
+                if bg_is_fg && !self.main_border_ff {
+                    let was_zero = self.spr_bg_col == 0;
+                    self.spr_bg_col |= spr_collision_mask;
+                    if was_zero {
+                        self.irq_latch |= irq_bits::SPR_BG;
+                    }
+                }
+            }
+
+            out_px[sub] = if self.main_border_ff {
+                border_col
+            } else if spr_collision_mask != 0 {
+                if px_win_behind[sub] && bg_is_fg {
+                    bg_col
+                } else {
+                    px_win_color[sub]
+                }
+            } else {
+                bg_col
+            };
+        }
+
+        if let Some(off) = row_offset {
+            self.fb_indices[off + base_fb_x..off + base_fb_x + 8].copy_from_slice(&out_px);
+        }
+    }
+
+    /// Advance the VIC-II by **one exact Φ2 clock cycle** (8 pixels), using static-dispatch
+    /// closure `vic_read(addr14)` for VIC-II's 14-bit bank address space and `color_ram` (`1 KiB`).
+    #[inline]
+    pub fn step_cycle<F>(&mut self, mut vic_read: F, color_ram: &[u8; 1024])
+    where
+        F: FnMut(u16) -> u8,
+    {
+        let cycles_per_line = self.region.cycles_per_line();
+        let lines_per_frame = self.region.lines_per_frame();
+        let cyc = self.cycle;
+
+        // 1. Key line milestones (cycle 0 / 14 / 55 / 58)
+        match cyc {
+            0 => self.handle_line_start(),
+            14 => {
+                self.vc = self.vcbase;
+                if self.badline {
+                    self.rc = 0;
+                    self.display_state = true;
+                }
+            }
+            55 => self.handle_cycle_55(),
+            58 => self.handle_cycle_58(&mut vic_read),
+            _ => {}
+        }
+
+        // 2. c-access (cycles 15..=54): fetch 40-col video matrix + color RAM on badline
+        if self.badline && (15..=54).contains(&cyc) {
+            let col = usize::from(cyc - 15);
+            let vm_addr = self.video_matrix_offset().wrapping_add(self.vc & 0x03FF) & 0x3FFF;
+            let ch = vic_read(vm_addr);
+            let cr = color_ram[usize::from(self.vc & 0x03FF)] & 0x0F;
+            self.c_data[col] = ch;
+            self.c_color[col] = cr;
+            self.last_bus_byte = ch;
+        }
+
+        // 3. Compute BA / RDY bus-stall line for MOS 6510 in O(1)
+        let badline_ba = self.badline && (12..=54).contains(&cyc);
+        let sprite_ba = if self.spr_dma_mask == 0 {
+            false
+        } else {
+            let mask = match self.region {
+                C64Region::Pal => SPRITE_BA_PAL[usize::from(cyc)],
+                C64Region::Ntsc => SPRITE_BA_NTSC[usize::from(cyc)],
+            };
+            (self.spr_dma_mask & mask) != 0
+        };
+        self.ba_low = badline_ba || sprite_ba;
+
+        // 4. Visible 8-pixel rendering across cycles 12..=59 (`384` px = 48 cycles × 8 px)
+        if (12..=59).contains(&cyc) {
+            let col_block = usize::from(cyc - 12);
+            let base_fb_x = col_block * 8;
+            let is_active_g = (16..=55).contains(&cyc);
+            let has_border_edge = cyc == 16 || cyc == 54 || cyc == 56;
+
+            // O(1) sprite-overlap check using precomputed line start-cycle bits + active shifting mask
+            let start_spr_x = if cyc == 12 {
+                cycles_per_line * 8 - 8
+            } else {
+                (cyc - 13) * 8
+            };
+            let mut cycle_spr_mask = self.spr_shifting_mask;
+            if (self.spr_start_cycle_bits & (1u64 << col_block)) != 0 {
+                let mut m = self.spr_display_mask & !cycle_spr_mask;
+                while m != 0 {
+                    let s = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if !self.spr_shift_active[s] && self.sprite_x(s).wrapping_sub(start_spr_x) < 8 {
+                        cycle_spr_mask |= 1u8 << s;
+                    }
+                }
+            }
+
+            // Ultra-fast border path: outside 40-col g-access with solid border & zero sprites
+            if !is_active_g && self.main_border_ff && !has_border_edge && cycle_spr_mask == 0 {
+                let ghost_addr = if (self.ctrl1() & 0x40) != 0 {
+                    0x39FF
+                } else {
+                    0x3FFF
+                };
+                self.last_bus_byte = vic_read(ghost_addr);
+                if let Some(off) = self.cur_row_offset {
+                    let border_col = self.regs[usize::from(reg::EC)] & 0x0F;
+                    self.fb_indices[off + base_fb_x..off + base_fb_x + 8].fill(border_col);
+                }
+            } else {
+                let (raw_colors, raw_fg) = if is_active_g {
+                    let col = usize::from(cyc - 16);
+                    self.fetch_and_decode_8px(col, &mut vic_read)
+                } else {
+                    let ghost_addr = if (self.ctrl1() & 0x40) != 0 {
+                        0x39FF
+                    } else {
+                        0x3FFF
+                    };
+                    let ghost = vic_read(ghost_addr);
+                    self.last_bus_byte = ghost;
+                    let bg0 = self.regs[usize::from(reg::B0C)] & 0x0F;
+                    let mut cols = [bg0; 8];
+                    let mut fgs = [false; 8];
+                    if ghost != 0 {
+                        for bit in 0..8 {
+                            let set = (ghost & (0x80 >> bit)) != 0;
+                            cols[bit] = if set { 0 } else { bg0 };
+                            fgs[bit] = set;
+                        }
+                    }
+                    (cols, fgs)
+                };
+
+                if cycle_spr_mask == 0 && !has_border_edge {
+                    if is_active_g {
+                        if self.main_border_ff {
+                            // Pure border: only update xscroll pipe state (reversed raw) & fill border
+                            self.xscroll_pipe_color = [
+                                raw_colors[7],
+                                raw_colors[6],
+                                raw_colors[5],
+                                raw_colors[4],
+                                raw_colors[3],
+                                raw_colors[2],
+                                raw_colors[1],
+                                raw_colors[0],
+                            ];
+                            self.xscroll_pipe_fg = [
+                                raw_fg[7], raw_fg[6], raw_fg[5], raw_fg[4], raw_fg[3], raw_fg[2],
+                                raw_fg[1], raw_fg[0],
+                            ];
+                            if let Some(off) = self.cur_row_offset {
+                                let border_col = self.regs[usize::from(reg::EC)] & 0x0F;
+                                self.fb_indices[off + base_fb_x..off + base_fb_x + 8]
+                                    .fill(border_col);
+                            }
                         } else {
-                            true
-                        };
-                        if advance_bit {
-                            self.spr_mc_toggle[s] = !self.spr_mc_toggle[s];
-                            if !self.spr_mc_toggle[s] {
-                                self.spr_shift[s] <<= 2;
+                            let xscroll = self.xscroll();
+                            let (bg_colors, _) =
+                                self.shift_xscroll_8px(raw_colors, raw_fg, xscroll);
+                            if let Some(off) = self.cur_row_offset {
+                                self.fb_indices[off + base_fb_x..off + base_fb_x + 8]
+                                    .copy_from_slice(&bg_colors);
                             }
                         }
-                        match pair {
-                            0 => None,
-                            1 => Some(mm0),
-                            2 => Some(self.regs[usize::from(reg::S0C) + s] & 0x0F),
-                            3 => Some(mm1),
-                            _ => None,
-                        }
-                    } else {
-                        let bit_set = (self.spr_shift[s] & 0x0080_0000) != 0;
-                        let advance_bit = if is_x_exp {
-                            self.spr_x_exp_toggle[s] = !self.spr_x_exp_toggle[s];
-                            !self.spr_x_exp_toggle[s]
+                    } else if let Some(off) = self.cur_row_offset {
+                        if self.main_border_ff {
+                            let border_col = self.regs[usize::from(reg::EC)] & 0x0F;
+                            self.fb_indices[off + base_fb_x..off + base_fb_x + 8].fill(border_col);
                         } else {
-                            true
-                        };
-                        if advance_bit {
-                            self.spr_shift[s] <<= 1;
+                            self.fb_indices[off + base_fb_x..off + base_fb_x + 8]
+                                .copy_from_slice(&raw_colors);
                         }
-                        if bit_set {
-                            Some(self.regs[usize::from(reg::S0C) + s] & 0x0F)
-                        } else {
-                            None
-                        }
-                    };
-
-                    if let Some(scol) = spr_pixel_color {
-                        spr_collision_mask |= bit_mask;
-                        if winning_spr.is_none() {
-                            winning_spr = Some((s, scol));
-                        }
-                    }
-                }
-
-                // Hardware Sprite-Sprite & Sprite-Background collisions + IRQs
-                if spr_collision_mask != 0 {
-                    if spr_collision_mask.count_ones() >= 2 {
-                        let was_zero = self.spr_spr_col == 0;
-                        self.spr_spr_col |= spr_collision_mask;
-                        if was_zero {
-                            self.irq_latch |= irq_bits::SPR_SPR;
-                        }
-                    }
-                    if bg_is_fg && !self.main_border_ff {
-                        let was_zero = self.spr_bg_col == 0;
-                        self.spr_bg_col |= spr_collision_mask;
-                        if was_zero {
-                            self.irq_latch |= irq_bits::SPR_BG;
-                        }
-                    }
-                }
-
-                // Final pixel priority (border vs sprite vs background/foreground)
-                let final_color = if self.main_border_ff {
-                    border_col
-                } else if let Some((s, scol)) = winning_spr {
-                    let behind_fg = (spr_pri & (1u8 << s)) != 0;
-                    if behind_fg && bg_is_fg {
-                        bg_col
-                    } else {
-                        scol
                     }
                 } else {
-                    bg_col
-                };
-
-                if let Some(off) = row_offset {
-                    self.fb_indices[off + fb_x] = final_color;
+                    let (bg_colors, bg_fgs) = if is_active_g {
+                        let xscroll = self.xscroll();
+                        self.shift_xscroll_8px(raw_colors, raw_fg, xscroll)
+                    } else {
+                        (raw_colors, raw_fg)
+                    };
+                    self.render_8px_with_sprites_or_border(
+                        bg_colors,
+                        bg_fgs,
+                        base_fb_x,
+                        start_spr_x,
+                        cycle_spr_mask,
+                        has_border_edge,
+                    );
                 }
             }
         }
 
-        // 7. Advance cycle / scanline counters
+        // 5. Advance cycle / scanline counters
         self.cycle += 1;
         if self.cycle >= cycles_per_line {
             self.cycle = 0;
@@ -995,29 +1342,6 @@ impl Vic2 {
                 self.frame_complete = true;
             }
         }
-    }
-
-    /// Computes whether sprite DMA holds `BA` low on `cyc`.
-    #[inline]
-    fn compute_sprite_ba(&self, cyc: u16) -> bool {
-        // Authentic sprite DMA BA windows: Sprites 0..2 at cycles 55..62, Sprites 3..7 at 0..10.
-        for s in 0..8usize {
-            if !self.spr_dma[s] {
-                continue;
-            }
-            let start = (55 + s * 2) as u16;
-            let end = start + 5;
-            let cpl = self.region.cycles_per_line();
-            let c_wrap = if cyc < 15 && start >= 55 {
-                cyc + cpl
-            } else {
-                cyc
-            };
-            if c_wrap >= start && c_wrap < end {
-                return true;
-            }
-        }
-        false
     }
 
     /// Performs one `g-access` and decodes 8 pixels `(color_indices, is_foreground)` for all 5 VIC-II modes.
@@ -1036,6 +1360,12 @@ impl Vic2 {
             let ghost_addr = if ecm { 0x39FF } else { 0x3FFF };
             let ghost = vic_read(ghost_addr);
             self.last_bus_byte = ghost;
+            if ghost == 0 {
+                return ([bg0; 8], [false; 8]);
+            }
+            if ghost == 0xFF && !(mcm && bmm) {
+                return ([0; 8], [true; 8]);
+            }
             let mut cols = [bg0; 8];
             let mut fgs = [false; 8];
             if mcm && bmm {
@@ -1087,11 +1417,32 @@ impl Vic2 {
         match (ecm, bmm, mcm) {
             // Mode 0: Standard Text
             (false, false, false) => {
-                for bit in 0..8 {
-                    let set = (g_byte & (0x80 >> bit)) != 0;
-                    cols[bit] = if set { cr } else { bg0 };
-                    fgs[bit] = set;
+                if g_byte == 0 {
+                    return ([bg0; 8], [false; 8]);
                 }
+                if g_byte == 0xFF {
+                    return ([cr; 8], [true; 8]);
+                }
+                cols = [
+                    if (g_byte & 0x80) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x40) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x20) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x10) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x08) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x04) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x02) != 0 { cr } else { bg0 },
+                    if (g_byte & 0x01) != 0 { cr } else { bg0 },
+                ];
+                fgs = [
+                    (g_byte & 0x80) != 0,
+                    (g_byte & 0x40) != 0,
+                    (g_byte & 0x20) != 0,
+                    (g_byte & 0x10) != 0,
+                    (g_byte & 0x08) != 0,
+                    (g_byte & 0x04) != 0,
+                    (g_byte & 0x02) != 0,
+                    (g_byte & 0x01) != 0,
+                ];
             }
             // Mode 1: Multicolor Text
             (false, false, true) => {
@@ -1213,10 +1564,20 @@ impl Vic2 {
             }
             let src_slice = &self.fb_indices[src_row..src_row + out_w];
             let dst_slice = &mut dst[dst_row..dst_row + out_w * 4];
-            for (x, &idx) in src_slice.iter().enumerate() {
-                let rgba = pal[usize::from(idx & 0x0F)];
-                let o = x * 4;
-                dst_slice[o..o + 4].copy_from_slice(&rgba);
+            let mut dst_chunks = dst_slice.chunks_exact_mut(16);
+            let mut src_chunks = src_slice.chunks_exact(4);
+            for (d4, s4) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                d4[0..4].copy_from_slice(&pal[usize::from(s4[0] & 0x0F)]);
+                d4[4..8].copy_from_slice(&pal[usize::from(s4[1] & 0x0F)]);
+                d4[8..12].copy_from_slice(&pal[usize::from(s4[2] & 0x0F)]);
+                d4[12..16].copy_from_slice(&pal[usize::from(s4[3] & 0x0F)]);
+            }
+            for (dst_px, &idx) in dst_chunks
+                .into_remainder()
+                .chunks_exact_mut(4)
+                .zip(src_chunks.remainder().iter())
+            {
+                dst_px.copy_from_slice(&pal[usize::from(idx & 0x0F)]);
             }
         }
     }

@@ -362,6 +362,7 @@ impl DebugInspector for C64Machine {
                 if off >= 0x20 {
                     return 0;
                 }
+                self.bus.flush_sid();
                 let n = data.len().min(0x20 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
                     self.bus.audio.sid.write((off + i) as u8, b);
@@ -372,20 +373,24 @@ impl DebugInspector for C64Machine {
                 if off >= 0x10 {
                     return 0;
                 }
+                self.bus.flush_cias();
                 let n = data.len().min(0x10 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
                     self.bus.cia1.write((off + i) as u8, b);
                 }
+                self.bus.rearm_cia_limit();
                 n
             }
             6 => {
                 if off >= 0x10 {
                     return 0;
                 }
+                self.bus.flush_cias();
                 let n = data.len().min(0x10 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
                     self.bus.cia2.write((off + i) as u8, b);
                 }
+                self.bus.rearm_cia_limit();
                 n
             }
             8 => {

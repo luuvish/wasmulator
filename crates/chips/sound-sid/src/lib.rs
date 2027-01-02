@@ -670,11 +670,227 @@ impl Sid {
         self.last_sample_i32 = (y_q14 / DC_BLOCKER_DIV) as i32;
     }
 
+    /// Model-specialized register-resident batch stepper advancing `cycles` exact Φ2 cycles
+    /// and accumulating `sum` of each cycle's `last_sample_i32`.
+    #[inline]
+    fn step_batch_sum<const IS_6581: bool>(&mut self, cycles: u32) -> i64 {
+        if cycles == 0 {
+            return 0;
+        }
+
+        // Advance cycle counter & bus decay latch in O(1) (neither affects audio synthesis).
+        self.total_cycles = self.total_cycles.wrapping_add(u64::from(cycles));
+        if self.bus_decay_counter > 0 {
+            if cycles >= self.bus_decay_counter {
+                self.bus_decay_counter = 0;
+                self.bus_value = 0;
+            } else {
+                self.bus_decay_counter -= cycles;
+            }
+        }
+
+        let model = if IS_6581 {
+            SidModel::Mos6581
+        } else {
+            SidModel::Mos8580
+        };
+        let res_filt = self.filter.res_filt();
+        let mode_vol = self.filter.mode_vol();
+        let filt1 = (res_filt & reg::FILT1) != 0;
+        let filt2 = (res_filt & reg::FILT2) != 0;
+        let filt3 = (res_filt & reg::FILT3) != 0;
+        let v3_direct = !filt3 && (mode_vol & reg::VOICE3_OFF) == 0;
+
+        let ext_bias = if !IS_6581 && self.digi_boost {
+            DIGI_BOOST_8580_OFFSET
+        } else {
+            0
+        };
+        let ext_total = i32::from(self.ext_in) + ext_bias;
+        let ext_filtered = if (res_filt & reg::FILTEX) != 0 {
+            ext_total
+        } else {
+            0
+        };
+        let ext_unfiltered = if (res_filt & reg::FILTEX) == 0 {
+            ext_total
+        } else {
+            0
+        };
+        let model_dc_offset = if IS_6581 { MIXER_DC_OFFSET_6581 } else { 0 };
+        let base_unfiltered = ext_unfiltered + model_dc_offset;
+        let vol = i64::from(mode_vol & 0x0F);
+
+        let damp = self.filter.damping_q12::<IS_6581>();
+        let w0_base = i64::from(self.filter.w0_q20());
+        let (mut vlp, mut vbp, mut vhp) = self.filter.states();
+        let mut dc_blocker_q14 = self.dc_blocker_q14;
+        let mut last_sample = self.last_sample_i32;
+
+        let [v0, v1, v2] = &mut self.voices;
+        let any_sync = v0.sync() || v1.sync() || v2.sync();
+        let mut t0 = v0.current_rate_target();
+        let mut t1 = v1.current_rate_target();
+        let mut t2 = v2.current_rate_target();
+
+        let mut sum = 0i64;
+        for _ in 0..cycles {
+            let msb0 = v0.step_oscillator();
+            let msb1 = v1.step_oscillator();
+            let msb2 = v2.step_oscillator();
+            if any_sync {
+                v0.apply_hard_sync(msb2);
+                v1.apply_hard_sync(msb0);
+                v2.apply_hard_sync(msb1);
+            }
+
+            v0.step_envelope_with_target(&mut t0);
+            v1.step_envelope_with_target(&mut t1);
+            v2.step_envelope_with_target(&mut t2);
+
+            let p0 = v0.phase();
+            let p1 = v1.phase();
+            let p2 = v2.phase();
+            let o0 = v0.evaluate_output(p2, model);
+            let o1 = v1.evaluate_output(p0, model);
+            let o2 = v2.evaluate_output(p1, model);
+
+            let mut filtered_in = ext_filtered;
+            let mut unfiltered_in = base_unfiltered;
+            if filt1 {
+                filtered_in += o0;
+            } else {
+                unfiltered_in += o0;
+            }
+            if filt2 {
+                filtered_in += o1;
+            } else {
+                unfiltered_in += o1;
+            }
+            if filt3 {
+                filtered_in += o2;
+            } else if v3_direct {
+                unfiltered_in += o2;
+            }
+
+            let filter_out = SidFilter::step_regs::<IS_6581>(
+                filtered_in,
+                damp,
+                w0_base,
+                mode_vol,
+                &mut vlp,
+                &mut vbp,
+                &mut vhp,
+            );
+
+            let mixer_in = unfiltered_in + filter_out;
+            let raw_scaled = ((i64::from(mixer_in) * vol * 5) >> 8) as i32;
+            let x_q14 = i64::from(raw_scaled) << DC_BLOCKER_SHIFT;
+            let y_q14 = x_q14 - dc_blocker_q14;
+            let dy = y_q14 / DC_BLOCKER_DIV;
+            dc_blocker_q14 += dy;
+            last_sample = dy as i32;
+            sum += i64::from(last_sample);
+        }
+
+        self.filter.set_states(vlp, vbp, vhp);
+        self.dc_blocker_q14 = dc_blocker_q14;
+        self.last_sample_i32 = last_sample;
+        sum
+    }
+
+    /// Model-specialized Bresenham boxcar-decimating batch loop delegating each sample interval
+    /// to [`Self::step_batch_sum`] so the hot loop stays compact and free of register spills.
+    fn step_cycles_to_rate_i16_inner<const IS_6581: bool, F: FnMut(i16)>(
+        &mut self,
+        cycles: u32,
+        output_rate_hz: u32,
+        mut on_sample: F,
+    ) -> u32 {
+        if cycles == 0 {
+            return 0;
+        }
+        let clk = u64::from(self.clock_hz.max(1));
+        let rate = u64::from(output_rate_hz.max(1));
+        let mut emitted = 0u32;
+
+        if rate > clk {
+            for _ in 0..cycles {
+                let s = self.step_batch_sum::<IS_6581>(1);
+                self.decim_sum += s;
+                self.decim_count = self.decim_count.wrapping_add(1);
+                self.bresenham_accum = self.bresenham_accum.wrapping_add(rate);
+                if self.bresenham_accum >= clk {
+                    let avg = if self.decim_count > 0 {
+                        (self.decim_sum / i64::from(self.decim_count)) as i32
+                    } else {
+                        self.last_sample_i32
+                    };
+                    let sample = Self::clamp_i16(avg);
+                    self.decim_sum = 0;
+                    self.decim_count = 0;
+                    while self.bresenham_accum >= clk {
+                        self.bresenham_accum -= clk;
+                        on_sample(sample);
+                        emitted = emitted.wrapping_add(1);
+                    }
+                }
+            }
+            return emitted;
+        }
+
+        let mut remaining = cycles;
+        while remaining > 0 {
+            let steps_to_emit = if self.bresenham_accum >= clk {
+                1u32
+            } else {
+                let need = clk - self.bresenham_accum;
+                need.div_ceil(rate) as u32
+            };
+            let chunk = remaining.min(steps_to_emit.max(1));
+            let chunk_sum = self.step_batch_sum::<IS_6581>(chunk);
+            self.decim_sum += chunk_sum;
+            self.decim_count = self.decim_count.wrapping_add(chunk);
+            self.bresenham_accum = self.bresenham_accum.wrapping_add(u64::from(chunk) * rate);
+            remaining -= chunk;
+
+            if self.bresenham_accum >= clk {
+                let avg = match self.decim_count {
+                    0 => self.last_sample_i32,
+                    10 => (self.decim_sum / 10) as i32,
+                    11 => (self.decim_sum / 11) as i32,
+                    20 => (self.decim_sum / 20) as i32,
+                    21 => (self.decim_sum / 21) as i32,
+                    c => (self.decim_sum / i64::from(c)) as i32,
+                };
+                let sample = Self::clamp_i16(avg);
+                self.decim_sum = 0;
+                self.decim_count = 0;
+                while self.bresenham_accum >= clk {
+                    self.bresenham_accum -= clk;
+                    on_sample(sample);
+                    emitted = emitted.wrapping_add(1);
+                }
+            }
+        }
+
+        emitted
+    }
+
     /// Advance the SID by `cycles` exact Φ2 clock cycles.
     #[inline]
     pub fn step_cycles(&mut self, cycles: u32) {
-        for _ in 0..cycles {
+        if cycles == 1 {
             self.step_cycle();
+            return;
+        }
+        match self.model {
+            SidModel::Mos6581 => {
+                let _ = self.step_batch_sum::<true>(cycles);
+            }
+            SidModel::Mos8580 => {
+                let _ = self.step_batch_sum::<false>(cycles);
+            }
         }
     }
 
@@ -715,11 +931,10 @@ impl Sid {
     #[inline]
     pub fn step_decimated_i16(&mut self, cycles_per_sample: u32) -> i16 {
         let count = cycles_per_sample.max(1);
-        let mut sum = 0i64;
-        for _ in 0..count {
-            self.step_cycle();
-            sum += i64::from(self.last_sample_i32);
-        }
+        let sum = match self.model {
+            SidModel::Mos6581 => self.step_batch_sum::<true>(count),
+            SidModel::Mos8580 => self.step_batch_sum::<false>(count),
+        };
         Self::clamp_i16((sum / i64::from(count)) as i32)
     }
 
@@ -745,37 +960,16 @@ impl Sid {
         &mut self,
         cycles: u32,
         output_rate_hz: u32,
-        mut on_sample: F,
+        on_sample: F,
     ) -> u32 {
-        let clk = u64::from(self.clock_hz.max(1));
-        let rate = u64::from(output_rate_hz.max(1));
-        let mut emitted = 0u32;
-
-        for _ in 0..cycles {
-            self.step_cycle();
-            self.decim_sum += i64::from(self.last_sample_i32);
-            self.decim_count = self.decim_count.wrapping_add(1);
-            self.bresenham_accum = self.bresenham_accum.wrapping_add(rate);
-
-            if self.bresenham_accum >= clk {
-                let avg = if self.decim_count > 0 {
-                    (self.decim_sum / i64::from(self.decim_count)) as i32
-                } else {
-                    self.last_sample_i32
-                };
-                let sample = Self::clamp_i16(avg);
-                self.decim_sum = 0;
-                self.decim_count = 0;
-
-                while self.bresenham_accum >= clk {
-                    self.bresenham_accum -= clk;
-                    on_sample(sample);
-                    emitted = emitted.wrapping_add(1);
-                }
+        match self.model {
+            SidModel::Mos6581 => {
+                self.step_cycles_to_rate_i16_inner::<true, _>(cycles, output_rate_hz, on_sample)
+            }
+            SidModel::Mos8580 => {
+                self.step_cycles_to_rate_i16_inner::<false, _>(cycles, output_rate_hz, on_sample)
             }
         }
-
-        emitted
     }
 
     /// Advance by `cycles` exact Φ2 cycles, invoking `on_sample` with each boxcar-averaged
@@ -805,12 +999,16 @@ impl Sid {
         if cycles == 0 {
             return self.sample_i16();
         }
-        let mut sum = 0i64;
-        for _ in 0..cycles {
-            self.step_cycle();
-            sum += i64::from(self.last_sample_i32);
-        }
-        Self::clamp_i16((sum / i64::from(cycles)) as i32)
+        let sum = match self.model {
+            SidModel::Mos6581 => self.step_batch_sum::<true>(cycles),
+            SidModel::Mos8580 => self.step_batch_sum::<false>(cycles),
+        };
+        let avg = match cycles {
+            20 => (sum / 20) as i32,
+            21 => (sum / 21) as i32,
+            c => (sum / i64::from(c)) as i32,
+        };
+        Self::clamp_i16(avg)
     }
 
     /// Pull one boxcar-averaged normalized `f32` sample at `host_rate_hz`.

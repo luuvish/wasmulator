@@ -471,6 +471,77 @@ impl Cia6526 {
         }
     }
 
+    /// Returns the number of Φ2 cycles (`>= 1`) until the next internal CIA event
+    /// (IRQ pipeline propagation, delay/pulse clear, Timer A/B underflow, or TOD tick).
+    ///
+    /// For any `k < cycles_until_event(...)`, advancing `k` cycles is purely linear
+    /// (no underflows, no IRQ/NMI transitions, no TOD increments, no SDR shifts).
+    #[inline]
+    pub fn cycles_until_event(&self, clock_hz: u32, tod_input_hz: u32) -> u32 {
+        if self.icr_irq_pending
+            || self.icr_read_this_cycle
+            || self.ta_load_delay > 0
+            || self.tb_load_delay > 0
+            || self.ta_delay_count > 0
+            || self.tb_delay_count > 0
+            || self.ta_pb6_pulse
+            || self.tb_pb7_pulse
+        {
+            return 1;
+        }
+
+        let mut next = u32::MAX;
+
+        // Timer A clocked by Φ2: CRA bit 0 (start) == 1 and bit 5 (INMODE) == 0
+        if (self.cra & 0x21) == 0x01 {
+            let ta_cyc = if self.ta == 0 { 1 } else { u32::from(self.ta) };
+            next = next.min(ta_cyc);
+        }
+
+        // Timer B clocked by Φ2: CRB bit 0 (start) == 1 and bits 6..5 (INMODE) == 00
+        if (self.crb & 0x61) == 0x01 {
+            let tb_cyc = if self.tb == 0 { 1 } else { u32::from(self.tb) };
+            next = next.min(tb_cyc);
+        }
+
+        // TOD mains tick: first k >= 1 where tod_tick_accum + k * tod_input_hz >= clock_hz
+        if tod_input_hz > 0 {
+            let rem = clock_hz.saturating_sub(self.tod_tick_accum);
+            let tod_cyc = rem.div_ceil(tod_input_hz).max(1);
+            next = next.min(tod_cyc);
+        }
+
+        next.max(1)
+    }
+
+    /// Advance the CIA by `cycles` exact Φ2 clock cycles (bit-identical to calling
+    /// [`Self::step_cycle`] `cycles` times, fast-forwarding event-free intervals in O(1)).
+    #[inline]
+    pub fn step_cycles(&mut self, mut cycles: u32, clock_hz: u32, tod_input_hz: u32) {
+        while cycles > 0 {
+            let ev = self.cycles_until_event(clock_hz, tod_input_hz);
+            let safe = ev - 1;
+            if safe > 0 {
+                let bulk = cycles.min(safe);
+                if (self.cra & 0x21) == 0x01 {
+                    self.ta -= bulk as u16;
+                }
+                if (self.crb & 0x61) == 0x01 {
+                    self.tb -= bulk as u16;
+                }
+                self.tod_tick_accum = self
+                    .tod_tick_accum
+                    .wrapping_add(bulk.wrapping_mul(tod_input_hz));
+                cycles -= bulk;
+                if cycles == 0 {
+                    break;
+                }
+            }
+            self.step_cycle(clock_hz, tod_input_hz);
+            cycles -= 1;
+        }
+    }
+
     /// Advance the CIA by exactly 1 Φ2 clock cycle.
     ///
     /// `clock_hz` is the system Φ2 clock (`985,248` PAL or `1,022,727` NTSC) and `tod_input_hz`
@@ -819,5 +890,57 @@ mod tests {
         // Joystick Port 2 Fire (bit 4 low) pulls PA4 low even with no keys pressed
         let (pa2, _pb2) = evaluate_cia1_ports(0xFF, 0xFF, 0xEF, 0xFF, &[0; 8]);
         assert_eq!(pa2 & 0x10, 0);
+    }
+
+    #[test]
+    fn cia_step_cycles_batch_matches_single_cycle_bit_exact() {
+        let mut cia_single = Cia6526::new();
+        let mut cia_batch = Cia6526::new();
+
+        for c in [&mut cia_single, &mut cia_batch] {
+            c.write(
+                reg::ICR,
+                0x80 | icr_bits::TA | icr_bits::TB | icr_bits::ALARM | icr_bits::SP,
+            );
+            c.write(reg::TA_LO, 37);
+            c.write(reg::TA_HI, 0);
+            c.write(reg::TB_LO, 5);
+            c.write(reg::TB_HI, 0);
+            c.write(reg::CRB, 0x40 | 0x10 | 0x01); // TB cascaded on TA, continuous
+            c.write(reg::CRA, 0x80 | 0x40 | 0x10 | 0x01); // 50 Hz TOD, SP out, continuous
+            c.write(reg::SDR, 0xD3);
+        }
+
+        let chunks = [1u32, 2, 3, 7, 13, 29, 63, 127, 251, 509, 1021, 4093];
+        for (idx, &chunk) in chunks.iter().enumerate() {
+            for _ in 0..chunk {
+                cia_single.step_cycle(985_248, 50);
+            }
+            cia_batch.step_cycles(chunk, 985_248, 50);
+            assert_eq!(
+                cia_single, cia_batch,
+                "CIA batch step diverged at chunk #{idx} (len={chunk})"
+            );
+            if idx % 3 == 1 {
+                let r1 = cia_single.read(reg::ICR, 0xFF, 0xFF);
+                let r2 = cia_batch.read(reg::ICR, 0xFF, 0xFF);
+                assert_eq!(r1, r2);
+                assert_eq!(cia_single, cia_batch);
+            }
+        }
+
+        // Also test independent Φ2 Timer B + TOD rollover at high rate
+        for c in [&mut cia_single, &mut cia_batch] {
+            c.write(reg::TB_LO, 0x11);
+            c.write(reg::TB_HI, 0x02);
+            c.write(reg::CRB, 0x10 | 0x01); // TB on Φ2
+        }
+        for &chunk in &[19u32, 73, 500, 19_705, 20_000, 1, 2, 300] {
+            for _ in 0..chunk {
+                cia_single.step_cycle(985_248, 50);
+            }
+            cia_batch.step_cycles(chunk, 985_248, 50);
+            assert_eq!(cia_single, cia_batch);
+        }
     }
 }

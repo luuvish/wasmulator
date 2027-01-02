@@ -122,6 +122,7 @@ impl C64Machine {
     /// Applies the full 7-field [`C64Config`]; returns `true` if a hard reset was triggered
     /// (requiring native Rewind history to be cleared).
     pub fn set_config(&mut self, cfg: C64Config) -> bool {
+        self.bus.flush_all();
         let need_reset =
             self.config.region != cfg.region || self.config.true_drive_1541 != cfg.true_drive_1541;
         self.config = cfg;
@@ -132,6 +133,8 @@ impl C64Machine {
         self.bus.drive1541.enabled = cfg.true_drive_1541;
         if need_reset {
             self.reset(ResetKind::Hard);
+        } else {
+            self.bus.rearm_cia_limit();
         }
         need_reset
     }
@@ -145,6 +148,7 @@ impl C64Machine {
 
     /// Switches SID silicon model (`6581` / `8580`) and optional 8580 `digi_boost` live.
     pub fn set_sid(&mut self, model: SidModel, digi_boost: bool) {
+        self.bus.flush_sid();
         self.config.sid_model = model;
         self.config.digi_boost = digi_boost;
         self.bus.config.sid_model = model;
@@ -304,7 +308,10 @@ impl C64Machine {
     /// Executes one MOS 6510 instruction (checking HLE Kernal traps and propagating IRQ/NMI).
     #[inline]
     fn step_cpu_instruction(&mut self) -> u32 {
-        if self.bus.maybe_handle_hle_trap(&mut self.cpu) {
+        if !self.bus.has_byo_kernal
+            && (0xF000..=0xF05F).contains(&self.cpu.pc)
+            && self.bus.maybe_handle_hle_trap(&mut self.cpu)
+        {
             return 1;
         }
         self.cpu.set_irq_line(self.bus.irq_pending());
@@ -419,6 +426,7 @@ impl Machine for C64Machine {
         } else {
             self.cpu.reset(&mut self.bus);
         }
+        self.bus.flush_all();
         // Reset frame_complete triggered during reset dummy reads
         self.bus.vic.frame_complete = false;
     }
@@ -440,6 +448,7 @@ impl Machine for C64Machine {
             instructions_executed += 1;
         }
         self.bus.vic.frame_complete = false;
+        self.bus.flush_all();
 
         // Re-apply cheats after frame execution so frozen RAM bytes hold steady
         self.apply_ram_cheats();
@@ -504,6 +513,7 @@ impl Machine for C64Machine {
                 break;
             }
         }
+        self.bus.flush_all();
         let _ = self.bus.audio.flush_to_sink(ctx.audio, ctx.drc_fill_ratio);
 
         Ok(StepStats {
@@ -522,6 +532,7 @@ impl Machine for C64Machine {
         self.bus.apply_input(ctx.input);
         let pc = u32::from(self.cpu.pc);
         if let Some(p) = probe {
+            self.bus.flush_all();
             let trace = self.cpu.trace_snapshot(&self.bus);
             let mut regs = [0u32; 16];
             regs[0] = u32::from(trace.a);
@@ -538,6 +549,7 @@ impl Machine for C64Machine {
             });
         }
         let c = self.step_cpu_instruction();
+        self.bus.flush_all();
         let frame_completed = if self.bus.vic.frame_complete {
             self.bus.vic.frame_complete = false;
             self.frame_number = self.frame_number.wrapping_add(1);
