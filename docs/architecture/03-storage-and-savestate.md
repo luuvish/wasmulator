@@ -35,9 +35,9 @@ When `apps/web` is paired with the optional **Local Native Server** (`wasmulator
 - **CSO & CHD Support (100% MIT / Apache-2.0 Pure Rust)**:
   - `CsoBlockStorage<S: BlockStorage>` wraps any `BlockStorage`, parses the CSO header/index once, decompresses requested blocks using MIT/Apache-2.0 `miniz_oxide`, and populates the shared LRU cache transparently.
   - `cdrom-drive` (implemented in Phase 8+) adds pure-Rust MIT/Apache-2.0 **`.chd`** (MAME Compressed Hunks of Data — LZMA/Zlib/Zstd/FLAC/Huffman hunks) and `.cue/.bin`/`.gdi` track/CD-DA/XA streaming over the same synchronous `BlockStorage` + LRU pipeline.
-- **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>` / `crates/core/runtime/src/cow_storage.rs`)** *(Implemented in Phases 12, 13 & 19 — `WCOV` v1 sparse overlay)*:
+- **Copy-on-Write HDD Overlay (`CowBlockStorage<B, O>` / `crates/core/runtime/src/cow_storage.rs`)** *(Implemented in Phases 12, 13, 19 & 20 — `WCOV` v1 sparse overlay)*:
   - Wraps an immutable base `BlockStorage` (`FileReaderSync` or pinned OPFS base HDD image) with a sparse persistent OPFS overlay (`O`) indexed by 4 KiB / 64 KiB block ID and serialized in the compact **`WCOV` v1** binary container (32-byte header, CRC32C checksum, optional `lz4_flex` compression).
-  - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard — active on **Sharp X68000/X68030** (Phase 12), **NEC PC-9801/PC-9821** (Phase 13), **IBM PC/MS-DOS** (Phase 19), and **Fujitsu FM Towns** (Phase 19) HDDs and reused by planned Commodore Amiga (Phase 20) HDDs without duplicating the entire image into OPFS quota.
+  - Reads consult the overlay table first and fall through to the base image; writes update only the sparse overlay with the standard 2s debounced auto-flush + `BroadcastChannel` multi-tab lock guard — active on **Sharp X68000/X68030** (Phase 12), **NEC PC-9801/PC-9821** (Phase 13), **IBM PC/MS-DOS** (Phase 19), **Fujitsu FM Towns** (Phase 19), and **Commodore Amiga** (Phase 20) HDDs without duplicating the entire image into OPFS quota.
 
 ---
 
@@ -50,7 +50,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMLT" (0x57, 0x4D, 0x4C, 0x54)
 4       2      Container format version (u16 LE, currently 1)
 6       2      Flags (u16 LE: bit 0 = LZ4 compressed payload)
-8       2      SystemId (u16 LE: 1..=24, 30, 31 active [Phases 1–19], 25..=29, 32..=35 reserved [Phases 20–25])
+8       2      SystemId (u16 LE: 1..=26, 30, 31 active [Phases 1–20], 27..=29, 32..=35 reserved [Phases 21–25])
 10      2      System schema version (u16 LE)
 12      4      Uncompressed payload length (u32 LE)
 16      4      Payload CRC32C checksum (u32 LE, verified before load)
@@ -72,8 +72,8 @@ Offset  Size   Field
 Real-time Rewind is a **mandatory feature across all implemented systems (and all 8/16/32-bit Post-v1 systems)**, engineered to stay strictly within the 2–4 ms / 10 ms / 14 ms Web Worker frame budgets:
 
 - **Adaptive Keyframe + Fastmem Dirty-Page XOR Delta + `lz4`**:
-  - **8/16-bit Systems (NES, MSX, SNES, GBA, GB/GBC, PCE, PC-88, MD, 32X, Mega-CD, SMS, Neo Geo, CPS-1/CPS-2, WonderSwan/Color, NGP/NGPC, Virtual Boy, and planned Wave 2 8/16-bit systems)**: Snapshot stride = **1 frame** (or **1–4 frames** for Mega-CD's ~1 MiB RAM; full guest state is tiny, ~4–256 KiB on 8/16-bit; XOR delta against prior snapshot + `lz4` takes `< 0.15 ms`).
-  - **High-RAM Systems (NDS 4 MiB, PSP 32–64 MiB, PS1, X68000/X68030, PC-9801/PC-9821, N64 4–8 MiB, Dreamcast 26 MiB, Saturn, IBM PC/MS-DOS, Fujitsu FM Towns, and planned Amiga)**: Snapshot stride = **4–10 frames** (configurable per system). Rather than scanning all 32–64 MiB every keyframe, `Machine::take_dirty_pages()` reads the Fastmem 4 KiB write-watch bitset so the Rewind engine XOR-deltas and `lz4`-compresses **only modified 4 KiB pages** (`< 0.8 ms` per keyframe).
+  - **8/16-bit Systems (NES, MSX, SNES, GBA, GB/GBC, PCE, PC-88, MD, 32X, Mega-CD, SMS, Neo Geo, CPS-1/CPS-2, WonderSwan/Color, NGP/NGPC, Virtual Boy, Commodore 64, and planned Wave 2 8/16-bit systems)**: Snapshot stride = **1 frame** (or **1–4 frames** for Mega-CD's ~1 MiB RAM; full guest state is tiny, ~4–256 KiB on 8/16-bit; XOR delta against prior snapshot + `lz4` takes `< 0.15 ms`).
+  - **High-RAM Systems (NDS 4 MiB, PSP 32–64 MiB, PS1, X68000/X68030, PC-9801/PC-9821, N64 4–8 MiB, Dreamcast 26 MiB, Saturn, IBM PC/MS-DOS, Fujitsu FM Towns, and Commodore Amiga 500/1200)**: Snapshot stride = **4–10 frames** (configurable per system; adaptive 1–4 on A500 / 4–6 on A1200 AGA). Rather than scanning all 32–64 MiB every keyframe, `Machine::take_dirty_pages()` reads the Fastmem 4 KiB write-watch bitset so the Rewind engine XOR-deltas and `lz4`-compresses **only modified 4 KiB pages** (`< 0.8 ms` per keyframe).
   - When rewinding smoothly frame-by-frame between 4–10-frame keyframes, the engine restores the prior keyframe and micro-replays the intermediate recorded `InputFrame`s headlessly (skipping video presentation for skipped sub-frames).
 - **Bounded Memory Cap**: Fixed ring buffer defaulting to **64 MiB** in `wasm32` (user-adjustable and toggleable On/Off in Web UI; oldest frames evict cleanly in FIFO order).
 - **Wave 3 High-RAM Rewind Policy (Phase 22–25)**:
@@ -93,7 +93,7 @@ Offset  Size   Field
 0       4      Magic bytes: b"WMOV" (0x57, 0x4D, 0x4F, 0x56)
 4       2      Format version (u16 LE: 1 = legacy 64B InputFrame, 2 = canonical 128B 4P InputFrame from Phase 4.5+)
 6       2      Flags (u16 LE: bit 0 = embeds initial .wstate, bit 1 = active cheats present)
-8       2      SystemId (u16 LE: 1..=24, 30, 31 active [Phases 1–19], 25..=29, 32..=35 reserved [Phases 20–25])
+8       2      SystemId (u16 LE: 1..=26, 30, 31 active [Phases 1–20], 27..=29, 32..=35 reserved [Phases 21–25])
 10      2      Reserved (0)
 12      32     Media fingerprint (SHA-256)
 44      32     Firmware fingerprint (SHA-256, all zeros if HLE/none)

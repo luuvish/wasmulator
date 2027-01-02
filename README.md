@@ -3,10 +3,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/Rust-1.97%2B-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
 [![WASM simd128](https://img.shields.io/badge/WASM-simd128-654FF0.svg?logo=webassembly&logoColor=white)](apps/web/package.json)
-[![Systems: 26 Ready / 35 Planned](https://img.shields.io/badge/Systems-26%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
+[![Systems: 28 Ready / 35 Planned](https://img.shields.io/badge/Systems-28%20Ready%20%2F%2035%20Planned-brightgreen.svg)](#supported-systems)
 [![Clean-Room](https://img.shields.io/badge/Policy-Clean--Room-0f766e.svg)](docs/compliance/clean-room.md)
 
-**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.** Run 26 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
+**Clean-room, MIT-licensed, performance-first multi-system emulation platform in Rust.** Run 28 classic consoles, handhelds, and computers in the browser via `wasm32 + simd128`, natively in your terminal, or at 64-bit native speed via the optional Local Native Server.
 
 [Features](#features) · [Supported Systems](#supported-systems) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#verification) · [Documentation](#documentation) · [한국어](#한국어-요약)
 
@@ -25,7 +25,7 @@
 
 ## Supported Systems
 
-**26 of 35** system engines are implemented and verified across `wasm32 + simd128`, native CLI/TUI, and the Local Native Server:
+**28 of 35** system engines are implemented and verified across `wasm32 + simd128`, native CLI/TUI, and the Local Native Server:
 
 | System | Slug | Key Hardware & Features | Firmware / BIOS | Spec |
 | --- | :---: | --- | --- | :---: |
@@ -55,12 +55,14 @@
 | **IBM PC / MS-DOS** | `dos` | Clean-room x86 (8086/286/386DX + x87, `jit-wasm` & Cranelift), CGA/EGA/VGA (Mode 13h/X) + SVGA VBE 2.0 + CP437, OPL2/OPL3 + SB16 + PIT, `WCOV` HDD + FDD + MSCDEX CD | HLE BIOS/DOS + opt. `dos-bios`/`dos-vgabios` | [`dos.md`](docs/systems/dos.md) |
 | **Fujitsu FM Towns** | `fmtowns` | 80386DX @ 16/20/33 MHz + x87 (`jit-wasm` & Cranelift), dual-layer CRTC (`640×480`, 16/256/32768 colors) + 1024 sprites, YM2612 + RF5C68 8-ch PCM + CD-DA, `WCOV` SCSI HDD + FDD/CD | HLE + `jis-font` + opt. `fmtowns-sys`/`dos`/`f20`/`fnt` | [`fmtowns.md`](docs/systems/fmtowns.md) |
 | **Sega Mega-CD / Sega CD** | `mcd` | Reused `sys-md` (68000 + Z80 + MD VDP + YM2612/PSG) + Sub 68000 @ 12.5 MHz, ASIC stamp/rotation + Word RAM 1M/2M, RF5C68 8-ch PCM + CD-DA, `.cue`/`.chd`, Internal + Cart BRAM | HLE + opt. `mcd-bios-jp`/`us`/`eu` | [`mcd.md`](docs/systems/mcd.md) |
+| **Commodore 64** | `c64` | MOS 6510 @ 0.985/1.023 MHz (`cpu-6502`), VIC-II 6569/6567R8 (`320×200` / `160×200`, 8 sprites, border open, FLI), MOS 6581/8580 SID (`sound-sid`), dual CIA 6526, `.d64`/`.g64`/`.t64`/`.tap`/`.prg`/EasyFlash `.crt`, 2P + 1351 mouse | HLE Kernal/BASIC + PETSCII + opt. `c64-kernal`/`basic`/`chargen`/`1541` | [`c64.md`](docs/systems/c64.md) |
+| **Commodore Amiga 500/1200** | `amiga` | MC68000 (A500 OCS/ECS) & MC68020 (A1200 AGA) (`cpu-m68k`), Agnus/Alice Copper + 4-ch Blitter, Denise/Lisa (6/8 bitplanes, DPF, EHB, HAM6/HAM8), Paula 4-ch DMA + LED filter, dual CIA 8520, 4× `.adf` + `WCOV` `.hdf` HDD, Bus Mouse + CD32 pad | HLE Kickstart stub + opt. `amiga-kickstart` | [`amiga.md`](docs/systems/amiga.md) |
 
-### Planned Roadmap (9 Remaining Systems — Wave 1 Complete, Wave 2 10/15)
+### Planned Roadmap (7 Remaining Systems — Wave 1 Complete, Wave 2 12/15)
 
 | Track | Count | Planned Systems | Highlights & Target Runtime |
 | --- | :---: | --- | --- |
-| **Wave 2 Classic & Computers** *(Next Up: Phase 20 Commodore 64 & Amiga 500/1200)* | 5 | [C64 (`c64`)](docs/systems/c64.md), [Amiga (`amiga`)](docs/systems/amiga.md), [ColecoVision (`coleco`)](docs/systems/coleco.md), [Atari 2600/7800 (`atari`)](docs/systems/atari.md), [Lynx (`lynx`)](docs/systems/lynx.md) | Reuses Tier 1 silicon (`cpu-m68k`, `cpu-6502`, `cpu-z80`, `sound-sn76489`, `sound-psg`, `WCOV` HDD); introduces clean-room `sound-sid` |
+| **Wave 2 Classic & Computers** *(Next Up: Phase 21 ColecoVision, Atari 2600/7800 & Atari Lynx)* | 3 | [ColecoVision (`coleco`)](docs/systems/coleco.md), [Atari 2600/7800 (`atari`)](docs/systems/atari.md), [Lynx (`lynx`)](docs/systems/lynx.md) | 100% reused Tier 1 silicon (`cpu-6502`, `cpu-z80`, `sound-sn76489`, `sound-psg`); TIA/MARIA/POKEY, Suzy/Mikey TATE LCD & TMS9918A |
 | **Wave 3 Next-Gen 3D** *(Dual `wasm32` + Local Server)* | 4 | [3DS Old+New (`3ds`)](docs/systems/3ds.md), [GameCube (`gc`)](docs/systems/gc.md), [PS2 (`ps2`)](docs/systems/ps2.md), [PS Vita (`vita`)](docs/systems/vita.md) | Dual `wasm32` + 64-bit Local Native Server (`wgpu` + Cranelift JIT, 60 fps gate); decrypted dumps only (zero 3DS AES/boot9 or Vita F00D keys) |
 
 **Explicit Non-Goals**: PlayStation 3, Nintendo Switch, and Nintendo Wii are explicitly out of scope. See [`docs/PLAN.md`](docs/PLAN.md) and [`docs/systems/README.md`](docs/systems/README.md).
@@ -81,7 +83,7 @@
 # Install dev tooling (Vite + TypeScript; zero runtime dependencies)
 npm --prefix apps/web install
 
-# Build any implemented engine (nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64, dc, saturn, 32x, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd)
+# Build any implemented engine (nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, sms, x68k, pc98, n64, dc, saturn, 32x, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd, c64, amiga)
 npm --prefix apps/web run build:wasm:nes
 npm --prefix apps/web run build:wasm:psp
 
@@ -121,14 +123,14 @@ cargo run --release -p wasmulator-cli -- bench --system gba --media test.gba --f
 cargo run --release -p wasmulator-cli -- debug --system psx --media demo.psexe --gdb 127.0.0.1:2345
 ```
 
-- Mount optional user-supplied local firmware via `--firmware <slot>=<path>` (e.g. `gba-bios`, `psx-bios`, `pce-syscard`, `x68k-ipl`, `pc98-bios`, `dc-bios`, `saturn-bios`, `32x-g`/`32x-m`/`32x-s`, `neogeo-bios`, `ws-boot`, `ngp-bios`, `dos-bios`, `fmtowns-sys`, `mcd-bios-jp`/`us`/`eu`).
+- Mount optional user-supplied local firmware via `--firmware <slot>=<path>` (e.g. `gba-bios`, `psx-bios`, `pce-syscard`, `x68k-ipl`, `pc98-bios`, `dc-bios`, `saturn-bios`, `32x-g`/`32x-m`/`32x-s`, `neogeo-bios`, `ws-boot`, `ngp-bios`, `dos-bios`, `fmtowns-sys`, `mcd-bios-jp`/`us`/`eu`, `c64-kernal`, `amiga-kickstart`).
 - Compile a single-system CLI rapidly with `--no-default-features --features sys-nes`.
 
 ---
 
 ## Architecture
 
-**73 Rust workspace crates** across **4 acyclic tiers** + **3 apps** with clean `wasm <-> native` symmetry:
+**76 Rust workspace crates** across **4 acyclic tiers** + **3 apps** with clean `wasm <-> native` symmetry:
 
 ```text
 +----------------------------------------------------------------------------+
@@ -149,27 +151,27 @@ cargo run --release -p wasmulator-cli -- debug --system psx --media demo.psexe -
           |                   +----v--------v---------------------v----------+
           |                   | Tier 3: Native Host Stack (crates/host/, 4)  |
 [Browser: wasm32 + simd128]   |  - server         WS/HTTP, auth, video/audio |
- core/wasm-abi + jit-wasm     |  - engine         26-sys factory & 0-copy IO |
+ core/wasm-abi + jit-wasm     |  - engine         28-sys factory & 0-copy IO |
           |                   |  - renderer-wgpu  standalone Metal/Vk/DX12   |
           |                   |  - server-napi    thin napi-rs FFI bindings  |
           |                   +----------------------+-----------------------+
           |                                          | 64-bit native
           |                                          | + core/jit-native
 +---------v------------------------------------------v-----------------------+
-| Tier 2: System Engines (crates/systems/ -- 26 implemented / 35 planned)    |
+| Tier 2: System Engines (crates/systems/ -- 28 implemented / 35 planned)    |
 |  sys-nes, sys-msx, sys-snes, sys-nds, sys-psp, sys-gba, sys-gb, sys-psx,   |
 |  sys-pce, sys-pc88, sys-md, sys-32x, sys-mcd, sys-sms, sys-x68k, sys-pc98, |
 |  sys-n64, sys-dc, sys-saturn, sys-neogeo, sys-cps, sys-ws, sys-ngp,        |
-|  sys-vb, sys-dos, sys-fmtowns                                              |
+|  sys-vb, sys-dos, sys-fmtowns, sys-c64, sys-amiga                          |
 +-------------------------------------+--------------------------------------+
                                       | static Rust deps (zero dyn in loops)
 +-------------------------------------v--------------------------------------+
-| Tier 1: Reusable Silicon & Media (crates/chips/ -- 37 crates)              |
+| Tier 1: Reusable Silicon & Media (crates/chips/ -- 38 crates)              |
 |  - 16 CPUs : 6502, z80, 65816, spc700, arm, mips-allegrex, sm83,           |
 |              mips-r3000a, huc6280, m68k, x86, mips-vr4300i, sh4, sh2,      |
 |              tlcs900h, v810                                                |
-|  - 13 Sound: psg, opll, y8950, opl4, opn, opm, psp, psx-spu, sn76489,      |
-|              aica, scsp, okim6295, rf5c68                                  |
+|  - 14 Sound: psg, opll, y8950, opl4, opn, opm, psp, psx-spu, sn76489,      |
+|              aica, scsp, okim6295, rf5c68, sid                             |
 |  -  8 Media: cdrom-drive, fdc-disk, jis-font, snes-coproc, psp-ge,         |
 |              n64-rcp, dc-pvr2, saturn-vdp                                  |
 +-------------------------------------+--------------------------------------+
@@ -189,7 +191,7 @@ Dependencies flow strictly downward (`Tier 4 -> Tier 3 -> Tier 2 -> Tier 1 -> Ti
 Three-tier clean-room testing and compliance pipeline ([`docs/architecture/04-verification-and-oracle.md`](docs/architecture/04-verification-and-oracle.md)):
 
 1. **Tier 1 — Silicon & JIT Parity**: Isolated CPU/chip tests against SHA-256-pinned open vectors (`SingleStepTests`, `z80test`, etc.) and bit-exact Stage 1 IR ↔ Stage 2A `jit-wasm` / Stage 2B Cranelift parity.
-2. **Tier 2 — Declarative Suites & Dual-Host Conformance**: 26 per-system manifests (`tests/suites/*.toml`) checking SaveState, Rewind, and `wasm32` ↔ native determinism, plus side-by-side `LocalServerProtocol v1` conformance across `wasmulator serve` and `@wasmulator/server`.
+2. **Tier 2 — Declarative Suites & Dual-Host Conformance**: 28 per-system manifests (`tests/suites/*.toml`) checking SaveState, Rewind, and `wasm32` ↔ native determinism, plus side-by-side `LocalServerProtocol v1` conformance across `wasmulator serve` and `@wasmulator/server`.
 3. **Tier 3 — Black-Box Oracle Diff & Compliance**: Local `wasmulator compare` diffs (pixel bit-exact for 2D; `GpuCommandBuffer` + PSNR for 3D) and automated repo hygiene checks.
 
 ```bash
@@ -241,8 +243,8 @@ npm --prefix apps/web run typecheck && npm --prefix apps/web test
 ## 한국어 요약
 
 - **개요**: **wasmulator**는 **MIT 라이선스**와 **엄격한 클린룸 원칙** 아래 Rust로 개발하는 성능 우선 멀티 시스템 에뮬레이션 플랫폼입니다.
-- **4-Tier 아키텍처**: **73개 Rust 크레이트**(`crates/core` 5, `crates/chips` 37, `crates/systems` 26, `crates/host` 4, `apps/cli` 1)와 **3개 앱**(`apps/web`, `apps/cli`, `apps/server`)으로 구성되어 브라우저 `wasm32 + simd128`과 64비트 네이티브 실행이 대칭 동작합니다.
-- **지원 기종 (26종 구현 / 35종 계획 — Wave 1 완료 · Wave 2 10/15)**: `NES`, `MSX1/2/2+`, `SNES`, `NDS`, `PSP`, `GBA`, `GB/GBC`, `PS1`, `PC Engine/SGX/CD²`, `PC-8801`, `Mega Drive`, `SMS/GG/SG-1000`, `Sharp X68000/X68030`, `PC-9801/PC-9821`, `Nintendo 64`, `Sega Dreamcast`, `Sega Saturn`, `Sega 32X`, `SNK Neo Geo (AES/MVS)`, `Capcom CPS-1/CPS-2`, `WonderSwan/Color`, `Neo Geo Pocket/Color`, `Nintendo Virtual Boy`, `IBM PC/MS-DOS`, `Fujitsu FM Towns`, `Sega Mega-CD/Sega CD` 26종(v1 5/5 + Wave 1 11/11 + Wave 2 10/15)이 완료되었으며, 다음 예정은 Wave 2 Phase 20 `Commodore 64`·`Commodore Amiga 500/1200`을 포함한 잔여 9종입니다. *(PlayStation 3, Nintendo Switch, Nintendo Wii는 명시적 비목표)*
+- **4-Tier 아키텍처**: **76개 Rust 크레이트**(`crates/core` 5, `crates/chips` 38, `crates/systems` 28, `crates/host` 4, `apps/cli` 1)와 **3개 앱**(`apps/web`, `apps/cli`, `apps/server`)으로 구성되어 브라우저 `wasm32 + simd128`과 64비트 네이티브 실행이 대칭 동작합니다.
+- **지원 기종 (28종 구현 / 35종 계획 — Wave 1 완료 · Wave 2 12/15)**: `NES`, `MSX1/2/2+`, `SNES`, `NDS`, `PSP`, `GBA`, `GB/GBC`, `PS1`, `PC Engine/SGX/CD²`, `PC-8801`, `Mega Drive`, `SMS/GG/SG-1000`, `Sharp X68000/X68030`, `PC-9801/PC-9821`, `Nintendo 64`, `Sega Dreamcast`, `Sega Saturn`, `Sega 32X`, `SNK Neo Geo (AES/MVS)`, `Capcom CPS-1/CPS-2`, `WonderSwan/Color`, `Neo Geo Pocket/Color`, `Nintendo Virtual Boy`, `IBM PC/MS-DOS`, `Fujitsu FM Towns`, `Sega Mega-CD/Sega CD`, `Commodore 64`, `Commodore Amiga 500/1200` 28종(v1 5/5 + Wave 1 11/11 + Wave 2 12/15)이 완료되었으며, 다음 예정은 Wave 2 Phase 21 `ColecoVision`·`Atari 2600/7800`·`Atari Lynx`를 포함한 잔여 7종입니다. *(PlayStation 3, Nintendo Switch, Nintendo Wii는 명시적 비목표)*
 - **핵심 기능 & 로컬 서버**: WebGPU/WebGL2 `1×–4×` 3D, 2-백엔드 JIT(`jit-wasm` + Cranelift `jit-native`), 독립 `wgpu` 및 이중 로컬 서버(`wasmulator serve` & `npx @wasmulator/server`), 48 kHz Sinc DRC, 실시간 Rewind, `.wstate`/`.wmov`, CoW `WCOV` HDD, 한국어 2벌식 키보드, 풀 터미널 TUI 및 GDB 스텁을 지원합니다.
 - **저작권·보안 원칙**: 상용 ROM/BIOS 및 암호화 키(Kirk, Blowfish, CPS-2/Kabuki XOR, Neo Geo, 3DS AES/boot9, Vita F00D 등)를 일절 포함하지 않으며, 로컬 서버는 `127.0.0.1` 루프백·일회용 128비트 토큰·`Host`/`Origin` 허용 목록·격리 디렉터리로 보호됩니다.
 

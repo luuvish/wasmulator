@@ -65,7 +65,7 @@ jobs:
           import sys
 
           # Single declarative source of truth for all implemented system engines.
-          # Adding Phases 20-25 requires adding only one entry here.
+          # Adding Phases 21-25 requires adding only one entry here.
           SYSTEM_CATALOG = [
               {
                   "id": "nes",
@@ -1139,6 +1139,75 @@ jobs:
                   "test_env": {},
                   "pre_test_commands": [],
               },
+              {
+                  "id": "c64",
+                  "label": "Commodore 64",
+                  "crate": "wasmulator-c64",
+                  "crate_path": "crates/systems/sys-c64",
+                  "feature": "sys-c64",
+                  "wasm_name": "wasmulator-c64.wasm",
+                  "wasm_artifact": "wasmulator-c64-wasm",
+                  "max_gzip_bytes": 409600,
+                  "suite_manifest": "tests/suites/c64.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 985248.0 / (63.0 * 312.0),
+                  "min_realtime_x": 20,
+                  # External permissive Commodore 64 suites (`cc65` / `dramscope` / PD Lorenz clean-room tests)
+                  # are documented for source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/c64.toml run offline via clean-room HLE Kernal/BASIC + PETSCII font.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-6502",
+                      "wasmulator-sound-sid",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-6502",
+                      "crates/chips/sound-sid",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-6502",
+                      "wasmulator-sound-sid",
+                      "wasmulator-c64",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
+              {
+                  "id": "amiga",
+                  "label": "Commodore Amiga 500/1200",
+                  "crate": "wasmulator-amiga",
+                  "crate_path": "crates/systems/sys-amiga",
+                  "feature": "sys-amiga",
+                  "wasm_name": "wasmulator-amiga.wasm",
+                  "wasm_artifact": "wasmulator-amiga-wasm",
+                  "max_gzip_bytes": 768000,
+                  "suite_manifest": "tests/suites/amiga.toml",
+                  "bench_media": "",
+                  "bench_bios_args": [],
+                  "bench_frames": 1200,
+                  "bench_warmup": 120,
+                  "native_fps": 50.0,
+                  "min_realtime_x": 10,
+                  # External permissive Commodore Amiga suites (`Amiga-Stuff` ATK / `png2amiga` / `reasm-m68k`)
+                  # are documented for source builds in tests/fetch-suites.toml; required Tier 2 cases in
+                  # tests/suites/amiga.toml run offline via clean-room HLE Kickstart boot stub.
+                  "fetch_system": "",
+                  "chip_crates": [
+                      "wasmulator-cpu-m68k",
+                  ],
+                  "chip_dirs": [
+                      "crates/chips/cpu-m68k",
+                  ],
+                  "release_test_crates": [
+                      "wasmulator-cpu-m68k",
+                      "wasmulator-amiga",
+                  ],
+                  "test_env": {},
+                  "pre_test_commands": [],
+              },
           ]
 
           SYSTEM_EXTRA_PATH_PATTERNS = {
@@ -1185,6 +1254,17 @@ jobs:
                   "crates/systems/sys-md/*",
                   "apps/web/src/worker/mcd-control.ts",
               ),
+              "c64": (
+                  "crates/chips/cpu-6502/*",
+                  "crates/chips/sound-sid/*",
+                  "apps/web/src/worker/c64-control.ts",
+                  "apps/web/src/input/c64-keyboard.ts",
+              ),
+              "amiga": (
+                  "crates/chips/cpu-m68k/*",
+                  "apps/web/src/worker/amiga-control.ts",
+                  "apps/web/src/input/amiga-keyboard.ts",
+              ),
           }
 
           SHARED_EXACT = {
@@ -1224,6 +1304,9 @@ jobs:
               "crates/chips/cpu-x86/",
               "crates/systems/sys-dos/",
               "crates/systems/sys-fmtowns/",
+              "crates/chips/sound-sid/",
+              "crates/systems/sys-c64/",
+              "crates/systems/sys-amiga/",
               "apps/web/src/server/",
           )
 

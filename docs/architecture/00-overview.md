@@ -23,7 +23,7 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
                                 |     +-----------------------v-----------------------+
                                 |     | Tier 3: Native Host Stack (crates/host/*, 4)  |
                                 |     |  - host/engine (wasmulator-native-engine):    |
-                                |     |    Shared 26-35 system factory, Cranelift     |
+                                |     |    Shared 28-35 system factory, Cranelift     |
                                 |     |    wiring, 0-copy OS File/Save storage,       |
                                 |     |    256-512 MiB Rewind (zero wgpu/net deps)    |
                                 |     |  - host/renderer-wgpu (wasmulator-renderer-   |
@@ -38,16 +38,16 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
                                 |     +-----------------------+-----------------------+
                                 |                             |
 +-------------------------------v-----------------------------v---------------+
-| Tier 2: System Engines (crates/systems/sys-* — 26 impl. / 35 planned)       |
+| Tier 2: System Engines (crates/systems/sys-* — 28 impl. / 35 planned)       |
 |  - Independent per-system cores -> 35 single-target wasm32+simd128 modules  |
-|    (26 implemented in Phases 1–19 [Wave 1 11/11 + Wave 2 10/15] + 9 planned |
-|    in Phases 20–25: Wave 2 remaining, Wave 3 Next-Gen 3D)                   |
+|    (28 implemented in Phases 1–20 [Wave 1 11/11 + Wave 2 12/15] + 7 planned |
+|    in Phases 21–25: Wave 2 remaining, Wave 3 Next-Gen 3D)                   |
 |  - Static-dispatch internal buses, Fastmem page tables (with Dirty-Page     |
 |    tracking) & EventScheduler (zero dyn in hot loops)                       |
 +--------------------------------------+--------------------------------------+
                                        |  direct static Rust crate dependencies
 +--------------------------------------v--------------------------------------+
-| Tier 1: Reusable Silicon / Chip Crates (crates/chips/* — 37 implemented)    |
+| Tier 1: Reusable Silicon / Chip Crates (crates/chips/* — 38 implemented)    |
 |  - Pure, no_std-compatible Rust chip implementations                        |
 |  - CPUs: cpu-6502, cpu-z80, cpu-65816, cpu-spc700, cpu-arm (v4T/v5TE;       |
 |    planned v6K/v7-A), cpu-mips-allegrex, cpu-sm83, cpu-mips-r3000a,         |
@@ -55,8 +55,8 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 |    cpu-tlcs900h, cpu-v810; planned cpu-ppc, cpu-mips-ee (BlockExecutor)     |
 |  - Sound/GPU/IO: sound-psg, sound-opll, sound-y8950, sound-opl4, sound-psp, |
 |    sound-psx-spu, sound-opn, sound-sn76489, sound-opm, sound-aica,          |
-|    sound-scsp, sound-okim6295, sound-rf5c68, psp-ge, n64-rcp, dc-pvr2,      |
-|    saturn-vdp, snes-coproc, jis-font, cdrom-drive, fdc-disk; planned sid    |
+|    sound-scsp, sound-okim6295, sound-rf5c68, sound-sid, psp-ge, n64-rcp,    |
+|    dc-pvr2, saturn-vdp, snes-coproc, jis-font, cdrom-drive, fdc-disk        |
 +--------------------------------------+--------------------------------------+
                                        |  pure platform contracts & runtime primitives
 +--------------------------------------v--------------------------------------+
@@ -74,7 +74,7 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 ### Boundary Rules & `wasm ↔ native` Symmetry
 - **Strict Acyclic Dependency Flow (`Tier 4 → Tier 3 → Tier 2 → Tier 1 → Tier 0`)**:
   - `crates/host/renderer-wgpu` depends **only** on `crates/core/api` (plus `wgpu`/`pollster`/`bytemuck`/`serde`) — zero `systems/*`, `host/engine`, or networking dependencies, keeping it reusable by `host/server`, future CLI GPU oracles, and future desktop GUIs.
-  - `crates/host/engine` centralizes the native 26–35 system factory, Cranelift wiring, 0-copy OS file/save storage, and 256–512 MiB Rewind with **zero** `wgpu` or networking dependencies, shared cleanly by both `apps/cli` and `crates/host/server`.
+  - `crates/host/engine` centralizes the native 28–35 system factory, Cranelift wiring, 0-copy OS file/save storage, and 256–512 MiB Rewind with **zero** `wgpu` or networking dependencies, shared cleanly by both `apps/cli` and `crates/host/server`.
   - `crates/host/server` composes `host/engine` + `host/renderer-wgpu` under `#![forbid(unsafe_code)]`, while `crates/host/server-napi` is a thin `napi-rs` FFI wrapper over `host/server`.
 - **Clean `wasm ↔ native` Boundary Symmetry (`core/wasm-abi` + `core/jit-wasm` ↔ `host/*` + `core/jit-native`)**:
   - In pure browser mode, **Hybrid ABI** (`crates/core/wasm-abi`: `wasm-bindgen` for lifecycle, metadata, and UI controls; **Raw Linear Memory pointer views** for hot per-frame `InputFrame`, 2D pixels, 48 kHz audio, 3D `GpuCommandBuffer`, and sync `BlockStorage` transfers) eliminates serialization overhead, paired with Stage 2A `crates/core/jit-wasm`.
@@ -87,14 +87,14 @@ Multi-system emulator platforms fail when they either (a) duplicate platform plu
 
 ```text
 wasmulator/
-├── Cargo.toml                         # Cargo workspace (73 Rust crates: 5 core/* + 37 chips/* + 26 systems/* + 4 host/* + apps/cli)
+├── Cargo.toml                         # Cargo workspace (76 Rust crates: 5 core/* + 38 chips/* + 28 systems/* + 4 host/* + apps/cli)
 ├── deny.toml                          # cargo-deny MIT-compatible license & advisory gate
 ├── docs/                              # Authoritative specs & compliance docs
 ├── packaging/
 │   └── homebrew/wasmulator.rb         # [Phase 5.5] MIT Homebrew formula template for wasmulator CLI & local server
 ├── tests/
 │   ├── fetch-suites.toml              # Pinned URL + license + SHA-256 open test manifest
-│   └── suites/                        # Per-system open test manifests (26 implemented: nes..fmtowns + 32x + mcd; metadata/hashes only)
+│   └── suites/                        # Per-system open test manifests (28 implemented: nes..amiga + 32x + mcd; metadata/hashes only)
 ├── tools/compliance/                  # Pre-commit & CI hygiene checks
 ├── crates/
 │   ├── core/                          # Tier 0 — Core Platform (5 crates, all implemented)
@@ -104,8 +104,8 @@ wasmulator/
 │   │   ├── wasm-abi/                  # [wasmulator-wasm-abi] Hybrid ABI (wasm-bindgen + raw linear-memory exports)
 │   │   ├── jit-wasm/                  # [wasmulator-jit-wasm — Phase 5/13/14/15/16/19] Shared ISA-agnostic IR -> dynamic WASM-JIT emitter
 │   │   └── jit-native/                # [wasmulator-jit-native — Phase 5.5/14/15/16/19] Cranelift (Apache-2.0 WITH LLVM-exception) ARM64/x86-64 JIT
-│   ├── chips/                         # Tier 1 — Reusable Silicon (37 implemented P1–19 + 3 planned P20–25)
-│   │   ├── cpu-6502/                  # [Implemented — P1] NES (2A03); planned C64 (6510), Atari 2600/7800, Lynx (65SC02)
+│   ├── chips/                         # Tier 1 — Reusable Silicon (38 implemented P1–20 + 2 planned P23–24)
+│   │   ├── cpu-6502/                  # [Implemented — P1/20] NES (2A03), C64 (MOS 6510) [P20]; planned Atari 2600/7800, Lynx (65SC02)
 │   │   ├── cpu-z80/                   # [Implemented — P2] MSX, PC-8801, MD, 32X [P16], SMS/GG/SG-1000, Neo Geo & CPS [P17], NGP [P18], MCD [P19]; planned Coleco
 │   │   ├── cpu-65816/                 # [Implemented — P3] SNES Main CPU + SA-1 coprocessor
 │   │   ├── cpu-spc700/                # [Implemented — P3] SNES Audio CPU + S-DSP
@@ -115,7 +115,7 @@ wasmulator/
 │   │   ├── cpu-sm83/                  # [Implemented — P7] GB / GBC
 │   │   ├── cpu-mips-r3000a/           # [Implemented — P8] PS1 R3000A + GTE; planned reuse as PS2 IOP [P24]
 │   │   ├── cpu-huc6280/               # [Implemented — P9] PC Engine / SuperGrafx
-│   │   ├── cpu-m68k/                  # [Implemented — P11–12] MD [P11], X68k/X68030 (68030+FPU) [P12], 32X & Saturn SCSP [P16], Neo Geo & CPS [P17], MCD [P19]; planned Amiga
+│   │   ├── cpu-m68k/                  # [Implemented — P11–12/20] MD [P11], X68k/X68030 (68030+FPU) [P12], 32X & Saturn SCSP [P16], Neo Geo & CPS [P17], MCD [P19], Amiga 500/1200 (68000+68020) [P20]
 │   │   ├── cpu-x86/                   # [Implemented — P13/19] PC-9801/9821 (V30/286/386DX+x87), WS (V30MZ) [P18], DOS & FM Towns (8086–386DX+x87 + core/jit-wasm & core/jit-native) [P19]
 │   │   ├── cpu-mips-vr4300i/          # [Implemented — P14] Nintendo 64 MIPS III 64-bit (+ COP0 TLB + COP1 FPU + core/jit-wasm & core/jit-native)
 │   │   ├── cpu-sh4/                   # [Implemented — P15] Sega Dreamcast Hitachi SH-4 @ 200 MHz (+ SIMD FPU + Store Queues + UTLB + core/jit-wasm & core/jit-native)
@@ -137,7 +137,7 @@ wasmulator/
 │   │   ├── sound-scsp/                # [Implemented — P16] Sega Saturn Yamaha YMF292-F SCSP 32-slot FM/PCM/DSP + 512 KiB Sound RAM (reusing cpu-m68k 68EC000)
 │   │   ├── sound-okim6295/            # [Implemented — P17] OKI MSM6295 4-ch 4-bit ADPCM voice synthesizer (Capcom CPS-1 / CPS-2)
 │   │   ├── sound-rf5c68/              # [Implemented — P19] Ricoh RF5C68 / RF5C164 8-ch PCM (Fujitsu FM Towns & Sega Mega-CD)
-│   │   ├── sound-sid/                 # [Planned — Phase 20] MOS 6581 / 8580 SID analog multimode filter (Commodore 64)
+│   │   ├── sound-sid/                 # [Implemented — P20] MOS 6581 / 8580 SID analog multimode filter (Commodore 64)
 │   │   ├── fdc-disk/                  # [Implemented — P2/10/19] WD2793 / TC8566 (MSX) + μPD765A (PC-88, X68k, PC-98, DOS & FM Towns [P19])
 │   │   ├── jis-font/                  # [Implemented — P10/19] Compressed PD/MIT/CC0 16x16 JIS Kanji bitmap table (PC-88, X68k, PC-98, FM Towns [P19])
 │   │   ├── snes-coproc/               # [Implemented — P3] SNES expansion chips (DSP-1..4, SuperFX, Cx4, S-DD1, OBC1)
@@ -146,11 +146,11 @@ wasmulator/
 │   │   ├── dc-pvr2/                   # [Implemented — P15] Sega Dreamcast PowerVR2 CLX2 Tile Accelerator, 8 MiB VRAM, WGP1 SHADER_DC_PVR2 OIT & 2-volume modifier emitter
 │   │   ├── saturn-vdp/                # [Implemented — P16] Sega Saturn VDP1 quad/sprite rasterizer, VDP2 NBG0-3/RBG0-1 compositor & WGP1 SHADER_SATURN_VDP1 emitter
 │   │   └── cdrom-drive/               # [Implemented — P8/19] Pure-Rust MIT/Apache-2.0 .cue/.bin/.gdi/.chd/CD-DA/XA (PS1, PCE-CD, DC GD-ROM, Saturn CD Block [P16], DOS, FM Towns & Mega-CD [P19]; planned PS2)
-│   ├── systems/                       # Tier 2 — Independent System Engines (26 implemented + 9 planned = 35)
-│   │   ├── sys-nes/ .. sys-fmtowns/, sys-32x/, sys-mcd/  # 26 implemented (Phases 1–19 [Wave 1 11/11 + Wave 2 10/15]: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, mcd, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns)
-│   │   └── sys-c64/ .. sys-vita/      # 9 planned (Phases 20–25: Wave 2 remaining 5 + Wave 3 4) -> 35 total .wasm modules
+│   ├── systems/                       # Tier 2 — Independent System Engines (28 implemented + 7 planned = 35)
+│   │   ├── sys-nes/ .. sys-amiga/, sys-32x/, sys-mcd/  # 28 implemented (Phases 1–20 [Wave 1 11/11 + Wave 2 12/15]: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, mcd, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, c64, amiga)
+│   │   └── sys-coleco/ .. sys-vita/   # 7 planned (Phases 21–25: Wave 2 remaining 3 + Wave 3 4) -> 35 total .wasm modules
 │   └── host/                          # Tier 3 — Decoupled Native Host Stack (4 crates, Phase 5.5)
-│       ├── engine/                    # [wasmulator-native-engine] Shared 26–35 native system factory, Cranelift wiring, 0-copy OS File/Save storage, 256–512 MiB Rewind
+│       ├── engine/                    # [wasmulator-native-engine] Shared 28–35 native system factory, Cranelift wiring, 0-copy OS File/Save storage, 256–512 MiB Rewind
 │       ├── renderer-wgpu/             # [wasmulator-renderer-wgpu] Standalone pure wgpu Metal/Vulkan/DX12 2D/3D (WGP1, incl. SHADER_N64_RDP, SHADER_DC_PVR2 OIT/MV & SHADER_SATURN_VDP1) renderer (depends ONLY on core/api)
 │       ├── server/                    # [wasmulator-local-server] 127.0.0.1 WS/HTTP + security + --serve-web + adaptive Raw/LZ4 & WebCodecs transport (LocalServerProtocol v1)
 │       └── server-napi/               # [wasmulator-server-napi] Thin napi-rs .node FFI bindings over host/server
@@ -277,7 +277,7 @@ Users who want native 64-bit speed, **Cranelift JIT** (`crates/core/jit-native`)
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  Tier 3: crates/host/*                                                     │
 │   ├─ host/engine (wasmulator-native-engine): Native 64-bit Machine         │
-│   │  factory (26–35 sys-*) + Stage 2B Cranelift JIT (core/jit-native,      │
+│   │  factory (28–35 sys-*) + Stage 2B Cranelift JIT (core/jit-native,      │
 │   │  ARM64 / x86-64) + 0-copy std::fs::File storage + 256–512 MiB Rewind   │
 │   ├─ host/renderer-wgpu (wasmulator-renderer-wgpu): Standalone unified     │
 │   │  Host wgpu Renderer (Metal / Vulkan / DX12) for ALL systems            │

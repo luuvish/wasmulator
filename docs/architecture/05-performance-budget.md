@@ -16,7 +16,7 @@ Target baseline hardware: mid-range modern desktop/laptop (e.g., Apple M-series 
 | **NDS** | **≤ 10.0 ms** | 14.0 ms | ≥ 5× realtime (≥ 300 FPS) | ≤ 1.2 MiB |
 | **PSP** | **≤ 14.0 ms** | 16.0 ms | ≥ 3× realtime (≥ 180 FPS) | ≤ 1.5 MiB |
 
-### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21; Phases 6–19 [Wave 1 11/11 + Wave 2 10/15] Implemented, Phases 20–21 [Wave 2 Remaining] Planned)
+### Post-v1 Wave 1 & Wave 2 Budgets (Phase 6 – Phase 21; Phases 6–20 [Wave 1 11/11 + Wave 2 12/15] Implemented, Phase 21 [Wave 2 Remaining] Planned)
 
 | Phase | System | Worker Frame Budget (Target) | Hard Ceiling (60fps) | CLI Native Headless Target | Max Gzipped `.wasm` Budget |
 | :---: | --- | ---: | ---: | ---: | ---: |
