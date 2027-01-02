@@ -1249,6 +1249,12 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
       return "Supports Neo Geo Pocket TLCS-900H Main RAM ($004000–$006FFF / $0000–$2FFF) & Z80 Shared Sound RAM ($007000–$007FFF / Z80:0000–0FFF) Raw cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], Z80:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, and ROM:ADDR:VAL[=CMP].";
     case "vb":
       return "Supports Virtual Boy V810 Work RAM ($05000000–$0500FFFF / $0000–$FFFF) & Cart SRAM ($06000000–$0600FFFF / SRAM:ADDR) Raw cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], SRAM:ADDR:VAL[=CMP], 1:ADDR:SIZE:VAL, and ROM:ADDR:VAL[=CMP].";
+    case "dos":
+      return "Supports MS-DOS Conventional & Extended Raw RAM cheats ($00000–$03FFFFFF, up to 64 MiB): ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
+    case "fmtowns":
+      return "Supports FM Towns 386 Main RAM ($00000000–$01FFFFFF, up to 32 MiB) & VRAM (VRAM:ADDR) Raw cheats: ADDR:VAL, ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, ADDR:SIZE:VAL[=CMP], VRAM:ADDR:VAL[=CMP], REGION:ADDR:SIZE:VAL[=CMP], and 8-hex AAAAAAVV.";
+    case "mcd":
+      return "Supports Mega-CD Action Replay / PAR (AAAAAA:VVVV / AAAAAA:VV), Mega Drive Game Genie (XXXX-XXXX), and Raw RAM cheats across Main 68k WRAM ($FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG:ADDR:VAL), Word RAM (WRAM:ADDR:VAL), and Z80 RAM (Z80:ADDR:VAL).";
     default:
       return "Supports Raw (0000:FF), DC CodeBreaker/AR (00/01/02/03/04/0C-0E), N64 GameShark/PAR (80/81/A0/A1/D0-D3/50), MD Game Genie (XXXX-XXXX), MD PAR (FF0000:0099), SMS/GG Game Genie & PAR (00C000-FF), PSX GameShark, GBA GameShark/AR, GB/GBC Game Genie & GameShark, PSP CWCheat, ARDS, Pro Action Replay, and NES Game Genie.";
   }
@@ -1299,6 +1305,12 @@ export function getCheatPlaceholder(systemSlug?: SystemSlug): string {
       return "Code (e.g. 004100:99, 0100=99, 004100:2:03E7, Z80:0010:55, ROM:000100:00)";
     case "vb":
       return "Code (e.g. 05000100:99, 0100=99, 05000100:4:000003E7, SRAM:0010:FF)";
+    case "dos":
+      return "Code (e.g. 00100:FF, 00100:2:03E7, 00100000:4:0000FFFF, 00100=99)";
+    case "fmtowns":
+      return "Code (e.g. 00010000:FF, 00010000:2:03E7, VRAM:00100:FF, 00100=99)";
+    case "mcd":
+      return "Code (e.g. FF1234:0099, REBT-A6XJ, PRG:001000:FF, WRAM:000100:2:03E7, 0010:99)";
     default:
       return "Code (e.g. 0000:80, REBT-A6XJ, 00C010-99, 80012340 03E7, 02001234 000000FF, SXIOPO)";
   }
@@ -1342,6 +1354,16 @@ export function parseCheatCode(
   }
   if (systemSlug === "vb") {
     return VbCheatDecoder.decode(rawCode, name);
+  }
+  // Phase 19 explicit modes (MS-DOS, FM Towns, Sega Mega-CD)
+  if (systemSlug === "dos") {
+    return DosCheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "fmtowns") {
+    return FmTownsCheatDecoder.decode(rawCode, name);
+  }
+  if (systemSlug === "mcd") {
+    return McdCheatDecoder.decode(rawCode, name);
   }
 
   // PSP CWCheat format: `_L 0x0AAAAAAA 0x000000VV` (type 0=8-bit, 1=16-bit, 2=32-bit RAM write)
@@ -3444,5 +3466,244 @@ export class VbCheatDecoder {
       VbCheatDecoder.resolveRamAddress,
       VbCheatDecoder.resolveSramAddress,
     );
+  }
+}
+
+/**
+ * Clean-room IBM PC / MS-DOS Raw RAM cheat decoder:
+ * - Region 0: Conventional + Extended RAM (`0x00000000..=0x03FFFFFF`, up to 64 MiB)
+ * - Region 1: Video RAM (`VRAM:0x000000..=0x3FFFFF`, up to 4 MiB SVGA VRAM)
+ */
+export class DosCheatDecoder {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a <= 0x03ffffff) {
+      return { regionId: 0, addr: a };
+    }
+    return null;
+  }
+
+  static resolveVramAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a <= 0x3fffff) {
+      return a;
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    return decodeHandheldTwoRegionRawCheat(
+      rawCode,
+      name,
+      "MS-DOS",
+      "VRAM",
+      "0x00000000..=0x03FFFFFF (up to 64 MiB Conventional/Extended RAM)",
+      "0x000000..=0x3FFFFF (up to 4 MiB VGA/SVGA VRAM)",
+      DosCheatDecoder.resolveRamAddress,
+      DosCheatDecoder.resolveVramAddress,
+    );
+  }
+}
+
+/**
+ * Clean-room Fujitsu FM Towns Raw RAM cheat decoder:
+ * - Region 0: 386DX Main RAM (`0x00000000..=0x01FFFFFF`, up to 32 MiB)
+ * - Region 1: Dual-Layer CRTC VRAM (`VRAM:0x00000..=0x7FFFF` or `$80000000..=$8007FFFF`, 512 KiB)
+ */
+export class FmTownsCheatDecoder {
+  static resolveRamAddress(rawAddr: number): { readonly regionId: 0 | 1; readonly addr: number } | null {
+    const a = rawAddr >>> 0;
+    if (a <= 0x01ffffff) {
+      return { regionId: 0, addr: a };
+    }
+    if (a >= 0x80000000 && a <= 0x8007ffff) {
+      return { regionId: 1, addr: (a - 0x80000000) >>> 0 };
+    }
+    return null;
+  }
+
+  static resolveVramAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0x80000000 && a <= 0x8007ffff) {
+      return (a - 0x80000000) >>> 0;
+    }
+    if (a <= 0x7ffff) {
+      return a;
+    }
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    return decodeHandheldTwoRegionRawCheat(
+      rawCode,
+      name,
+      "FM Towns",
+      "VRAM",
+      "0x00000000..=0x01FFFFFF (up to 32 MiB Main RAM) or 0x80000000..=0x8007FFFF (512 KiB VRAM)",
+      "0x00000..=0x7FFFF or 0x80000000..=0x8007FFFF (512 KiB VRAM)",
+      FmTownsCheatDecoder.resolveRamAddress,
+      FmTownsCheatDecoder.resolveVramAddress,
+    );
+  }
+}
+
+/**
+ * Clean-room Sega Mega-CD / Sega CD Action Replay, Game Genie & Multi-Region Raw RAM decoder:
+ * - Action Replay / Pro Action Replay: `AAAAAA:VVVV` / `AAAAAA:VV` (e.g. `FF1234:0099`, `001234:4E71`)
+ * - Mega Drive Game Genie: `XXXX-XXXX`
+ * - Raw RAM regions:
+ *   - Region 0: Main 68k Work RAM (`$FF0000..=$FFFFFF` or `$0000..=$FFFF` -> `$0000..=$FFFF`)
+ *   - Region 1: Sub 68k PRG-RAM (`PRG:ADDR:VAL[=CMP]` or `1:ADDR:SIZE:VAL`, 512 KiB `$00000..=$7FFFF`)
+ *   - Region 2: Shared Word RAM (`WRAM:ADDR:VAL[=CMP]` / `WORD:ADDR:VAL` or `2:ADDR:SIZE:VAL`, 256 KiB `$00000..=$3FFFF`)
+ *   - Region 3: Z80 Sound RAM (`Z80:ADDR:VAL[=CMP]` or `3:ADDR:SIZE:VAL`, 8 KiB `$0000..=$1FFF`)
+ */
+export class McdCheatDecoder {
+  static resolveMainWramAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0xff0000 && a <= 0xffffff) return a & 0xffff;
+    if (a <= 0xffff) return a;
+    return null;
+  }
+
+  static resolvePrgRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a <= 0x7ffff) return a;
+    return null;
+  }
+
+  static resolveWordRamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0x200000 && a <= 0x23ffff) return (a - 0x200000) >>> 0;
+    if (a >= 0x080000 && a <= 0x0bffff) return (a - 0x080000) >>> 0;
+    if (a <= 0x3ffff) return a;
+    return null;
+  }
+
+  static resolveZ80RamAddress(rawAddr: number): number | null {
+    const a = rawAddr >>> 0;
+    if (a >= 0xa00000 && a <= 0xa01fff) return a & 0x1fff;
+    if (a <= 0x1fff) return a;
+    return null;
+  }
+
+  static decode(rawCode: string, name?: string): CheatEntry {
+    const trimmed = rawCode.trim();
+    if (!trimmed) {
+      throw new Error("Mega-CD cheat code cannot be empty");
+    }
+    const cleaned = trimmed.toUpperCase().replace(/\s+/g, "");
+
+    // 1. Pro Action Replay / Action Replay (`AAAAAA:VVVV` or `AAAAAA:VV`, 6-hex address without `=`)
+    if (!cleaned.includes("=") && MdParDecoder.STRICT_RE.test(cleaned)) {
+      return MdParDecoder.decode(rawCode, name);
+    }
+
+    // 2. Named Mega-CD Sub-CPU PRG-RAM (`PRG:...`), Word RAM (`WRAM:...` / `WORD:...`),
+    //    or Z80 RAM (`Z80:...`) prefix
+    const upper = trimmed.toUpperCase();
+    const colonIdx = upper.indexOf(":");
+    if (colonIdx > 0) {
+      const prefix = upper.slice(0, colonIdx).trim();
+      const rest = trimmed.slice(colonIdx + 1).trim();
+      if (prefix === "PRG" || prefix === "WRAM" || prefix === "WORD" || prefix === "Z80") {
+        const regionId = prefix === "PRG" ? 1 : prefix === "Z80" ? 3 : 2;
+        const resolver =
+          prefix === "PRG"
+            ? McdCheatDecoder.resolvePrgRamAddress
+            : prefix === "Z80"
+              ? McdCheatDecoder.resolveZ80RamAddress
+              : McdCheatDecoder.resolveWordRamAddress;
+        const rangeDesc =
+          prefix === "PRG"
+            ? "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)"
+            : prefix === "Z80"
+              ? "0x0000..=0x1FFF or 0xA00000..=0xA01FFF (8 KiB Z80 RAM)"
+              : "0x00000..=0x3FFFF, 0x080000..=0x0BFFFF, or 0x200000..=0x23FFFF (256 KiB Word RAM)";
+        const sub = decodeHandheldTwoRegionRawCheat(
+          rest,
+          name,
+          `Mega-CD ${prefix}`,
+          "UNUSED",
+          rangeDesc,
+          rangeDesc,
+          (a) => {
+            const addr = resolver(a);
+            return addr !== null ? { regionId, addr } : null;
+          },
+          () => null,
+        );
+        return {
+          ...sub,
+          code: upper,
+          bank: regionId,
+          name:
+            name?.trim() ||
+            `Mega-CD ${prefix} $${sub.addr.toString(16).toUpperCase().padStart(5, "0")}`,
+        };
+      }
+
+      // Explicit numeric region syntax `REGION:ADDR:SIZE:VAL[=CMP]` for regions 0..3
+      const parts = upper.split(":").map((p) => p.trim());
+      if (parts.length === 4 && /^[0-3]$/.test(parts[0]!)) {
+        const regionId = Number.parseInt(parts[0]!, 10);
+        const resolver =
+          regionId === 0
+            ? McdCheatDecoder.resolveMainWramAddress
+            : regionId === 1
+              ? McdCheatDecoder.resolvePrgRamAddress
+              : regionId === 2
+                ? McdCheatDecoder.resolveWordRamAddress
+                : McdCheatDecoder.resolveZ80RamAddress;
+        const sub = decodeHandheldTwoRegionRawCheat(
+          parts.slice(1).join(":"),
+          name,
+          "Mega-CD",
+          "UNUSED",
+          "valid region offset",
+          "valid region offset",
+          (a) => {
+            const addr = resolver(a);
+            return addr !== null ? { regionId, addr } : null;
+          },
+          () => null,
+        );
+        return { ...sub, code: upper, bank: regionId };
+      }
+
+      // Standard raw RAM / ROM colon syntax (`ADDR:VAL`, `ADDR:SIZE:VAL`, `ROM:ADDR:VAL`)
+      return decodeHandheldTwoRegionRawCheat(
+        rawCode,
+        name,
+        "Mega-CD",
+        "PRG",
+        "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF (64 KiB Main 68k WRAM)",
+        "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)",
+        (a) => {
+          const addr = McdCheatDecoder.resolveMainWramAddress(a);
+          return addr !== null ? { regionId: 0, addr } : null;
+        },
+        McdCheatDecoder.resolvePrgRamAddress,
+      );
+    }
+
+    // 3. Raw `ADDR=VAL` syntax
+    if (trimmed.includes("=")) {
+      return decodeHandheldTwoRegionRawCheat(
+        rawCode,
+        name,
+        "Mega-CD",
+        "PRG",
+        "0xFF0000..=0xFFFFFF or 0x0000..=0xFFFF (64 KiB Main 68k WRAM)",
+        "0x00000..=0x7FFFF (512 KiB Sub 68k PRG-RAM)",
+        (a) => {
+          const addr = McdCheatDecoder.resolveMainWramAddress(a);
+          return addr !== null ? { regionId: 0, addr } : null;
+        },
+        McdCheatDecoder.resolvePrgRamAddress,
+      );
+    }
+
+    // 4. Mega Drive Game Genie (`XXXX-XXXX`)
+    return MdGameGenieDecoder.decode(rawCode, name);
   }
 }

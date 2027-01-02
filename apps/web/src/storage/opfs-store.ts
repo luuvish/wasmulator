@@ -7,9 +7,16 @@ import {
   CPS_EEPROM_SIZE_BYTES,
   DC_BIOS_SIZE_BYTES,
   DC_FLASH_SIZE_BYTES,
+  DOS_FIRMWARE_SIZES,
+  DOS_FLOPPY_MAX_BYTES,
+  FMTOWNS_CMOS_SIZE_BYTES,
+  FMTOWNS_FIRMWARE_SIZES,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_MBC3_RTC_BYTES,
   GBC_BOOT_ROM_SIZE_BYTES,
+  MCD_BIOS_SIZE_BYTES,
+  MCD_BRAM_CART_SIZE_BYTES,
+  MCD_BRAM_INT_SIZE_BYTES,
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_MEMCARD_SIZE_BYTES,
   NEOGEO_MVS_NVRAM_SIZE_BYTES,
@@ -2462,4 +2469,313 @@ export function inspectVbCartridgeHeader(
     hasHeaderFooter,
     byteLength: bytes.byteLength,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 19: MS-DOS, FM Towns, and Sega Mega-CD OPFS / Firmware / Media Helpers
+// ---------------------------------------------------------------------------
+
+/** Deterministic OPFS key for an MS-DOS sparse IDE HDD Copy-on-Write (`WCOV`) overlay. */
+export function dosCowOverlayKey(imageName: string): string {
+  return `dos-hdd-c-${sanitizeSegment(imageName)}.wcov`;
+}
+
+/** Deterministic OPFS key for a Fujitsu FM Towns sparse SCSI HDD Copy-on-Write (`WCOV`) overlay. */
+export function fmtownsCowOverlayKey(imageName: string): string {
+  return `fmtowns-hdd0-${sanitizeSegment(imageName)}.wcov`;
+}
+
+/** Returns a concise clean-room size hint for MS-DOS optional BYO firmware slots. */
+export function getDosFirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "dos-bios":
+      return "64 KiB or 128 KiB (PC/AT System BIOS ROM, optional BYO override for HLE)";
+    case "dos-vgabios":
+      return "32 KiB or 64 KiB (VGA / VBE Video BIOS ROM, optional BYO override)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO MS-DOS BIOS slot byte sizes:
+ * - `dos-bios`: 64 KiB (`65,536` B) or 128 KiB (`131,072` B)
+ * - `dos-vgabios`: 32 KiB (`32,768` B) or 64 KiB (`65,536` B)
+ */
+export function validateDosFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  if (
+    slotKey === "dos-bios" &&
+    len !== DOS_FIRMWARE_SIZES.BIOS_64K &&
+    len !== DOS_FIRMWARE_SIZES.BIOS_128K
+  ) {
+    return {
+      ok: false,
+      error: `Invalid MS-DOS System BIOS ROM size (${len} B). Expected ${DOS_FIRMWARE_SIZES.BIOS_64K} B (64 KiB) or ${DOS_FIRMWARE_SIZES.BIOS_128K} B (128 KiB).`,
+    };
+  }
+  if (
+    slotKey === "dos-vgabios" &&
+    len !== DOS_FIRMWARE_SIZES.VGABIOS_32K &&
+    len !== DOS_FIRMWARE_SIZES.VGABIOS_64K
+  ) {
+    return {
+      ok: false,
+      error: `Invalid MS-DOS VGA BIOS ROM size (${len} B). Expected ${DOS_FIRMWARE_SIZES.VGABIOS_32K} B (32 KiB) or ${DOS_FIRMWARE_SIZES.VGABIOS_64K} B (64 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for FM Towns optional BYO firmware slots. */
+export function getFmTownsFirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "fmtowns-sys":
+      return "256 KiB (FMT_SYS.ROM System Boot ROM, optional BYO override for HLE)";
+    case "fmtowns-dos":
+      return "512 KiB (FMT_DOS.ROM Towns OS ROM, optional BYO override)";
+    case "fmtowns-f20":
+      return "512 KiB (FMT_F20.ROM 20-dot Kanji Font ROM, optional BYO override)";
+    case "fmtowns-fnt":
+      return "256 KiB (FMT_FNT.ROM 16-dot Kanji Font ROM, optional BYO override)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO Fujitsu FM Towns ROM image sizes across all 4 locked slots:
+ * - `fmtowns-sys`: 256 KiB (`262,144` B)
+ * - `fmtowns-dos`: 512 KiB (`524,288` B)
+ * - `fmtowns-f20`: 512 KiB (`524,288` B)
+ * - `fmtowns-fnt`: 256 KiB (`262,144` B)
+ */
+export function validateFmTownsFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  const len = bytes.byteLength;
+  if (slotKey === "fmtowns-sys" && len !== FMTOWNS_FIRMWARE_SIZES.SYS) {
+    return {
+      ok: false,
+      error: `Invalid FM Towns System ROM size (${len} B). Expected exactly ${FMTOWNS_FIRMWARE_SIZES.SYS} B (256 KiB).`,
+    };
+  }
+  if (slotKey === "fmtowns-dos" && len !== FMTOWNS_FIRMWARE_SIZES.DOS) {
+    return {
+      ok: false,
+      error: `Invalid FM Towns DOS ROM size (${len} B). Expected exactly ${FMTOWNS_FIRMWARE_SIZES.DOS} B (512 KiB).`,
+    };
+  }
+  if (slotKey === "fmtowns-f20" && len !== FMTOWNS_FIRMWARE_SIZES.F20) {
+    return {
+      ok: false,
+      error: `Invalid FM Towns 20-dot Font ROM size (${len} B). Expected exactly ${FMTOWNS_FIRMWARE_SIZES.F20} B (512 KiB).`,
+    };
+  }
+  if (slotKey === "fmtowns-fnt" && len !== FMTOWNS_FIRMWARE_SIZES.FNT) {
+    return {
+      ok: false,
+      error: `Invalid FM Towns 16-dot Font ROM size (${len} B). Expected exactly ${FMTOWNS_FIRMWARE_SIZES.FNT} B (256 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Returns a concise clean-room size hint for Sega Mega-CD optional BYO BIOS slots. */
+export function getMcdFirmwareSlotHint(slotKey: string): string | undefined {
+  switch (slotKey) {
+    case "mcd-bios-jp":
+      return "128 KiB (Mega-CD Japan BIOS ROM, optional BYO override for HLE)";
+    case "mcd-bios-us":
+      return "128 KiB (Sega CD USA BIOS ROM, optional BYO override for HLE)";
+    case "mcd-bios-eu":
+      return "128 KiB (Mega-CD Europe BIOS ROM, optional BYO override for HLE)";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Validates optional local BYO Sega Mega-CD BIOS ROM slot byte sizes (`128 KiB` each).
+ */
+export function validateMcdFirmwareBytes(
+  slotKey: string,
+  bytes: Uint8Array,
+): { readonly ok: boolean; readonly error?: string } {
+  if (
+    (slotKey === "mcd-bios-jp" || slotKey === "mcd-bios-us" || slotKey === "mcd-bios-eu") &&
+    bytes.byteLength !== MCD_BIOS_SIZE_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `Invalid Mega-CD BIOS ROM '${slotKey}' size (${bytes.byteLength} B). Expected exactly ${MCD_BIOS_SIZE_BYTES} B (128 KiB).`,
+    };
+  }
+  return { ok: true };
+}
+
+/** Creates a clean-room blank 8 KiB Fujitsu FM Towns battery-backed CMOS RAM buffer. */
+export function createFormattedFmTownsCmos(
+  sizeBytes = FMTOWNS_CMOS_SIZE_BYTES,
+): Uint8Array {
+  return new Uint8Array(Math.max(FMTOWNS_CMOS_SIZE_BYTES, sizeBytes | 0));
+}
+
+/** Standard Sega Mega-CD formatted BRAM footer marker ("SEGA_CD_ROM"). */
+export const MCD_BRAM_FORMAT_MAGIC = "SEGA_CD_ROM";
+
+/**
+ * Creates a clean-room formatted Sega Mega-CD Backup RAM buffer (8 KiB internal or
+ * 128 KiB Backup RAM Cartridge) initialized with the standard tail format signature.
+ */
+export function createFormattedMcdBram(
+  sizeBytes: number = MCD_BRAM_INT_SIZE_BYTES,
+): Uint8Array {
+  const len = Math.max(MCD_BRAM_INT_SIZE_BYTES, Math.min(MCD_BRAM_CART_SIZE_BYTES, sizeBytes | 0));
+  const out = new Uint8Array(len);
+  const tailBase = len - 64;
+  for (let i = 0; i < MCD_BRAM_FORMAT_MAGIC.length && tailBase + i < len; i++) {
+    out[tailBase + i] = MCD_BRAM_FORMAT_MAGIC.charCodeAt(i);
+  }
+  return out;
+}
+
+export interface DosMediaHeaderInspection {
+  readonly format: "exe" | "com" | "floppy" | "hdd" | "cdrom" | "unknown";
+  readonly hasMzHeader: boolean;
+  readonly hasVhdSignature: boolean;
+  readonly hasBootSectorSignature: boolean;
+}
+
+export function inspectDosMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+  totalSize = bytes.byteLength,
+): DosMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasMzHeader = bytes.byteLength >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
+  const hasVhdSignature =
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x63 && // 'c'
+    bytes[1] === 0x6f && // 'o'
+    bytes[2] === 0x6e && // 'n'
+    bytes[3] === 0x65 && // 'e'
+    bytes[4] === 0x63 && // 'c'
+    bytes[5] === 0x74 && // 't'
+    bytes[6] === 0x69 && // 'i'
+    bytes[7] === 0x78; // 'x'
+  const hasBootSectorSignature =
+    bytes.byteLength >= 512 && bytes[510] === 0x55 && bytes[511] === 0xaa;
+  if (lower.endsWith(".exe") || (hasMzHeader && !lower.endsWith(".img"))) {
+    return { format: "exe", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+  }
+  if (lower.endsWith(".com")) {
+    return { format: "com", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+  }
+  if (lower.endsWith(".vhd") || hasVhdSignature || (lower.endsWith(".img") && totalSize > DOS_FLOPPY_MAX_BYTES)) {
+    return { format: "hdd", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+  }
+  if (lower.endsWith(".cue") || lower.endsWith(".chd") || lower.endsWith(".iso") || lower.endsWith(".bin")) {
+    return { format: "cdrom", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+  }
+  if (lower.endsWith(".ima") || lower.endsWith(".img")) {
+    return { format: "floppy", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+  }
+  return { format: "unknown", hasMzHeader, hasVhdSignature, hasBootSectorSignature };
+}
+
+export interface FmTownsMediaHeaderInspection {
+  readonly format: "cdrom" | "floppy" | "hdd" | "cmos" | "unknown";
+  readonly hasIso9660Pvd: boolean;
+}
+
+export function inspectFmTownsMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): FmTownsMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const hasIsoAt = (off: number): boolean =>
+    off + 6 <= bytes.byteLength &&
+    bytes[off] === 0x01 &&
+    bytes[off + 1] === 0x43 &&
+    bytes[off + 2] === 0x44 &&
+    bytes[off + 3] === 0x30 &&
+    bytes[off + 4] === 0x30 &&
+    bytes[off + 5] === 0x31;
+  const hasIso9660Pvd = hasIsoAt(0x8000) || hasIsoAt(16 * 2352 + 16) || hasIsoAt(16 * 2352 + 24);
+  if (lower.endsWith(".cmos") || lower.endsWith(".sav")) {
+    return { format: "cmos", hasIso9660Pvd };
+  }
+  if (lower.endsWith(".hdi") || lower.endsWith(".hd0")) {
+    return { format: "hdd", hasIso9660Pvd };
+  }
+  if (lower.endsWith(".d88") || lower.endsWith(".fdi")) {
+    return { format: "floppy", hasIso9660Pvd };
+  }
+  if (lower.endsWith(".cue") || lower.endsWith(".chd") || lower.endsWith(".iso") || lower.endsWith(".bin") || hasIso9660Pvd) {
+    return { format: "cdrom", hasIso9660Pvd };
+  }
+  return { format: "unknown", hasIso9660Pvd };
+}
+
+export interface McdMediaHeaderInspection {
+  readonly format: "cdrom" | "bram" | "unknown";
+  readonly hasSegaDiscHeader: boolean;
+  readonly regionHint: "auto" | "jp" | "us" | "eu";
+}
+
+export function inspectMcdMediaHeader(
+  filename: string,
+  bytes: Uint8Array,
+): McdMediaHeaderInspection {
+  const lower = filename.toLowerCase();
+  const matchAscii = (off: number, ascii: string): boolean => {
+    if (off + ascii.length > bytes.byteLength) return false;
+    for (let i = 0; i < ascii.length; i++) {
+      if (bytes[off + i] !== ascii.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  let baseOff = -1;
+  for (const off of [0, 16, 24]) {
+    if (
+      matchAscii(off, "SEGADISCSYSTEM") ||
+      matchAscii(off, "SEGABOOTDISC") ||
+      matchAscii(off, "SEGADATADISC")
+    ) {
+      baseOff = off;
+      break;
+    }
+  }
+  const hasSegaDiscHeader = baseOff >= 0;
+  let regionHint: "auto" | "jp" | "us" | "eu" = "auto";
+  if (hasSegaDiscHeader && baseOff + 0x200 <= bytes.byteLength) {
+    let regionStr = "";
+    for (let i = baseOff + 0x1f0; i < baseOff + 0x200; i++) {
+      const ch = bytes[i]!;
+      if (ch >= 0x20 && ch <= 0x7e) regionStr += String.fromCharCode(ch);
+    }
+    const upper = regionStr.trim().toUpperCase();
+    if (upper.includes("U")) regionHint = "us";
+    else if (upper.includes("J")) regionHint = "jp";
+    else if (upper.includes("E")) regionHint = "eu";
+  }
+  if (lower.endsWith(".brm") || lower.endsWith(".sav") || lower.endsWith(".srm")) {
+    return { format: "bram", hasSegaDiscHeader, regionHint };
+  }
+  if (
+    hasSegaDiscHeader ||
+    lower.endsWith(".cue") ||
+    lower.endsWith(".chd") ||
+    lower.endsWith(".bin") ||
+    lower.endsWith(".iso") ||
+    lower.endsWith(".m3u")
+  ) {
+    return { format: "cdrom", hasSegaDiscHeader, regionHint };
+  }
+  return { format: "unknown", hasSegaDiscHeader, regionHint };
 }

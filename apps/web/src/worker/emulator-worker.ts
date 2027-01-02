@@ -16,6 +16,8 @@ import {
 } from "../abi/rewind-and-containers.js";
 import {
   createZeroRumbleState,
+  DOS_MEDIA_SLOT,
+  FMTOWNS_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
   type CoreInstance,
@@ -144,6 +146,38 @@ import {
   getVbRuntimeConfig,
   recommendedVbRewindStride,
 } from "./vb-control.js";
+import {
+  dispatchDosControlMessage,
+  getDosRuntimeConfig,
+  mountDosCueBundleAsync,
+  queryDosCowStats,
+  queryDosJitStats,
+  recommendedDosRewindStride,
+  restoreDosCowOverlayFromOpfs,
+  shouldPollDosFrameTelemetry,
+  swapDosDiscBytes,
+  swapDosDiscDevice,
+} from "./dos-control.js";
+import {
+  dispatchFmTownsControlMessage,
+  getFmTownsRuntimeConfig,
+  mountFmTownsCueBundleAsync,
+  queryFmTownsCowStats,
+  queryFmTownsJitStats,
+  recommendedFmTownsRewindStride,
+  restoreFmTownsCowOverlayFromOpfs,
+  shouldPollFmTownsFrameTelemetry,
+  swapFmTownsDiscBytes,
+  swapFmTownsDiscDevice,
+} from "./fmtowns-control.js";
+import {
+  dispatchMcdControlMessage,
+  getMcdRuntimeConfig,
+  mountMcdCueBundleAsync,
+  recommendedMcdRewindStride,
+  swapMcdDiscBytes,
+  swapMcdDiscDevice,
+} from "./mcd-control.js";
 import { dispatchSmsControlMessage, getSmsRuntimeConfig } from "./sms-control.js";
 import { dispatchSnesControlMessage, getSnesRuntimeConfig } from "./snes-control.js";
 import {
@@ -177,6 +211,10 @@ const scratchInput = new Uint8Array(INPUT_FRAME_BYTES);
 let activeMediaBacking: BlockBackingKind | undefined;
 let pc98TelemetryActive = false;
 let pc98TelemetryStepCounter = 0;
+let dosTelemetryActive = false;
+let dosTelemetryStepCounter = 0;
+let fmtownsTelemetryActive = false;
+let fmtownsTelemetryStepCounter = 0;
 let movieMode: "idle" | "recording" | "playing" = "idle";
 let recordedFrames: Uint8Array[] = [];
 let recordedInitialState: Uint8Array = new Uint8Array(0);
@@ -228,6 +266,88 @@ async function restorePc98HddCowOverlay(
   }
 }
 
+async function restoreDosHddCowOverlay(
+  activeCore: CoreInstance,
+  imageName: string,
+  slotId: number,
+): Promise<string> {
+  if (activeCore.descriptor.slug !== "dos" || slotId !== DOS_MEDIA_SLOT.HDD_C) {
+    return "";
+  }
+  try {
+    const cowRes = await restoreDosCowOverlayFromOpfs(activeCore, opfsStore, imageName, slotId);
+    if (cowRes.stats) {
+      post({ type: "dos-cow-stats", stats: cowRes.stats });
+    }
+    if (cowRes.warning) {
+      post({ type: "notice", severity: "warn", message: cowRes.warning });
+      return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+    }
+    if (cowRes.restored) {
+      return ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
+    }
+    return "";
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    try {
+      activeCore.importCowOverlay?.(slotId, new Uint8Array(0));
+    } catch {
+      // Base HDD remains mounted cleanly
+    }
+    const stats = queryDosCowStats(activeCore);
+    if (stats) {
+      post({ type: "dos-cow-stats", stats });
+    }
+    post({
+      type: "notice",
+      severity: "warn",
+      message: `Ignored MS-DOS CoW overlay for '${imageName}' (${detail}); falling back to a fresh overlay.`,
+    });
+    return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+  }
+}
+
+async function restoreFmTownsHddCowOverlay(
+  activeCore: CoreInstance,
+  imageName: string,
+  slotId: number,
+): Promise<string> {
+  if (activeCore.descriptor.slug !== "fmtowns" || slotId !== FMTOWNS_MEDIA_SLOT.HDD0) {
+    return "";
+  }
+  try {
+    const cowRes = await restoreFmTownsCowOverlayFromOpfs(activeCore, opfsStore, imageName, slotId);
+    if (cowRes.stats) {
+      post({ type: "fmtowns-cow-stats", stats: cowRes.stats });
+    }
+    if (cowRes.warning) {
+      post({ type: "notice", severity: "warn", message: cowRes.warning });
+      return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+    }
+    if (cowRes.restored) {
+      return ` · Restored CoW overlay (${(cowRes.overlayBytes / 1024).toFixed(1)} KiB)`;
+    }
+    return "";
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    try {
+      activeCore.importCowOverlay?.(slotId, new Uint8Array(0));
+    } catch {
+      // Base HDD remains mounted cleanly
+    }
+    const stats = queryFmTownsCowStats(activeCore);
+    if (stats) {
+      post({ type: "fmtowns-cow-stats", stats });
+    }
+    post({
+      type: "notice",
+      severity: "warn",
+      message: `Ignored FM Towns CoW overlay for '${imageName}' (${detail}); falling back to a fresh overlay.`,
+    });
+    return " · Fresh CoW overlay (ignored corrupt OPFS .wcov)";
+  }
+}
+
 function getRewindStats() {
   if (core?.handlesNativeRewind && core.getRewindStats) {
     return core.getRewindStats();
@@ -258,6 +378,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   rewindBuffer.clear();
   ramSearcher.reset();
   pc98TelemetryStepCounter = 0;
+  dosTelemetryStepCounter = 0;
+  fmtownsTelemetryStepCounter = 0;
   movieMode = "idle";
   recordedFrames = [];
   playbackMovie = null;
@@ -329,6 +451,23 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     rewindBuffer.setStride(recommendedNgpRewindStride());
   } else if (core.descriptor.slug === "vb") {
     rewindBuffer.setStride(recommendedVbRewindStride());
+  } else if (core.descriptor.slug === "dos") {
+    const curCfg = getDosRuntimeConfig(core);
+    rewindBuffer.setStride(
+      curCfg
+        ? recommendedDosRewindStride(curCfg.profile, curCfg.ramMb)
+        : core.descriptor.defaultRewindStride,
+    );
+  } else if (core.descriptor.slug === "fmtowns") {
+    const curCfg = getFmTownsRuntimeConfig(core);
+    rewindBuffer.setStride(
+      curCfg
+        ? recommendedFmTownsRewindStride(curCfg.profile, curCfg.ramMb)
+        : core.descriptor.defaultRewindStride,
+    );
+  } else if (core.descriptor.slug === "mcd") {
+    const curCfg = getMcdRuntimeConfig(core);
+    rewindBuffer.setStride(recommendedMcdRewindStride(curCfg?.bramCartEnabled ?? true));
   } else {
     rewindBuffer.setStride(core.descriptor.defaultRewindStride);
   }
@@ -369,6 +508,13 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     wsConfig: getWsRuntimeConfig(core),
     ngpConfig: getNgpRuntimeConfig(core),
     vbConfig: getVbRuntimeConfig(core),
+    dosConfig: getDosRuntimeConfig(core),
+    dosCowStats: queryDosCowStats(core),
+    dosJitStats: queryDosJitStats(core),
+    fmtownsConfig: getFmTownsRuntimeConfig(core),
+    fmtownsCowStats: queryFmTownsCowStats(core),
+    fmtownsJitStats: queryFmTownsJitStats(core),
+    mcdConfig: getMcdRuntimeConfig(core),
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -572,8 +718,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             if (syncHandle) {
               const isCowHdd =
                 (core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0) ||
-                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0);
-              // Keep pinned X68000 / PC-98 HDD base read-only so all writes stay inside the sparse WCOV overlay
+                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
+                (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
+                (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
+              // Keep pinned X68000 / PC-98 / DOS / FM Towns HDD base read-only so all writes stay inside the sparse WCOV overlay
               const dev = new OpfsSyncHandleBlockDevice(
                 msg.name,
                 syncHandle,
@@ -603,7 +751,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
               }
-              const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
+              const cowNotice =
+                (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
               post({
                 type: "notice",
                 severity: "info",
@@ -638,7 +789,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
               }
-              const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
+              const cowNotice =
+                (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
+                (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
               post({
                 type: "notice",
                 severity: "info",
@@ -691,7 +845,9 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               msg.name,
               dev,
               isWritable ||
-                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0),
+                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
+                (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
+                (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0),
             );
             activeMediaBacking = mounted.backing;
           }
@@ -710,14 +866,21 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           if (pc98Disk) {
             post({ type: "pc98-disk-info", info: pc98Disk });
           }
-          const cowNotice = await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
+          const cowNotice =
+            (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
+            (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
+            (await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId));
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           const isX68kHdd =
             core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
+          const isWcovHdd =
+            (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
+            (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
+            (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
           post({
             type: "notice",
             severity: "info",
-            message: `Mounted '${msg.name}' in ${slotLabel} (${activeMediaBacking === "memory" ? (isX68kHdd ? "CoW Overlay (RAM base ≤64 MiB)" : isWritable ? (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0 ? "CoW OPFS Overlay" : "Writable RAM/OPFS") : "RAM ≤64 MiB") : isX68kHdd ? "FileReaderSync >64 MiB + CoW OPFS Overlay" : "FileReaderSync stream >64 MiB"}${cowNotice}).`,
+            message: `Mounted '${msg.name}' in ${slotLabel} (${activeMediaBacking === "memory" ? (isX68kHdd ? "CoW Overlay (RAM base ≤64 MiB)" : isWritable ? (isWcovHdd ? "CoW OPFS Overlay" : "Writable RAM/OPFS") : "RAM ≤64 MiB") : isX68kHdd || isWcovHdd ? "FileReaderSync >64 MiB + CoW OPFS Overlay" : "FileReaderSync stream >64 MiB"}${cowNotice}).`,
           });
         } else if (msg.bytes) {
           const dev = new MemoryBlockDevice(msg.name, msg.bytes, isWritable);
@@ -740,6 +903,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
             post({ type: "pc98-disk-info", info: pc98Disk });
           }
           await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
+          await restoreDosHddCowOverlay(core, msg.name, msg.slotId);
+          await restoreFmTownsHddCowOverlay(core, msg.name, msg.slotId);
         }
       } catch (err) {
         post({
@@ -779,6 +944,14 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cowStats = queryPc98CowStats(core);
         if (cowStats) {
           post({ type: "pc98-cow-stats", stats: cowStats });
+        }
+        const dosCow = queryDosCowStats(core);
+        if (dosCow) {
+          post({ type: "dos-cow-stats", stats: dosCow });
+        }
+        const fmtownsCow = queryFmTownsCowStats(core);
+        if (fmtownsCow) {
+          post({ type: "fmtowns-cow-stats", stats: fmtownsCow });
         }
       }
       break;
@@ -1042,6 +1215,14 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const cowStats = queryPc98CowStats(core);
         if (cowStats) {
           post({ type: "pc98-cow-stats", stats: cowStats });
+        }
+        const dosCow = queryDosCowStats(core);
+        if (dosCow) {
+          post({ type: "dos-cow-stats", stats: dosCow });
+        }
+        const fmtownsCow = queryFmTownsCowStats(core);
+        if (fmtownsCow) {
+          post({ type: "fmtowns-cow-stats", stats: fmtownsCow });
         }
         const jitStats = queryPc98JitStats(core);
         if (jitStats) {
@@ -1603,6 +1784,467 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       break;
     }
 
+    case "set-dos-config":
+    case "set-dos-profile":
+    case "set-dos-video-options":
+    case "set-dos-wasm-jit":
+    case "dos-import-cow-overlay":
+    case "dos-reset-cow-overlay": {
+      if (!core) return;
+      const result = dispatchDosControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+        if (
+          result.response.type === "dos-config-updated" ||
+          result.response.type === "dos-wasm-jit-updated"
+        ) {
+          const jitStats = queryDosJitStats(core);
+          if (jitStats) {
+            post({ type: "dos-jit-stats", stats: jitStats });
+          }
+        }
+      }
+      break;
+    }
+
+    case "set-dos-telemetry-active": {
+      dosTelemetryActive = Boolean(msg.active);
+      if (dosTelemetryActive && core?.descriptor.slug === "dos") {
+        const cowStats = queryDosCowStats(core);
+        if (cowStats) {
+          post({ type: "dos-cow-stats", stats: cowStats });
+        }
+        const jitStats = queryDosJitStats(core);
+        if (jitStats) {
+          post({ type: "dos-jit-stats", stats: jitStats });
+        }
+      }
+      break;
+    }
+
+    case "dos-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapDosDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dos-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapDosDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dos-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapDosDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "dos-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapDosDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "dos-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+        } else {
+          post({
+            type: "error",
+            message: `DOS CD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      break;
+    }
+
+    case "mount-dos-cue": {
+      if (!core) return;
+      try {
+        const result = await mountDosCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        if (!result.ok) {
+          post({
+            type: result.supported ? "error" : "notice",
+            ...(result.supported ? {} : { severity: "warn" as const }),
+            message: result.error ?? `Failed to mount DOS multi-track .cue '${msg.cueName}'.`,
+          } as WorkerToMainMessage);
+          break;
+        }
+        activeMediaBacking = "memory";
+        if (!msg.swap) {
+          rewindBuffer.clear();
+        }
+        if (msg.swap) {
+          post({
+            type: "dos-disc-swapped",
+            name: msg.cueName,
+            backing: "memory",
+            byteLength: result.totalBytes,
+          });
+        } else {
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Mounted DOS CD-ROM '${msg.cueName}' (${result.tracksMounted} track${result.tracksMounted === 1 ? "" : "s"} · ${(result.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          });
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount DOS multi-track .cue '${msg.cueName}': ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
+    case "set-fmtowns-config":
+    case "set-fmtowns-profile":
+    case "set-fmtowns-video-options":
+    case "set-fmtowns-wasm-jit":
+    case "fmtowns-import-cow-overlay":
+    case "fmtowns-reset-cow-overlay": {
+      if (!core) return;
+      const result = dispatchFmTownsControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+        if (
+          result.response.type === "fmtowns-config-updated" ||
+          result.response.type === "fmtowns-wasm-jit-updated"
+        ) {
+          const jitStats = queryFmTownsJitStats(core);
+          if (jitStats) {
+            post({ type: "fmtowns-jit-stats", stats: jitStats });
+          }
+        }
+      }
+      break;
+    }
+
+    case "set-fmtowns-telemetry-active": {
+      fmtownsTelemetryActive = Boolean(msg.active);
+      if (fmtownsTelemetryActive && core?.descriptor.slug === "fmtowns") {
+        const cowStats = queryFmTownsCowStats(core);
+        if (cowStats) {
+          post({ type: "fmtowns-cow-stats", stats: cowStats });
+        }
+        const jitStats = queryFmTownsJitStats(core);
+        if (jitStats) {
+          post({ type: "fmtowns-jit-stats", stats: jitStats });
+        }
+      }
+      break;
+    }
+
+    case "fmtowns-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapFmTownsDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "fmtowns-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapFmTownsDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "fmtowns-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapFmTownsDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "fmtowns-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapFmTownsDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "fmtowns-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+        } else {
+          post({
+            type: "error",
+            message: `FM Towns CD-ROM disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      break;
+    }
+
+    case "mount-fmtowns-cue": {
+      if (!core) return;
+      try {
+        const result = await mountFmTownsCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        if (!result.ok) {
+          post({
+            type: result.supported ? "error" : "notice",
+            ...(result.supported ? {} : { severity: "warn" as const }),
+            message: result.error ?? `Failed to mount FM Towns multi-track .cue '${msg.cueName}'.`,
+          } as WorkerToMainMessage);
+          break;
+        }
+        activeMediaBacking = "memory";
+        if (!msg.swap) {
+          rewindBuffer.clear();
+        }
+        if (msg.swap) {
+          post({
+            type: "fmtowns-disc-swapped",
+            name: msg.cueName,
+            backing: "memory",
+            byteLength: result.totalBytes,
+          });
+        } else {
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Mounted FM Towns CD-ROM '${msg.cueName}' (${result.tracksMounted} track${result.tracksMounted === 1 ? "" : "s"} · ${(result.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          });
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount FM Towns multi-track .cue '${msg.cueName}': ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
+    case "set-mcd-config":
+    case "set-mcd-region":
+    case "set-mcd-pad-mode":
+    case "set-mcd-video-options":
+    case "set-mcd-bram-cart-enabled": {
+      if (!core) return;
+      const result = dispatchMcdControlMessage(core, msg);
+      if (result.clearRewind) {
+        rewindBuffer.clear();
+      }
+      if (result.recommendedRewindStride !== undefined) {
+        if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
+          const st = core.getRewindStats();
+          if (st.stride !== result.recommendedRewindStride) {
+            core.setRewindConfig(
+              st.enabled,
+              Math.max(1, Math.round(st.maxBytes / (1024 * 1024))),
+              result.recommendedRewindStride,
+            );
+          }
+        } else {
+          rewindBuffer.setStride(result.recommendedRewindStride);
+        }
+      }
+      if (result.response) {
+        post(result.response);
+      }
+      break;
+    }
+
+    case "mcd-swap-disc": {
+      if (!core) return;
+      try {
+        if (msg.pinnedKey) {
+          const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
+          if (syncHandle) {
+            const dev = new OpfsSyncHandleBlockDevice(msg.name, syncHandle, false);
+            const swapped = swapMcdDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "mcd-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+            break;
+          }
+        }
+        if (msg.file) {
+          const strategy = selectMediaBackingStrategy(msg.file.size);
+          if (strategy === "memory") {
+            const bytes = new Uint8Array(await msg.file.arrayBuffer());
+            const swapped = swapMcdDiscBytes(core, blockStorage, msg.name, bytes);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "mcd-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          } else {
+            const dev = new FileReaderSyncBlockDevice(msg.name, msg.file);
+            const swapped = swapMcdDiscDevice(core, blockStorage, msg.name, dev);
+            activeMediaBacking = swapped.backing;
+            post({
+              type: "mcd-disc-swapped",
+              name: swapped.name,
+              backing: swapped.backing,
+              byteLength: swapped.byteLength,
+            });
+          }
+        } else if (msg.bytes) {
+          const swapped = swapMcdDiscBytes(core, blockStorage, msg.name, msg.bytes);
+          activeMediaBacking = swapped.backing;
+          post({
+            type: "mcd-disc-swapped",
+            name: swapped.name,
+            backing: swapped.backing,
+            byteLength: swapped.byteLength,
+          });
+        }
+      } catch (err) {
+        if (isOpfsLockError(err)) {
+          post({
+            type: "opfs-lock-error",
+            resourceKey: `pinned/${msg.pinnedKey ?? msg.name}`,
+            reason: "OPFS SyncAccessHandle locked by another tab (NoModificationAllowedError).",
+          });
+        } else {
+          post({
+            type: "error",
+            message: `Mega-CD disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      break;
+    }
+
+    case "mount-mcd-cue": {
+      if (!core) return;
+      try {
+        const result = await mountMcdCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        if (!result.ok) {
+          post({
+            type: result.supported ? "error" : "notice",
+            ...(result.supported ? {} : { severity: "warn" as const }),
+            message: result.error ?? `Failed to mount Mega-CD multi-track .cue '${msg.cueName}'.`,
+          } as WorkerToMainMessage);
+          break;
+        }
+        activeMediaBacking = "memory";
+        if (!msg.swap) {
+          rewindBuffer.clear();
+        }
+        if (msg.swap) {
+          post({
+            type: "mcd-disc-swapped",
+            name: msg.cueName,
+            backing: "memory",
+            byteLength: result.totalBytes,
+          });
+        } else {
+          post({
+            type: "notice",
+            severity: "info",
+            message: `Mounted Mega-CD disc '${msg.cueName}' (${result.tracksMounted} track${result.tracksMounted === 1 ? "" : "s"} · ${(result.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          });
+        }
+      } catch (err) {
+        post({
+          type: "error",
+          message: `Failed to mount Mega-CD multi-track .cue '${msg.cueName}': ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      break;
+    }
+
     case "set-x68k-profile":
     case "set-x68k-ram-mb":
     case "set-x68k-video-options":
@@ -1643,10 +2285,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
 
     case "flush-media-slot": {
       const dev = blockStorage.get(msg.slotId);
-      const isPc98Hdd =
-        core?.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0;
+      const isCowHdd =
+        (core?.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
+        (core?.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
+        (core?.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
       let bytes: Uint8Array | null;
-      if (isPc98Hdd) {
+      if (isCowHdd) {
         // Never duplicate immutable base HDD image into OPFS; export sparse WCOV overlay only.
         bytes = core?.exportCowOverlay?.(msg.slotId) ?? null;
       } else {
@@ -1686,6 +2330,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       core?.reset(msg.kind);
       rewindBuffer.clear();
       pc98TelemetryStepCounter = 0;
+      dosTelemetryStepCounter = 0;
+      fmtownsTelemetryStepCounter = 0;
       sabAudio?.clear();
       if (audioPort) {
         audioPort.postMessage({ type: "clear" });
@@ -1763,6 +2409,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       const pspUtilityDialog = pollCorePspUtilityDialog(core) ?? undefined;
       let pc98CowStats = undefined;
       let pc98JitStats = undefined;
+      let dosCowStats = undefined;
+      let dosJitStats = undefined;
+      let fmtownsCowStats = undefined;
+      let fmtownsJitStats = undefined;
       if (core.descriptor.slug === "pc98") {
         pc98TelemetryStepCounter++;
         const { pollCow, pollJit } = shouldPollPc98FrameTelemetry(
@@ -1775,6 +2425,32 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         }
         if (pollJit) {
           pc98JitStats = queryPc98JitStats(core);
+        }
+      } else if (core.descriptor.slug === "dos") {
+        dosTelemetryStepCounter++;
+        const { pollCow, pollJit } = shouldPollDosFrameTelemetry(
+          dosTelemetryStepCounter,
+          dirtyMediaSlots.includes(DOS_MEDIA_SLOT.HDD_C),
+          dosTelemetryActive,
+        );
+        if (pollCow) {
+          dosCowStats = queryDosCowStats(core);
+        }
+        if (pollJit) {
+          dosJitStats = queryDosJitStats(core);
+        }
+      } else if (core.descriptor.slug === "fmtowns") {
+        fmtownsTelemetryStepCounter++;
+        const { pollCow, pollJit } = shouldPollFmTownsFrameTelemetry(
+          fmtownsTelemetryStepCounter,
+          dirtyMediaSlots.includes(FMTOWNS_MEDIA_SLOT.HDD0),
+          fmtownsTelemetryActive,
+        );
+        if (pollCow) {
+          fmtownsCowStats = queryFmTownsCowStats(core);
+        }
+        if (pollJit) {
+          fmtownsJitStats = queryFmTownsJitStats(core);
         }
       }
       post(
@@ -1813,6 +2489,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           pspUtilityDialog,
           pc98CowStats,
           pc98JitStats,
+          dosCowStats,
+          dosJitStats,
+          fmtownsCowStats,
+          fmtownsJitStats,
         },
         presented.transfer.length > 0 ? presented.transfer : undefined,
       );

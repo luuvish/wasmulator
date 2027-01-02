@@ -13,6 +13,7 @@ import {
   pceVceGrb333ToRgb888,
   resolveCpsDisplayDimensions,
   resolveGbDmgPalette,
+  resolveMcdNativeFps,
   resolveNeoGeoNativeFps,
   resolveNgpMonoPaletteRgb,
   resolveSaturnNativeFps,
@@ -26,6 +27,8 @@ import {
   createBlankPsxMemoryCard,
   createDefaultGbMbc3Rtc,
   createFormattedCpsEeprom,
+  createFormattedFmTownsCmos,
+  createFormattedMcdBram,
   createFormattedNeoGeoMemcard,
   createFormattedNeoGeoNvram,
   createFormattedNgpFlashSave,
@@ -34,7 +37,10 @@ import {
   createFormattedVbSram,
   createFormattedWsSram,
   inspectCpsMediaHeader,
+  inspectDosMediaHeader,
+  inspectFmTownsMediaHeader,
   inspectGbCartridgeHeader,
+  inspectMcdMediaHeader,
   inspectMdMediaHeader,
   inspectNeoGeoMediaHeader,
   inspectNgpCartridgeHeader,
@@ -47,7 +53,10 @@ import {
   PC98_COW_BLOCK_SIZE,
   unpackGbBatteryAndRtc,
   validateDcFirmwareBytes,
+  validateDosFirmwareBytes,
+  validateFmTownsFirmwareBytes,
   validateGbBootRomBytes,
+  validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
@@ -185,7 +194,11 @@ import {
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_DOS_RUNTIME_CONFIG,
+  DEFAULT_FMTOWNS_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MCD_RUNTIME_CONFIG,
+  DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_N64_RUNTIME_CONFIG,
@@ -207,6 +220,26 @@ import {
   DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
+  DOS_DISPLAY_HEIGHT,
+  DOS_DISPLAY_MAX_HEIGHT,
+  DOS_DISPLAY_MAX_WIDTH,
+  DOS_DISPLAY_WIDTH,
+  DOS_FIRMWARE_SIZES,
+  DOS_FPS_60,
+  DOS_FPS_VGA_70,
+  DOS_MEDIA_SLOT,
+  DOS_RAM_MAX_MB,
+  DOS_RAM_MIN_MB,
+  FMTOWNS_CMOS_SIZE_BYTES,
+  FMTOWNS_DISPLAY_HEIGHT,
+  FMTOWNS_DISPLAY_MAX_HEIGHT,
+  FMTOWNS_DISPLAY_MAX_WIDTH,
+  FMTOWNS_DISPLAY_WIDTH,
+  FMTOWNS_FIRMWARE_SIZES,
+  FMTOWNS_FPS_NTSC,
+  FMTOWNS_MEDIA_SLOT,
+  FMTOWNS_RAM_MAX_MB,
+  FMTOWNS_RAM_MIN_MB,
   GB_BOOT_ROM_SIZE_BYTES,
   GB_DISPLAY_HEIGHT,
   GB_DISPLAY_WIDTH,
@@ -219,6 +252,16 @@ import {
   GBC_BOOT_ROM_SIZE_BYTES,
   GG_DISPLAY_HEIGHT,
   GG_DISPLAY_WIDTH,
+  MCD_BIOS_SIZE_BYTES,
+  MCD_BRAM_CART_SIZE_BYTES,
+  MCD_BRAM_INT_SIZE_BYTES,
+  MCD_DISPLAY_HEIGHT,
+  MCD_DISPLAY_MAX_HEIGHT,
+  MCD_DISPLAY_MAX_WIDTH,
+  MCD_DISPLAY_WIDTH,
+  MCD_MEDIA_SLOT,
+  MCD_NTSC_FPS,
+  MCD_PAL_FPS,
   MD_DISPLAY_HEIGHT,
   MD_DISPLAY_MAX_HEIGHT,
   MD_DISPLAY_MAX_WIDTH,
@@ -344,6 +387,15 @@ import {
   type DcRegion,
   type DcRuntimeConfig,
   type DcVideoOptions,
+  type DosCowStats,
+  type DosJitStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
+  type FmTownsCowStats,
+  type FmTownsJitStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type FrameStats,
   type GbCartridgeHeaderInfo,
   type GbDmgPaletteColors,
@@ -352,6 +404,10 @@ import {
   type GbMbc3RtcState,
   type GbaVideoOptions,
   type InterlaceField,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
+  type McdVideoOptions,
   type MdPadMode,
   type MdRegion,
   type MdVideoOptions,
@@ -520,6 +576,30 @@ export function x68kProfileDisplayName(profile: X68kMachineProfile): string {
     case "x68000-xvi":
     default:
       return "X68000 XVI";
+  }
+}
+
+export function dosProfileDisplayName(profile: DosMachineProfile): string {
+  switch (profile) {
+    case "pcxt8086":
+      return "IBM PC/XT (8086)";
+    case "pcat286":
+      return "IBM PC/AT (286)";
+    case "pc386dx":
+    default:
+      return "IBM PC 386DX (MS-DOS)";
+  }
+}
+
+export function fmtownsProfileDisplayName(profile: FmTownsMachineProfile): string {
+  switch (profile) {
+    case "fmtowns16":
+      return "FM Towns (16 MHz 386DX)";
+    case "fmtowns20":
+      return "FM Towns II (20 MHz 386DX)";
+    case "fmtowns33":
+    default:
+      return "FM Towns II (33 MHz 486DX)";
   }
 }
 
@@ -2902,6 +2982,382 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
         supportsSaveState: true,
         defaultRewindStride: 4,
       };
+    case "dos":
+      return {
+        id: SystemId.Dos,
+        slug: "dos",
+        displayName: "IBM PC 386DX (MS-DOS)",
+        nativeFpsNum: DOS_FPS_VGA_70.num,
+        nativeFpsDen: DOS_FPS_VGA_70.den,
+        displays: [
+          {
+            id: 0,
+            label: "VGA / EGA / CGA",
+            maxWidth: DOS_DISPLAY_MAX_WIDTH,
+            maxHeight: DOS_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "PC Keyboard (128-Key)",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 16,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 1,
+            label: "PS/2 / Serial Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 3,
+            },
+          },
+          {
+            portId: 2,
+            label: "Player 1 Gameport Joystick",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "X", "Y", "START"],
+              axes: ["LX", "LY"],
+            },
+          },
+          {
+            portId: 3,
+            label: "Player 2 Gameport Joystick",
+            device: {
+              kind: "gamepad",
+              buttons: ["UP", "DOWN", "LEFT", "RIGHT", "A", "B"],
+              axes: ["LX", "LY"],
+            },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: DOS_MEDIA_SLOT.FDD_A,
+            label: "Floppy Drive A: (FDD0)",
+            extensions: [".img", ".ima"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DOS_MEDIA_SLOT.FDD_B,
+            label: "Floppy Drive B: (FDD1)",
+            extensions: [".img", ".ima"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DOS_MEDIA_SLOT.HDD_C,
+            label: "IDE Hard Disk C: (CoW WCOV)",
+            extensions: [".img", ".vhd"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: DOS_MEDIA_SLOT.CDROM,
+            label: "IDE CD-ROM Drive D:",
+            extensions: [".cue", ".bin", ".chd", ".iso"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: DOS_MEDIA_SLOT.EXEC,
+            label: "Direct Executable (.exe / .com)",
+            extensions: [".exe", ".com"],
+            writable: false,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "dos-bios",
+            label: "PC System BIOS ROM (Optional BYO · 64/128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: DOS_FIRMWARE_SIZES.BIOS_64K,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "dos-vgabios",
+            label: "VGA Option ROM (Optional BYO · 32/64 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: DOS_FIRMWARE_SIZES.VGABIOS_32K,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 6,
+      };
+    case "fmtowns": {
+      const townsButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "X",
+        "Y",
+        "Z",
+        "SELECT",
+        "RUN",
+      ];
+      return {
+        id: SystemId.FmTowns,
+        slug: "fmtowns",
+        displayName: "FM Towns II (33 MHz 486DX)",
+        nativeFpsNum: FMTOWNS_FPS_NTSC.num,
+        nativeFpsDen: FMTOWNS_FPS_NTSC.den,
+        displays: [
+          {
+            id: 0,
+            label: "FM Towns CRTC",
+            maxWidth: FMTOWNS_DISPLAY_MAX_WIDTH,
+            maxHeight: FMTOWNS_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [
+          {
+            portId: 0,
+            label: "FM Towns Keyboard",
+            device: {
+              kind: "keyboard-matrix",
+              rows: 16,
+              cols: 8,
+              layouts: ["intl", "jis"],
+            },
+          },
+          {
+            portId: 1,
+            label: "FM Towns Bus Mouse",
+            device: {
+              kind: "pointer",
+              displayId: 0,
+              relative: true,
+              buttons: 2,
+            },
+          },
+          {
+            portId: 2,
+            label: "Player 1 Towns Pad (6-Btn)",
+            device: { kind: "gamepad", buttons: townsButtons, axes: [] },
+          },
+          {
+            portId: 3,
+            label: "Player 2 Towns Pad (6-Btn)",
+            device: { kind: "gamepad", buttons: townsButtons, axes: [] },
+          },
+        ],
+        mediaSlots: [
+          {
+            slotId: FMTOWNS_MEDIA_SLOT.CDROM,
+            label: "CD-ROM Drive (Boot)",
+            extensions: [".cue", ".bin", ".chd", ".iso"],
+            writable: false,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: FMTOWNS_MEDIA_SLOT.FDD0,
+            label: "Floppy Drive 0 (FDD0)",
+            extensions: [".bin", ".d88", ".fdi"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: FMTOWNS_MEDIA_SLOT.FDD1,
+            label: "Floppy Drive 1 (FDD1)",
+            extensions: [".bin", ".d88", ".fdi"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+          {
+            slotId: FMTOWNS_MEDIA_SLOT.HDD0,
+            label: "SCSI Hard Disk (CoW WCOV)",
+            extensions: [".hdi", ".hd0"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: FMTOWNS_MEDIA_SLOT.CMOS,
+            label: "CMOS RAM Save (8 KiB)",
+            extensions: [".cmos", ".sav"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "fmtowns-sys",
+            label: "FMT_SYS.ROM System BIOS (Optional BYO · 256 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.SYS,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "fmtowns-dos",
+            label: "FMT_DOS.ROM Towns OS ROM (Optional BYO · 512 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.DOS,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "fmtowns-f20",
+            label: "FMT_F20.ROM 20-dot Font (Optional BYO · 512 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.F20,
+            category: "extension",
+          },
+          {
+            slotId: 3,
+            key: "fmtowns-fnt",
+            label: "FMT_FNT.ROM 16-dot Font (Optional BYO · 256 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.FNT,
+            category: "extension",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 6,
+      };
+    }
+    case "mcd": {
+      const mcdButtons = [
+        "UP",
+        "DOWN",
+        "LEFT",
+        "RIGHT",
+        "A",
+        "B",
+        "C",
+        "X",
+        "Y",
+        "Z",
+        "START",
+        "MODE",
+      ];
+      return {
+        id: SystemId.Mcd,
+        slug: "mcd",
+        displayName: "Sega Mega-CD / Sega CD",
+        nativeFpsNum: MCD_NTSC_FPS.num,
+        nativeFpsDen: MCD_NTSC_FPS.den,
+        displays: [
+          {
+            id: 0,
+            label: "MD VDP + ASIC Output",
+            maxWidth: MCD_DISPLAY_MAX_WIDTH,
+            maxHeight: MCD_DISPLAY_MAX_HEIGHT,
+            parNum: 1,
+            parDen: 1,
+            aspectNum: 4,
+            aspectDen: 3,
+            touchCapable: false,
+          },
+        ],
+        inputPorts: [0, 1, 2, 3].map((portId) => ({
+          portId,
+          label: `Player ${portId + 1} 6-Button Pad`,
+          device: { kind: "gamepad" as const, buttons: mcdButtons, axes: [] },
+        })),
+        mediaSlots: [
+          {
+            slotId: MCD_MEDIA_SLOT.DISC,
+            label: "Mega-CD Disc (.cue/.chd/.iso)",
+            extensions: [".cue", ".bin", ".chd", ".iso", ".m3u"],
+            writable: false,
+            required: true,
+            hotSwappable: true,
+          },
+          {
+            slotId: MCD_MEDIA_SLOT.BRAM_INTERNAL,
+            label: "Internal Backup RAM (8 KiB)",
+            extensions: [".brm", ".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: false,
+          },
+          {
+            slotId: MCD_MEDIA_SLOT.BRAM_CART,
+            label: "Backup RAM Cartridge (128 KiB)",
+            extensions: [".brm", ".sav", ".srm"],
+            writable: true,
+            required: false,
+            hotSwappable: true,
+          },
+        ],
+        firmwareSlots: [
+          {
+            slotId: 0,
+            key: "mcd-bios-jp",
+            label: "Mega-CD BIOS (Japan · Optional BYO · 128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 1,
+            key: "mcd-bios-us",
+            label: "Sega CD BIOS (USA · Optional BYO · 128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+          {
+            slotId: 2,
+            key: "mcd-bios-eu",
+            label: "Mega-CD BIOS (Europe · Optional BYO · 128 KiB)",
+            required: false,
+            hleAvailable: true,
+            expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+            category: "bios",
+          },
+        ],
+        supportsGpu3d: false,
+        supportsSaveState: true,
+        defaultRewindStride: 2,
+      };
+    }
   }
 }
 
@@ -3039,6 +3495,34 @@ export class MockCore implements CoreInstance {
   private ngpLastButtons = 0;
   private vbConfig: VbRuntimeConfig = { ...DEFAULT_VB_RUNTIME_CONFIG };
   private vbLastButtons = 0;
+  private dosConfig: DosRuntimeConfig = { ...DEFAULT_DOS_RUNTIME_CONFIG };
+  private dosHddMounted = false;
+  private dosHddBaseSize = 0;
+  private dosHddBaseBytes: Uint8Array | null = null;
+  private readonly dosCowBlocks = new Map<number, Uint8Array>();
+  private dosCowDirty = false;
+  private dosDiscSwapCount = 0;
+  private readonly dosCueTracks = new Map<string, Uint8Array>();
+  private dosCueManifestText: string | null = null;
+  private dosAnalogX = 0;
+  private dosAnalogY = 0;
+  private fmtownsConfig: FmTownsRuntimeConfig = { ...DEFAULT_FMTOWNS_RUNTIME_CONFIG };
+  private fmtownsHddMounted = false;
+  private fmtownsHddBaseSize = 0;
+  private fmtownsHddBaseBytes: Uint8Array | null = null;
+  private readonly fmtownsCowBlocks = new Map<number, Uint8Array>();
+  private fmtownsCowDirty = false;
+  private fmtownsDiscSwapCount = 0;
+  private readonly fmtownsCueTracks = new Map<string, Uint8Array>();
+  private fmtownsCueManifestText: string | null = null;
+  private mcdConfig: McdRuntimeConfig = {
+    ...DEFAULT_MCD_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
+  };
+  private mcdLastEffectiveButtons: [number, number, number, number] = [0, 0, 0, 0];
+  private mcdDiscSwapCount = 0;
+  private readonly mcdCueTracks = new Map<string, Uint8Array>();
+  private mcdCueManifestText: string | null = null;
   private pc88Config: Pc88RuntimeConfig = { ...DEFAULT_PC88_RUNTIME_CONFIG };
   private readonly pc88DiskSlots = new Map<number, { diskNames: string[]; currentDisk: number }>();
   private pc98Config: Pc98RuntimeConfig = { ...DEFAULT_PC98_RUNTIME_CONFIG };
@@ -3219,6 +3703,33 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (slug === "dos") {
+      this.width = DOS_DISPLAY_WIDTH;
+      this.height = DOS_DISPLAY_HEIGHT;
+    } else if (slug === "fmtowns") {
+      this.width = FMTOWNS_DISPLAY_WIDTH;
+      this.height = FMTOWNS_DISPLAY_HEIGHT;
+      this.mediaSlots.set(FMTOWNS_MEDIA_SLOT.CMOS, {
+        name: "fmtowns-cmos.sav",
+        bytes: createFormattedFmTownsCmos(),
+        writable: true,
+        dirty: false,
+      });
+    } else if (slug === "mcd") {
+      this.width = MCD_DISPLAY_WIDTH;
+      this.height = MCD_DISPLAY_HEIGHT;
+      this.mediaSlots.set(MCD_MEDIA_SLOT.BRAM_INTERNAL, {
+        name: "mcd-bram-int.brm",
+        bytes: createFormattedMcdBram(MCD_BRAM_INT_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
+      this.mediaSlots.set(MCD_MEDIA_SLOT.BRAM_CART, {
+        name: "mcd-bram-cart.brm",
+        bytes: createFormattedMcdBram(MCD_BRAM_CART_SIZE_BYTES),
+        writable: true,
+        dirty: false,
+      });
     } else {
       this.width = primary.maxWidth;
       this.height = primary.maxHeight;
@@ -3324,6 +3835,62 @@ export class MockCore implements CoreInstance {
       this.pc98HddHostReadFn = null;
       this.pc98CowBlocks.clear();
       this.pc98CowDirty = false;
+    } else if (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      this.dosHddMounted = true;
+      this.dosHddBaseSize = totalSize ?? copy.byteLength;
+      this.dosHddBaseBytes = copy;
+      this.dosCowBlocks.clear();
+      this.dosCowDirty = false;
+      void inspectDosMediaHeader(name, copy);
+    } else if (this.descriptor.slug === "dos") {
+      void inspectDosMediaHeader(name, copy);
+    } else if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      this.fmtownsHddMounted = true;
+      this.fmtownsHddBaseSize = totalSize ?? copy.byteLength;
+      this.fmtownsHddBaseBytes = copy;
+      this.fmtownsCowBlocks.clear();
+      this.fmtownsCowDirty = false;
+      void inspectFmTownsMediaHeader(name, copy);
+    } else if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS) {
+      const padded = createFormattedFmTownsCmos();
+      padded.set(copy.subarray(0, FMTOWNS_CMOS_SIZE_BYTES));
+      this.mediaSlots.set(FMTOWNS_MEDIA_SLOT.CMOS, {
+        name,
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    } else if (this.descriptor.slug === "fmtowns") {
+      void inspectFmTownsMediaHeader(name, copy);
+    } else if (
+      this.descriptor.slug === "mcd" &&
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART)
+    ) {
+      const defaultSize =
+        slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+          ? MCD_BRAM_INT_SIZE_BYTES
+          : MCD_BRAM_CART_SIZE_BYTES;
+      const padded = createFormattedMcdBram(defaultSize);
+      padded.set(copy.subarray(0, defaultSize));
+      this.mediaSlots.set(slotId, {
+        name,
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+      this.batteryDirty = false;
+      return;
+    } else if (this.descriptor.slug === "mcd" && slotId === MCD_MEDIA_SLOT.DISC) {
+      const info = inspectMcdMediaHeader(name, copy);
+      if (this.mcdConfig.region === "auto" && info.regionHint === "eu") {
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: MCD_PAL_FPS.num,
+          nativeFpsDen: MCD_PAL_FPS.den,
+        };
+      }
     }
 
     if (
@@ -3544,10 +4111,18 @@ export class MockCore implements CoreInstance {
       if (
         this.descriptor.slug !== "pc88" &&
         this.descriptor.slug !== "pc98" &&
-        this.descriptor.slug !== "x68k"
+        this.descriptor.slug !== "x68k" &&
+        this.descriptor.slug !== "dos" &&
+        this.descriptor.slug !== "fmtowns"
       ) {
         this.reset("hard");
-      } else if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      } else if (
+        (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+        (this.descriptor.slug === "dos" &&
+          (slotId === DOS_MEDIA_SLOT.HDD_C || slotId === DOS_MEDIA_SLOT.EXEC)) ||
+        (this.descriptor.slug === "fmtowns" &&
+          (slotId === FMTOWNS_MEDIA_SLOT.CDROM || slotId === FMTOWNS_MEDIA_SLOT.HDD0))
+      ) {
         this.reset("hard");
       }
     }
@@ -3583,6 +4158,20 @@ export class MockCore implements CoreInstance {
       this.pc98HddHostReadFn = null;
       this.pc98CowBlocks.clear();
       this.pc98CowDirty = false;
+    }
+    if (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      this.dosHddMounted = false;
+      this.dosHddBaseSize = 0;
+      this.dosHddBaseBytes = null;
+      this.dosCowBlocks.clear();
+      this.dosCowDirty = false;
+    }
+    if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      this.fmtownsHddMounted = false;
+      this.fmtownsHddBaseSize = 0;
+      this.fmtownsHddBaseBytes = null;
+      this.fmtownsCowBlocks.clear();
+      this.fmtownsCowDirty = false;
     }
     if (this.descriptor.slug === "pce" && slotId === PCE_MEDIA_SLOT.BRAM) {
       this.pceBram = createFormattedPceBram();
@@ -3622,7 +4211,9 @@ export class MockCore implements CoreInstance {
       (slotId === 0 &&
         this.descriptor.slug !== "pc88" &&
         this.descriptor.slug !== "pc98" &&
-        this.descriptor.slug !== "x68k") ||
+        this.descriptor.slug !== "x68k" &&
+        this.descriptor.slug !== "dos" &&
+        this.descriptor.slug !== "fmtowns") ||
       !slotDesc?.hotSwappable
     ) {
       this.mediaFingerprint.fill(0);
@@ -3696,6 +4287,21 @@ export class MockCore implements CoreInstance {
       const check = validateNgpFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Neo Geo Pocket firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "dos") {
+      const check = validateDosFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid MS-DOS firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "fmtowns") {
+      const check = validateFmTownsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid FM Towns firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "mcd") {
+      const check = validateMcdFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Mega-CD firmware '${slotKey}'`);
       }
     }
     this.firmwareSlots.set(slotKey, new Uint8Array(bytes));
@@ -4684,6 +5290,402 @@ export class MockCore implements CoreInstance {
     return this.vbLastButtons;
   }
 
+  setDosProfile(profile: DosMachineProfile, ramMb?: number): void {
+    const normProfile: DosMachineProfile =
+      profile === "pcxt8086" || profile === "pcat286" ? profile : "pc386dx";
+    const rawRam = ramMb ?? this.dosConfig.ramMb;
+    const clamped = Number.isFinite(rawRam)
+      ? Math.max(DOS_RAM_MIN_MB, Math.min(DOS_RAM_MAX_MB, Math.round(rawRam)))
+      : DEFAULT_DOS_RUNTIME_CONFIG.ramMb;
+    const normRam =
+      normProfile === "pcxt8086"
+        ? 1
+        : normProfile === "pcat286"
+          ? Math.min(4, clamped)
+          : clamped;
+    this.dosConfig = { ...this.dosConfig, profile: normProfile, ramMb: normRam };
+    if (this.descriptor.slug === "dos") {
+      const fps = normProfile === "pcxt8086" ? DOS_FPS_60 : DOS_FPS_VGA_70;
+      const nextStride = normRam >= 32 ? 8 : normRam >= 16 ? 6 : normRam >= 4 ? 5 : 4;
+      this.width = DOS_DISPLAY_WIDTH;
+      this.height = normProfile === "pcxt8086" ? 200 : DOS_DISPLAY_HEIGHT;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: dosProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: nextStride,
+      };
+      this.renderDosScreen(0, 0);
+    }
+  }
+
+  setDosVideoOptions(cgaComposite: boolean): void {
+    this.dosConfig = { ...this.dosConfig, cgaComposite: Boolean(cgaComposite) };
+    if (this.descriptor.slug === "dos") {
+      this.renderDosScreen(0, 0);
+    }
+  }
+
+  setDosUseWasmJit(enabled: boolean): void {
+    this.dosConfig = { ...this.dosConfig, useWasmJit: Boolean(enabled) };
+  }
+
+  setDosConfig(config: DosRuntimeConfig): void {
+    this.setDosProfile(config.profile, config.ramMb);
+    this.setDosVideoOptions(config.cgaComposite);
+    this.setDosUseWasmJit(config.useWasmJit);
+  }
+
+  getDosConfig(): DosRuntimeConfig {
+    return { ...this.dosConfig };
+  }
+
+  getDosCowStats(): DosCowStats | null {
+    if (this.descriptor.slug !== "dos") return null;
+    const dirtyBlocks = this.dosCowBlocks.size;
+    let payloadBytes = 0;
+    for (const block of this.dosCowBlocks.values()) {
+      payloadBytes += WCOV_ENTRY_HEADER_BYTES + block.byteLength;
+    }
+    return {
+      mounted: this.dosHddMounted,
+      dirtyBlocks,
+      totalOverlayBytes: dirtyBlocks > 0 ? WCOV_HEADER_BYTES + payloadBytes : 0,
+      baseSizeBytes: this.dosHddBaseSize,
+    };
+  }
+
+  getDosJitStats(): DosJitStats | null {
+    if (this.descriptor.slug !== "dos") return null;
+    const enabled = this.dosConfig.useWasmJit;
+    return {
+      enabled,
+      blocksCompiled: enabled ? Math.min(512, 8 + (this.frameIndex >> 2)) : 0,
+      blocksExecuted: enabled ? this.frameIndex * 64 : 0,
+      smcInvalidations: 0,
+      bailouts: 0,
+    };
+  }
+
+  readDosHddByte(offset: number): number {
+    if (!this.dosHddMounted || offset < 0 || offset >= this.dosHddBaseSize) return 0;
+    const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+    const inBlock = offset % PC98_COW_BLOCK_SIZE;
+    const cowBlock = this.dosCowBlocks.get(blockIdx);
+    if (cowBlock) return cowBlock[inBlock] ?? 0;
+    if (this.dosHddBaseBytes && offset < this.dosHddBaseBytes.byteLength) {
+      return this.dosHddBaseBytes[offset] ?? 0;
+    }
+    return 0;
+  }
+
+  swapDosDisc(name: string, bytes: Uint8Array, _totalSize?: number): void {
+    this.dosDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(DOS_MEDIA_SLOT.CDROM, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    let hash = 0x811c9dc5 ^ this.dosDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+  }
+
+  swapDosHostDisc(name: string, _handle: number, totalSize: number): boolean {
+    this.swapDosDisc(name, new Uint8Array(0), totalSize);
+    return true;
+  }
+
+  getDosDiscSwapCount(): number {
+    return this.dosDiscSwapCount;
+  }
+
+  mountDosCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (this.descriptor.slug !== "dos") return false;
+    this.dosCueTracks.set(name, new Uint8Array(bytes));
+    return true;
+  }
+
+  loadDosCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "dos") return false;
+    this.dosCueManifestText = cueText;
+    const encoded = new TextEncoder().encode(cueText);
+    this.mediaSlots.set(DOS_MEDIA_SLOT.CDROM, {
+      name: "disc.cue",
+      bytes: encoded,
+      writable: false,
+      dirty: false,
+    });
+    return true;
+  }
+
+  getDosCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
+    return {
+      manifest: this.dosCueManifestText,
+      trackNames: Array.from(this.dosCueTracks.keys()),
+    };
+  }
+
+  setFmTownsProfile(profile: FmTownsMachineProfile, ramMb?: number): void {
+    const normProfile: FmTownsMachineProfile =
+      profile === "fmtowns16" || profile === "fmtowns20" ? profile : "fmtowns33";
+    const rawRam = ramMb ?? this.fmtownsConfig.ramMb;
+    const clamped = Number.isFinite(rawRam)
+      ? Math.max(FMTOWNS_RAM_MIN_MB, Math.min(FMTOWNS_RAM_MAX_MB, Math.round(rawRam)))
+      : DEFAULT_FMTOWNS_RUNTIME_CONFIG.ramMb;
+    const normRam =
+      normProfile === "fmtowns16"
+        ? Math.min(6, clamped)
+        : normProfile === "fmtowns20"
+          ? Math.min(10, clamped)
+          : clamped;
+    this.fmtownsConfig = { ...this.fmtownsConfig, profile: normProfile, ramMb: normRam };
+    if (this.descriptor.slug === "fmtowns") {
+      const nextStride = normRam >= 16 ? 8 : normRam >= 8 ? 6 : normRam >= 4 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: fmtownsProfileDisplayName(normProfile),
+        defaultRewindStride: nextStride,
+      };
+      this.renderFmTownsScreen(0, 0);
+    }
+  }
+
+  setFmTownsVideoOptions(scanlineMode: FmTownsScanlineMode): void {
+    const norm: FmTownsScanlineMode =
+      scanlineMode === "15khz" || scanlineMode === "31khz" ? scanlineMode : "off";
+    this.fmtownsConfig = { ...this.fmtownsConfig, scanlineMode: norm };
+    if (this.descriptor.slug === "fmtowns") {
+      this.renderFmTownsScreen(0, 0);
+    }
+  }
+
+  setFmTownsUseWasmJit(enabled: boolean): void {
+    this.fmtownsConfig = { ...this.fmtownsConfig, useWasmJit: Boolean(enabled) };
+  }
+
+  setFmTownsConfig(config: FmTownsRuntimeConfig): void {
+    this.setFmTownsProfile(config.profile, config.ramMb);
+    this.setFmTownsVideoOptions(config.scanlineMode);
+    this.setFmTownsUseWasmJit(config.useWasmJit);
+  }
+
+  getFmTownsConfig(): FmTownsRuntimeConfig {
+    return { ...this.fmtownsConfig };
+  }
+
+  getFmTownsCowStats(): FmTownsCowStats | null {
+    if (this.descriptor.slug !== "fmtowns") return null;
+    const dirtyBlocks = this.fmtownsCowBlocks.size;
+    let payloadBytes = 0;
+    for (const block of this.fmtownsCowBlocks.values()) {
+      payloadBytes += WCOV_ENTRY_HEADER_BYTES + block.byteLength;
+    }
+    return {
+      mounted: this.fmtownsHddMounted,
+      dirtyBlocks,
+      totalOverlayBytes: dirtyBlocks > 0 ? WCOV_HEADER_BYTES + payloadBytes : 0,
+      baseSizeBytes: this.fmtownsHddBaseSize,
+    };
+  }
+
+  getFmTownsJitStats(): FmTownsJitStats | null {
+    if (this.descriptor.slug !== "fmtowns") return null;
+    const enabled = this.fmtownsConfig.useWasmJit;
+    return {
+      enabled,
+      blocksCompiled: enabled ? Math.min(512, 8 + (this.frameIndex >> 2)) : 0,
+      blocksExecuted: enabled ? this.frameIndex * 64 : 0,
+      smcInvalidations: 0,
+      bailouts: 0,
+    };
+  }
+
+  readFmTownsHddByte(offset: number): number {
+    if (!this.fmtownsHddMounted || offset < 0 || offset >= this.fmtownsHddBaseSize) return 0;
+    const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+    const inBlock = offset % PC98_COW_BLOCK_SIZE;
+    const cowBlock = this.fmtownsCowBlocks.get(blockIdx);
+    if (cowBlock) return cowBlock[inBlock] ?? 0;
+    if (this.fmtownsHddBaseBytes && offset < this.fmtownsHddBaseBytes.byteLength) {
+      return this.fmtownsHddBaseBytes[offset] ?? 0;
+    }
+    return 0;
+  }
+
+  swapFmTownsDisc(name: string, bytes: Uint8Array, _totalSize?: number): void {
+    this.fmtownsDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    let hash = 0x811c9dc5 ^ this.fmtownsDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+  }
+
+  swapFmTownsHostDisc(name: string, _handle: number, totalSize: number): boolean {
+    this.swapFmTownsDisc(name, new Uint8Array(0), totalSize);
+    return true;
+  }
+
+  getFmTownsDiscSwapCount(): number {
+    return this.fmtownsDiscSwapCount;
+  }
+
+  mountFmTownsCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (this.descriptor.slug !== "fmtowns") return false;
+    this.fmtownsCueTracks.set(name, new Uint8Array(bytes));
+    return true;
+  }
+
+  loadFmTownsCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "fmtowns") return false;
+    this.fmtownsCueManifestText = cueText;
+    const encoded = new TextEncoder().encode(cueText);
+    this.mediaSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+      name: "disc.cue",
+      bytes: encoded,
+      writable: false,
+      dirty: false,
+    });
+    return true;
+  }
+
+  getFmTownsCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
+    return {
+      manifest: this.fmtownsCueManifestText,
+      trackNames: Array.from(this.fmtownsCueTracks.keys()),
+    };
+  }
+
+  setMcdRegion(region: McdRegion): void {
+    const norm: McdRegion =
+      region === "jp" || region === "us" || region === "eu" ? region : "auto";
+    this.mcdConfig = { ...this.mcdConfig, region: norm };
+    if (this.descriptor.slug === "mcd") {
+      const fps = resolveMcdNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+  }
+
+  getMcdRegion(): McdRegion {
+    return this.mcdConfig.region;
+  }
+
+  setMcdPadMode(mode: McdPadMode): void {
+    this.mcdConfig = {
+      ...this.mcdConfig,
+      padMode: mode === "3button" ? "3button" : "6button",
+    };
+  }
+
+  setMcdVideoOptions(options: McdVideoOptions): void {
+    this.mcdConfig = {
+      ...this.mcdConfig,
+      videoOptions: {
+        deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+        compositeBlend: Boolean(options.compositeBlend),
+      },
+    };
+  }
+
+  setMcdBramCartEnabled(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.mcdConfig = { ...this.mcdConfig, bramCartEnabled: norm };
+    if (this.descriptor.slug === "mcd") {
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: norm ? 2 : 1,
+      };
+    }
+  }
+
+  setMcdConfig(config: McdRuntimeConfig): void {
+    this.setMcdRegion(config.region);
+    this.setMcdPadMode(config.padMode);
+    this.setMcdVideoOptions(config.videoOptions);
+    this.setMcdBramCartEnabled(config.bramCartEnabled);
+  }
+
+  getMcdConfig(): McdRuntimeConfig {
+    return {
+      region: this.mcdConfig.region,
+      padMode: this.mcdConfig.padMode,
+      bramCartEnabled: this.mcdConfig.bramCartEnabled,
+      videoOptions: { ...this.mcdConfig.videoOptions },
+    };
+  }
+
+  getMcdLastEffectiveButtons(port = 0): number {
+    return this.mcdLastEffectiveButtons[port & 3] ?? 0;
+  }
+
+  swapMcdDisc(name: string, bytes: Uint8Array, _totalSize?: number): void {
+    this.mcdDiscSwapCount++;
+    const copy = new Uint8Array(bytes);
+    this.mediaSlots.set(MCD_MEDIA_SLOT.DISC, {
+      name,
+      bytes: copy,
+      writable: false,
+      dirty: false,
+    });
+    let hash = 0x811c9dc5 ^ this.mcdDiscSwapCount;
+    for (let i = 0; i < name.length; i++) {
+      hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    this.mediaColorSeed = hash & 0x3f;
+  }
+
+  swapMcdHostDisc(name: string, _handle: number, totalSize: number): boolean {
+    this.swapMcdDisc(name, new Uint8Array(0), totalSize);
+    return true;
+  }
+
+  getMcdDiscSwapCount(): number {
+    return this.mcdDiscSwapCount;
+  }
+
+  mountMcdCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (this.descriptor.slug !== "mcd") return false;
+    this.mcdCueTracks.set(name, new Uint8Array(bytes));
+    return true;
+  }
+
+  loadMcdCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "mcd") return false;
+    this.mcdCueManifestText = cueText;
+    const encoded = new TextEncoder().encode(cueText);
+    this.mediaSlots.set(MCD_MEDIA_SLOT.DISC, {
+      name: "disc.cue",
+      bytes: encoded,
+      writable: false,
+      dirty: false,
+    });
+    return true;
+  }
+
+  getMcdCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
+    return {
+      manifest: this.mcdCueManifestText,
+      trackNames: Array.from(this.mcdCueTracks.keys()),
+    };
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -4859,10 +5861,27 @@ export class MockCore implements CoreInstance {
   }
 
   importCowOverlay(slotId: number, overlayBytes: Uint8Array): void {
-    if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return;
+    const isPc98 = this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    const isDos = this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTowns = this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+    if (!isPc98 && !isDos && !isFmTowns) return;
+
+    const blocksMap = isPc98
+      ? this.pc98CowBlocks
+      : isDos
+        ? this.dosCowBlocks
+        : this.fmtownsCowBlocks;
+    const baseSize = isPc98
+      ? this.pc98HddBaseSize
+      : isDos
+        ? this.dosHddBaseSize
+        : this.fmtownsHddBaseSize;
+
     if (overlayBytes.byteLength === 0) {
-      this.pc98CowBlocks.clear();
-      this.pc98CowDirty = false;
+      blocksMap.clear();
+      if (isPc98) this.pc98CowDirty = false;
+      else if (isDos) this.dosCowDirty = false;
+      else this.fmtownsCowDirty = false;
       return;
     }
     const decoded = decodeWcovOverlay(overlayBytes);
@@ -4872,29 +5891,49 @@ export class MockCore implements CoreInstance {
       );
     }
     if (
-      this.pc98HddBaseSize > 0 &&
+      baseSize > 0 &&
       decoded.baseByteLength !== 0 &&
-      decoded.baseByteLength !== this.pc98HddBaseSize
+      decoded.baseByteLength !== baseSize
     ) {
       throw new Error(
-        `WCOV base HDD size mismatch (overlay=${decoded.baseByteLength} B, mounted=${this.pc98HddBaseSize} B)`,
+        `WCOV base HDD size mismatch (overlay=${decoded.baseByteLength} B, mounted=${baseSize} B)`,
       );
     }
-    this.pc98CowBlocks.clear();
+    blocksMap.clear();
     for (const [idx, block] of decoded.blocks.entries()) {
-      this.pc98CowBlocks.set(idx, new Uint8Array(block));
+      blocksMap.set(idx, new Uint8Array(block));
     }
-    this.pc98CowDirty = false;
+    if (isPc98) this.pc98CowDirty = false;
+    else if (isDos) this.dosCowDirty = false;
+    else this.fmtownsCowDirty = false;
   }
 
   exportCowOverlay(slotId: number): Uint8Array | null {
-    if (this.descriptor.slug !== "pc98" || slotId !== PC98_MEDIA_SLOT.HDD0) return null;
-    if (!this.pc98HddMounted || this.pc98CowBlocks.size === 0) return null;
-    return encodeWcovOverlay({
-      blockSizeBytes: PC98_COW_BLOCK_SIZE,
-      baseByteLength: this.pc98HddBaseSize,
-      blocks: this.pc98CowBlocks,
-    });
+    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      if (!this.pc98HddMounted || this.pc98CowBlocks.size === 0) return null;
+      return encodeWcovOverlay({
+        blockSizeBytes: PC98_COW_BLOCK_SIZE,
+        baseByteLength: this.pc98HddBaseSize,
+        blocks: this.pc98CowBlocks,
+      });
+    }
+    if (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      if (!this.dosHddMounted || this.dosCowBlocks.size === 0) return null;
+      return encodeWcovOverlay({
+        blockSizeBytes: PC98_COW_BLOCK_SIZE,
+        baseByteLength: this.dosHddBaseSize,
+        blocks: this.dosCowBlocks,
+      });
+    }
+    if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      if (!this.fmtownsHddMounted || this.fmtownsCowBlocks.size === 0) return null;
+      return encodeWcovOverlay({
+        blockSizeBytes: PC98_COW_BLOCK_SIZE,
+        baseByteLength: this.fmtownsHddBaseSize,
+        blocks: this.fmtownsCowBlocks,
+      });
+    }
+    return null;
   }
 
   getPc98CowStats(): Pc98CowStats | null {
@@ -5271,8 +6310,27 @@ export class MockCore implements CoreInstance {
     });
     if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
       this.x68kCowDevice = new CowBlockDevice(name, null, totalSize);
+    } else if (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      this.dosHddMounted = true;
+      this.dosHddBaseSize = Math.max(0, Math.floor(totalSize));
+      this.dosHddBaseBytes = null;
+      this.dosCowBlocks.clear();
+      this.dosCowDirty = false;
+      this.reset("hard");
+    } else if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      this.fmtownsHddMounted = true;
+      this.fmtownsHddBaseSize = Math.max(0, Math.floor(totalSize));
+      this.fmtownsHddBaseBytes = null;
+      this.fmtownsCowBlocks.clear();
+      this.fmtownsCowDirty = false;
+      this.reset("hard");
     }
-    if (slotId === 0 && this.descriptor.slug !== "x68k") {
+    if (
+      slotId === 0 &&
+      this.descriptor.slug !== "x68k" &&
+      this.descriptor.slug !== "dos" &&
+      this.descriptor.slug !== "fmtowns"
+    ) {
       this.mediaColorSeed = (totalSize >>> 16) & 0x3f;
       this.reset("hard");
     }
@@ -5287,7 +6345,11 @@ export class MockCore implements CoreInstance {
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {
-    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+    if (
+      (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+      (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+    ) {
       return this.exportCowOverlay(slotId);
     }
     const slot = this.mediaSlots.get(slotId);
@@ -5345,6 +6407,52 @@ export class MockCore implements CoreInstance {
       this.pc98CowDirty = true;
       return true;
     }
+    if (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      if (!this.dosHddMounted || offset < 0 || offset >= this.dosHddBaseSize) {
+        return false;
+      }
+      const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+      const inBlock = offset % PC98_COW_BLOCK_SIZE;
+      let block = this.dosCowBlocks.get(blockIdx);
+      if (!block) {
+        const blockBase = blockIdx * PC98_COW_BLOCK_SIZE;
+        const blockLen = Math.min(PC98_COW_BLOCK_SIZE, this.dosHddBaseSize - blockBase);
+        block = new Uint8Array(blockLen);
+        if (this.dosHddBaseBytes) {
+          const sliceEnd = Math.min(this.dosHddBaseBytes.byteLength, blockBase + blockLen);
+          if (blockBase < sliceEnd) {
+            block.set(this.dosHddBaseBytes.subarray(blockBase, sliceEnd), 0);
+          }
+        }
+        this.dosCowBlocks.set(blockIdx, block);
+      }
+      block[inBlock] = value & 0xff;
+      this.dosCowDirty = true;
+      return true;
+    }
+    if (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      if (!this.fmtownsHddMounted || offset < 0 || offset >= this.fmtownsHddBaseSize) {
+        return false;
+      }
+      const blockIdx = Math.floor(offset / PC98_COW_BLOCK_SIZE);
+      const inBlock = offset % PC98_COW_BLOCK_SIZE;
+      let block = this.fmtownsCowBlocks.get(blockIdx);
+      if (!block) {
+        const blockBase = blockIdx * PC98_COW_BLOCK_SIZE;
+        const blockLen = Math.min(PC98_COW_BLOCK_SIZE, this.fmtownsHddBaseSize - blockBase);
+        block = new Uint8Array(blockLen);
+        if (this.fmtownsHddBaseBytes) {
+          const sliceEnd = Math.min(this.fmtownsHddBaseBytes.byteLength, blockBase + blockLen);
+          if (blockBase < sliceEnd) {
+            block.set(this.fmtownsHddBaseBytes.subarray(blockBase, sliceEnd), 0);
+          }
+        }
+        this.fmtownsCowBlocks.set(blockIdx, block);
+      }
+      block[inBlock] = value & 0xff;
+      this.fmtownsCowDirty = true;
+      return true;
+    }
     const slot = this.mediaSlots.get(slotId);
     if (!slot || !slot.writable || offset < 0 || offset >= slot.bytes.byteLength) {
       return false;
@@ -5359,6 +6467,8 @@ export class MockCore implements CoreInstance {
     for (const [slotId, slot] of this.mediaSlots.entries()) {
       if (
         (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+        (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+        (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
         (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0)
       ) {
         continue;
@@ -5371,6 +6481,14 @@ export class MockCore implements CoreInstance {
     if (this.descriptor.slug === "pc98" && this.pc98CowDirty) {
       this.pc98CowDirty = false;
       dirty.push(PC98_MEDIA_SLOT.HDD0);
+    }
+    if (this.descriptor.slug === "dos" && this.dosCowDirty) {
+      this.dosCowDirty = false;
+      dirty.push(DOS_MEDIA_SLOT.HDD_C);
+    }
+    if (this.descriptor.slug === "fmtowns" && this.fmtownsCowDirty) {
+      this.fmtownsCowDirty = false;
+      dirty.push(FMTOWNS_MEDIA_SLOT.HDD0);
     }
     return dirty;
   }
@@ -5522,6 +6640,16 @@ export class MockCore implements CoreInstance {
       if (sram) {
         return new Uint8Array(sram.bytes);
       }
+    } else if (this.descriptor.slug === "fmtowns") {
+      const cmos = this.mediaSlots.get(FMTOWNS_MEDIA_SLOT.CMOS);
+      if (cmos) {
+        return new Uint8Array(cmos.bytes);
+      }
+    } else if (this.descriptor.slug === "mcd") {
+      const bramInt = this.mediaSlots.get(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+      if (bramInt) {
+        return new Uint8Array(bramInt.bytes);
+      }
     }
     return new Uint8Array(this.batteryRam);
   }
@@ -5661,6 +6789,24 @@ export class MockCore implements CoreInstance {
         writable: true,
         dirty: false,
       });
+    } else if (this.descriptor.slug === "fmtowns") {
+      const padded = createFormattedFmTownsCmos();
+      padded.set(bytes.subarray(0, FMTOWNS_CMOS_SIZE_BYTES));
+      this.mediaSlots.set(FMTOWNS_MEDIA_SLOT.CMOS, {
+        name: "fmtowns-cmos.sav",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
+    } else if (this.descriptor.slug === "mcd") {
+      const padded = createFormattedMcdBram(MCD_BRAM_INT_SIZE_BYTES);
+      padded.set(bytes.subarray(0, MCD_BRAM_INT_SIZE_BYTES));
+      this.mediaSlots.set(MCD_MEDIA_SLOT.BRAM_INTERNAL, {
+        name: "mcd-bram-int.brm",
+        bytes: padded,
+        writable: true,
+        dirty: false,
+      });
     }
     this.batteryDirty = false;
   }
@@ -5719,11 +6865,19 @@ export class MockCore implements CoreInstance {
         } else if (
           (this.descriptor.slug === "md" ||
             this.descriptor.slug === "32x" ||
+            this.descriptor.slug === "mcd" ||
             this.descriptor.slug === "cps") &&
           base >= 0xff0000 &&
           base <= 0xffffff
         ) {
           base = (base & 0xffff) % this.wram.length;
+        } else if (this.descriptor.slug === "mcd" && base >= 0x000000 && base <= 0x07ffff) {
+          base = base % this.wram.length;
+        } else if (
+          (this.descriptor.slug === "dos" || this.descriptor.slug === "fmtowns") &&
+          base >= this.wram.length
+        ) {
+          base = base % this.wram.length;
         } else if (
           this.descriptor.slug === "neogeo" &&
           base >= 0x100000 &&
@@ -5930,6 +7084,13 @@ export class MockCore implements CoreInstance {
       const sy = Math.round((this.x68kStickY / 32767) * 3);
       if (sx !== 0) this.p1X = (this.p1X + sx + this.width) % this.width;
       if (sy !== 0) this.p1Y = (this.p1Y + sy + this.height) % this.height;
+    } else if (this.descriptor.slug === "dos") {
+      this.dosAnalogX = this.decodedInput.padAxes[0][AXIS_INDEX.LX] ?? 0;
+      this.dosAnalogY = this.decodedInput.padAxes[0][AXIS_INDEX.LY] ?? 0;
+      const sx = Math.round((this.dosAnalogX / 32767) * 3);
+      const sy = Math.round((this.dosAnalogY / 32767) * 3);
+      if (sx !== 0) this.p1X = (this.p1X + sx + this.width) % this.width;
+      if (sy !== 0) this.p1Y = (this.p1Y + sy + this.height) % this.height;
     }
 
     if ((p2Move & PAD_BIT.LEFT) !== 0) this.p2X = (this.p2X - 2 + this.width) % this.width;
@@ -6066,6 +7227,29 @@ export class MockCore implements CoreInstance {
       if ((p1 & VB_BUTTON_BITS.R_RIGHT) !== 0) this.p2X = (this.p2X + 2) % eyeW;
       if ((p1 & VB_BUTTON_BITS.R_UP) !== 0) this.p2Y = (this.p2Y - 2 + this.height) % this.height;
       if ((p1 & VB_BUTTON_BITS.R_DOWN) !== 0) this.p2Y = (this.p2Y + 2) % this.height;
+    } else if (this.descriptor.slug === "mcd") {
+      if ((p3 & PAD_BIT.LEFT) !== 0) this.p3X = (this.p3X - 2 + this.width) % this.width;
+      if ((p3 & PAD_BIT.RIGHT) !== 0) this.p3X = (this.p3X + 2) % this.width;
+      if ((p3 & PAD_BIT.UP) !== 0) this.p3Y = (this.p3Y - 2 + this.height) % this.height;
+      if ((p3 & PAD_BIT.DOWN) !== 0) this.p3Y = (this.p3Y + 2) % this.height;
+
+      if ((p4 & PAD_BIT.LEFT) !== 0) this.p4X = (this.p4X - 2 + this.width) % this.width;
+      if ((p4 & PAD_BIT.RIGHT) !== 0) this.p4X = (this.p4X + 2) % this.width;
+      if ((p4 & PAD_BIT.UP) !== 0) this.p4Y = (this.p4Y - 2 + this.height) % this.height;
+      if ((p4 & PAD_BIT.DOWN) !== 0) this.p4Y = (this.p4Y + 2) % this.height;
+
+      const maskMcdPad = (raw: number): number => {
+        if (this.mcdConfig.padMode === "3button") {
+          return (raw & ~(PAD_BIT.X | PAD_BIT.Y | PAD_BIT.Z | PAD_BIT.MODE)) >>> 0;
+        }
+        return raw >>> 0;
+      };
+      this.mcdLastEffectiveButtons = [
+        maskMcdPad(p1),
+        maskMcdPad(p2),
+        maskMcdPad(p3),
+        maskMcdPad(p4),
+      ];
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)
@@ -6261,6 +7445,25 @@ export class MockCore implements CoreInstance {
           sram.bytes[0] = this.batteryRam[0]!;
           sram.dirty = true;
         }
+      } else if (this.descriptor.slug === "fmtowns") {
+        const cmos = this.mediaSlots.get(FMTOWNS_MEDIA_SLOT.CMOS);
+        if (cmos && cmos.writable && cmos.bytes.byteLength >= 32) {
+          cmos.bytes[16] = this.batteryRam[0]!;
+          cmos.dirty = true;
+        }
+      } else if (this.descriptor.slug === "mcd") {
+        const bramInt = this.mediaSlots.get(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+        if (bramInt && bramInt.writable && bramInt.bytes.byteLength >= 64) {
+          bramInt.bytes[0] = this.batteryRam[0]!;
+          bramInt.dirty = true;
+        }
+        if (this.mcdConfig.bramCartEnabled && (p1 & PAD_BIT.R) !== 0) {
+          const bramCart = this.mediaSlots.get(MCD_MEDIA_SLOT.BRAM_CART);
+          if (bramCart && bramCart.writable && bramCart.bytes.byteLength >= 64) {
+            bramCart.bytes[0] = this.batteryRam[0]!;
+            bramCart.dirty = true;
+          }
+        }
       }
     }
 
@@ -6330,6 +7533,17 @@ export class MockCore implements CoreInstance {
         this.renderSmsScreen(p1, p2);
       } else if (this.descriptor.slug === "x68k") {
         this.renderX68kScreen(p1, p2);
+      } else if (this.descriptor.slug === "dos") {
+        this.renderDosScreen(p1, p2);
+      } else if (this.descriptor.slug === "fmtowns") {
+        this.renderFmTownsScreen(p1, p2);
+      } else if (this.descriptor.slug === "mcd") {
+        this.renderMcdScreen(
+          this.mcdLastEffectiveButtons[0],
+          this.mcdLastEffectiveButtons[1],
+          this.mcdLastEffectiveButtons[2],
+          this.mcdLastEffectiveButtons[3],
+        );
       } else {
         this.renderTestPattern(p1, p2);
         if (this.descriptor.slug === "nds") {
@@ -6526,6 +7740,17 @@ export class MockCore implements CoreInstance {
       this.renderVbScreen(this.vbLastButtons);
     } else if (this.descriptor.slug === "sms") {
       this.renderSmsScreen(p1, p2);
+    } else if (this.descriptor.slug === "dos") {
+      this.renderDosScreen(p1, p2);
+    } else if (this.descriptor.slug === "fmtowns") {
+      this.renderFmTownsScreen(p1, p2);
+    } else if (this.descriptor.slug === "mcd") {
+      this.renderMcdScreen(
+        this.mcdLastEffectiveButtons[0],
+        this.mcdLastEffectiveButtons[1],
+        this.mcdLastEffectiveButtons[2],
+        this.mcdLastEffectiveButtons[3],
+      );
     } else {
       this.renderTestPattern(p1, p2);
       if (this.descriptor.slug === "nds") {
@@ -9400,6 +10625,283 @@ export class MockCore implements CoreInstance {
       if (mode === "sbs-3d") {
         this.drawRectRgb(eyeW + 12 + i * 26, h - 12, 18, 7, rgb);
       }
+    }
+  }
+
+  /**
+   * Renders a clean-room IBM PC / MS-DOS VGA/EGA/CGA test pattern (`640×400` or `640×200` PC/XT):
+   * - Top band: 16-color EGA/VGA BIOS text/palette ramp (or CGA NTSC composite artifact blend)
+   * - Live 16×8 PC keyboard matrix telemetry + PS/2/Serial 3-button mouse cursor + 2P Gameport markers.
+   */
+  private renderDosScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+    const cgaPal: ReadonlyArray<readonly [number, number, number]> = [
+      [0, 0, 0],
+      [0, 0, 170],
+      [0, 170, 0],
+      [0, 170, 170],
+      [170, 0, 0],
+      [170, 0, 170],
+      [170, 85, 0],
+      [170, 170, 170],
+      [85, 85, 85],
+      [85, 85, 255],
+      [85, 255, 85],
+      [85, 255, 255],
+      [255, 85, 85],
+      [255, 85, 255],
+      [255, 255, 85],
+      [255, 255, 255],
+    ];
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 36) {
+          const idx = Math.min(15, Math.floor((x * 16) / Math.max(1, w)));
+          const c = cgaPal[idx]!;
+          this.setPixelRgb(x, y, c[0], c[1], c[2]);
+        } else if (y === 40 || y === h - 44) {
+          this.setPixelRgb(x, y, 85, 255, 255);
+        } else {
+          const grid = ((x + scroll) & 31) === 0 || (y & 31) === 0;
+          this.setPixelRgb(x, y, grid ? 24 : 8, grid ? 44 : 16, grid ? 120 : 48);
+        }
+      }
+    }
+
+    if (this.dosConfig.cgaComposite) {
+      for (let y = 8; y < 36; y++) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x + 1 < w; x++) {
+          const a = rowOff + x * 4;
+          const b = a + 4;
+          this.rgba[a] = ((this.rgba[a]! + this.rgba[b]!) >> 1) & 0xff;
+          this.rgba[a + 1] = ((this.rgba[a + 1]! + this.rgba[b + 1]!) >> 1) & 0xff;
+          this.rgba[a + 2] = ((this.rgba[a + 2]! + this.rgba[b + 2]!) >> 1) & 0xff;
+        }
+      }
+    }
+
+    // 2P Gameport markers
+    this.drawRectRgb(
+      this.p1X - 6,
+      this.p1Y - 6,
+      12,
+      12,
+      (p1 & PAD_BIT.A) !== 0 ? [255, 255, 85] : [85, 255, 85],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 6,
+      this.p2Y - 6,
+      12,
+      12,
+      (p2 & PAD_BIT.A) !== 0 ? [255, 85, 255] : [85, 255, 255],
+      [255, 255, 255],
+    );
+
+    // 16x8 PC keyboard matrix strip
+    for (let row = 0; row < 16; row++) {
+      const bits = this.decodedInput.keyboardMatrix[row] ?? 0;
+      for (let col = 0; col < 8; col++) {
+        const pressed = (bits & (1 << col)) !== 0;
+        this.drawRectRgb(
+          16 + row * 18,
+          h - 36 + col * 4,
+          12,
+          3,
+          pressed ? [85, 255, 85] : [28, 38, 60],
+        );
+      }
+    }
+
+    // PS/2 / Serial 3-button Mouse cursor
+    if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
+      const cursorRgb: readonly [number, number, number] =
+        (this.mouseButtons & 1) !== 0
+          ? [255, 255, 85]
+          : (this.mouseButtons & 2) !== 0
+            ? [255, 85, 85]
+            : (this.mouseButtons & 4) !== 0
+              ? [85, 255, 255]
+              : [255, 255, 255];
+      this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, cursorRgb, [0, 0, 0]);
+    }
+  }
+
+  /**
+   * Renders a clean-room Fujitsu FM Towns CRTC 2D test pattern (`640×480`):
+   * - Top band: RGB555 32,768-color Towns palette ramp + optional 15/31 kHz scanline darkening
+   * - Live 16×8 FM Towns keyboard matrix + 2-button Bus Mouse cursor + 2P 6-button Towns Pads.
+   */
+  private renderFmTownsScreen(p1: number, p2: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+    const scanMode = this.fmtownsConfig.scanlineMode;
+
+    for (let y = 0; y < h; y++) {
+      const darken =
+        (scanMode === "15khz" && (y & 1) === 1) ||
+        (scanMode === "31khz" && (y & 3) === 3);
+      for (let x = 0; x < w; x++) {
+        let r: number;
+        let g: number;
+        let b: number;
+        if (y >= 8 && y < 40) {
+          const r5 = Math.min(31, Math.floor((x * 32) / Math.max(1, w)));
+          const g5 = Math.min(31, Math.floor(((y - 8) * 32) / 32));
+          const b5 = 31 - r5;
+          r = (r5 << 3) | (r5 >> 2);
+          g = (g5 << 3) | (g5 >> 2);
+          b = (b5 << 3) | (b5 >> 2);
+        } else if (y === 44 || y === h - 44) {
+          r = 120;
+          g = 224;
+          b = 255;
+        } else {
+          const grid = ((x + scroll) & 31) === 0 || (y & 31) === 0;
+          r = grid ? 36 : 12;
+          g = grid ? 64 : 20;
+          b = grid ? 112 : 40;
+        }
+        if (darken) {
+          r = (r * 3) >> 2;
+          g = (g * 3) >> 2;
+          b = (b * 3) >> 2;
+        }
+        this.setPixelRgb(x, y, r, g, b);
+      }
+    }
+
+    // 2P 6-button Towns Pad markers
+    this.drawRectRgb(
+      this.p1X - 6,
+      this.p1Y - 6,
+      12,
+      12,
+      (p1 & PAD_BIT.A) !== 0 ? [255, 224, 64] : [80, 220, 255],
+      [255, 255, 255],
+    );
+    this.drawRectRgb(
+      this.p2X - 6,
+      this.p2Y - 6,
+      12,
+      12,
+      (p2 & PAD_BIT.A) !== 0 ? [120, 255, 192] : [255, 128, 176],
+      [255, 255, 255],
+    );
+
+    // 16x8 FM Towns keyboard matrix strip
+    for (let row = 0; row < 16; row++) {
+      const bits = this.decodedInput.keyboardMatrix[row] ?? 0;
+      for (let col = 0; col < 8; col++) {
+        const pressed = (bits & (1 << col)) !== 0;
+        this.drawRectRgb(
+          16 + row * 18,
+          h - 36 + col * 4,
+          12,
+          3,
+          pressed ? [120, 240, 255] : [32, 42, 64],
+        );
+      }
+    }
+
+    // Bus Mouse cursor
+    if (this.mouseButtons !== 0 || (this.decodedInput.pointerFlags & POINTER_FLAG.RELATIVE) !== 0) {
+      const cursorRgb: readonly [number, number, number] =
+        (this.mouseButtons & 1) !== 0
+          ? [255, 224, 64]
+          : (this.mouseButtons & 2) !== 0
+            ? [255, 96, 96]
+            : [255, 255, 255];
+      this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, cursorRgb, [0, 0, 0]);
+    }
+  }
+
+  /**
+   * Renders a clean-room Sega Mega-CD / Sega CD test pattern (`320×224` or `320×448i`):
+   * - Top band: Mega Drive 9-bit CRAM gradient + ASIC affine-rotation calibration bar
+   * - Composite dither horizontal blend toggle + 4P markers + live 3/6-button status strip.
+   */
+  private renderMcdScreen(p1: number, p2: number, p3: number, p4: number): void {
+    const w = this.width;
+    const h = this.height;
+    const scroll = (this.frameIndex * 2) & 31;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y >= 8 && y < 38) {
+          const r3 = Math.min(7, Math.floor((x * 8) / Math.max(1, w)));
+          const g3 = Math.min(7, Math.floor(((y - 8) * 8) / 30));
+          const b3 = (7 - r3) & 7;
+          const cram = (b3 << 6) | (g3 << 3) | r3;
+          const [r, g, b] = mdCram9ToRgb888(cram);
+          this.setPixelRgb(x, y, r, g, b);
+        } else if (y === 42 || y === h - 18) {
+          this.setPixelRgb(x, y, 224, 236, 255);
+        } else if (y >= 48 && y < 70) {
+          const odd = (x & 1) !== 0;
+          this.setPixelRgb(x, y, odd ? 44 : 224, odd ? 184 : 88, odd ? 248 : 164);
+        } else {
+          const grid = ((x + scroll) & 15) === 0 || (y & 15) === 0;
+          this.setPixelRgb(x, y, grid ? 38 : 14, grid ? 52 : 20, grid ? 112 : 48);
+        }
+      }
+    }
+
+    if (this.mcdConfig.videoOptions.compositeBlend) {
+      for (let y = 48; y < 70; y++) {
+        const rowOff = y * w * 4;
+        for (let x = 0; x + 1 < w; x++) {
+          const a = rowOff + x * 4;
+          const b = a + 4;
+          this.rgba[a] = ((this.rgba[a]! + this.rgba[b]!) >> 1) & 0xff;
+          this.rgba[a + 1] = ((this.rgba[a + 1]! + this.rgba[b + 1]!) >> 1) & 0xff;
+          this.rgba[a + 2] = ((this.rgba[a + 2]! + this.rgba[b + 2]!) >> 1) & 0xff;
+        }
+      }
+    }
+
+    const drawMarker = (cx: number, cy: number, rgb: readonly [number, number, number]): void => {
+      this.drawRectRgb(cx - 5, cy - 5, 10, 10, rgb, [255, 255, 255]);
+    };
+    drawMarker(this.p1X, this.p1Y, (p1 & PAD_BIT.A) !== 0 ? [84, 240, 255] : [64, 152, 255]);
+    drawMarker(this.p2X, this.p2Y, (p2 & PAD_BIT.A) !== 0 ? [120, 255, 224] : [80, 232, 112]);
+    drawMarker(this.p3X, this.p3Y, (p3 & PAD_BIT.A) !== 0 ? [255, 240, 80] : [240, 96, 176]);
+    drawMarker(this.p4X, this.p4Y, (p4 & PAD_BIT.A) !== 0 ? [255, 180, 80] : [168, 112, 248]);
+
+    const mcdBtns =
+      this.mcdConfig.padMode === "6button"
+        ? [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R,
+            PAD_BIT.X,
+            PAD_BIT.Y,
+            PAD_BIT.Z,
+            PAD_BIT.START,
+            PAD_BIT.MODE,
+          ]
+        : [
+            PAD_BIT.UP,
+            PAD_BIT.DOWN,
+            PAD_BIT.LEFT,
+            PAD_BIT.RIGHT,
+            PAD_BIT.A,
+            PAD_BIT.B,
+            PAD_BIT.R,
+            PAD_BIT.START,
+          ];
+    for (let i = 0; i < mcdBtns.length; i++) {
+      const pressed = (p1 & mcdBtns[i]!) !== 0;
+      this.drawRectRgb(12 + i * 18, h - 14, 12, 8, pressed ? [80, 224, 255] : [36, 42, 60]);
     }
   }
 }

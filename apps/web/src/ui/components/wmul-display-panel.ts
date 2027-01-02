@@ -7,8 +7,12 @@ import {
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_DOS_RUNTIME_CONFIG,
+  DEFAULT_FMTOWNS_RUNTIME_CONFIG,
   DEFAULT_GB_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MCD_RUNTIME_CONFIG,
+  DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_MD_RUNTIME_CONFIG,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_N64_RUNTIME_CONFIG,
@@ -32,6 +36,8 @@ import {
   DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
+  DOS_RAM_SIZES_MB,
+  FMTOWNS_RAM_SIZES_MB,
   X68K_RAM_SIZES_MB,
   type CpsBoardProfile,
   type CpsPlayers,
@@ -44,10 +50,19 @@ import {
   type DcRegion,
   type DcRuntimeConfig,
   type DisplayDescriptor,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaVideoOptions,
+  type McdDeinterlaceMode,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
   type MdDeinterlaceMode,
   type MdRegion,
   type MdRuntimeConfig,
@@ -152,6 +167,9 @@ export interface DisplayPanelState {
   wsConfig: WsRuntimeConfig;
   ngpConfig: NgpRuntimeConfig;
   vbConfig: VbRuntimeConfig;
+  dosConfig?: DosRuntimeConfig;
+  fmtownsConfig?: FmTownsRuntimeConfig;
+  mcdConfig?: McdRuntimeConfig;
   autoFrameskip: boolean;
   paletteName: string;
 }
@@ -223,6 +241,12 @@ export class WmulDisplayPanelElement extends HTMLElement {
     wsConfig: { ...DEFAULT_WS_RUNTIME_CONFIG },
     ngpConfig: { ...DEFAULT_NGP_RUNTIME_CONFIG },
     vbConfig: { ...DEFAULT_VB_RUNTIME_CONFIG },
+    dosConfig: { ...DEFAULT_DOS_RUNTIME_CONFIG },
+    fmtownsConfig: { ...DEFAULT_FMTOWNS_RUNTIME_CONFIG },
+    mcdConfig: {
+      ...DEFAULT_MCD_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
+    },
     autoFrameskip: false,
     paletteName: "Built-in NTSC YIQ",
   };
@@ -329,6 +353,18 @@ export class WmulDisplayPanelElement extends HTMLElement {
       vbConfig: patch.vbConfig
         ? { ...patch.vbConfig }
         : this.state.vbConfig,
+      dosConfig: patch.dosConfig
+        ? { ...patch.dosConfig }
+        : this.state.dosConfig,
+      fmtownsConfig: patch.fmtownsConfig
+        ? { ...patch.fmtownsConfig }
+        : this.state.fmtownsConfig,
+      mcdConfig: patch.mcdConfig
+        ? {
+            ...patch.mcdConfig,
+            videoOptions: { ...patch.mcdConfig.videoOptions },
+          }
+        : this.state.mcdConfig,
       params: patch.params ? [...patch.params] : this.state.params,
     };
     if (this.rendered) {
@@ -1118,6 +1154,100 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <input id="wmul-vb-parallax" type="range" min="0" max="200" step="5" value="100" data-el="vb-parallax" />
           </div>
           <p class="wmul-hint">Dual-eye VIP renderer (384×224 12:7 in 2D/Anaglyph, 768×224 24:7 in Side-by-Side 3D) with 6-ch VSU audio.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="dos-video-card" hidden>
+          <h4>IBM PC / MS-DOS Hardware, VGA/CGA &amp; JIT (4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-dos-profile">Machine Profile</label>
+            <select id="wmul-dos-profile" class="wmul-select" data-el="dos-profile">
+              <option value="pcxt8086">IBM PC/XT (8086 · 4.77 MHz · CGA)</option>
+              <option value="pcat286">IBM PC/AT (80286 · 12 MHz · EGA/VGA)</option>
+              <option value="pc386dx">IBM PC 386DX (33 MHz + x87 · VGA/SVGA)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-dos-ram">System RAM (1–64 MiB)</label>
+            <select id="wmul-dos-ram" class="wmul-select" data-el="dos-ram">
+              ${DOS_RAM_SIZES_MB.map((mb) => `<option value="${mb}">${mb} MiB RAM</option>`).join("")}
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dos-cga-composite" />
+            <span>CGA NTSC Composite Artifact Color Blend</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="dos-wasm-jit" />
+            <span>x86 Stage 2 WASM JIT (experimental; off by default)</span>
+          </label>
+          <p class="wmul-hint">Supports CGA/EGA/VGA Mode 13h (320×200), Mode X, 640×400 text @ 70.086 Hz, and 800×600 SVGA at 4:3 DAR.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="fmtowns-video-card" hidden>
+          <h4>Fujitsu FM Towns Hardware, CRTC &amp; JIT (640×480 · 4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-fmtowns-profile">Machine Profile</label>
+            <select id="wmul-fmtowns-profile" class="wmul-select" data-el="fmtowns-profile">
+              <option value="fmtowns16">FM Towns Model 1/2 (16 MHz 386DX)</option>
+              <option value="fmtowns20">FM Towns II UX/MX (20 MHz 386DX)</option>
+              <option value="fmtowns33">FM Towns II Marty/Fresh (33 MHz 486DX)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-fmtowns-ram">Main RAM (2–32 MiB)</label>
+            <select id="wmul-fmtowns-ram" class="wmul-select" data-el="fmtowns-ram">
+              ${FMTOWNS_RAM_SIZES_MB.map((mb) => `<option value="${mb}">${mb} MiB RAM</option>`).join("")}
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-fmtowns-scanline">CRT Scanline Mode (15 / 31 kHz)</label>
+            <select id="wmul-fmtowns-scanline" class="wmul-select" data-el="fmtowns-scanline">
+              <option value="off">Off (Progressive Crisp)</option>
+              <option value="15khz">15 kHz Arcade CRT (Strong Scanlines)</option>
+              <option value="31khz">31 kHz Monitor CRT (Fine Scanlines)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="fmtowns-wasm-jit" />
+            <span>x86 Stage 2 WASM JIT (experimental; off by default)</span>
+          </label>
+          <p class="wmul-hint">Dual-layer Towns CRTC (16 / 256 / 32,768 RGB555) + 1024-sprite engine + YM2612 OPN2 &amp; RF5C68 8-ch PCM.</p>
+        </div>
+
+        <div class="wmul-port-card" data-el="mcd-video-card" hidden>
+          <h4>Sega Mega-CD / Sega CD Video, Region &amp; BRAM Cart (4:3 DAR)</h4>
+          <div class="wmul-field">
+            <label for="wmul-mcd-region">Console Region</label>
+            <select id="wmul-mcd-region" class="wmul-select" data-el="mcd-region">
+              <option value="auto">Auto (Disc Header)</option>
+              <option value="jp">Japan (NTSC-J · 59.92 Hz)</option>
+              <option value="us">USA (NTSC-U · 59.92 Hz)</option>
+              <option value="eu">Europe (PAL · 49.70 Hz)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-mcd-display-pad-mode">Controller Mode</label>
+            <select id="wmul-mcd-display-pad-mode" class="wmul-select" data-el="mcd-display-pad-mode">
+              <option value="6button">6-Button Pad (A/B/C/X/Y/Z, Start, Mode)</option>
+              <option value="3button">3-Button Pad (A/B/C, Start)</option>
+            </select>
+          </div>
+          <div class="wmul-field">
+            <label for="wmul-mcd-deinterlace">Deinterlace (Mode 2 · 320×448i)</label>
+            <select id="wmul-mcd-deinterlace" class="wmul-select" data-el="mcd-deinterlace">
+              <option value="weave">Weave (Full Field Merge)</option>
+              <option value="bob">Bob (Field Line-Double)</option>
+            </select>
+          </div>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="mcd-composite-blend" />
+            <span>Composite / Dither Horizontal Blend</span>
+          </label>
+          <label class="wmul-check">
+            <input type="checkbox" data-el="mcd-bram-cart-enabled" />
+            <span>128 KiB Backup RAM Cartridge Enabled</span>
+          </label>
+          <p class="wmul-hint">Dual 68000 + ASIC affine scaling/rotation + RF5C164 8-ch PCM + CD-DA audio at 4:3 DAR.</p>
         </div>
 
         <label class="wmul-check" data-el="overscan-wrap">
@@ -2010,6 +2140,106 @@ export class WmulDisplayPanelElement extends HTMLElement {
       this.emit("wmul:vb-parallax-scale-change", { parallaxScale });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="dos-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as DosMachineProfile;
+      const cur = this.state.dosConfig ?? DEFAULT_DOS_RUNTIME_CONFIG;
+      this.state.dosConfig = { ...cur, profile };
+      this.emit("wmul:dos-profile-change", { profile, ramMb: cur.ramMb });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="dos-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      const cur = this.state.dosConfig ?? DEFAULT_DOS_RUNTIME_CONFIG;
+      this.state.dosConfig = { ...cur, ramMb };
+      this.emit("wmul:dos-profile-change", { profile: cur.profile, ramMb });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dos-cga-composite"]')?.addEventListener("change", (ev) => {
+      const cgaComposite = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.dosConfig ?? DEFAULT_DOS_RUNTIME_CONFIG;
+      this.state.dosConfig = { ...cur, cgaComposite };
+      this.emit("wmul:dos-video-options-change", { cgaComposite });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dos-wasm-jit"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.dosConfig ?? DEFAULT_DOS_RUNTIME_CONFIG;
+      this.state.dosConfig = { ...cur, useWasmJit: enabled };
+      this.emit("wmul:dos-wasm-jit-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as FmTownsMachineProfile;
+      const cur = this.state.fmtownsConfig ?? DEFAULT_FMTOWNS_RUNTIME_CONFIG;
+      this.state.fmtownsConfig = { ...cur, profile };
+      this.emit("wmul:fmtowns-profile-change", { profile, ramMb: cur.ramMb });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      const cur = this.state.fmtownsConfig ?? DEFAULT_FMTOWNS_RUNTIME_CONFIG;
+      this.state.fmtownsConfig = { ...cur, ramMb };
+      this.emit("wmul:fmtowns-profile-change", { profile: cur.profile, ramMb });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-scanline"]')?.addEventListener("change", (ev) => {
+      const scanlineMode = (ev.target as HTMLSelectElement).value as FmTownsScanlineMode;
+      const cur = this.state.fmtownsConfig ?? DEFAULT_FMTOWNS_RUNTIME_CONFIG;
+      this.state.fmtownsConfig = { ...cur, scanlineMode };
+      this.emit("wmul:fmtowns-video-options-change", { scanlineMode });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="fmtowns-wasm-jit"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.fmtownsConfig ?? DEFAULT_FMTOWNS_RUNTIME_CONFIG;
+      this.state.fmtownsConfig = { ...cur, useWasmJit: enabled };
+      this.emit("wmul:fmtowns-wasm-jit-change", { enabled });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as McdRegion;
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.state.mcdConfig = { ...cur, region };
+      this.emit("wmul:mcd-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-display-pad-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as McdPadMode;
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.state.mcdConfig = { ...cur, padMode: mode };
+      this.emit("wmul:mcd-pad-mode-change", { mode });
+    });
+
+    const emitMcdVideo = (): void => {
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.emit("wmul:mcd-video-options-change", { options: { ...cur.videoOptions } });
+    };
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-deinterlace"]')?.addEventListener("change", (ev) => {
+      const deinterlace = (ev.target as HTMLSelectElement).value as McdDeinterlaceMode;
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.state.mcdConfig = { ...cur, videoOptions: { ...cur.videoOptions, deinterlace } };
+      this.state.calibration.deinterlace = deinterlace;
+      emitMcdVideo();
+      this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="mcd-composite-blend"]')?.addEventListener("change", (ev) => {
+      const compositeBlend = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.state.mcdConfig = { ...cur, videoOptions: { ...cur.videoOptions, compositeBlend } };
+      emitMcdVideo();
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="mcd-bram-cart-enabled"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      const cur = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      this.state.mcdConfig = { ...cur, bramCartEnabled: enabled };
+      this.emit("wmul:mcd-bram-cart-change", { enabled });
+    });
+
     this.querySelector<HTMLInputElement>('[data-el="overscan"]')?.addEventListener("change", (ev) => {
       this.state.calibration.overscanCrop = (ev.target as HTMLInputElement).checked;
       this.emit("wmul:calibration-change", { calibration: { ...this.state.calibration } });
@@ -2082,6 +2312,9 @@ export class WmulDisplayPanelElement extends HTMLElement {
     const isWs = this.state.systemSlug === "ws";
     const isNgp = this.state.systemSlug === "ngp";
     const isVb = this.state.systemSlug === "vb";
+    const isDos = this.state.systemSlug === "dos";
+    const isFmTowns = this.state.systemSlug === "fmtowns";
+    const isMcd = this.state.systemSlug === "mcd";
     const secondaryPolicy = resolveSecondaryDisplayUiPolicy(this.state.displays ?? []);
     const showSecondaryCard = isNds || (secondaryPolicy.hasSecondaryDisplay && !isDc);
 
@@ -2489,6 +2722,50 @@ export class WmulDisplayPanelElement extends HTMLElement {
       if (vbParVal) vbParVal.textContent = `${this.state.vbConfig.parallaxScale}%`;
     }
 
+    const dosCard = this.querySelector<HTMLElement>('[data-el="dos-video-card"]');
+    if (dosCard) dosCard.hidden = !isDos;
+    if (isDos) {
+      const cfg = this.state.dosConfig ?? DEFAULT_DOS_RUNTIME_CONFIG;
+      const prof = this.querySelector<HTMLSelectElement>('[data-el="dos-profile"]');
+      if (prof) prof.value = cfg.profile;
+      const ram = this.querySelector<HTMLSelectElement>('[data-el="dos-ram"]');
+      if (ram) ram.value = String(cfg.ramMb);
+      const cga = this.querySelector<HTMLInputElement>('[data-el="dos-cga-composite"]');
+      if (cga) cga.checked = cfg.cgaComposite;
+      const jit = this.querySelector<HTMLInputElement>('[data-el="dos-wasm-jit"]');
+      if (jit) jit.checked = cfg.useWasmJit;
+    }
+
+    const fmtownsCard = this.querySelector<HTMLElement>('[data-el="fmtowns-video-card"]');
+    if (fmtownsCard) fmtownsCard.hidden = !isFmTowns;
+    if (isFmTowns) {
+      const cfg = this.state.fmtownsConfig ?? DEFAULT_FMTOWNS_RUNTIME_CONFIG;
+      const prof = this.querySelector<HTMLSelectElement>('[data-el="fmtowns-profile"]');
+      if (prof) prof.value = cfg.profile;
+      const ram = this.querySelector<HTMLSelectElement>('[data-el="fmtowns-ram"]');
+      if (ram) ram.value = String(cfg.ramMb);
+      const scan = this.querySelector<HTMLSelectElement>('[data-el="fmtowns-scanline"]');
+      if (scan) scan.value = cfg.scanlineMode;
+      const jit = this.querySelector<HTMLInputElement>('[data-el="fmtowns-wasm-jit"]');
+      if (jit) jit.checked = cfg.useWasmJit;
+    }
+
+    const mcdCard = this.querySelector<HTMLElement>('[data-el="mcd-video-card"]');
+    if (mcdCard) mcdCard.hidden = !isMcd;
+    if (isMcd) {
+      const cfg = this.state.mcdConfig ?? DEFAULT_MCD_RUNTIME_CONFIG;
+      const reg = this.querySelector<HTMLSelectElement>('[data-el="mcd-region"]');
+      if (reg) reg.value = cfg.region;
+      const pad = this.querySelector<HTMLSelectElement>('[data-el="mcd-display-pad-mode"]');
+      if (pad) pad.value = cfg.padMode;
+      const deint = this.querySelector<HTMLSelectElement>('[data-el="mcd-deinterlace"]');
+      if (deint) deint.value = cfg.videoOptions.deinterlace;
+      const comp = this.querySelector<HTMLInputElement>('[data-el="mcd-composite-blend"]');
+      if (comp) comp.checked = cfg.videoOptions.compositeBlend;
+      const cart = this.querySelector<HTMLInputElement>('[data-el="mcd-bram-cart-enabled"]');
+      if (cart) cart.checked = cfg.bramCartEnabled;
+    }
+
     const lcdGammaWrap = this.querySelector<HTMLElement>('[data-el="lcd-gamma-wrap"]');
     if (lcdGammaWrap) {
       lcdGammaWrap.hidden =
@@ -2508,7 +2785,10 @@ export class WmulDisplayPanelElement extends HTMLElement {
         isCps ||
         isWs ||
         isNgp ||
-        isVb;
+        isVb ||
+        isDos ||
+        isFmTowns ||
+        isMcd;
     }
 
     const pspScaleSel = this.querySelector<HTMLSelectElement>('[data-el="psp-3d-scale"]');

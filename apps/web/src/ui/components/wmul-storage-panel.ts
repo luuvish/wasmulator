@@ -8,8 +8,13 @@ import {
   CPS_MEDIA_SLOT,
   DC_MEDIA_SLOT,
   DEFAULT_MSX_EXPANSION_AUDIO,
+  DOS_MEDIA_SLOT,
+  DOS_RAM_SIZES_MB,
+  FMTOWNS_MEDIA_SLOT,
+  FMTOWNS_RAM_SIZES_MB,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   N64_MEDIA_SLOT,
@@ -36,8 +41,20 @@ import {
   type DcCableKind,
   type DcRegion,
   type DcRuntimeConfig,
+  type DosCowStats,
+  type DosJitStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
   type FirmwareSlotDescriptor,
+  type FmTownsCowStats,
+  type FmTownsJitStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type GbHardwareProfile,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
   type MdRegion,
   type MediaSlotDescriptor,
   type MsxExpansionAudioConfig,
@@ -91,8 +108,13 @@ import {
 import { getFirmwareSlotSizeHint } from "../firmware-registry.js";
 import {
   formatDcFirmwareStatus,
+  formatDosCowStatsSummary,
+  formatDosFirmwareStatus,
+  formatFmTownsCowStatsSummary,
+  formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
@@ -166,6 +188,15 @@ export interface StoragePanelState {
   wsConfig?: WsRuntimeConfig | null;
   ngpConfig?: NgpRuntimeConfig | null;
   vbConfig?: VbRuntimeConfig | null;
+  dosConfig?: DosRuntimeConfig | null;
+  dosCowStats?: DosCowStats | null;
+  dosCowReadOnly?: boolean;
+  dosJitStats?: DosJitStats | null;
+  fmtownsConfig?: FmTownsRuntimeConfig | null;
+  fmtownsCowStats?: FmTownsCowStats | null;
+  fmtownsCowReadOnly?: boolean;
+  fmtownsJitStats?: FmTownsJitStats | null;
+  mcdConfig?: McdRuntimeConfig | null;
   stateSlots: ReadonlyArray<{ slot: number; present: boolean; updatedAt?: number; sizeBytes?: number }>;
   pinnedFiles: readonly StoredFileMeta[];
   firmwareSlots: readonly FirmwareSlotDescriptor[];
@@ -267,6 +298,9 @@ export class WmulStoragePanelElement extends HTMLElement {
     const isWs = this.state.systemSlug === "ws";
     const isNgp = this.state.systemSlug === "ngp";
     const isVb = this.state.systemSlug === "vb";
+    const isDos = this.state.systemSlug === "dos";
+    const isFmTowns = this.state.systemSlug === "fmtowns";
+    const isMcd = this.state.systemSlug === "mcd";
     const snesDspStatus = isSnes
       ? formatSnesDspFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
@@ -320,6 +354,15 @@ export class WmulStoragePanelElement extends HTMLElement {
       : null;
     const x68kFwStatus = isX68k
       ? formatX68kFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const dosFwStatus = isDos
+      ? formatDosFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const fmtownsFwStatus = isFmTowns
+      ? formatFmTownsFirmwareStatus(this.state.installedFirmwareKeys)
+      : null;
+    const mcdFwStatus = isMcd
+      ? formatMcdFirmwareStatus(this.state.installedFirmwareKeys)
       : null;
     const flushLabel = this.state.readOnlyConflict
       ? "Read-Only Lock Conflict"
@@ -1039,6 +1082,142 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
       : "";
 
+    const dosProfileVal = this.state.dosConfig?.profile ?? "pc386dx";
+    const dosRamVal = this.state.dosConfig?.ramMb ?? 16;
+    const dosJit = this.state.dosJitStats;
+    const dosConfigHtml =
+      isDos && dosFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="dos-config-card">
+            <h4>IBM PC / MS-DOS Profile, CoW IDE HDD &amp; CD-ROM</h4>
+            <div class="wmul-field">
+              <label for="wmul-dos-storage-profile">Machine Profile</label>
+              <select id="wmul-dos-storage-profile" class="wmul-select" data-el="dos-storage-profile">
+                <option value="pcxt8086" ${dosProfileVal === "pcxt8086" ? "selected" : ""}>IBM PC/XT (8086 · 1 MiB)</option>
+                <option value="pcat286" ${dosProfileVal === "pcat286" ? "selected" : ""}>IBM PC/AT (80286 · 1–4 MiB)</option>
+                <option value="pc386dx" ${dosProfileVal === "pc386dx" ? "selected" : ""}>IBM PC 386DX (1–64 MiB)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-dos-storage-ram">System RAM</label>
+              <select id="wmul-dos-storage-ram" class="wmul-select" data-el="dos-storage-ram">
+                ${DOS_RAM_SIZES_MB.map((mb) => `<option value="${mb}" ${dosRamVal === mb ? "selected" : ""}>${mb} MiB RAM</option>`).join("")}
+              </select>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn" title="Hot-swap DOS CD-ROM image (.cue + companion .bin/.iso/.wav/.raw tracks, .chd, or .iso)">
+                Swap CD-ROM Disc (D:)
+                <input type="file" multiple hidden accept=".cue,.bin,.chd,.iso,.wav,.raw" data-el="dos-disc-swap-input" />
+              </label>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${dosFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="dos-hle-badge" role="status">
+              ${escapeHtml(dosFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(dosFwStatus.noticeText)}</p>
+            <p class="wmul-hint">IDE HDD C: (<code>.img</code>/<code>.vhd</code>) streams &gt;64 MiB via Worker <code>FileReaderSync</code> with sparse <code>WCOV</code> Copy-on-Write OPFS overlays. Drop <code>.exe</code>/<code>.com</code> directly into Slot 4.</p>
+            ${
+              dosJit
+                ? `<p class="wmul-hint" data-el="dos-jit-telemetry">Stage 2 JIT: <strong>${dosJit.enabled ? "Active" : "Interpreter"}</strong> · ${dosJit.blocksCompiled} compiled · ${dosJit.blocksExecuted} exec · ${dosJit.smcInvalidations} SMC</p>`
+                : ""
+            }
+          </div>
+        `
+        : "";
+
+    const fmtownsProfileVal = this.state.fmtownsConfig?.profile ?? "fmtowns33";
+    const fmtownsRamVal = this.state.fmtownsConfig?.ramMb ?? 16;
+    const fmtownsScanVal = this.state.fmtownsConfig?.scanlineMode ?? "off";
+    const fmtownsJit = this.state.fmtownsJitStats;
+    const fmtownsConfigHtml =
+      isFmTowns && fmtownsFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="fmtowns-config-card">
+            <h4>Fujitsu FM Towns CD-ROM Boot, CoW SCSI HDD &amp; CMOS</h4>
+            <div class="wmul-field">
+              <label for="wmul-fmtowns-storage-profile">Machine Profile</label>
+              <select id="wmul-fmtowns-storage-profile" class="wmul-select" data-el="fmtowns-storage-profile">
+                <option value="fmtowns16" ${fmtownsProfileVal === "fmtowns16" ? "selected" : ""}>FM Towns (16 MHz 386DX)</option>
+                <option value="fmtowns20" ${fmtownsProfileVal === "fmtowns20" ? "selected" : ""}>FM Towns II (20 MHz 386DX)</option>
+                <option value="fmtowns33" ${fmtownsProfileVal === "fmtowns33" ? "selected" : ""}>FM Towns II (33 MHz 486DX)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-fmtowns-storage-ram">Main RAM</label>
+              <select id="wmul-fmtowns-storage-ram" class="wmul-select" data-el="fmtowns-storage-ram">
+                ${FMTOWNS_RAM_SIZES_MB.map((mb) => `<option value="${mb}" ${fmtownsRamVal === mb ? "selected" : ""}>${mb} MiB RAM</option>`).join("")}
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-fmtowns-storage-scanline">CRT Scanline Mode</label>
+              <select id="wmul-fmtowns-storage-scanline" class="wmul-select" data-el="fmtowns-storage-scanline">
+                <option value="off" ${fmtownsScanVal === "off" ? "selected" : ""}>Off</option>
+                <option value="15khz" ${fmtownsScanVal === "15khz" ? "selected" : ""}>15 kHz Arcade</option>
+                <option value="31khz" ${fmtownsScanVal === "31khz" ? "selected" : ""}>31 kHz Monitor</option>
+              </select>
+            </div>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn wmul-btn--accent" title="Hot-swap FM Towns CD-ROM disc (.cue + companion .bin/.iso/.wav/.raw tracks, .chd, or .iso)">
+                Swap FM Towns CD-ROM
+                <input type="file" multiple hidden accept=".cue,.bin,.chd,.iso,.wav,.raw" data-el="fmtowns-disc-swap-input" />
+              </label>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${fmtownsFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="fmtowns-hle-badge" role="status">
+              ${escapeHtml(fmtownsFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(fmtownsFwStatus.noticeText)}</p>
+            <p class="wmul-hint">SCSI HDD (<code>.hdi</code>/<code>.hd0</code>) uses sparse <code>WCOV</code> Copy-on-Write OPFS overlays. 8 KiB CMOS RAM (<code>fmtowns-cmos.sav</code>) persists automatically to OPFS.</p>
+            ${
+              fmtownsJit
+                ? `<p class="wmul-hint" data-el="fmtowns-jit-telemetry">Stage 2 JIT: <strong>${fmtownsJit.enabled ? "Active" : "Interpreter"}</strong> · ${fmtownsJit.blocksCompiled} compiled · ${fmtownsJit.blocksExecuted} exec · ${fmtownsJit.smcInvalidations} SMC</p>`
+                : ""
+            }
+          </div>
+        `
+        : "";
+
+    const mcdRegionVal = this.state.mcdConfig?.region ?? "auto";
+    const mcdPadVal = this.state.mcdConfig?.padMode ?? "6button";
+    const mcdCartEnabled = this.state.mcdConfig?.bramCartEnabled ?? true;
+    const mcdConfigHtml =
+      isMcd && mcdFwStatus
+        ? `
+          <div class="wmul-port-card" data-el="mcd-config-card">
+            <h4>Sega Mega-CD Disc Swap, Region &amp; Dual Backup RAM</h4>
+            <div class="wmul-field">
+              <label for="wmul-mcd-storage-region">Console Region</label>
+              <select id="wmul-mcd-storage-region" class="wmul-select" data-el="mcd-storage-region">
+                <option value="auto" ${mcdRegionVal === "auto" ? "selected" : ""}>Auto (Disc Header)</option>
+                <option value="jp" ${mcdRegionVal === "jp" ? "selected" : ""}>Japan (NTSC-J · 59.92 Hz)</option>
+                <option value="us" ${mcdRegionVal === "us" ? "selected" : ""}>USA (NTSC-U · 59.92 Hz)</option>
+                <option value="eu" ${mcdRegionVal === "eu" ? "selected" : ""}>Europe (PAL · 49.70 Hz)</option>
+              </select>
+            </div>
+            <div class="wmul-field">
+              <label for="wmul-mcd-storage-pad">Controller Mode</label>
+              <select id="wmul-mcd-storage-pad" class="wmul-select" data-el="mcd-storage-pad">
+                <option value="6button" ${mcdPadVal === "6button" ? "selected" : ""}>6-Button Pad (A/B/C/X/Y/Z)</option>
+                <option value="3button" ${mcdPadVal === "3button" ? "selected" : ""}>3-Button Pad (A/B/C)</option>
+              </select>
+            </div>
+            <label class="wmul-check">
+              <input type="checkbox" data-el="mcd-storage-bram-cart" ${mcdCartEnabled ? "checked" : ""} />
+              <span>128 KiB Backup RAM Cartridge Enabled</span>
+            </label>
+            <div class="wmul-row wmul-mt">
+              <label class="wmul-btn wmul-btn--accent" title="Hot-swap Mega-CD disc (.cue + companion .bin/.iso/.wav/.raw tracks, .chd, .iso, or .m3u)">
+                Swap Mega-CD Disc (.cue/.chd/.iso)
+                <input type="file" multiple hidden accept=".cue,.bin,.chd,.iso,.wav,.raw,.m3u" data-el="mcd-disc-swap-input" />
+              </label>
+            </div>
+            <div class="wmul-hle-badge wmul-hle-badge--${mcdFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="mcd-hle-badge" role="status">
+              ${escapeHtml(mcdFwStatus.badgeText)}
+            </div>
+            <p class="wmul-hint">${escapeHtml(mcdFwStatus.noticeText)}</p>
+            <p class="wmul-hint">Internal 8 KiB BRAM (<code>mcd-bram-int.brm</code>) and 128 KiB BRAM Cartridge (<code>mcd-bram-cart.brm</code>) persist automatically to OPFS with 2s debounced flush.</p>
+          </div>
+        `
+        : "";
+
     const mediaSlotsHtml =
       this.state.mediaSlots.length > 0
         ? `
@@ -1049,7 +1228,12 @@ export class WmulStoragePanelElement extends HTMLElement {
               const mounted = this.state.mountedMediaBySlot.get(slot.slotId);
               const accept = slot.extensions.join(",");
               const isPc98HddSlot = isPc98 && slot.slotId === PC98_MEDIA_SLOT.HDD0;
-              const exportExt = isPc98HddSlot ? ".wcov" : (slot.extensions[0] ?? ".bin");
+              const isDosHddSlot = isDos && slot.slotId === DOS_MEDIA_SLOT.HDD_C;
+              const isFmTownsHddSlot = isFmTowns && slot.slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+              const exportExt =
+                isPc98HddSlot || isDosHddSlot || isFmTownsHddSlot
+                  ? ".wcov"
+                  : (slot.extensions[0] ?? ".bin");
               const loadLabel = mounted ? (slot.hotSwappable ? "Swap" : "Replace") : "Load";
               const isX68kHddSlot = isX68k && slot.slotId === X68K_MEDIA_SLOT.HDD0;
               const canExportSlot =
@@ -1081,7 +1265,11 @@ export class WmulStoragePanelElement extends HTMLElement {
                   (isCps && slot.slotId === CPS_MEDIA_SLOT.EEPROM && Boolean(this.state.mediaName)) ||
                   (isWs && slot.slotId === WS_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
                   (isNgp && slot.slotId === NGP_MEDIA_SLOT.FLASH && Boolean(this.state.mediaName)) ||
-                  (isVb && slot.slotId === VB_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)));
+                  (isVb && slot.slotId === VB_MEDIA_SLOT.SRAM && Boolean(this.state.mediaName)) ||
+                  (isFmTowns && slot.slotId === FMTOWNS_MEDIA_SLOT.CMOS) ||
+                  (isMcd &&
+                    (slot.slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL ||
+                      slot.slotId === MCD_MEDIA_SLOT.BRAM_CART)));
               const metaText = mounted
                 ? `${escapeHtml(mounted.name)} (${fmtBytes(mounted.sizeBytes)})${
                     isX68kHddSlot
@@ -1148,6 +1336,15 @@ export class WmulStoragePanelElement extends HTMLElement {
                                                             slot.slotId === VB_MEDIA_SLOT.SRAM &&
                                                             this.state.mediaName
                                                           ? `Auto OPFS Virtual Boy Battery SRAM (${slot.extensions.join(", ")})`
+                                                          : isFmTowns &&
+                                                              slot.slotId === FMTOWNS_MEDIA_SLOT.CMOS
+                                                            ? `Auto OPFS 8 KiB CMOS RAM (fmtowns-cmos.sav)`
+                                                            : isMcd &&
+                                                                slot.slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+                                                              ? `Auto OPFS 8 KiB Internal BRAM (mcd-bram-int.brm)`
+                                                              : isMcd &&
+                                                                  slot.slotId === MCD_MEDIA_SLOT.BRAM_CART
+                                                                ? `Auto OPFS 128 KiB BRAM Cart (mcd-bram-cart.brm)`
                       : `Empty (${slot.extensions.join(", ")})`;
 
               const casStatus = this.state.cassetteStatus;
@@ -1249,6 +1446,48 @@ export class WmulStoragePanelElement extends HTMLElement {
                   `
                   : "";
 
+              const dosCowBar =
+                isDosHddSlot && mounted
+                  ? `
+                    <div class="wmul-cas-bar" data-el="dos-cow-bar">
+                      <span class="wmul-hint" data-el="dos-cow-summary">
+                        CoW Overlay: <strong>${escapeHtml(formatDosCowStatsSummary(this.state.dosCowStats))}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        class="wmul-btn wmul-btn--danger"
+                        data-el="dos-reset-cow-overlay"
+                        title="Discard sparse CoW OPFS overlay and revert IDE HDD C: to clean base image"
+                        ${this.state.readOnlyConflict || this.state.dosCowReadOnly ? "disabled" : ""}
+                      >Reset CoW Overlay</button>
+                    </div>
+                  `
+                  : "";
+
+              const fmtownsCowBar =
+                isFmTownsHddSlot && mounted
+                  ? `
+                    <div class="wmul-cas-bar" data-el="fmtowns-cow-bar">
+                      <span class="wmul-hint" data-el="fmtowns-cow-summary">
+                        CoW Overlay: <strong>${escapeHtml(formatFmTownsCowStatsSummary(this.state.fmtownsCowStats))}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        class="wmul-btn wmul-btn--danger"
+                        data-el="fmtowns-reset-cow-overlay"
+                        title="Discard sparse CoW OPFS overlay and revert SCSI HDD to clean base image"
+                        ${this.state.readOnlyConflict || this.state.fmtownsCowReadOnly ? "disabled" : ""}
+                      >Reset CoW Overlay</button>
+                    </div>
+                  `
+                  : "";
+
+              const isCueBundleSlot =
+                (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) ||
+                (isDos && slot.slotId === DOS_MEDIA_SLOT.CDROM) ||
+                (isFmTowns && slot.slotId === FMTOWNS_MEDIA_SLOT.CDROM) ||
+                (isMcd && slot.slotId === MCD_MEDIA_SLOT.DISC);
+
               return `
                 <div class="wmul-slot-card" data-media-slot="${slot.slotId}">
                   <div class="wmul-slot-row wmul-slot-row--bare">
@@ -1259,7 +1498,7 @@ export class WmulStoragePanelElement extends HTMLElement {
                     <div class="wmul-row">
                       <label class="wmul-btn">
                         ${loadLabel}
-                        <input type="file" ${(isDc && slot.slotId === DC_MEDIA_SLOT.DISC) || (isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC) || (isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.CART) || (isCps && slot.slotId === CPS_MEDIA_SLOT.ROMSET) ? "multiple " : ""}hidden accept="${isSaturn && slot.slotId === SATURN_MEDIA_SLOT.DISC ? `${accept},.wav,.raw` : accept}" data-slot-upload="${slot.slotId}" />
+                        <input type="file" ${(isDc && slot.slotId === DC_MEDIA_SLOT.DISC) || isCueBundleSlot || (isNeoGeo && slot.slotId === NEOGEO_MEDIA_SLOT.CART) || (isCps && slot.slotId === CPS_MEDIA_SLOT.ROMSET) ? "multiple " : ""}hidden accept="${isCueBundleSlot ? `${accept},.wav,.raw` : accept}" data-slot-upload="${slot.slotId}" />
                       </label>
                       ${
                         canExportSlot
@@ -1276,6 +1515,8 @@ export class WmulStoragePanelElement extends HTMLElement {
                   ${pc88DiskSelector}
                   ${pc98DiskSelector}
                   ${pc98CowBar}
+                  ${dosCowBar}
+                  ${fmtownsCowBar}
                   ${casControls}
                 </div>
               `;
@@ -1488,6 +1729,36 @@ export class WmulStoragePanelElement extends HTMLElement {
         `
         : "";
 
+    const dosFwNoticeHtml =
+      isDos && dosFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${dosFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="dos-fw-hle-notice" role="status">
+            ${escapeHtml(dosFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(dosFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const fmtownsFwNoticeHtml =
+      isFmTowns && fmtownsFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${fmtownsFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="fmtowns-fw-hle-notice" role="status">
+            ${escapeHtml(fmtownsFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(fmtownsFwStatus.noticeText)}</p>
+        `
+        : "";
+
+    const mcdFwNoticeHtml =
+      isMcd && mcdFwStatus
+        ? `
+          <div class="wmul-hle-badge wmul-hle-badge--${mcdFwStatus.mode === "hle" ? "hle" : "lle-partial"}" data-el="mcd-fw-hle-notice" role="status">
+            ${escapeHtml(mcdFwStatus.badgeText)}
+          </div>
+          <p class="wmul-hint">${escapeHtml(mcdFwStatus.noticeText)}</p>
+        `
+        : "";
+
     const biosHtml =
       this.state.firmwareSlots.length === 0
         ? `<p class="wmul-hint">No BIOS / firmware required for this system.</p>`
@@ -1549,6 +1820,9 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${wsConfigHtml}
         ${ngpConfigHtml}
         ${vbConfigHtml}
+        ${dosConfigHtml}
+        ${fmtownsConfigHtml}
+        ${mcdConfigHtml}
 
         <div class="wmul-info-card wmul-mt">
           <div class="wmul-hud-row"><span>Backend</span><strong>${q.backend.toUpperCase()}</strong></div>
@@ -1596,6 +1870,9 @@ export class WmulStoragePanelElement extends HTMLElement {
         ${neogeoFwNoticeHtml}
         ${wsFwNoticeHtml}
         ${ngpFwNoticeHtml}
+        ${dosFwNoticeHtml}
+        ${fmtownsFwNoticeHtml}
+        ${mcdFwNoticeHtml}
         ${biosHtml}
       </section>
     `;
@@ -1825,6 +2102,87 @@ export class WmulStoragePanelElement extends HTMLElement {
       this.emit("wmul:vb-stereo-mode-change", { stereoMode });
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="dos-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as DosMachineProfile;
+      this.emit("wmul:dos-profile-change", {
+        profile,
+        ramMb: this.state.dosConfig?.ramMb ?? 16,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="dos-storage-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      this.emit("wmul:dos-profile-change", {
+        profile: this.state.dosConfig?.profile ?? "pc386dx",
+        ramMb,
+      });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="dos-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const files = Array.from(input.files ?? []);
+      const file = files[0];
+      if (!file) return;
+      this.emit("wmul:dos-disc-swap", { file, files });
+      input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-storage-profile"]')?.addEventListener("change", (ev) => {
+      const profile = (ev.target as HTMLSelectElement).value as FmTownsMachineProfile;
+      this.emit("wmul:fmtowns-profile-change", {
+        profile,
+        ramMb: this.state.fmtownsConfig?.ramMb ?? 16,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-storage-ram"]')?.addEventListener("change", (ev) => {
+      const ramMb = Number((ev.target as HTMLSelectElement).value);
+      if (!Number.isFinite(ramMb)) return;
+      this.emit("wmul:fmtowns-profile-change", {
+        profile: this.state.fmtownsConfig?.profile ?? "fmtowns33",
+        ramMb,
+      });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="fmtowns-storage-scanline"]')?.addEventListener("change", (ev) => {
+      const scanlineMode = (ev.target as HTMLSelectElement).value as FmTownsScanlineMode;
+      this.emit("wmul:fmtowns-video-options-change", { scanlineMode });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="fmtowns-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const files = Array.from(input.files ?? []);
+      const file = files[0];
+      if (!file) return;
+      this.emit("wmul:fmtowns-disc-swap", { file, files });
+      input.value = "";
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-storage-region"]')?.addEventListener("change", (ev) => {
+      const region = (ev.target as HTMLSelectElement).value as McdRegion;
+      this.emit("wmul:mcd-region-change", { region });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-storage-pad"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as McdPadMode;
+      this.emit("wmul:mcd-pad-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="mcd-storage-bram-cart"]')?.addEventListener("change", (ev) => {
+      const enabled = (ev.target as HTMLInputElement).checked;
+      this.emit("wmul:mcd-bram-cart-change", { enabled });
+    });
+
+    this.querySelector<HTMLInputElement>('[data-el="mcd-disc-swap-input"]')?.addEventListener("change", (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const files = Array.from(input.files ?? []);
+      const file = files[0];
+      if (!file) return;
+      this.emit("wmul:mcd-disc-swap", { file, files });
+      input.value = "";
+    });
+
     this.querySelector('[data-el="flush-now"]')?.addEventListener("click", () => {
       this.emit("wmul:flush-saves");
     });
@@ -1896,6 +2254,14 @@ export class WmulStoragePanelElement extends HTMLElement {
 
     this.querySelector<HTMLButtonElement>('[data-el="pc98-reset-cow-overlay"]')?.addEventListener("click", () => {
       this.emit("wmul:pc98-reset-cow-overlay", { slotId: PC98_MEDIA_SLOT.HDD0 });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="dos-reset-cow-overlay"]')?.addEventListener("click", () => {
+      this.emit("wmul:dos-reset-cow-overlay", { slotId: DOS_MEDIA_SLOT.HDD_C });
+    });
+
+    this.querySelector<HTMLButtonElement>('[data-el="fmtowns-reset-cow-overlay"]')?.addEventListener("click", () => {
+      this.emit("wmul:fmtowns-reset-cow-overlay", { slotId: FMTOWNS_MEDIA_SLOT.HDD0 });
     });
 
     this.querySelectorAll<HTMLButtonElement>("[data-cas-action]").forEach((btn) => {

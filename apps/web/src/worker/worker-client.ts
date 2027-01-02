@@ -18,6 +18,15 @@ import {
   type DcRegion,
   type DcRuntimeConfig,
   type DcVideoOptions,
+  type DosCowStats,
+  type DosJitStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
+  type FmTownsCowStats,
+  type FmTownsJitStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type FrameStats,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
@@ -26,6 +35,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type InterlaceField,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
+  type McdVideoOptions,
   type MdPadMode,
   type MdRegion,
   type MdRuntimeConfig,
@@ -153,6 +166,10 @@ export interface TelemetryFrameEvent {
   readonly frame1TouchCapable?: boolean;
   readonly pc98CowStats?: Pc98CowStats | null;
   readonly pc98JitStats?: Pc98JitStats | null;
+  readonly dosCowStats?: DosCowStats | null;
+  readonly dosJitStats?: DosJitStats | null;
+  readonly fmtownsCowStats?: FmTownsCowStats | null;
+  readonly fmtownsJitStats?: FmTownsJitStats | null;
 }
 
 export interface WorkerReadyEvent {
@@ -190,6 +207,13 @@ export interface WorkerReadyEvent {
   readonly wsConfig?: WsRuntimeConfig;
   readonly ngpConfig?: NgpRuntimeConfig;
   readonly vbConfig?: VbRuntimeConfig;
+  readonly dosConfig?: DosRuntimeConfig;
+  readonly dosCowStats?: DosCowStats | null;
+  readonly dosJitStats?: DosJitStats | null;
+  readonly fmtownsConfig?: FmTownsRuntimeConfig;
+  readonly fmtownsCowStats?: FmTownsCowStats | null;
+  readonly fmtownsJitStats?: FmTownsJitStats | null;
+  readonly mcdConfig?: McdRuntimeConfig;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -379,6 +403,53 @@ export interface VbConfigUpdatedEvent {
   readonly recommendedRewindStride: number;
 }
 
+export interface DosConfigUpdatedEvent {
+  readonly config: DosRuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface DosDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
+}
+
+export interface FmTownsConfigUpdatedEvent {
+  readonly config: FmTownsRuntimeConfig;
+  readonly displayName: string;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface FmTownsDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
+}
+
+export interface McdConfigUpdatedEvent {
+  readonly config: McdRuntimeConfig;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly recommendedRewindStride: number;
+}
+
+export interface McdRegionUpdatedEvent {
+  readonly region: McdRegion;
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+}
+
+export interface McdDiscSwappedEvent {
+  readonly name: string;
+  readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+  readonly byteLength: number;
+}
+
 export interface PsxDiscSwappedEvent {
   readonly name: string;
   readonly backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
@@ -495,6 +566,24 @@ export interface WorkerClientCallbacks {
   onVbEyeSelectUpdated?(eyeSelect: VbEyeSelect): void;
   onVbAnaglyphGhostingUpdated?(anaglyphGhosting: number): void;
   onVbParallaxScaleUpdated?(parallaxScale: number): void;
+  onDosConfigUpdated?(ev: DosConfigUpdatedEvent): void;
+  onDosVideoOptionsUpdated?(cgaComposite: boolean): void;
+  onDosWasmJitUpdated?(enabled: boolean): void;
+  onDosCowStats?(stats: DosCowStats): void;
+  onDosJitStats?(stats: DosJitStats): void;
+  onDosDiscSwapped?(ev: DosDiscSwappedEvent): void;
+  onFmTownsConfigUpdated?(ev: FmTownsConfigUpdatedEvent): void;
+  onFmTownsVideoOptionsUpdated?(scanlineMode: FmTownsScanlineMode): void;
+  onFmTownsWasmJitUpdated?(enabled: boolean): void;
+  onFmTownsCowStats?(stats: FmTownsCowStats): void;
+  onFmTownsJitStats?(stats: FmTownsJitStats): void;
+  onFmTownsDiscSwapped?(ev: FmTownsDiscSwappedEvent): void;
+  onMcdConfigUpdated?(ev: McdConfigUpdatedEvent): void;
+  onMcdRegionUpdated?(ev: McdRegionUpdatedEvent): void;
+  onMcdPadModeUpdated?(mode: McdPadMode): void;
+  onMcdVideoOptionsUpdated?(options: McdVideoOptions): void;
+  onMcdBramCartUpdated?(ev: { readonly enabled: boolean; readonly recommendedRewindStride: number }): void;
+  onMcdDiscSwapped?(ev: McdDiscSwappedEvent): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -1232,6 +1321,183 @@ export class EmulatorWorkerClient {
     this.post({ type: "set-vb-parallax-scale", parallaxScale });
   }
 
+  setDosConfig(config: DosRuntimeConfig): void {
+    this.post({ type: "set-dos-config", config });
+  }
+
+  setDosProfile(profile: DosMachineProfile, ramMb?: number): void {
+    this.post({ type: "set-dos-profile", profile, ramMb });
+  }
+
+  setDosVideoOptions(cgaComposite: boolean): void {
+    this.post({ type: "set-dos-video-options", cgaComposite });
+  }
+
+  setDosUseWasmJit(enabled: boolean): void {
+    this.post({ type: "set-dos-wasm-jit", enabled });
+  }
+
+  importDosCowOverlay(slotId: number, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "dos-import-cow-overlay", slotId, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  resetDosCowOverlay(slotId: number, imageName?: string): void {
+    this.post({ type: "dos-reset-cow-overlay", slotId, imageName });
+  }
+
+  setDosTelemetryActive(active: boolean): void {
+    this.post({ type: "set-dos-telemetry-active", active });
+  }
+
+  swapDosDiscFile(file: File): void {
+    this.post({ type: "dos-swap-disc", name: file.name, file });
+  }
+
+  swapDosDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "dos-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapDosDiscPinned(name: string, pinnedKey: string): void {
+    this.post({ type: "dos-swap-disc", name, pinnedKey });
+  }
+
+  mountDosCueBundle(
+    cueName: string,
+    cueText: string,
+    tracks: ReadonlyArray<{ readonly name: string; readonly file: File }>,
+    swap = false,
+  ): void {
+    this.post({
+      type: "mount-dos-cue",
+      cueName,
+      cueText,
+      tracks: tracks.map((t) => ({ name: t.name, file: t.file })),
+      swap,
+    });
+  }
+
+  setFmTownsConfig(config: FmTownsRuntimeConfig): void {
+    this.post({ type: "set-fmtowns-config", config });
+  }
+
+  setFmTownsProfile(profile: FmTownsMachineProfile, ramMb?: number): void {
+    this.post({ type: "set-fmtowns-profile", profile, ramMb });
+  }
+
+  setFmTownsVideoOptions(scanlineMode: FmTownsScanlineMode): void {
+    this.post({ type: "set-fmtowns-video-options", scanlineMode });
+  }
+
+  setFmTownsUseWasmJit(enabled: boolean): void {
+    this.post({ type: "set-fmtowns-wasm-jit", enabled });
+  }
+
+  importFmTownsCowOverlay(slotId: number, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "fmtowns-import-cow-overlay", slotId, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  resetFmTownsCowOverlay(slotId: number, imageName?: string): void {
+    this.post({ type: "fmtowns-reset-cow-overlay", slotId, imageName });
+  }
+
+  setFmTownsTelemetryActive(active: boolean): void {
+    this.post({ type: "set-fmtowns-telemetry-active", active });
+  }
+
+  swapFmTownsDiscFile(file: File): void {
+    this.post({ type: "fmtowns-swap-disc", name: file.name, file });
+  }
+
+  swapFmTownsDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "fmtowns-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapFmTownsDiscPinned(name: string, pinnedKey: string): void {
+    this.post({ type: "fmtowns-swap-disc", name, pinnedKey });
+  }
+
+  mountFmTownsCueBundle(
+    cueName: string,
+    cueText: string,
+    tracks: ReadonlyArray<{ readonly name: string; readonly file: File }>,
+    swap = false,
+  ): void {
+    this.post({
+      type: "mount-fmtowns-cue",
+      cueName,
+      cueText,
+      tracks: tracks.map((t) => ({ name: t.name, file: t.file })),
+      swap,
+    });
+  }
+
+  setMcdConfig(config: McdRuntimeConfig): void {
+    this.post({ type: "set-mcd-config", config });
+  }
+
+  setMcdRegion(region: McdRegion): void {
+    this.post({ type: "set-mcd-region", region });
+  }
+
+  setMcdPadMode(mode: McdPadMode): void {
+    this.post({ type: "set-mcd-pad-mode", mode });
+  }
+
+  setMcdVideoOptions(options: McdVideoOptions): void {
+    this.post({ type: "set-mcd-video-options", options });
+  }
+
+  setMcdBramCartEnabled(enabled: boolean): void {
+    this.post({ type: "set-mcd-bram-cart-enabled", enabled });
+  }
+
+  swapMcdDiscFile(file: File): void {
+    this.post({ type: "mcd-swap-disc", name: file.name, file });
+  }
+
+  swapMcdDiscBytes(name: string, bytes: Uint8Array): void {
+    const copy = new Uint8Array(bytes);
+    this.worker.postMessage(
+      { type: "mcd-swap-disc", name, bytes: copy } satisfies MainToWorkerMessage,
+      [copy.buffer],
+    );
+  }
+
+  swapMcdDiscPinned(name: string, pinnedKey: string): void {
+    this.post({ type: "mcd-swap-disc", name, pinnedKey });
+  }
+
+  mountMcdCueBundle(
+    cueName: string,
+    cueText: string,
+    tracks: ReadonlyArray<{ readonly name: string; readonly file: File }>,
+    swap = false,
+  ): void {
+    this.post({
+      type: "mount-mcd-cue",
+      cueName,
+      cueText,
+      tracks: tracks.map((t) => ({ name: t.name, file: t.file })),
+      swap,
+    });
+  }
+
   respondPspUtilityDialog(response: PspUtilityDialogResponse): void {
     this.post({ type: "psp-utility-response", response });
   }
@@ -1517,6 +1783,13 @@ export class EmulatorWorkerClient {
           wsConfig: msg.wsConfig,
           ngpConfig: msg.ngpConfig,
           vbConfig: msg.vbConfig,
+          dosConfig: msg.dosConfig,
+          dosCowStats: msg.dosCowStats,
+          dosJitStats: msg.dosJitStats,
+          fmtownsConfig: msg.fmtownsConfig,
+          fmtownsCowStats: msg.fmtownsCowStats,
+          fmtownsJitStats: msg.fmtownsJitStats,
+          mcdConfig: msg.mcdConfig,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -1583,6 +1856,10 @@ export class EmulatorWorkerClient {
           frame1TouchCapable: msg.frame1TouchCapable,
           pc98CowStats: msg.pc98CowStats,
           pc98JitStats: msg.pc98JitStats,
+          dosCowStats: msg.dosCowStats,
+          dosJitStats: msg.dosJitStats,
+          fmtownsCowStats: msg.fmtownsCowStats,
+          fmtownsJitStats: msg.fmtownsJitStats,
         });
         break;
       }
@@ -2244,6 +2521,132 @@ export class EmulatorWorkerClient {
 
       case "vb-parallax-scale-updated": {
         this.callbacks.onVbParallaxScaleUpdated?.(msg.parallaxScale);
+        break;
+      }
+
+      case "dos-config-updated": {
+        this.callbacks.onDosConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "dos-video-options-updated": {
+        this.callbacks.onDosVideoOptionsUpdated?.(msg.cgaComposite);
+        break;
+      }
+
+      case "dos-wasm-jit-updated": {
+        this.callbacks.onDosWasmJitUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "dos-cow-stats": {
+        this.callbacks.onDosCowStats?.(msg.stats);
+        break;
+      }
+
+      case "dos-jit-stats": {
+        this.callbacks.onDosJitStats?.(msg.stats);
+        break;
+      }
+
+      case "dos-disc-swapped": {
+        this.callbacks.onDosDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
+        });
+        break;
+      }
+
+      case "fmtowns-config-updated": {
+        this.callbacks.onFmTownsConfigUpdated?.({
+          config: msg.config,
+          displayName: msg.displayName,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "fmtowns-video-options-updated": {
+        this.callbacks.onFmTownsVideoOptionsUpdated?.(msg.scanlineMode);
+        break;
+      }
+
+      case "fmtowns-wasm-jit-updated": {
+        this.callbacks.onFmTownsWasmJitUpdated?.(msg.enabled);
+        break;
+      }
+
+      case "fmtowns-cow-stats": {
+        this.callbacks.onFmTownsCowStats?.(msg.stats);
+        break;
+      }
+
+      case "fmtowns-jit-stats": {
+        this.callbacks.onFmTownsJitStats?.(msg.stats);
+        break;
+      }
+
+      case "fmtowns-disc-swapped": {
+        this.callbacks.onFmTownsDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
+        });
+        break;
+      }
+
+      case "mcd-config-updated": {
+        this.callbacks.onMcdConfigUpdated?.({
+          config: msg.config,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "mcd-region-updated": {
+        this.callbacks.onMcdRegionUpdated?.({
+          region: msg.region,
+          nativeFpsNum: msg.nativeFpsNum,
+          nativeFpsDen: msg.nativeFpsDen,
+        });
+        break;
+      }
+
+      case "mcd-pad-mode-updated": {
+        this.callbacks.onMcdPadModeUpdated?.(msg.mode);
+        break;
+      }
+
+      case "mcd-video-options-updated": {
+        this.callbacks.onMcdVideoOptionsUpdated?.(msg.options);
+        break;
+      }
+
+      case "mcd-bram-cart-updated": {
+        this.callbacks.onMcdBramCartUpdated?.({
+          enabled: msg.enabled,
+          recommendedRewindStride: msg.recommendedRewindStride,
+        });
+        break;
+      }
+
+      case "mcd-disc-swapped": {
+        this.callbacks.onMcdDiscSwapped?.({
+          name: msg.name,
+          backing: msg.backing,
+          byteLength: msg.byteLength,
+        });
         break;
       }
 

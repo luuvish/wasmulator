@@ -6,6 +6,7 @@
 // Contains ZERO hardware vendor logos, wordmarks, or trademarked geometric button glyphs.
 
 import type {
+  McdPadMode,
   MdPadMode,
   NeoGeoMachineMode,
   PcePadMode,
@@ -19,6 +20,7 @@ import type {
 export interface VirtualPadOptions {
   readonly pcePadMode?: PcePadMode;
   readonly mdPadMode?: MdPadMode;
+  readonly mcdPadMode?: McdPadMode;
   readonly sega32xPadMode?: Sega32xPadMode;
   readonly saturnPadMode?: SaturnPadMode;
   readonly smsProfile?: SmsProfile;
@@ -274,15 +276,58 @@ export function deriveVirtualPadLayout(
     };
   }
 
+  if (descriptor.slug === "dos") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: true,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "X", label: "X", cx: 80, cy: 36, r: 22 },
+        { id: "B", label: "B", cx: 80, cy: 124, r: 22 },
+        { id: "Y", label: "Y", cx: 36, cy: 80, r: 22 },
+        { id: "A", label: "A", cx: 124, cy: 80, r: 22 },
+      ],
+      centerButtons: has("START") ? ["START"] : [],
+    };
+  }
+
+  if (descriptor.slug === "fmtowns") {
+    return {
+      systemName: descriptor.displayName,
+      hasShoulders: false,
+      hasL2R2: false,
+      shoulderLeftId: "L",
+      shoulderRightId: "R",
+      hasAnalogStick: false,
+      hasRightAnalogStick: false,
+      actionButtons: [
+        { id: "X", label: "X", cx: 30, cy: 52, r: 20 },
+        { id: "Y", label: "Y", cx: 80, cy: 52, r: 20 },
+        { id: "Z", label: "Z", cx: 130, cy: 52, r: 20 },
+        { id: "A", label: "A", cx: 30, cy: 108, r: 20 },
+        { id: "B", label: "B", cx: 80, cy: 108, r: 20 },
+        { id: "C", label: "C", cx: 130, cy: 108, r: 20 },
+      ],
+      centerButtons: ["SELECT", "RUN"],
+    };
+  }
+
   const isMd =
     descriptor.slug === "md" ||
     descriptor.slug === "32x" ||
+    descriptor.slug === "mcd" ||
     (has("C") && has("Z") && has("MODE"));
   if (isMd) {
     const rawMode =
       descriptor.slug === "32x"
         ? (options?.sega32xPadMode ?? options?.mdPadMode)
-        : options?.mdPadMode;
+        : descriptor.slug === "mcd"
+          ? (options?.mcdPadMode ?? options?.mdPadMode)
+          : options?.mdPadMode;
     const mode: MdPadMode = rawMode === "3button" ? "3button" : "6button";
     const actionButtons: VirtualPadButtonSpec[] =
       mode === "6button"

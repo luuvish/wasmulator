@@ -84,13 +84,22 @@ export class WmulCheatPanelElement extends HTMLElement {
                                 ? "Run a search to inspect live Neo Geo Pocket 12 KiB Main RAM ($004000–$006FFF / 0x0000–0x2FFF; mock core stores P1 X/Y at $0000/$0001)."
                                 : this.systemSlug === "vb"
                                   ? "Run a search to inspect live Virtual Boy 64 KiB Work RAM ($05000000–$0500FFFF / 0x0000–0xFFFF; mock core stores P1 X/Y at $0000/$0001)."
-                                  : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
+                                  : this.systemSlug === "dos"
+                                    ? "Run a search to inspect live MS-DOS Conventional (640 KiB) & Extended RAM ($000000–$3FFFFFF; mock core stores P1 X/Y at $000000/$000001)."
+                                    : this.systemSlug === "fmtowns"
+                                      ? "Run a search to inspect live FM Towns 2–32 MiB Main RAM ($000000–$1FFFFFF; mock core stores P1 X/Y at $000000/$000001)."
+                                      : this.systemSlug === "mcd"
+                                        ? "Run a search to inspect live Mega-CD Main 68k WRAM ($FF0000–$FFFFFF), Sub 68k PRG-RAM (PRG:000000), & Word RAM (WRAM:000000)."
+                                        : "Run a search to inspect live guest RAM (mock core stores P1 X/Y at $0000/$0001).";
 
     const addrPadWidth =
       this.systemSlug === "x68k" ||
       this.systemSlug === "n64" ||
       this.systemSlug === "dc" ||
-      this.systemSlug === "saturn"
+      this.systemSlug === "saturn" ||
+      this.systemSlug === "dos" ||
+      this.systemSlug === "fmtowns" ||
+      this.systemSlug === "mcd"
         ? 6
         : this.systemSlug === "pc98"
           ? 5
@@ -199,7 +208,10 @@ export class WmulCheatPanelElement extends HTMLElement {
             : this.systemSlug === "x68k" ||
                 this.systemSlug === "n64" ||
                 this.systemSlug === "dc" ||
-                this.systemSlug === "saturn"
+                this.systemSlug === "saturn" ||
+                this.systemSlug === "dos" ||
+                this.systemSlug === "fmtowns" ||
+                this.systemSlug === "mcd"
               ? 6
               : 4;
         const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");

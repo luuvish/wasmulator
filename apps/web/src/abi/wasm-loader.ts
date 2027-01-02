@@ -10,13 +10,17 @@ import {
   packGbDmgPaletteRgb12,
   resolveDcNativeFps,
   resolveGbDmgPalette,
+  resolveMcdNativeFps,
   resolveNeoGeoNativeFps,
   resolveSaturnNativeFps,
   resolveSega32xNativeFps,
 } from "../renderer/calibration.js";
 import {
   validateDcFirmwareBytes,
+  validateDosFirmwareBytes,
+  validateFmTownsFirmwareBytes,
   validateGbBootRomBytes,
+  validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
@@ -32,6 +36,8 @@ import {
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
   createSystemDescriptor,
+  dosProfileDisplayName,
+  fmtownsProfileDisplayName,
   MockCore,
   msxProfileDisplayName,
   pc88ProfileDisplayName,
@@ -46,7 +52,11 @@ import {
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_DOS_RUNTIME_CONFIG,
+  DEFAULT_FMTOWNS_RUNTIME_CONFIG,
   DEFAULT_GBA_VIDEO_OPTIONS,
+  DEFAULT_MCD_RUNTIME_CONFIG,
+  DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_MD_VIDEO_OPTIONS,
   DEFAULT_MSX_EXPANSION_AUDIO,
   DEFAULT_N64_RUNTIME_CONFIG,
@@ -68,9 +78,18 @@ import {
   DEFAULT_WS_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
+  DOS_FPS_60,
+  DOS_FPS_VGA_70,
+  DOS_MEDIA_SLOT,
+  DOS_RAM_MAX_MB,
+  DOS_RAM_MIN_MB,
+  FMTOWNS_MEDIA_SLOT,
+  FMTOWNS_RAM_MAX_MB,
+  FMTOWNS_RAM_MIN_MB,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MD_NTSC_FPS,
   MD_PAL_FPS,
@@ -126,7 +145,16 @@ import {
   type DcRuntimeConfig,
   type DcVideoOptions,
   type DisplayDescriptor,
+  type DosCowStats,
+  type DosJitStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
   type FirmwareSlotDescriptor,
+  type FmTownsCowStats,
+  type FmTownsJitStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type FrameRunSummary,
   type FrameStats,
   type GbDmgPaletteColors,
@@ -135,6 +163,10 @@ import {
   type GbaVideoOptions,
   type InputPortDescriptor,
   type KeyboardLayoutId,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
+  type McdVideoOptions,
   type MdPadMode,
   type MdRegion,
   type MdVideoOptions,
@@ -440,6 +472,37 @@ export interface WasmBridgeMachineInstance {
   set_vb_eye_select?(eyeSelect: string): void;
   set_vb_anaglyph_ghosting?(ghosting: number): void;
   set_vb_parallax_scale?(scale: number): void;
+  set_dos_config?(
+    profile: string,
+    ramMb: number,
+    cgaComposite: boolean,
+    useWasmJit: boolean,
+  ): void;
+  set_dos_profile?(profile: string, ramMb: number): void;
+  set_dos_video_options?(cgaComposite: boolean): void;
+  dos_media_slot_dirty?(slotId: number): boolean;
+  dos_cow_stats_json?(): string;
+  dos_jit_stats_json?(): string;
+  set_fmtowns_config?(
+    profile: string,
+    ramMb: number,
+    scanlineMode: string,
+    useWasmJit: boolean,
+  ): void;
+  set_fmtowns_profile?(profile: string, ramMb: number): void;
+  set_fmtowns_video_options?(scanlineMode: string): void;
+  fmtowns_media_slot_dirty?(slotId: number): boolean;
+  fmtowns_cow_stats_json?(): string;
+  fmtowns_jit_stats_json?(): string;
+  set_mcd_config?(
+    region: string,
+    sixButton: boolean,
+    deinterlaceBob: boolean,
+    compositeBlend: boolean,
+    bramCartEnabled: boolean,
+  ): void;
+  set_mcd_video_options?(deinterlaceBob: boolean, compositeBlend: boolean): void;
+  set_mcd_bram_cart_enabled?(enabled: boolean): void;
   x68k_cow_stats_json?(): string;
   export_x68k_cow_overlay?(): Uint8Array;
   import_x68k_cow_overlay?(bytes: Uint8Array): void;
@@ -579,7 +642,14 @@ function inferFirmwareCategory(key: string): FirmwareSlotDescriptor["category"] 
     key === "ngp-bios" ||
     key === "32x-g" ||
     key === "32x-m" ||
-    key === "32x-s"
+    key === "32x-s" ||
+    key === "dos-bios" ||
+    key === "dos-vgabios" ||
+    key === "fmtowns-sys" ||
+    key === "fmtowns-dos" ||
+    key === "mcd-bios-jp" ||
+    key === "mcd-bios-us" ||
+    key === "mcd-bios-eu"
   ) {
     return "bios";
   }
@@ -816,6 +886,12 @@ export class WasmHybridCore implements CoreInstance {
   private wsConfig: WsRuntimeConfig = { ...DEFAULT_WS_RUNTIME_CONFIG };
   private ngpConfig: NgpRuntimeConfig = { ...DEFAULT_NGP_RUNTIME_CONFIG };
   private vbConfig: VbRuntimeConfig = { ...DEFAULT_VB_RUNTIME_CONFIG };
+  private dosConfig: DosRuntimeConfig = { ...DEFAULT_DOS_RUNTIME_CONFIG };
+  private fmtownsConfig: FmTownsRuntimeConfig = { ...DEFAULT_FMTOWNS_RUNTIME_CONFIG };
+  private mcdConfig: McdRuntimeConfig = {
+    ...DEFAULT_MCD_RUNTIME_CONFIG,
+    videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
+  };
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -859,6 +935,11 @@ export class WasmHybridCore implements CoreInstance {
       this.activeWritableSlotIds.add(NGP_MEDIA_SLOT.FLASH);
     } else if (slug === "vb") {
       this.activeWritableSlotIds.add(VB_MEDIA_SLOT.SRAM);
+    } else if (slug === "fmtowns") {
+      this.activeWritableSlotIds.add(FMTOWNS_MEDIA_SLOT.CMOS);
+    } else if (slug === "mcd") {
+      this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+      this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_CART);
     }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
@@ -1097,12 +1178,14 @@ export class WasmHybridCore implements CoreInstance {
     this.bridge.mount_media(slotId, bytes, isWritable);
     const isX68kHdd = this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    const isDosHdd = this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTownsHdd = this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
     if (isX68kHdd) {
       this.x68kHddName = name || "hdd0.hdf";
     }
     if (isWritable) {
       this.activeWritableSlotIds.add(slotId);
-      if (!isPc98Hdd && !isX68kHdd) {
+      if (!isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd) {
         this.mountedWritableSlots.set(slotId, new Uint8Array(bytes));
       }
     }
@@ -1186,6 +1269,21 @@ export class WasmHybridCore implements CoreInstance {
       const check = validateNgpFirmwareBytes(slotKey, bytes);
       if (!check.ok) {
         throw new Error(check.error ?? `Invalid Neo Geo Pocket firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "dos") {
+      const check = validateDosFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid MS-DOS firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "fmtowns") {
+      const check = validateFmTownsFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid FM Towns firmware '${slotKey}'`);
+      }
+    } else if (this.descriptor.slug === "mcd") {
+      const check = validateMcdFirmwareBytes(slotKey, bytes);
+      if (!check.ok) {
+        throw new Error(check.error ?? `Invalid Mega-CD firmware '${slotKey}'`);
       }
     }
     this.bridge.mount_firmware(slotKey, bytes);
@@ -3017,6 +3115,512 @@ export class WasmHybridCore implements CoreInstance {
     return { ...this.vbConfig };
   }
 
+  setDosProfile(profile: DosMachineProfile, ramMb?: number): void {
+    const prevProfile = this.dosConfig.profile;
+    const prevRam = this.dosConfig.ramMb;
+    const normProfile: DosMachineProfile =
+      profile === "pcxt8086" || profile === "pcat286" ? profile : "pc386dx";
+    const rawRam = ramMb ?? prevRam;
+    const clamped = Number.isFinite(rawRam)
+      ? Math.max(DOS_RAM_MIN_MB, Math.min(DOS_RAM_MAX_MB, Math.round(rawRam)))
+      : DEFAULT_DOS_RUNTIME_CONFIG.ramMb;
+    const normRam =
+      normProfile === "pcxt8086"
+        ? 1
+        : normProfile === "pcat286"
+          ? Math.min(4, clamped)
+          : clamped;
+    this.dosConfig = { ...this.dosConfig, profile: normProfile, ramMb: normRam };
+    this.bridge.set_dos_profile?.(normProfile, normRam);
+    if (this.descriptor.slug === "dos") {
+      const fps = normProfile === "pcxt8086" ? DOS_FPS_60 : DOS_FPS_VGA_70;
+      const nextStride = normRam >= 32 ? 8 : normRam >= 16 ? 6 : normRam >= 4 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: dosProfileDisplayName(normProfile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (prevProfile !== normProfile || prevRam !== normRam) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setDosVideoOptions(cgaComposite: boolean): void {
+    const norm = Boolean(cgaComposite);
+    this.dosConfig = { ...this.dosConfig, cgaComposite: norm };
+    this.bridge.set_dos_video_options?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setDosUseWasmJit(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.dosConfig = { ...this.dosConfig, useWasmJit: norm };
+    this.bridge.set_use_wasm_jit?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setDosConfig(config: DosRuntimeConfig): void {
+    const prevProfile = this.dosConfig.profile;
+    const prevRam = this.dosConfig.ramMb;
+    const profile: DosMachineProfile =
+      config.profile === "pcxt8086" || config.profile === "pcat286" ? config.profile : "pc386dx";
+    const clamped = Number.isFinite(config.ramMb)
+      ? Math.max(DOS_RAM_MIN_MB, Math.min(DOS_RAM_MAX_MB, Math.round(config.ramMb)))
+      : DEFAULT_DOS_RUNTIME_CONFIG.ramMb;
+    const ramMb =
+      profile === "pcxt8086" ? 1 : profile === "pcat286" ? Math.min(4, clamped) : clamped;
+    const cgaComposite = Boolean(config.cgaComposite);
+    const useWasmJit = Boolean(config.useWasmJit);
+    this.dosConfig = { profile, ramMb, cgaComposite, useWasmJit };
+
+    if (typeof this.bridge.set_dos_config === "function") {
+      this.bridge.set_dos_config(profile, ramMb, cgaComposite, useWasmJit);
+    } else {
+      this.bridge.set_dos_profile?.(profile, ramMb);
+      this.bridge.set_dos_video_options?.(cgaComposite);
+      this.bridge.set_use_wasm_jit?.(useWasmJit);
+    }
+    if (this.descriptor.slug === "dos") {
+      const fps = profile === "pcxt8086" ? DOS_FPS_60 : DOS_FPS_VGA_70;
+      const nextStride = ramMb >= 32 ? 8 : ramMb >= 16 ? 6 : ramMb >= 4 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: dosProfileDisplayName(profile),
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (prevProfile !== profile || prevRam !== ramMb) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getDosConfig(): DosRuntimeConfig {
+    return { ...this.dosConfig };
+  }
+
+  getDosCowStats(): DosCowStats | null {
+    if (this.descriptor.slug !== "dos") return null;
+    if (typeof this.bridge.dos_cow_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.dos_cow_stats_json()) as Record<string, unknown>;
+      return {
+        mounted: Boolean(raw.mounted),
+        dirtyBlocks: Number(raw.dirtyBlocks ?? raw.dirty_blocks ?? 0) || 0,
+        totalOverlayBytes: Number(raw.totalOverlayBytes ?? raw.total_overlay_bytes ?? 0) || 0,
+        baseSizeBytes: Number(raw.baseSizeBytes ?? raw.base_size_bytes ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getDosJitStats(): DosJitStats | null {
+    if (this.descriptor.slug !== "dos") return null;
+    if (typeof this.bridge.dos_jit_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.dos_jit_stats_json()) as Record<string, unknown>;
+      return {
+        enabled: Boolean(raw.enabled),
+        blocksCompiled: Number(raw.blocksCompiled ?? raw.blocks_compiled ?? 0) || 0,
+        blocksExecuted: Number(raw.blocksExecuted ?? raw.blocks_executed ?? 0) || 0,
+        smcInvalidations: Number(raw.smcInvalidations ?? raw.smc_invalidations ?? 0) || 0,
+        bailouts: Number(raw.bailouts ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  swapDosDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(DOS_MEDIA_SLOT.CDROM, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapDosHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(DOS_MEDIA_SLOT.CDROM, name, handle, totalSize, false);
+  }
+
+  mountDosCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (typeof this.bridge.mount_cue_track !== "function") {
+      return false;
+    }
+    this.bridge.mount_cue_track(name, bytes);
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  loadDosCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.load_cue_manifest !== "function") {
+      return false;
+    }
+    this.bridge.load_cue_manifest(cueText);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  setFmTownsProfile(profile: FmTownsMachineProfile, ramMb?: number): void {
+    const prevProfile = this.fmtownsConfig.profile;
+    const prevRam = this.fmtownsConfig.ramMb;
+    const normProfile: FmTownsMachineProfile =
+      profile === "fmtowns16" || profile === "fmtowns20" ? profile : "fmtowns33";
+    const rawRam = ramMb ?? prevRam;
+    const clamped = Number.isFinite(rawRam)
+      ? Math.max(FMTOWNS_RAM_MIN_MB, Math.min(FMTOWNS_RAM_MAX_MB, Math.round(rawRam)))
+      : DEFAULT_FMTOWNS_RUNTIME_CONFIG.ramMb;
+    const normRam =
+      normProfile === "fmtowns16"
+        ? Math.min(6, clamped)
+        : normProfile === "fmtowns20"
+          ? Math.min(10, clamped)
+          : clamped;
+    this.fmtownsConfig = { ...this.fmtownsConfig, profile: normProfile, ramMb: normRam };
+    this.bridge.set_fmtowns_profile?.(normProfile, normRam);
+    if (this.descriptor.slug === "fmtowns") {
+      const nextStride = normRam >= 16 ? 8 : normRam >= 8 ? 6 : normRam >= 4 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: fmtownsProfileDisplayName(normProfile),
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (prevProfile !== normProfile || prevRam !== normRam) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  setFmTownsVideoOptions(scanlineMode: FmTownsScanlineMode): void {
+    const norm: FmTownsScanlineMode =
+      scanlineMode === "15khz" || scanlineMode === "31khz" ? scanlineMode : "off";
+    this.fmtownsConfig = { ...this.fmtownsConfig, scanlineMode: norm };
+    this.bridge.set_fmtowns_video_options?.(norm);
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setFmTownsUseWasmJit(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.fmtownsConfig = { ...this.fmtownsConfig, useWasmJit: norm };
+    this.bridge.set_use_wasm_jit?.(norm);
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setFmTownsConfig(config: FmTownsRuntimeConfig): void {
+    const prevProfile = this.fmtownsConfig.profile;
+    const prevRam = this.fmtownsConfig.ramMb;
+    const profile: FmTownsMachineProfile =
+      config.profile === "fmtowns16" || config.profile === "fmtowns20"
+        ? config.profile
+        : "fmtowns33";
+    const clamped = Number.isFinite(config.ramMb)
+      ? Math.max(FMTOWNS_RAM_MIN_MB, Math.min(FMTOWNS_RAM_MAX_MB, Math.round(config.ramMb)))
+      : DEFAULT_FMTOWNS_RUNTIME_CONFIG.ramMb;
+    const ramMb =
+      profile === "fmtowns16"
+        ? Math.min(6, clamped)
+        : profile === "fmtowns20"
+          ? Math.min(10, clamped)
+          : clamped;
+    const scanlineMode: FmTownsScanlineMode =
+      config.scanlineMode === "15khz" || config.scanlineMode === "31khz"
+        ? config.scanlineMode
+        : "off";
+    const useWasmJit = Boolean(config.useWasmJit);
+    this.fmtownsConfig = { profile, ramMb, scanlineMode, useWasmJit };
+
+    if (typeof this.bridge.set_fmtowns_config === "function") {
+      this.bridge.set_fmtowns_config(profile, ramMb, scanlineMode, useWasmJit);
+    } else {
+      this.bridge.set_fmtowns_profile?.(profile, ramMb);
+      this.bridge.set_fmtowns_video_options?.(scanlineMode);
+      this.bridge.set_use_wasm_jit?.(useWasmJit);
+    }
+    if (this.descriptor.slug === "fmtowns") {
+      const nextStride = ramMb >= 16 ? 8 : ramMb >= 8 ? 6 : ramMb >= 4 ? 5 : 4;
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: fmtownsProfileDisplayName(profile),
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (prevProfile !== profile || prevRam !== ramMb) {
+      this.rewindBufferedFrames = 0;
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(true);
+  }
+
+  getFmTownsConfig(): FmTownsRuntimeConfig {
+    return { ...this.fmtownsConfig };
+  }
+
+  getFmTownsCowStats(): FmTownsCowStats | null {
+    if (this.descriptor.slug !== "fmtowns") return null;
+    if (typeof this.bridge.fmtowns_cow_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.fmtowns_cow_stats_json()) as Record<string, unknown>;
+      return {
+        mounted: Boolean(raw.mounted),
+        dirtyBlocks: Number(raw.dirtyBlocks ?? raw.dirty_blocks ?? 0) || 0,
+        totalOverlayBytes: Number(raw.totalOverlayBytes ?? raw.total_overlay_bytes ?? 0) || 0,
+        baseSizeBytes: Number(raw.baseSizeBytes ?? raw.base_size_bytes ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getFmTownsJitStats(): FmTownsJitStats | null {
+    if (this.descriptor.slug !== "fmtowns") return null;
+    if (typeof this.bridge.fmtowns_jit_stats_json !== "function") {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(this.bridge.fmtowns_jit_stats_json()) as Record<string, unknown>;
+      return {
+        enabled: Boolean(raw.enabled),
+        blocksCompiled: Number(raw.blocksCompiled ?? raw.blocks_compiled ?? 0) || 0,
+        blocksExecuted: Number(raw.blocksExecuted ?? raw.blocks_executed ?? 0) || 0,
+        smcInvalidations: Number(raw.smcInvalidations ?? raw.smc_invalidations ?? 0) || 0,
+        bailouts: Number(raw.bailouts ?? 0) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  swapFmTownsDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(FMTOWNS_MEDIA_SLOT.CDROM, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapFmTownsHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(FMTOWNS_MEDIA_SLOT.CDROM, name, handle, totalSize, false);
+  }
+
+  mountFmTownsCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (typeof this.bridge.mount_cue_track !== "function") {
+      return false;
+    }
+    this.bridge.mount_cue_track(name, bytes);
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  loadFmTownsCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.load_cue_manifest !== "function") {
+      return false;
+    }
+    this.bridge.load_cue_manifest(cueText);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  setMcdRegion(region: McdRegion): void {
+    const norm: McdRegion =
+      region === "jp" || region === "us" || region === "eu" ? region : "auto";
+    this.mcdConfig = { ...this.mcdConfig, region: norm };
+    this.bridge.set_region?.(norm);
+    if (this.descriptor.slug === "mcd") {
+      const fps = resolveMcdNativeFps(norm);
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+      };
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getMcdRegion(): McdRegion {
+    return this.mcdConfig.region;
+  }
+
+  setMcdPadMode(mode: McdPadMode): void {
+    const norm: McdPadMode = mode === "3button" ? "3button" : "6button";
+    this.mcdConfig = { ...this.mcdConfig, padMode: norm };
+    this.bridge.set_pad_mode?.(norm === "6button");
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setMcdVideoOptions(options: McdVideoOptions): void {
+    const next: McdVideoOptions = {
+      deinterlace: options.deinterlace === "bob" ? "bob" : "weave",
+      compositeBlend: Boolean(options.compositeBlend),
+    };
+    this.mcdConfig = { ...this.mcdConfig, videoOptions: next };
+    if (typeof this.bridge.set_mcd_video_options === "function") {
+      this.bridge.set_mcd_video_options(next.deinterlace === "bob", next.compositeBlend);
+    } else {
+      this.bridge.set_video_options?.(next.deinterlace === "bob", next.compositeBlend);
+    }
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setMcdBramCartEnabled(enabled: boolean): void {
+    const norm = Boolean(enabled);
+    this.mcdConfig = { ...this.mcdConfig, bramCartEnabled: norm };
+    this.bridge.set_mcd_bram_cart_enabled?.(norm);
+    if (this.descriptor.slug === "mcd") {
+      const nextStride = norm ? 2 : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  setMcdConfig(config: McdRuntimeConfig): void {
+    const region: McdRegion =
+      config.region === "jp" || config.region === "us" || config.region === "eu"
+        ? config.region
+        : "auto";
+    const padMode: McdPadMode = config.padMode === "3button" ? "3button" : "6button";
+    const deinterlace = config.videoOptions.deinterlace === "bob" ? "bob" : "weave";
+    const compositeBlend = Boolean(config.videoOptions.compositeBlend);
+    const bramCartEnabled = Boolean(config.bramCartEnabled);
+    this.mcdConfig = {
+      region,
+      padMode,
+      bramCartEnabled,
+      videoOptions: { deinterlace, compositeBlend },
+    };
+    if (this.descriptor.slug === "mcd") {
+      const fps = resolveMcdNativeFps(region);
+      const nextStride = bramCartEnabled ? 2 : 1;
+      this.descriptor = {
+        ...this.descriptor,
+        nativeFpsNum: fps.num,
+        nativeFpsDen: fps.den,
+        defaultRewindStride: nextStride,
+      };
+      if (this.rewindStride !== nextStride) {
+        this.setRewindConfig(this.rewindEnabled, this.rewindMaxMiB, nextStride);
+      }
+    }
+    if (typeof this.bridge.set_mcd_config === "function") {
+      this.bridge.set_mcd_config(
+        region,
+        padMode === "6button",
+        deinterlace === "bob",
+        compositeBlend,
+        bramCartEnabled,
+      );
+    } else {
+      this.bridge.set_region?.(region);
+      this.bridge.set_pad_mode?.(padMode === "6button");
+      if (typeof this.bridge.set_mcd_video_options === "function") {
+        this.bridge.set_mcd_video_options(deinterlace === "bob", compositeBlend);
+      } else {
+        this.bridge.set_video_options?.(deinterlace === "bob", compositeBlend);
+      }
+      this.bridge.set_mcd_bram_cart_enabled?.(bramCartEnabled);
+    }
+    this.syncRewindFramesAfterReset();
+    this.refreshLinearMemoryViews(false);
+  }
+
+  getMcdConfig(): McdRuntimeConfig {
+    return {
+      region: this.mcdConfig.region,
+      padMode: this.mcdConfig.padMode,
+      bramCartEnabled: this.mcdConfig.bramCartEnabled,
+      videoOptions: { ...this.mcdConfig.videoOptions },
+    };
+  }
+
+  swapMcdDisc(_name: string, bytes: Uint8Array, _totalSize?: number): void {
+    if (typeof this.bridge.swap_disc === "function") {
+      this.bridge.swap_disc(bytes, false);
+    } else {
+      this.bridge.mount_media(MCD_MEDIA_SLOT.DISC, bytes, false);
+    }
+    this.refreshLinearMemoryViews(true);
+  }
+
+  swapMcdHostDisc(name: string, handle: number, totalSize: number): boolean {
+    if (typeof this.bridge.swap_host_disc === "function") {
+      this.bridge.swap_host_disc(handle, totalSize);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.mountHostMedia(MCD_MEDIA_SLOT.DISC, name, handle, totalSize, false);
+  }
+
+  mountMcdCueTrack(name: string, bytes: Uint8Array): boolean {
+    if (typeof this.bridge.mount_cue_track !== "function") {
+      return false;
+    }
+    this.bridge.mount_cue_track(name, bytes);
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
+  loadMcdCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.load_cue_manifest !== "function") {
+      return false;
+    }
+    this.bridge.load_cue_manifest(cueText);
+    this.rewindBufferedFrames = 0;
+    this.refreshLinearMemoryViews(true);
+    return true;
+  }
+
   mountHostMedia(
     slotId: number,
     name: string,
@@ -3042,6 +3646,11 @@ export class WasmHybridCore implements CoreInstance {
     fn.call(this.bridge, slotId, handle, totalSize, writable);
     if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
       this.x68kHddName = name || "hdd0.hdf";
+    } else if (
+      (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+    ) {
+      this.activeWritableSlotIds.add(slotId);
     }
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
@@ -3066,7 +3675,11 @@ export class WasmHybridCore implements CoreInstance {
   }
 
   getMediaBytes(slotId: number): Uint8Array | null {
-    if (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+    if (
+      (this.descriptor.slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+      (this.descriptor.slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+      (this.descriptor.slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+    ) {
       return this.exportCowOverlay(slotId);
     }
     if (this.bridge.export_media) {
@@ -3091,6 +3704,24 @@ export class WasmHybridCore implements CoreInstance {
         : Array.from(this.mountedWritableSlots.keys());
     if (slotIds.length === 0) {
       return [];
+    }
+    if (typeof this.bridge.dos_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.dos_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
+    }
+    if (typeof this.bridge.fmtowns_media_slot_dirty === "function") {
+      const dirtySlots: number[] = [];
+      for (const slotId of slotIds) {
+        if (this.bridge.fmtowns_media_slot_dirty(slotId)) {
+          dirtySlots.push(slotId);
+        }
+      }
+      return dirtySlots;
     }
     if (typeof this.bridge.pc98_media_slot_dirty === "function") {
       const dirtySlots: number[] = [];
@@ -3424,6 +4055,12 @@ export class WasmHybridCore implements CoreInstance {
     if (this.descriptor.slug === "vb") {
       return this.getMediaBytes(VB_MEDIA_SLOT.SRAM);
     }
+    if (this.descriptor.slug === "fmtowns") {
+      return this.getMediaBytes(FMTOWNS_MEDIA_SLOT.CMOS);
+    }
+    if (this.descriptor.slug === "mcd") {
+      return this.getMediaBytes(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+    }
     return null;
   }
 
@@ -3515,6 +4152,16 @@ export class WasmHybridCore implements CoreInstance {
       this.activeWritableSlotIds.add(VB_MEDIA_SLOT.SRAM);
       this.mountedWritableSlots.set(VB_MEDIA_SLOT.SRAM, new Uint8Array(bytes));
       this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "fmtowns" && bytes.byteLength > 0) {
+      this.bridge.mount_media(FMTOWNS_MEDIA_SLOT.CMOS, bytes, true);
+      this.activeWritableSlotIds.add(FMTOWNS_MEDIA_SLOT.CMOS);
+      this.mountedWritableSlots.set(FMTOWNS_MEDIA_SLOT.CMOS, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
+    } else if (this.descriptor.slug === "mcd" && bytes.byteLength > 0) {
+      this.bridge.mount_media(MCD_MEDIA_SLOT.BRAM_INTERNAL, bytes, true);
+      this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+      this.mountedWritableSlots.set(MCD_MEDIA_SLOT.BRAM_INTERNAL, new Uint8Array(bytes));
+      this.refreshLinearMemoryViews(false);
     }
   }
 
@@ -3557,13 +4204,17 @@ export class WasmHybridCore implements CoreInstance {
       if (regions[0] && regions[0].size > 0) {
         this.ramRegionId = regions[0].id ?? 0;
         const cap =
-          this.descriptor.slug === "dc"
-            ? 16 * 1024 * 1024
-            : this.descriptor.slug === "n64"
-              ? 8 * 1024 * 1024
-              : this.descriptor.slug === "saturn"
-                ? 6 * 1024 * 1024
-                : 1024 * 1024;
+          this.descriptor.slug === "dos"
+            ? 64 * 1024 * 1024
+            : this.descriptor.slug === "fmtowns"
+              ? 32 * 1024 * 1024
+              : this.descriptor.slug === "dc"
+                ? 16 * 1024 * 1024
+                : this.descriptor.slug === "n64"
+                  ? 8 * 1024 * 1024
+                  : this.descriptor.slug === "saturn"
+                    ? 6 * 1024 * 1024
+                    : 1024 * 1024;
         this.ramRegionSize = Math.min(regions[0].size, cap);
       }
     } catch {
@@ -3604,6 +4255,9 @@ const WASM_CLASS_BY_SLUG: Record<SystemSlug, string> = {
   ws: "WasmulatorWs",
   ngp: "WasmulatorNgp",
   vb: "WasmulatorVb",
+  dos: "WasmulatorDos",
+  fmtowns: "WasmulatorFmTowns",
+  mcd: "WasmulatorMcd",
 };
 
 export function resolveAssetUrl(path: string, baseHref?: string): string {

@@ -52,6 +52,16 @@ import {
   normalizeX68kKeyboardLayout,
   writePressedCodesToX68kMatrix,
 } from "./x68k-keyboard.js";
+import {
+  isDosMatrixKeyCode,
+  normalizeDosKeyboardLayout,
+  writePressedCodesToDosMatrix,
+} from "./dos-keyboard.js";
+import {
+  isFmTownsMatrixKeyCode,
+  normalizeFmTownsKeyboardLayout,
+  writePressedCodesToFmTownsMatrix,
+} from "./fmtowns-keyboard.js";
 
 export {
   getMsxLayoutDisplayName,
@@ -110,6 +120,36 @@ export {
   type X68kKeyboardLayoutId,
   type X68kMatrixCoord,
 } from "./x68k-keyboard.js";
+
+export {
+  DOS_KEYBOARD_COLS,
+  DOS_KEYBOARD_ROWS,
+  DOS_LAYOUT_TABLES,
+  DOS_SCAN_CODE,
+  getDosLayoutDisplayName,
+  getDosLayoutHint,
+  isDosMatrixKeyCode,
+  mapKeyboardCodeToDosMatrix,
+  normalizeDosKeyboardLayout,
+  writePressedCodesToDosMatrix,
+  type DosKeyboardLayoutId,
+  type DosMatrixCoord,
+} from "./dos-keyboard.js";
+
+export {
+  FMTOWNS_KEYBOARD_COLS,
+  FMTOWNS_KEYBOARD_ROWS,
+  FMTOWNS_LAYOUT_TABLES,
+  FMTOWNS_SCAN_CODE,
+  getFmTownsLayoutDisplayName,
+  getFmTownsLayoutHint,
+  isFmTownsMatrixKeyCode,
+  mapKeyboardCodeToFmTownsMatrix,
+  normalizeFmTownsKeyboardLayout,
+  writePressedCodesToFmTownsMatrix,
+  type FmTownsKeyboardLayoutId,
+  type FmTownsMatrixCoord,
+} from "./fmtowns-keyboard.js";
 
 export interface PortKeyBindings {
   readonly portId: number;
@@ -276,6 +316,88 @@ export const X68K_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "End",
   "AltLeft",
   "AltRight",
+]);
+
+/**
+ * Essential IBM PC / MS-DOS gameplay & control keys forwarded into the 16x8 XT/AT Set 1
+ * keyboard matrix even when full Keyboard Capture mode is OFF (preserving Space, Return/Enter,
+ * Arrows, Esc, F1..F5, Numpad, Ins/Del/Home/End/PgUp/PgDn, Ctrl/Alt without clobbering
+ * letter gameport bindings or F6/F7 quick-save/load).
+ */
+export const DOS_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Escape",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F8",
+  "F9",
+  "F10",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "Insert",
+  "Delete",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+]);
+
+/**
+ * Essential Fujitsu FM Towns gameplay & control keys forwarded into the 16x8 keyboard matrix
+ * even when full Keyboard Capture mode is OFF.
+ */
+export const FMTOWNS_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
+  "Space",
+  "Enter",
+  "NumpadEnter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Escape",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "Home",
+  "PageUp",
+  "PageDown",
+  "Insert",
+  "Delete",
+  "Pause",
+  "End",
 ]);
 
 const DEFAULT_P1_KEYS: Record<string, string> = {
@@ -571,6 +693,64 @@ const VB_P1_KEYS: Record<string, string> = {
   SELECT: "ShiftRight",
 };
 
+const DOS_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  X: "KeyA",
+  Y: "KeyS",
+  START: "Enter",
+};
+
+const DOS_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+};
+
+const DOS_ANALOG_KEYS: AnalogKeyBindings = {
+  up: "KeyW",
+  down: "KeyS",
+  left: "KeyA",
+  right: "KeyD",
+};
+
+const FMTOWNS_P1_KEYS: Record<string, string> = {
+  UP: "ArrowUp",
+  DOWN: "ArrowDown",
+  LEFT: "ArrowLeft",
+  RIGHT: "ArrowRight",
+  A: "KeyZ",
+  B: "KeyX",
+  C: "KeyC",
+  X: "KeyA",
+  Y: "KeyS",
+  Z: "KeyD",
+  SELECT: "ShiftRight",
+  RUN: "Enter",
+};
+
+const FMTOWNS_P2_KEYS: Record<string, string> = {
+  UP: "KeyI",
+  DOWN: "KeyK",
+  LEFT: "KeyJ",
+  RIGHT: "KeyL",
+  A: "KeyU",
+  B: "KeyO",
+  C: "KeyP",
+  X: "Digit7",
+  Y: "Digit8",
+  Z: "Digit9",
+  SELECT: "KeyN",
+  RUN: "KeyM",
+};
+
 const DEFAULT_ANALOG_KEYS: AnalogKeyBindings = {
   up: "KeyI",
   down: "KeyK",
@@ -655,12 +835,24 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
   for (const port of descriptor.inputPorts) {
     if (port.device.kind !== "gamepad") continue;
     const defaults =
-      descriptor.slug === "md" || descriptor.slug === "32x"
+      descriptor.slug === "md" || descriptor.slug === "32x" || descriptor.slug === "mcd"
         ? gamepadIndex === 0
           ? MD_P1_KEYS
           : gamepadIndex === 1
             ? MD_P2_KEYS
             : {}
+        : descriptor.slug === "dos"
+          ? gamepadIndex === 0
+            ? DOS_P1_KEYS
+            : gamepadIndex === 1
+              ? DOS_P2_KEYS
+              : {}
+          : descriptor.slug === "fmtowns"
+            ? gamepadIndex === 0
+              ? FMTOWNS_P1_KEYS
+              : gamepadIndex === 1
+                ? FMTOWNS_P2_KEYS
+                : {}
         : descriptor.slug === "saturn"
           ? gamepadIndex === 0
             ? SATURN_P1_KEYS
@@ -729,7 +921,9 @@ export function buildDefaultBindings(descriptor: SystemDescriptor): InputBinding
         ? DC_ANALOG_KEYS
         : descriptor.slug === "saturn"
           ? SATURN_ANALOG_KEYS
-          : DEFAULT_ANALOG_KEYS;
+          : descriptor.slug === "dos"
+            ? DOS_ANALOG_KEYS
+            : DEFAULT_ANALOG_KEYS;
   return {
     systemSlug: descriptor.slug,
     ports,
@@ -1064,6 +1258,10 @@ export class InputManager {
       this.keyboardLayout = normalizePc98KeyboardLayout(this.keyboardLayout);
     } else if (descriptor.slug === "x68k") {
       this.keyboardLayout = normalizeX68kKeyboardLayout(this.keyboardLayout);
+    } else if (descriptor.slug === "dos") {
+      this.keyboardLayout = normalizeDosKeyboardLayout(this.keyboardLayout);
+    } else if (descriptor.slug === "fmtowns") {
+      this.keyboardLayout = normalizeFmTownsKeyboardLayout(this.keyboardLayout);
     }
     if (!this.hasRelativePointer()) {
       this.mouseLocked = false;
@@ -1225,8 +1423,8 @@ export class InputManager {
     this.relativeMouseButtons = buttonsMask & 0xff;
   }
 
-  setRelativeMouseButton(button: "left" | "right", pressed: boolean): void {
-    const bit = button === "left" ? 1 : 2;
+  setRelativeMouseButton(button: "left" | "right" | "middle", pressed: boolean): void {
+    const bit = button === "left" ? 1 : button === "right" ? 2 : 4;
     if (pressed) {
       this.relativeMouseButtons |= bit;
     } else {
@@ -1281,7 +1479,12 @@ export class InputManager {
         // - PC-8801: Shift+Escape releases capture (plain Escape sends unshifted PC-88 ESC!)
         // - PC-8801 & PC-9801/PC-9821: Shift+Escape releases capture (plain Escape sends unshifted ESC!)
         // - Other matrix systems (MSX): plain Escape releases capture.
-        if (this.descriptor.slug === "pc88" || this.descriptor.slug === "pc98") {
+        if (
+          this.descriptor.slug === "pc88" ||
+          this.descriptor.slug === "pc98" ||
+          this.descriptor.slug === "dos" ||
+          this.descriptor.slug === "fmtowns"
+        ) {
           if (ev.code === "Escape" && ev.shiftKey) {
             ev.preventDefault();
             this.setKeyboardCapture(false);
@@ -1299,7 +1502,11 @@ export class InputManager {
               ? isPc88MatrixKeyCode(ev.code, this.keyboardLayout)
               : this.descriptor.slug === "x68k"
                 ? isX68kMatrixKeyCode(ev.code, this.keyboardLayout)
-                : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
+                : this.descriptor.slug === "dos"
+                  ? isDosMatrixKeyCode(ev.code, this.keyboardLayout)
+                  : this.descriptor.slug === "fmtowns"
+                    ? isFmTownsMatrixKeyCode(ev.code, this.keyboardLayout)
+                    : isMsxMatrixKeyCode(ev.code, this.keyboardLayout);
         if (isMatrixCode) {
           ev.preventDefault();
         }
@@ -1314,7 +1521,11 @@ export class InputManager {
             ? PC88_GAMEPLAY_PASSTHROUGH_CODES
             : this.descriptor.slug === "x68k"
               ? X68K_GAMEPLAY_PASSTHROUGH_CODES
-              : MSX_GAMEPLAY_PASSTHROUGH_CODES;
+              : this.descriptor.slug === "dos"
+                ? DOS_GAMEPLAY_PASSTHROUGH_CODES
+                : this.descriptor.slug === "fmtowns"
+                  ? FMTOWNS_GAMEPLAY_PASSTHROUGH_CODES
+                  : MSX_GAMEPLAY_PASSTHROUGH_CODES;
       if (
         this.isBoundCode(ev.code) ||
         (this.hasKeyboardMatrix() && passthroughCodes.has(ev.code))
@@ -1367,6 +1578,9 @@ export class InputManager {
       if (ev.button === 0) {
         ev.preventDefault();
         this.setRelativeMouseButton("left", true);
+      } else if (ev.button === 1) {
+        ev.preventDefault();
+        this.setRelativeMouseButton("middle", true);
       } else if (ev.button === 2) {
         ev.preventDefault();
         this.setRelativeMouseButton("right", true);
@@ -1376,6 +1590,8 @@ export class InputManager {
       if (!this.mouseLocked || !this.hasRelativePointer()) return;
       if (ev.button === 0) {
         this.setRelativeMouseButton("left", false);
+      } else if (ev.button === 1) {
+        this.setRelativeMouseButton("middle", false);
       } else if (ev.button === 2) {
         this.setRelativeMouseButton("right", false);
       }
@@ -1794,6 +2010,42 @@ export class InputManager {
         for (const code of this.pressedKeys) {
           if (X68K_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
             writePressedCodesToX68kMatrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.descriptor.slug === "dos") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToDosMatrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        for (const code of this.pressedKeys) {
+          if (DOS_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToDosMatrix(
+              [code],
+              this.keyboardLayout,
+              this.frameState.keyboardMatrix,
+            );
+          }
+        }
+      }
+    } else if (this.descriptor.slug === "fmtowns") {
+      if (this.isKeyboardCaptured()) {
+        writePressedCodesToFmTownsMatrix(
+          this.pressedKeys,
+          this.keyboardLayout,
+          this.frameState.keyboardMatrix,
+        );
+      } else if (this.hasKeyboardMatrix()) {
+        for (const code of this.pressedKeys) {
+          if (FMTOWNS_GAMEPLAY_PASSTHROUGH_CODES.has(code)) {
+            writePressedCodesToFmTownsMatrix(
               [code],
               this.keyboardLayout,
               this.frameState.keyboardMatrix,

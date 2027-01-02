@@ -333,6 +333,9 @@ export interface DcGdiMatchResult<T extends { readonly name: string }> {
 export type DroppedMediaSelection<T extends { readonly name: string }> =
   | { readonly kind: "dc-gdi-bundle"; readonly gdiFile: T; readonly companionFiles: T[] }
   | { readonly kind: "saturn-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "dos-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "fmtowns-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
+  | { readonly kind: "mcd-cue-bundle"; readonly cueFile: T; readonly companionFiles: T[] }
   | {
       readonly kind: "neogeo-rom-bundle";
       readonly files: T[];
@@ -478,6 +481,21 @@ export function partitionDroppedMediaFiles<T extends { readonly name: string }>(
     if (cueFile) {
       return {
         kind: "saturn-cue-bundle",
+        cueFile,
+        companionFiles: files.filter((f) => f !== cueFile),
+      };
+    }
+  }
+  if (activeSystem === "dos" || activeSystem === "fmtowns" || activeSystem === "mcd") {
+    const cueFile = files.find((f) => f.name.toLowerCase().endsWith(".cue"));
+    if (cueFile) {
+      return {
+        kind:
+          activeSystem === "dos"
+            ? "dos-cue-bundle"
+            : activeSystem === "fmtowns"
+              ? "fmtowns-cue-bundle"
+              : "mcd-cue-bundle",
         cueFile,
         companionFiles: files.filter((f) => f !== cueFile),
       };

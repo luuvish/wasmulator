@@ -12,8 +12,13 @@ import {
   DC_NTSC_FPS,
   DC_PAL_FPS,
   DC_VGA_FPS,
+  DOS_FPS_60,
+  DOS_FPS_VGA_70,
+  FMTOWNS_FPS_NTSC,
   GB_DMG_PALETTE_CLASSIC_OLIVE,
   GB_DMG_PALETTE_POCKET_GRAY,
+  MCD_NTSC_FPS,
+  MCD_PAL_FPS,
   NEOGEO_AES_FPS,
   NEOGEO_DISPLAY_CROPPED_WIDTH,
   NEOGEO_DISPLAY_HEIGHT,
@@ -43,10 +48,15 @@ import {
   type DcCableKind,
   type DcRegion,
   type DisplayDescriptor,
+  type DosMachineProfile,
+  type FmTownsMachineProfile,
+  type FmTownsScanlineMode,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
   type GbRgbTriple,
   type InterlaceField,
+  type McdDeinterlaceMode,
+  type McdRegion,
   type NdsDualScreenLayout,
   type NeoGeoMachineMode,
   type NeoGeoRegion,
@@ -342,6 +352,24 @@ export function createCalibrationForSystem(
         parMode: "1:1",
         overscanCrop: false,
         lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "dos":
+    case "fmtowns":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        ...overrides,
+      };
+    case "mcd":
+      return {
+        ...base,
+        parMode: "4:3",
+        overscanCrop: false,
+        lcdColorCorrection: false,
+        deinterlace: "weave",
         ...overrides,
       };
     case "nes":
@@ -1666,5 +1694,157 @@ export function describeVbDisplayMode(options?: {
     nativeFpsNum: VB_FPS.num,
     nativeFpsDen: VB_FPS.den,
     label: `${dims.width}×${dims.height} (${flags.join(" · ")})`,
+  };
+}
+
+/** Default built-in MIT CRT scanline params for FM Towns 15 kHz & 31 kHz raster modes. */
+export const FMTOWNS_SCANLINE_15KHZ_PARAMS: readonly [number, number, number, number] = [0.0, 0.36, 0.08, 0];
+export const FMTOWNS_SCANLINE_31KHZ_PARAMS: readonly [number, number, number, number] = [0.0, 0.18, 0.04, 0];
+
+export interface DosDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly profile: DosMachineProfile;
+  readonly cgaComposite: boolean;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+export function describeDosDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly profile?: DosMachineProfile;
+    readonly cgaComposite?: boolean;
+  },
+): DosDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const profile: DosMachineProfile =
+    options?.profile === "pcxt8086" || options?.profile === "pcat286"
+      ? options.profile
+      : "pc386dx";
+  const cgaComposite = Boolean(options?.cgaComposite);
+  const is480OrMore = h >= 480 || h === 240;
+  const fps = is480OrMore ? DOS_FPS_60 : DOS_FPS_VGA_70;
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [profile.toUpperCase(), `${hzText} Hz`, "4:3"];
+  if (cgaComposite) flags.push("CGA NTSC Composite");
+  return {
+    width: w,
+    height: h,
+    profile,
+    cgaComposite,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+export interface FmTownsDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly profile: FmTownsMachineProfile;
+  readonly scanlineMode: FmTownsScanlineMode;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+export function describeFmTownsDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly profile?: FmTownsMachineProfile;
+    readonly scanlineMode?: FmTownsScanlineMode;
+  },
+): FmTownsDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const profile: FmTownsMachineProfile =
+    options?.profile === "fmtowns16" || options?.profile === "fmtowns20"
+      ? options.profile
+      : "fmtowns33";
+  const scanlineMode: FmTownsScanlineMode =
+    options?.scanlineMode === "15khz" || options?.scanlineMode === "31khz"
+      ? options.scanlineMode
+      : "off";
+  const hzText = (FMTOWNS_FPS_NTSC.num / FMTOWNS_FPS_NTSC.den).toFixed(2);
+  const flags: string[] = [profile.toUpperCase(), `${hzText} Hz`, "4:3"];
+  if (scanlineMode !== "off") flags.push(scanlineMode === "15khz" ? "15 kHz Scanlines" : "31 kHz Scanlines");
+  return {
+    width: w,
+    height: h,
+    profile,
+    scanlineMode,
+    aspectLabel: "4:3",
+    nativeFpsNum: FMTOWNS_FPS_NTSC.num,
+    nativeFpsDen: FMTOWNS_FPS_NTSC.den,
+    label: `${w}×${h} (${flags.join(" · ")})`,
+  };
+}
+
+export interface McdDisplayModeInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly region: McdRegion;
+  readonly deinterlace: McdDeinterlaceMode;
+  readonly compositeBlend: boolean;
+  readonly interlaced: boolean;
+  readonly aspectLabel: "4:3";
+  readonly nativeFpsNum: number;
+  readonly nativeFpsDen: number;
+  readonly label: string;
+}
+
+/** Resolves native Sega Mega-CD refresh rate: EU/PAL `49.7015 Hz`, JP/US/Auto NTSC `59.9227 Hz`. */
+export function resolveMcdNativeFps(
+  region: McdRegion,
+): { readonly num: number; readonly den: number } {
+  return region === "eu" ? MCD_PAL_FPS : MCD_NTSC_FPS;
+}
+
+export function describeMcdDisplayMode(
+  width: number,
+  height: number,
+  options?: {
+    readonly region?: McdRegion;
+    readonly deinterlace?: McdDeinterlaceMode;
+    readonly compositeBlend?: boolean;
+  },
+): McdDisplayModeInfo {
+  const w = Math.max(1, width | 0);
+  const h = Math.max(1, height | 0);
+  const region: McdRegion =
+    options?.region === "jp" || options?.region === "us" || options?.region === "eu"
+      ? options.region
+      : "auto";
+  const deinterlace: McdDeinterlaceMode = options?.deinterlace === "bob" ? "bob" : "weave";
+  const compositeBlend = Boolean(options?.compositeBlend);
+  const interlaced = h >= 448;
+  const fps = resolveMcdNativeFps(region);
+  const hzText = (fps.num / fps.den).toFixed(2);
+  const flags: string[] = [
+    region === "eu" ? "PAL (EU)" : region === "jp" ? "NTSC-J" : region === "us" ? "NTSC-U" : "Auto NTSC",
+    `${hzText} Hz`,
+    "4:3",
+  ];
+  if (interlaced) flags.push(deinterlace === "bob" ? "Bob" : "Weave");
+  if (compositeBlend) flags.push("Composite Blend");
+  return {
+    width: w,
+    height: h,
+    region,
+    deinterlace,
+    compositeBlend,
+    interlaced,
+    aspectLabel: "4:3",
+    nativeFpsNum: fps.num,
+    nativeFpsDen: fps.den,
+    label: `${w}×${h} (${flags.join(" · ")})`,
   };
 }

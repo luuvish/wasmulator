@@ -24,7 +24,10 @@ export const enum SystemId {
   Ws = 20,
   Ngp = 21,
   Vb = 22,
+  Dos = 23,
+  FmTowns = 24,
   Sega32x = 30,
+  Mcd = 31,
 }
 
 export type SystemSlug =
@@ -50,7 +53,10 @@ export type SystemSlug =
   | "cps"
   | "ws"
   | "ngp"
-  | "vb";
+  | "vb"
+  | "dos"
+  | "fmtowns"
+  | "mcd";
 
 export type ResetKind = "soft" | "hard";
 
@@ -1364,6 +1370,222 @@ export const DEFAULT_VB_RUNTIME_CONFIG: VbRuntimeConfig = {
   anaglyphGhosting: 0,
   parallaxScale: 100,
 };
+
+// ---------------------------------------------------------------------------
+// Phase 19: IBM PC / MS-DOS (SystemId = 23, slug "dos")
+// ---------------------------------------------------------------------------
+
+export const DOS_DISPLAY_WIDTH = 640;
+export const DOS_DISPLAY_HEIGHT = 400;
+export const DOS_DISPLAY_MAX_WIDTH = 800;
+export const DOS_DISPLAY_MAX_HEIGHT = 600;
+
+/** Native VGA 400-line text & Mode 13h refresh rate (`70.086 Hz`). */
+export const DOS_FPS_VGA_70 = {
+  num: 70086,
+  den: 1000,
+} as const;
+
+/** Native CGA / EGA / VGA 480-line refresh rate (`59.94 Hz`). */
+export const DOS_FPS_60 = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+export const DOS_MEDIA_SLOT = {
+  FDD_A: 0,
+  FDD_B: 1,
+  HDD_C: 2,
+  CDROM: 3,
+  EXEC: 4,
+} as const;
+
+export const DOS_FIRMWARE_KEYS = ["dos-bios", "dos-vgabios"] as const;
+export const DOS_FIRMWARE_SIZES = {
+  BIOS_64K: 65536, // 64 KiB
+  BIOS_128K: 131072, // 128 KiB
+  VGABIOS_32K: 32768, // 32 KiB
+  VGABIOS_64K: 65536, // 64 KiB
+} as const;
+
+export const DOS_RAM_MIN_MB = 1;
+export const DOS_RAM_MAX_MB = 64;
+export const DOS_RAM_SIZES_MB = [1, 2, 4, 8, 16, 32, 64] as const;
+
+/** Max standard DOS floppy image size (2.88 MiB); larger `.img` images route to IDE HDD C:. */
+export const DOS_FLOPPY_MAX_BYTES = 4 * 1024 * 1024;
+
+export type DosMachineProfile = "pcxt8086" | "pcat286" | "pc386dx";
+
+export interface DosRuntimeConfig {
+  readonly profile: DosMachineProfile;
+  readonly ramMb: number;
+  readonly cgaComposite: boolean;
+  readonly useWasmJit: boolean;
+}
+
+export const DEFAULT_DOS_RUNTIME_CONFIG: DosRuntimeConfig = {
+  profile: "pc386dx",
+  ramMb: 16,
+  cgaComposite: false,
+  useWasmJit: false,
+};
+
+export interface DosCowStats {
+  readonly mounted: boolean;
+  readonly dirtyBlocks: number;
+  readonly totalOverlayBytes: number;
+  readonly baseSizeBytes: number;
+}
+
+export interface DosJitStats {
+  readonly enabled: boolean;
+  readonly blocksCompiled: number;
+  readonly blocksExecuted: number;
+  readonly smcInvalidations: number;
+  readonly bailouts: number;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 19: Fujitsu FM Towns (SystemId = 24, slug "fmtowns")
+// ---------------------------------------------------------------------------
+
+export const FMTOWNS_DISPLAY_WIDTH = 640;
+export const FMTOWNS_DISPLAY_HEIGHT = 480;
+export const FMTOWNS_DISPLAY_MAX_WIDTH = 640;
+export const FMTOWNS_DISPLAY_MAX_HEIGHT = 480;
+
+/** Standard Fujitsu FM Towns CRTC refresh rate (`59.94 Hz` / `60.0 Hz`). */
+export const FMTOWNS_FPS_NTSC = {
+  num: 60000,
+  den: 1001,
+} as const;
+
+export const FMTOWNS_FPS_60 = {
+  num: 60,
+  den: 1,
+} as const;
+
+export const FMTOWNS_MEDIA_SLOT = {
+  CDROM: 0,
+  FDD0: 1,
+  FDD1: 2,
+  HDD0: 3,
+  CMOS: 4,
+} as const;
+
+export const FMTOWNS_FIRMWARE_KEYS = [
+  "fmtowns-sys",
+  "fmtowns-dos",
+  "fmtowns-f20",
+  "fmtowns-fnt",
+] as const;
+
+export const FMTOWNS_FIRMWARE_SIZES = {
+  SYS: 262144, // 256 KiB (FMT_SYS.ROM)
+  DOS: 524288, // 512 KiB (FMT_DOS.ROM)
+  F20: 524288, // 512 KiB (FMT_F20.ROM 20-dot Kanji)
+  FNT: 262144, // 256 KiB (FMT_FNT.ROM 16-dot Kanji)
+} as const;
+
+export const FMTOWNS_CMOS_SIZE_BYTES = 8 * 1024; // 8 KiB battery-backed CMOS RAM
+export const FMTOWNS_RAM_MIN_MB = 2;
+export const FMTOWNS_RAM_MAX_MB = 32;
+export const FMTOWNS_RAM_SIZES_MB = [2, 4, 6, 8, 10, 16, 32] as const;
+
+/** Max standard FM Towns floppy `.bin` size (2 MiB); larger `.bin` files are CD-ROM tracks. */
+export const FMTOWNS_FLOPPY_BIN_MAX_BYTES = 2 * 1024 * 1024;
+
+export type FmTownsMachineProfile = "fmtowns16" | "fmtowns20" | "fmtowns33";
+export type FmTownsScanlineMode = "off" | "15khz" | "31khz";
+
+export interface FmTownsRuntimeConfig {
+  readonly profile: FmTownsMachineProfile;
+  readonly ramMb: number;
+  readonly scanlineMode: FmTownsScanlineMode;
+  readonly useWasmJit: boolean;
+}
+
+export const DEFAULT_FMTOWNS_RUNTIME_CONFIG: FmTownsRuntimeConfig = {
+  profile: "fmtowns33",
+  ramMb: 16,
+  scanlineMode: "off",
+  useWasmJit: false,
+};
+
+export interface FmTownsCowStats {
+  readonly mounted: boolean;
+  readonly dirtyBlocks: number;
+  readonly totalOverlayBytes: number;
+  readonly baseSizeBytes: number;
+}
+
+export interface FmTownsJitStats {
+  readonly enabled: boolean;
+  readonly blocksCompiled: number;
+  readonly blocksExecuted: number;
+  readonly smcInvalidations: number;
+  readonly bailouts: number;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 19: Sega Mega-CD / Sega CD (SystemId = 31, slug "mcd")
+// ---------------------------------------------------------------------------
+
+export const MCD_DISPLAY_WIDTH = 320;
+export const MCD_DISPLAY_HEIGHT = 224;
+export const MCD_DISPLAY_MAX_WIDTH = 320;
+export const MCD_DISPLAY_MAX_HEIGHT = 448;
+
+/** Mega-CD NTSC native frame rate: `53693175 / (3420 * 262) ≈ 59.9227 Hz`. */
+export const MCD_NTSC_FPS = MD_NTSC_FPS;
+
+/** Mega-CD PAL native frame rate: `53203424 / (3420 * 313) ≈ 49.7015 Hz`. */
+export const MCD_PAL_FPS = MD_PAL_FPS;
+
+export const MCD_MEDIA_SLOT = {
+  DISC: 0,
+  BRAM_INTERNAL: 1,
+  BRAM_CART: 2,
+} as const;
+
+export const MCD_FIRMWARE_KEYS = [
+  "mcd-bios-jp",
+  "mcd-bios-us",
+  "mcd-bios-eu",
+] as const;
+
+export const MCD_BIOS_SIZE_BYTES = 128 * 1024; // 128 KiB per region
+export const MCD_BRAM_INT_SIZE_BYTES = 8 * 1024; // 8 KiB Internal Backup RAM
+export const MCD_BRAM_CART_SIZE_BYTES = 128 * 1024; // 128 KiB Backup RAM Cartridge
+
+export type McdRegion = "auto" | "jp" | "us" | "eu";
+export type McdPadMode = "3button" | "6button";
+export type McdDeinterlaceMode = "weave" | "bob";
+
+export interface McdVideoOptions {
+  readonly deinterlace: McdDeinterlaceMode;
+  readonly compositeBlend: boolean;
+}
+
+export const DEFAULT_MCD_VIDEO_OPTIONS: McdVideoOptions = {
+  deinterlace: "weave",
+  compositeBlend: false,
+};
+
+export interface McdRuntimeConfig {
+  readonly region: McdRegion;
+  readonly padMode: McdPadMode;
+  readonly bramCartEnabled: boolean;
+  readonly videoOptions: McdVideoOptions;
+}
+
+export const DEFAULT_MCD_RUNTIME_CONFIG: McdRuntimeConfig = {
+  region: "auto",
+  padMode: "6button",
+  bramCartEnabled: true,
+  videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
+};
 export type PspUtilityDialogKind = "savedata" | "msgdialog" | "osk";
 
 export type PspUtilitySaveDataMode =
@@ -1805,6 +2027,39 @@ export interface CoreInstance {
   setVbEyeSelect?(eyeSelect: VbEyeSelect): void;
   setVbAnaglyphGhosting?(ghosting: number): void;
   setVbParallaxScale?(scale: number): void;
+  setDosConfig?(config: DosRuntimeConfig): void;
+  getDosConfig?(): DosRuntimeConfig;
+  setDosProfile?(profile: DosMachineProfile, ramMb?: number): void;
+  setDosVideoOptions?(cgaComposite: boolean): void;
+  setDosUseWasmJit?(enabled: boolean): void;
+  getDosCowStats?(): DosCowStats | null;
+  getDosJitStats?(): DosJitStats | null;
+  swapDosDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapDosHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  mountDosCueTrack?(name: string, bytes: Uint8Array): boolean;
+  loadDosCueManifest?(cueText: string): boolean;
+  setFmTownsConfig?(config: FmTownsRuntimeConfig): void;
+  getFmTownsConfig?(): FmTownsRuntimeConfig;
+  setFmTownsProfile?(profile: FmTownsMachineProfile, ramMb?: number): void;
+  setFmTownsVideoOptions?(scanlineMode: FmTownsScanlineMode): void;
+  setFmTownsUseWasmJit?(enabled: boolean): void;
+  getFmTownsCowStats?(): FmTownsCowStats | null;
+  getFmTownsJitStats?(): FmTownsJitStats | null;
+  swapFmTownsDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapFmTownsHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  mountFmTownsCueTrack?(name: string, bytes: Uint8Array): boolean;
+  loadFmTownsCueManifest?(cueText: string): boolean;
+  setMcdConfig?(config: McdRuntimeConfig): void;
+  getMcdConfig?(): McdRuntimeConfig;
+  setMcdRegion?(region: McdRegion): void;
+  getMcdRegion?(): McdRegion;
+  setMcdPadMode?(mode: McdPadMode): void;
+  setMcdVideoOptions?(options: McdVideoOptions): void;
+  setMcdBramCartEnabled?(enabled: boolean): void;
+  swapMcdDisc?(name: string, bytes: Uint8Array, totalSize?: number): void;
+  swapMcdHostDisc?(name: string, handle: number, totalSize: number): boolean;
+  mountMcdCueTrack?(name: string, bytes: Uint8Array): boolean;
+  loadMcdCueManifest?(cueText: string): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -1863,6 +2118,9 @@ export const SYSTEM_SLUGS: readonly SystemSlug[] = [
   "ws",
   "ngp",
   "vb",
+  "dos",
+  "fmtowns",
+  "mcd",
 ];
 
 export function systemSlugFromId(id: SystemId): SystemSlug {
@@ -1911,8 +2169,14 @@ export function systemSlugFromId(id: SystemId): SystemSlug {
       return "ngp";
     case SystemId.Vb:
       return "vb";
+    case SystemId.Dos:
+      return "dos";
+    case SystemId.FmTowns:
+      return "fmtowns";
     case SystemId.Sega32x:
       return "32x";
+    case SystemId.Mcd:
+      return "mcd";
   }
 }
 
@@ -1962,8 +2226,14 @@ export function systemIdFromSlug(slug: SystemSlug): SystemId {
       return SystemId.Ngp;
     case "vb":
       return SystemId.Vb;
+    case "dos":
+      return SystemId.Dos;
+    case "fmtowns":
+      return SystemId.FmTowns;
     case "32x":
       return SystemId.Sega32x;
+    case "mcd":
+      return SystemId.Mcd;
   }
 }
 
@@ -1997,6 +2267,21 @@ export function detectSystemFromMedia(
 
   // Explicit header magic checks take priority when header bytes are supplied
   if (headerBytes && headerBytes.byteLength >= 8) {
+    // Sega Mega-CD / Sega CD disc header ("SEGADISCSYSTEM" / "SEGABOOTDISC" / "SEGADATADISC")
+    // at raw ISO 0x00, Mode 1 +0x10, or Mode 2 Form 1 +0x18
+    if (
+      asciiMatchAt(headerBytes, 0, "SEGADISCSYSTEM") ||
+      asciiMatchAt(headerBytes, 16, "SEGADISCSYSTEM") ||
+      asciiMatchAt(headerBytes, 24, "SEGADISCSYSTEM") ||
+      asciiMatchAt(headerBytes, 0, "SEGABOOTDISC") ||
+      asciiMatchAt(headerBytes, 16, "SEGABOOTDISC") ||
+      asciiMatchAt(headerBytes, 24, "SEGABOOTDISC") ||
+      asciiMatchAt(headerBytes, 0, "SEGADATADISC") ||
+      asciiMatchAt(headerBytes, 16, "SEGADATADISC") ||
+      asciiMatchAt(headerBytes, 24, "SEGADATADISC")
+    ) {
+      return "mcd";
+    }
     // Sega Saturn IP.BIN ("SEGA SEGASATURN") at ISO 0x00, Mode 1 +0x10, or Mode 2 Form 1 +0x18
     if (
       asciiMatchAt(headerBytes, 0, "SEGA SEGASATURN") ||
@@ -2070,6 +2355,20 @@ export function detectSystemFromMedia(
         }
         if (asciiMatchAt(headerBytes, pvdOff + 8, "SEGA SEGASATURN")) {
           return "saturn";
+        }
+        if (
+          asciiMatchAt(headerBytes, pvdOff + 8, "FM TOWNS") ||
+          asciiMatchAt(headerBytes, pvdOff + 8, "FM-TOWNS") ||
+          asciiMatchAt(headerBytes, pvdOff + 40, "FM TOWNS") ||
+          asciiMatchAt(headerBytes, pvdOff + 40, "FM-TOWNS")
+        ) {
+          return "fmtowns";
+        }
+        if (
+          asciiMatchAt(headerBytes, pvdOff + 8, "SEGA MEGA-CD") ||
+          asciiMatchAt(headerBytes, pvdOff + 8, "SEGA CD")
+        ) {
+          return "mcd";
         }
         // Standard PSX disc ISO9660 system identifier or CD-XA001 marker at PVD+0x400
         const psxSysId = String.fromCharCode(
@@ -2157,6 +2456,13 @@ export function detectSystemFromMedia(
       asciiMatchAt(headerBytes, 0, " COPYRIGHT BY SNK CORPORATION")
     ) {
       return "ngp";
+    }
+    // IBM PC / MS-DOS Virtual Hard Disk (.vhd "conectix") or MZ DOS executable (.exe)
+    if (asciiMatchAt(headerBytes, 0, "conectix")) {
+      return "dos";
+    }
+    if (lower.endsWith(".exe") && headerBytes[0] === 0x4d && headerBytes[1] === 0x5a) {
+      return "dos";
     }
   }
 
@@ -2264,13 +2570,114 @@ export function detectSystemFromFilename(filename: string): SystemSlug | null {
   if (lower.endsWith(".vb") || lower.endsWith(".vboy")) {
     return "vb";
   }
+  if (
+    lower.endsWith(".exe") ||
+    lower.endsWith(".com") ||
+    lower.endsWith(".ima") ||
+    lower.endsWith(".vhd")
+  ) {
+    return "dos";
+  }
+  if (lower.endsWith(".hd0")) {
+    return "fmtowns";
+  }
   return null;
+}
+
+/**
+ * Size-aware media slot router for IBM PC / MS-DOS (`dos`) so `.img` files > 4 MiB route to
+ * CoW OPFS IDE HDD C: (`HDD_C`), while standard floppy images (`<= 4 MiB`) route to FDD A:/B:.
+ */
+export function detectDosMediaSlot(
+  filename: string,
+  occupiedSlots?: ReadonlySet<number>,
+  fileSizeBytes?: number,
+): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".exe") || lower.endsWith(".com")) {
+    return DOS_MEDIA_SLOT.EXEC;
+  }
+  if (lower.endsWith(".vhd")) {
+    return DOS_MEDIA_SLOT.HDD_C;
+  }
+  if (
+    lower.endsWith(".cue") ||
+    lower.endsWith(".chd") ||
+    lower.endsWith(".iso") ||
+    lower.endsWith(".bin")
+  ) {
+    return DOS_MEDIA_SLOT.CDROM;
+  }
+  if (lower.endsWith(".img")) {
+    if (
+      (typeof fileSizeBytes === "number" && fileSizeBytes > DOS_FLOPPY_MAX_BYTES) ||
+      /(?:^|[._-])(?:hdd|hd0|hdc|ide|harddisk|drivec)(?:[._-]|$)/.test(lower)
+    ) {
+      return DOS_MEDIA_SLOT.HDD_C;
+    }
+  }
+  if (lower.endsWith(".img") || lower.endsWith(".ima")) {
+    if (occupiedSlots?.has(DOS_MEDIA_SLOT.FDD_A) && !occupiedSlots.has(DOS_MEDIA_SLOT.FDD_B)) {
+      return DOS_MEDIA_SLOT.FDD_B;
+    }
+    return DOS_MEDIA_SLOT.FDD_A;
+  }
+  return DOS_MEDIA_SLOT.FDD_A;
+}
+
+/**
+ * Size-aware media slot router for Fujitsu FM Towns (`fmtowns`) distinguishing `<= 2 MiB`
+ * floppy `.bin` images (FDD0/FDD1) from larger CD-ROM `.bin` track images (`CDROM`).
+ */
+export function detectFmTownsMediaSlot(
+  filename: string,
+  occupiedSlots?: ReadonlySet<number>,
+  fileSizeBytes?: number,
+): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".cmos") || lower.endsWith(".sav")) {
+    return FMTOWNS_MEDIA_SLOT.CMOS;
+  }
+  if (lower.endsWith(".hdi") || lower.endsWith(".hd0")) {
+    return FMTOWNS_MEDIA_SLOT.HDD0;
+  }
+  if (lower.endsWith(".cue") || lower.endsWith(".chd") || lower.endsWith(".iso")) {
+    return FMTOWNS_MEDIA_SLOT.CDROM;
+  }
+  if (lower.endsWith(".bin")) {
+    const looksLikeFloppy =
+      (typeof fileSizeBytes === "number" &&
+        fileSizeBytes > 0 &&
+        fileSizeBytes <= FMTOWNS_FLOPPY_BIN_MAX_BYTES) ||
+      /(?:^|[._-])(?:fdd|fd0|fd1|floppy|disk[ab01])(?:[._-]|$)/.test(lower);
+    if (looksLikeFloppy) {
+      if (
+        occupiedSlots?.has(FMTOWNS_MEDIA_SLOT.FDD0) &&
+        !occupiedSlots.has(FMTOWNS_MEDIA_SLOT.FDD1)
+      ) {
+        return FMTOWNS_MEDIA_SLOT.FDD1;
+      }
+      return FMTOWNS_MEDIA_SLOT.FDD0;
+    }
+    return FMTOWNS_MEDIA_SLOT.CDROM;
+  }
+  if (lower.endsWith(".d88") || lower.endsWith(".fdi")) {
+    if (
+      occupiedSlots?.has(FMTOWNS_MEDIA_SLOT.FDD0) &&
+      !occupiedSlots.has(FMTOWNS_MEDIA_SLOT.FDD1)
+    ) {
+      return FMTOWNS_MEDIA_SLOT.FDD1;
+    }
+    return FMTOWNS_MEDIA_SLOT.FDD0;
+  }
+  return FMTOWNS_MEDIA_SLOT.CDROM;
 }
 
 export function detectMediaSlotForFilename(
   slug: SystemSlug,
   filename: string,
   occupiedSlots?: ReadonlySet<number>,
+  fileSizeBytes?: number,
 ): number {
   const lower = filename.toLowerCase();
   if (slug === "msx") {
@@ -2555,6 +2962,28 @@ export function detectMediaSlotForFilename(
       return VB_MEDIA_SLOT.SRAM;
     }
     return VB_MEDIA_SLOT.CART;
+  }
+  if (slug === "dos") {
+    return detectDosMediaSlot(filename, occupiedSlots, fileSizeBytes);
+  }
+  if (slug === "fmtowns") {
+    return detectFmTownsMediaSlot(filename, occupiedSlots, fileSizeBytes);
+  }
+  if (slug === "mcd") {
+    if (lower.endsWith(".brm") || lower.endsWith(".sav") || lower.endsWith(".srm")) {
+      if (/(?:^|[._-])(?:cart|ramcart|bram-cart|bramcart|ext|128k)(?:[._-]|$)/.test(lower)) {
+        return MCD_MEDIA_SLOT.BRAM_CART;
+      }
+      if (
+        occupiedSlots?.has(MCD_MEDIA_SLOT.BRAM_INTERNAL) &&
+        !occupiedSlots.has(MCD_MEDIA_SLOT.BRAM_CART) &&
+        !lower.includes("int")
+      ) {
+        return MCD_MEDIA_SLOT.BRAM_CART;
+      }
+      return MCD_MEDIA_SLOT.BRAM_INTERNAL;
+    }
+    return MCD_MEDIA_SLOT.DISC;
   }
   return 0;
 }

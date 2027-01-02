@@ -10,6 +10,10 @@ import {
   DEFAULT_CPS_RUNTIME_CONFIG,
   DEFAULT_DC_RUNTIME_CONFIG,
   DEFAULT_DC_VIDEO_OPTIONS,
+  DEFAULT_DOS_RUNTIME_CONFIG,
+  DEFAULT_FMTOWNS_RUNTIME_CONFIG,
+  DEFAULT_MCD_RUNTIME_CONFIG,
+  DEFAULT_MCD_VIDEO_OPTIONS,
   DEFAULT_NEOGEO_RUNTIME_CONFIG,
   DEFAULT_NGP_RUNTIME_CONFIG,
   DEFAULT_SATURN_RUNTIME_CONFIG,
@@ -38,10 +42,20 @@ import {
   DEFAULT_SNES_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
+  DOS_MEDIA_SLOT,
+  DOS_RAM_MAX_MB,
+  DOS_RAM_MIN_MB,
+  FMTOWNS_CMOS_SIZE_BYTES,
+  FMTOWNS_MEDIA_SLOT,
+  FMTOWNS_RAM_MAX_MB,
+  FMTOWNS_RAM_MIN_MB,
   GB_FIRMWARE_KEYS,
   GB_MEDIA_SLOT,
   GBA_FIRMWARE_KEYS,
   GBA_MEDIA_SLOT,
+  MCD_BRAM_CART_SIZE_BYTES,
+  MCD_BRAM_INT_SIZE_BYTES,
+  MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   N64_MEDIA_SLOT,
@@ -87,11 +101,23 @@ import {
   type DcRuntimeConfig,
   type DcVideoOptions,
   type DisplayDescriptor,
+  type DosCowStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
+  type FmTownsCowStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
   type GbRuntimeConfig,
   type GbaRuntimeConfig,
+  type McdDeinterlaceMode,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
+  type McdVideoOptions,
   type MdPadMode,
   type MdRegion,
   type MdRuntimeConfig,
@@ -169,13 +195,19 @@ import {
 } from "../renderer/calibration.js";
 import {
   DC_HLE_BIOS_BADGE,
+  DOS_HLE_BIOS_BADGE,
+  FMTOWNS_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
+  formatDosFirmwareStatus,
+  formatFmTownsFirmwareStatus,
+  formatMcdFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
   formatWsFirmwareStatus,
+  MCD_HLE_BIOS_BADGE,
   NEOGEO_HLE_BIOS_BADGE,
   NGP_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
@@ -183,6 +215,9 @@ import {
   SEGA32X_HLE_BOOT_BADGE,
   WS_DIRECT_BOOT_BADGE,
   type DcFirmwareStatusSummary,
+  type DosFirmwareStatusSummary,
+  type FmTownsFirmwareStatusSummary,
+  type McdFirmwareStatusSummary,
   type NeoGeoFirmwareStatusSummary,
   type NgpFirmwareStatusSummary,
   type Pc98FirmwareStatusSummary,
@@ -190,6 +225,18 @@ import {
   type Sega32xFirmwareStatusSummary,
   type WsFirmwareStatusSummary,
 } from "./firmware-registry.js";
+import {
+  buildDosServerConfigPayload,
+  type DosServerConfigPatch,
+} from "../worker/dos-control.js";
+import {
+  buildFmTownsServerConfigPayload,
+  type FmTownsServerConfigPatch,
+} from "../worker/fmtowns-control.js";
+import {
+  buildMcdServerConfigPayload,
+  type McdServerConfigPatch,
+} from "../worker/mcd-control.js";
 import {
   buildNgpServerConfigPayload,
   type NgpServerConfigPatch,
@@ -204,17 +251,26 @@ import {
 } from "../worker/ws-control.js";
 
 export {
+  buildDosServerConfigPayload,
+  buildFmTownsServerConfigPayload,
+  buildMcdServerConfigPayload,
   buildNgpServerConfigPayload,
   buildVbServerConfigPayload,
   buildWsServerConfigPayload,
   DC_HLE_BIOS_BADGE,
+  DOS_HLE_BIOS_BADGE,
+  FMTOWNS_HLE_BIOS_BADGE,
   formatDcFirmwareStatus,
+  formatDosFirmwareStatus,
+  formatFmTownsFirmwareStatus,
+  formatMcdFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
   formatPc98FirmwareStatus,
   formatSaturnFirmwareStatus,
   formatSega32xFirmwareStatus,
   formatWsFirmwareStatus,
+  MCD_HLE_BIOS_BADGE,
   NEOGEO_HLE_BIOS_BADGE,
   NGP_HLE_BIOS_BADGE,
   PC98_HLE_DEFAULT_BADGE,
@@ -222,6 +278,12 @@ export {
   SEGA32X_HLE_BOOT_BADGE,
   WS_DIRECT_BOOT_BADGE,
   type DcFirmwareStatusSummary,
+  type DosFirmwareStatusSummary,
+  type DosServerConfigPatch,
+  type FmTownsFirmwareStatusSummary,
+  type FmTownsServerConfigPatch,
+  type McdFirmwareStatusSummary,
+  type McdServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
   type NgpFirmwareStatusSummary,
   type NgpServerConfigPatch,
@@ -694,17 +756,28 @@ export function resolveBatteryFlushFilename(systemSlug: SystemSlug, mediaKey: st
   if (systemSlug === "ws") return wsSramFilename(mediaKey);
   if (systemSlug === "ngp") return ngpFlashFilename(mediaKey);
   if (systemSlug === "vb") return vbSramFilename(mediaKey);
+  if (systemSlug === "fmtowns") return fmtownsCmosFilename();
+  if (systemSlug === "mcd") return mcdInternalBramFilename();
   return `${mediaKey}.sav`;
 }
 
 /**
  * Returns whether mounting a primary ROM/disc should load a per-game `${mediaKey}.sav` via
  * `loadBattery`. Dreamcast uses global per-port VMU files (`dc-vmu-a1..d1.vmu`), Saturn uses
- * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`), and Neo Geo uses
- * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.nv`) loaded at boot.
+ * global Backup RAM files (`saturn-bup-int.sav` / `saturn-bup-cart.sav`), Neo Geo uses
+ * global Memory Card / MVS NVRAM files (`neogeo-memcard.mem` / `neogeo-mvs-nvram.nv`),
+ * FM Towns uses global 8 KiB CMOS RAM (`fmtowns-cmos.sav`), and Mega-CD uses global
+ * Internal/Cart BRAM files (`mcd-bram-int.brm` / `mcd-bram-cart.brm`) loaded at boot.
  */
 export function shouldLoadPerGameBatteryFileOnMediaMount(systemSlug: SystemSlug): boolean {
-  return systemSlug !== "dc" && systemSlug !== "saturn" && systemSlug !== "neogeo";
+  return (
+    systemSlug !== "dc" &&
+    systemSlug !== "saturn" &&
+    systemSlug !== "neogeo" &&
+    systemSlug !== "dos" &&
+    systemSlug !== "fmtowns" &&
+    systemSlug !== "mcd"
+  );
 }
 
 export const SATURN_CONFIG_STORAGE_KEY = "wasmulator.saturn.config.v1";
@@ -1211,8 +1284,168 @@ export function buildCpsServerConfigPayload(
 export const WS_CONFIG_STORAGE_KEY = "wasmulator.ws.config.v1";
 export const NGP_CONFIG_STORAGE_KEY = "wasmulator.ngp.config.v1";
 export const VB_CONFIG_STORAGE_KEY = "wasmulator.vb.config.v1";
+export const DOS_CONFIG_STORAGE_KEY = "wasmulator.dos.config.v1";
+export const FMTOWNS_CONFIG_STORAGE_KEY = "wasmulator.fmtowns.config.v1";
+export const MCD_CONFIG_STORAGE_KEY = "wasmulator.mcd.config.v1";
 export const VB_DIRECT_BOOT_BADGE =
   "Direct Cartridge Boot Active (No BIOS Required)";
+
+export function fmtownsCmosFilename(): string {
+  return "fmtowns-cmos.sav";
+}
+
+export function mcdInternalBramFilename(): string {
+  return "mcd-bram-int.brm";
+}
+
+export function mcdCartBramFilename(): string {
+  return "mcd-bram-cart.brm";
+}
+
+export function createInitialFmTownsCmosSlotEntry(
+  persistedSize?: number,
+): InitialSaturnBupSlotEntry {
+  return {
+    slotId: FMTOWNS_MEDIA_SLOT.CMOS,
+    name: fmtownsCmosFilename(),
+    sizeBytes: persistedSize ?? FMTOWNS_CMOS_SIZE_BYTES,
+    writable: true,
+    dirty: false,
+    opfsKey: fmtownsCmosFilename(),
+  };
+}
+
+export function createInitialMcdBramSlotEntries(
+  persistedSizes?: ReadonlyMap<number, number>,
+): InitialSaturnBupSlotEntry[] {
+  return [
+    {
+      slotId: MCD_MEDIA_SLOT.BRAM_INTERNAL,
+      name: mcdInternalBramFilename(),
+      sizeBytes: persistedSizes?.get(MCD_MEDIA_SLOT.BRAM_INTERNAL) ?? MCD_BRAM_INT_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: mcdInternalBramFilename(),
+    },
+    {
+      slotId: MCD_MEDIA_SLOT.BRAM_CART,
+      name: mcdCartBramFilename(),
+      sizeBytes: persistedSizes?.get(MCD_MEDIA_SLOT.BRAM_CART) ?? MCD_BRAM_CART_SIZE_BYTES,
+      writable: true,
+      dirty: false,
+      opfsKey: mcdCartBramFilename(),
+    },
+  ];
+}
+
+export function resolveDosRuntimeConfig(
+  persisted: Partial<DosRuntimeConfig> | null | undefined,
+): DosRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_DOS_RUNTIME_CONFIG };
+  }
+  const profile: DosMachineProfile =
+    persisted.profile === "pcxt8086" || persisted.profile === "pcat286"
+      ? persisted.profile
+      : "pc386dx";
+  const rawRam = Number(persisted.ramMb);
+  const clamped = Number.isFinite(rawRam)
+    ? Math.max(DOS_RAM_MIN_MB, Math.min(DOS_RAM_MAX_MB, Math.round(rawRam)))
+    : DEFAULT_DOS_RUNTIME_CONFIG.ramMb;
+  const ramMb =
+    profile === "pcxt8086" ? 1 : profile === "pcat286" ? Math.min(4, clamped) : clamped;
+  const cgaComposite =
+    typeof persisted.cgaComposite === "boolean"
+      ? persisted.cgaComposite
+      : DEFAULT_DOS_RUNTIME_CONFIG.cgaComposite;
+  const useWasmJit =
+    typeof persisted.useWasmJit === "boolean"
+      ? persisted.useWasmJit
+      : DEFAULT_DOS_RUNTIME_CONFIG.useWasmJit;
+  return { profile, ramMb, cgaComposite, useWasmJit };
+}
+
+export function formatDosCowStatsSummary(stats: DosCowStats | null | undefined): string {
+  if (!stats || !stats.mounted) {
+    return "No IDE HDD C: mounted";
+  }
+  const kb = (stats.totalOverlayBytes / 1024).toFixed(1);
+  const baseMb = (stats.baseSizeBytes / (1024 * 1024)).toFixed(1);
+  return `${stats.dirtyBlocks} dirty blk · ${kb} KiB overlay (base ${baseMb} MiB)`;
+}
+
+export function resolveFmTownsRuntimeConfig(
+  persisted: Partial<FmTownsRuntimeConfig> | null | undefined,
+): FmTownsRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return { ...DEFAULT_FMTOWNS_RUNTIME_CONFIG };
+  }
+  const profile: FmTownsMachineProfile =
+    persisted.profile === "fmtowns16" || persisted.profile === "fmtowns20"
+      ? persisted.profile
+      : "fmtowns33";
+  const rawRam = Number(persisted.ramMb);
+  const clamped = Number.isFinite(rawRam)
+    ? Math.max(FMTOWNS_RAM_MIN_MB, Math.min(FMTOWNS_RAM_MAX_MB, Math.round(rawRam)))
+    : DEFAULT_FMTOWNS_RUNTIME_CONFIG.ramMb;
+  const ramMb =
+    profile === "fmtowns16"
+      ? Math.min(6, clamped)
+      : profile === "fmtowns20"
+        ? Math.min(10, clamped)
+        : clamped;
+  const scanlineMode: FmTownsScanlineMode =
+    persisted.scanlineMode === "15khz" || persisted.scanlineMode === "31khz"
+      ? persisted.scanlineMode
+      : "off";
+  const useWasmJit =
+    typeof persisted.useWasmJit === "boolean"
+      ? persisted.useWasmJit
+      : DEFAULT_FMTOWNS_RUNTIME_CONFIG.useWasmJit;
+  return { profile, ramMb, scanlineMode, useWasmJit };
+}
+
+export function formatFmTownsCowStatsSummary(stats: FmTownsCowStats | null | undefined): string {
+  if (!stats || !stats.mounted) {
+    return "No SCSI HDD mounted";
+  }
+  const kb = (stats.totalOverlayBytes / 1024).toFixed(1);
+  const baseMb = (stats.baseSizeBytes / (1024 * 1024)).toFixed(1);
+  return `${stats.dirtyBlocks} dirty blk · ${kb} KiB overlay (base ${baseMb} MiB)`;
+}
+
+export function resolveMcdRuntimeConfig(
+  persisted: Partial<McdRuntimeConfig> | null | undefined,
+): McdRuntimeConfig {
+  if (!persisted || typeof persisted !== "object") {
+    return {
+      ...DEFAULT_MCD_RUNTIME_CONFIG,
+      videoOptions: { ...DEFAULT_MCD_VIDEO_OPTIONS },
+    };
+  }
+  const rawReg = persisted.region as string | undefined;
+  const region: McdRegion =
+    rawReg === "jp" || rawReg === "ntsc-j"
+      ? "jp"
+      : rawReg === "us" || rawReg === "ntsc-u"
+        ? "us"
+        : rawReg === "eu" || rawReg === "pal"
+          ? "eu"
+          : "auto";
+  const padMode: McdPadMode = persisted.padMode === "3button" ? "3button" : "6button";
+  const bramCartEnabled =
+    typeof persisted.bramCartEnabled === "boolean"
+      ? persisted.bramCartEnabled
+      : DEFAULT_MCD_RUNTIME_CONFIG.bramCartEnabled;
+  const deinterlace: McdDeinterlaceMode =
+    persisted.videoOptions?.deinterlace === "bob" ? "bob" : "weave";
+  const compositeBlend =
+    typeof persisted.videoOptions?.compositeBlend === "boolean"
+      ? persisted.videoOptions.compositeBlend
+      : DEFAULT_MCD_VIDEO_OPTIONS.compositeBlend;
+  const videoOptions: McdVideoOptions = { deinterlace, compositeBlend };
+  return { region, padMode, bramCartEnabled, videoOptions };
+}
 
 export function wsSramFilename(mediaKey: string): string {
   return `${mediaKey}.sav`;
@@ -1535,14 +1768,23 @@ export function shouldResetAfterOpfsFirmwareAutoMount(
   systemSlug: SystemSlug,
   mountedByoFirmwareCount: number,
 ): boolean {
-  return (systemSlug === "pc88" || systemSlug === "pc98") && mountedByoFirmwareCount > 0;
+  return (
+    (systemSlug === "pc88" ||
+      systemSlug === "pc98" ||
+      systemSlug === "dos" ||
+      systemSlug === "fmtowns") &&
+    mountedByoFirmwareCount > 0
+  );
 }
 
 /**
  * Human-readable capture release chord hint consistent across Toolbar, Input Mapper, and toasts.
  */
 export function getKeyboardCaptureReleaseHint(systemSlug: SystemSlug): string {
-  return systemSlug === "pc88" || systemSlug === "pc98"
+  return systemSlug === "pc88" ||
+    systemSlug === "pc98" ||
+    systemSlug === "dos" ||
+    systemSlug === "fmtowns"
     ? "Shift+Esc or Ctrl+Shift+K"
     : "Esc";
 }
@@ -2235,9 +2477,20 @@ export function resolveGlobalShortcut(
     return "toggle-pause";
   }
   if (code === "F5") {
-    return systemSlug === "pc88" || systemSlug === "pc98" ? null : "quick-save";
+    return systemSlug === "pc88" ||
+      systemSlug === "pc98" ||
+      systemSlug === "dos" ||
+      systemSlug === "fmtowns"
+      ? null
+      : "quick-save";
   }
-  if (code === "F6" && (systemSlug === "pc88" || systemSlug === "pc98")) {
+  if (
+    code === "F6" &&
+    (systemSlug === "pc88" ||
+      systemSlug === "pc98" ||
+      systemSlug === "dos" ||
+      systemSlug === "fmtowns")
+  ) {
     return "quick-save";
   }
   if (code === "F7") return "quick-load";
@@ -2287,6 +2540,15 @@ export function shouldAllowPinningMediaFile(
   if (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.CDROM) {
     return true;
   }
+  if (systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.CDROM) {
+    return true;
+  }
+  if (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CDROM) {
+    return true;
+  }
+  if (systemSlug === "mcd" && slotId === MCD_MEDIA_SLOT.DISC) {
+    return true;
+  }
   return false;
 }
 
@@ -2319,6 +2581,33 @@ export function shouldHardResetOnMediaMount(
       slotId === PC98_MEDIA_SLOT.FDD0 &&
       !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.FDD0) &&
       !occupiedSlotsBeforeMount.has(PC98_MEDIA_SLOT.HDD0)
+    );
+  }
+  if (systemSlug === "dos") {
+    if (slotId === DOS_MEDIA_SLOT.HDD_C || slotId === DOS_MEDIA_SLOT.EXEC) {
+      return true;
+    }
+    return (
+      slotId === DOS_MEDIA_SLOT.FDD_A &&
+      !occupiedSlotsBeforeMount.has(DOS_MEDIA_SLOT.FDD_A) &&
+      !occupiedSlotsBeforeMount.has(DOS_MEDIA_SLOT.HDD_C)
+    );
+  }
+  if (systemSlug === "fmtowns") {
+    if (slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      return true;
+    }
+    if (
+      slotId === FMTOWNS_MEDIA_SLOT.CDROM &&
+      !occupiedSlotsBeforeMount.has(FMTOWNS_MEDIA_SLOT.CDROM)
+    ) {
+      return true;
+    }
+    return (
+      slotId === FMTOWNS_MEDIA_SLOT.FDD0 &&
+      !occupiedSlotsBeforeMount.has(FMTOWNS_MEDIA_SLOT.FDD0) &&
+      !occupiedSlotsBeforeMount.has(FMTOWNS_MEDIA_SLOT.CDROM) &&
+      !occupiedSlotsBeforeMount.has(FMTOWNS_MEDIA_SLOT.HDD0)
     );
   }
   if (systemSlug !== "msx") return false;
@@ -2367,6 +2656,154 @@ export function shouldKeepActiveSystemForSharedOpticalMedia(
     if (
       (detectedSlug === "psx" || detectedSlug === "psp") &&
       (lower.endsWith(".cue") || lower.endsWith(".iso") || lower.endsWith(".chd"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+        for (const off of pvdOffsets) {
+          if (
+            off + 40 <= headerBytes.byteLength &&
+            headerBytes[off] === 0x01 &&
+            hasAsciiAt(headerBytes, off + 1, "CD001") &&
+            (hasAsciiAt(headerBytes, off + 8, psxSysId) ||
+              hasAsciiAt(headerBytes, off + 8, "PSP GAME") ||
+              hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "dos") {
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".cue") ||
+        lower.endsWith(".bin") ||
+        lower.endsWith(".chd") ||
+        lower.endsWith(".iso"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+        for (const off of pvdOffsets) {
+          if (
+            off + 40 <= headerBytes.byteLength &&
+            headerBytes[off] === 0x01 &&
+            hasAsciiAt(headerBytes, off + 1, "CD001") &&
+            (hasAsciiAt(headerBytes, off + 8, psxSysId) ||
+              hasAsciiAt(headerBytes, off + 8, "PSP GAME") ||
+              hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "fmtowns") {
+    if (
+      (detectedSlug === "pc88" && lower.endsWith(".d88")) ||
+      (detectedSlug === "pc98" && (lower.endsWith(".fdi") || lower.endsWith(".hdi")))
+    ) {
+      return true;
+    }
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".cue") ||
+        lower.endsWith(".bin") ||
+        lower.endsWith(".chd") ||
+        lower.endsWith(".iso"))
+    ) {
+      if (headerBytes && headerBytes.byteLength >= 8) {
+        if (
+          hasAsciiAt(headerBytes, 0, "PS-X EXE") ||
+          hasAsciiAt(headerBytes, 0, "CISO") ||
+          hasAsciiAt(headerBytes, 0, "~PSP")
+        ) {
+          return false;
+        }
+        const psxSysId = String.fromCharCode(
+          0x50,
+          0x4c,
+          0x41,
+          0x59,
+          0x53,
+          0x54,
+          0x41,
+          0x54,
+          0x49,
+          0x4f,
+          0x4e,
+        );
+        const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
+        for (const off of pvdOffsets) {
+          if (
+            off + 40 <= headerBytes.byteLength &&
+            headerBytes[off] === 0x01 &&
+            hasAsciiAt(headerBytes, off + 1, "CD001") &&
+            (hasAsciiAt(headerBytes, off + 8, psxSysId) ||
+              hasAsciiAt(headerBytes, off + 8, "PSP GAME") ||
+              hasAsciiAt(headerBytes, off + 0x400, "CD-XA001"))
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (activeSlug === "mcd") {
+    if (
+      (detectedSlug === "psx" || detectedSlug === "psp") &&
+      (lower.endsWith(".cue") ||
+        lower.endsWith(".bin") ||
+        lower.endsWith(".chd") ||
+        lower.endsWith(".iso") ||
+        lower.endsWith(".m3u"))
     ) {
       if (headerBytes && headerBytes.byteLength >= 8) {
         if (
@@ -2571,6 +3008,7 @@ export interface SystemCalibrationRuntimeInputs {
   readonly dcConfig: DcRuntimeConfig;
   readonly saturnConfig: SaturnRuntimeConfig;
   readonly cpsConfig: CpsRuntimeConfig;
+  readonly mcdConfig?: McdRuntimeConfig;
 }
 
 /**
@@ -2655,6 +3093,22 @@ export function resolveSystemCalibrationConfig(
       tateRotation: configs.cpsConfig.rotation,
       parMode: configs.cpsConfig.rotation === "normal" ? "4:3" : "3:4",
     };
+  } else if (slug === "mcd") {
+    calibration = {
+      ...calibration,
+      deinterlace:
+        configs.mcdConfig?.videoOptions.deinterlace ?? DEFAULT_MCD_VIDEO_OPTIONS.deinterlace,
+      lcdColorCorrection: false,
+      widescreen16x9: undefined,
+      tateRotation: undefined,
+    };
+  } else if (slug === "dos" || slug === "fmtowns") {
+    calibration = {
+      ...calibration,
+      lcdColorCorrection: false,
+      widescreen16x9: undefined,
+      tateRotation: undefined,
+    };
   } else if (slug === "ws" || slug === "ngp" || slug === "vb") {
     // WonderSwan Color, Neo Geo Pocket Color & Virtual Boy handle color/stereo output natively
     // inside their 2D cores; keep shader uLcdGamma disabled and clear any leaked widescreen/TATE
@@ -2673,6 +3127,8 @@ export interface BatteryFlushSlotPassFlags {
   readonly flushedNeoGeoMemcard?: boolean;
   readonly flushedDcVmuA1?: boolean;
   readonly flushedSaturnBupInt?: boolean;
+  readonly flushedFmTownsCmos?: boolean;
+  readonly flushedMcdBramInt?: boolean;
 }
 
 /**
@@ -2708,8 +3164,20 @@ export function shouldFlushMediaSlotInBatteryPass(
       Boolean(flags.flushedSaturnBupInt) &&
       slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
     ) &&
+    !(
+      slug === "fmtowns" &&
+      Boolean(flags.flushedFmTownsCmos) &&
+      slotId === FMTOWNS_MEDIA_SLOT.CMOS
+    ) &&
+    !(
+      slug === "mcd" &&
+      Boolean(flags.flushedMcdBramInt) &&
+      slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+    ) &&
     !(slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
-    !(slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0)
+    !(slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) &&
+    !(slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) &&
+    !(slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
   );
 }
 
@@ -2733,7 +3201,10 @@ export function isDedicatedSaveNamespaceMediaSlot(slug: SystemSlug, slotId: numb
     (slug === "cps" && slotId === CPS_MEDIA_SLOT.EEPROM) ||
     (slug === "ws" && slotId === WS_MEDIA_SLOT.SRAM) ||
     (slug === "ngp" && slotId === NGP_MEDIA_SLOT.FLASH) ||
-    (slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM)
+    (slug === "vb" && slotId === VB_MEDIA_SLOT.SRAM) ||
+    (slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS) ||
+    (slug === "mcd" &&
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART))
   );
 }
 
@@ -2778,6 +3249,23 @@ export function hasPrimaryMountedMedia(
       return mountedSlots.has(NGP_MEDIA_SLOT.CART);
     case "vb":
       return mountedSlots.has(VB_MEDIA_SLOT.CART);
+    case "mcd":
+      return mountedSlots.has(MCD_MEDIA_SLOT.DISC);
+    case "fmtowns":
+      return (
+        mountedSlots.has(FMTOWNS_MEDIA_SLOT.CDROM) ||
+        mountedSlots.has(FMTOWNS_MEDIA_SLOT.FDD0) ||
+        mountedSlots.has(FMTOWNS_MEDIA_SLOT.FDD1) ||
+        mountedSlots.has(FMTOWNS_MEDIA_SLOT.HDD0)
+      );
+    case "dos":
+      return (
+        mountedSlots.has(DOS_MEDIA_SLOT.FDD_A) ||
+        mountedSlots.has(DOS_MEDIA_SLOT.FDD_B) ||
+        mountedSlots.has(DOS_MEDIA_SLOT.HDD_C) ||
+        mountedSlots.has(DOS_MEDIA_SLOT.CDROM) ||
+        mountedSlots.has(DOS_MEDIA_SLOT.EXEC)
+      );
     default:
       return mountedSlots.size > 0;
   }

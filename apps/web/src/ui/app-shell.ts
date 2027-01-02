@@ -12,8 +12,11 @@ import {
   DEFAULT_MSX_EXPANSION_AUDIO,
   detectMediaSlotForFilename,
   detectSystemFromMedia,
+  DOS_MEDIA_SLOT,
+  FMTOWNS_MEDIA_SLOT,
   GB_MEDIA_SLOT,
   GBA_MEDIA_SLOT,
+  MCD_MEDIA_SLOT,
   MD_MEDIA_SLOT,
   MSX_MEDIA_SLOT,
   N64_MEDIA_SLOT,
@@ -47,6 +50,15 @@ import {
   type DcRegion,
   type DcRuntimeConfig,
   type DcVideoOptions,
+  type DosCowStats,
+  type DosJitStats,
+  type DosMachineProfile,
+  type DosRuntimeConfig,
+  type FmTownsCowStats,
+  type FmTownsJitStats,
+  type FmTownsMachineProfile,
+  type FmTownsRuntimeConfig,
+  type FmTownsScanlineMode,
   type GbDmgPaletteColors,
   type GbDmgPalettePreset,
   type GbHardwareProfile,
@@ -54,6 +66,10 @@ import {
   type GbaRuntimeConfig,
   type GbaVideoOptions,
   type KeyboardLayoutId,
+  type McdPadMode,
+  type McdRegion,
+  type McdRuntimeConfig,
+  type McdVideoOptions,
   type MdPadMode,
   type MdRegion,
   type MdRuntimeConfig,
@@ -167,6 +183,8 @@ import {
 import {
   cloneGbDmgPalette,
   createDefaultCalibration,
+  FMTOWNS_SCANLINE_15KHZ_PARAMS,
+  FMTOWNS_SCANLINE_31KHZ_PARAMS,
   GB_LCD_DOT_GRID_PARAMS,
   parsePalFile,
   X68K_CRT_SCANLINE_PARAMS,
@@ -181,12 +199,20 @@ import {
 } from "../storage/debounced-flush.js";
 import { CowOverlayPersistenceStore } from "../storage/cow-overlay.js";
 import { isOpfsLockError, OpfsLockManager } from "../storage/opfs-lock.js";
-import { OpfsStore, pc98CowOverlayKey, VirtualMemoryStickStore } from "../storage/opfs-store.js";
+import {
+  dosCowOverlayKey,
+  fmtownsCowOverlayKey,
+  OpfsStore,
+  pc98CowOverlayKey,
+  VirtualMemoryStickStore,
+} from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
 } from "../worker/dc-control.js";
+import { hasDosTelemetryChanged } from "../worker/dos-control.js";
+import { hasFmTownsTelemetryChanged } from "../worker/fmtowns-control.js";
 import { createStreamingRomBundleZipFile } from "../worker/neogeo-control.js";
 import { matchCueTrackFiles } from "../worker/saturn-control.js";
 import {
@@ -219,6 +245,9 @@ import {
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
+  buildDosServerConfigPayload,
+  buildFmTownsServerConfigPayload,
+  buildMcdServerConfigPayload,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
   buildNeoGeoServerConfigPayload,
@@ -234,14 +263,26 @@ import {
   cpsEepromFilename,
   createInitialCpsEepromSlotEntry,
   createInitialDcVmuSlotEntries,
+  createInitialFmTownsCmosSlotEntry,
+  createInitialMcdBramSlotEntries,
   createInitialNeoGeoSaveSlotEntries,
   createInitialSaturnBupSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
+  DOS_CONFIG_STORAGE_KEY,
+  DOS_HLE_BIOS_BADGE,
+  FMTOWNS_CONFIG_STORAGE_KEY,
+  FMTOWNS_HLE_BIOS_BADGE,
+  fmtownsCmosFilename,
   formatDcFirmwareStatus,
+  formatDosCowStatsSummary,
+  formatDosFirmwareStatus,
+  formatFmTownsCowStatsSummary,
+  formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
@@ -270,6 +311,10 @@ import {
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  MCD_CONFIG_STORAGE_KEY,
+  MCD_HLE_BIOS_BADGE,
+  mcdCartBramFilename,
+  mcdInternalBramFilename,
   MD_CONFIG_STORAGE_KEY,
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
@@ -307,9 +352,12 @@ import {
   resolveBatteryFlushFilename,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
+  resolveDosRuntimeConfig,
+  resolveFmTownsRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveMcdRuntimeConfig,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
   resolveN64RuntimeConfig,
@@ -367,7 +415,13 @@ import {
   type CpsServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DcServerConfigPatch,
+  type DosFirmwareStatusSummary,
+  type DosServerConfigPatch,
+  type FmTownsFirmwareStatusSummary,
+  type FmTownsServerConfigPatch,
   type GlobalShortcutAction,
+  type McdFirmwareStatusSummary,
+  type McdServerConfigPatch,
   type N64ServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
   type NeoGeoServerConfigPatch,
@@ -392,6 +446,9 @@ export {
   buildCpsServerConfigPayload,
   buildDcServerConfigPayload,
   buildDcVideoOptionsServerPatch,
+  buildDosServerConfigPayload,
+  buildFmTownsServerConfigPayload,
+  buildMcdServerConfigPayload,
   buildN64ServerConfigPayload,
   buildN64VideoOptionsServerPatch,
   buildNeoGeoServerConfigPayload,
@@ -407,14 +464,26 @@ export {
   cpsEepromFilename,
   createInitialCpsEepromSlotEntry,
   createInitialDcVmuSlotEntries,
+  createInitialFmTownsCmosSlotEntry,
+  createInitialMcdBramSlotEntries,
   createInitialNeoGeoSaveSlotEntries,
   createInitialSaturnBupSlotEntries,
   DC_CONFIG_STORAGE_KEY,
   DC_HLE_BIOS_BADGE,
   dcVmuFilename,
+  DOS_CONFIG_STORAGE_KEY,
+  DOS_HLE_BIOS_BADGE,
+  FMTOWNS_CONFIG_STORAGE_KEY,
+  FMTOWNS_HLE_BIOS_BADGE,
+  fmtownsCmosFilename,
   formatDcFirmwareStatus,
+  formatDosCowStatsSummary,
+  formatDosFirmwareStatus,
+  formatFmTownsCowStatsSummary,
+  formatFmTownsFirmwareStatus,
   formatGbFirmwareStatus,
   formatGbaFirmwareStatus,
+  formatMcdFirmwareStatus,
   formatNdsFirmwareStatus,
   formatNeoGeoFirmwareStatus,
   formatNgpFirmwareStatus,
@@ -443,6 +512,10 @@ export {
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  MCD_CONFIG_STORAGE_KEY,
+  MCD_HLE_BIOS_BADGE,
+  mcdCartBramFilename,
+  mcdInternalBramFilename,
   MD_CONFIG_STORAGE_KEY,
   MD_DIRECT_BOOT_BADGE,
   mdBatterySaveFilename,
@@ -480,9 +553,12 @@ export {
   resolveBatteryFlushFilename,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
+  resolveDosRuntimeConfig,
+  resolveFmTownsRuntimeConfig,
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveMcdRuntimeConfig,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
   resolveN64RuntimeConfig,
@@ -540,7 +616,13 @@ export {
   type CpsServerConfigPatch,
   type DcFirmwareStatusSummary,
   type DcServerConfigPatch,
+  type DosFirmwareStatusSummary,
+  type DosServerConfigPatch,
+  type FmTownsFirmwareStatusSummary,
+  type FmTownsServerConfigPatch,
   type GlobalShortcutAction,
+  type McdFirmwareStatusSummary,
+  type McdServerConfigPatch,
   type N64ServerConfigPatch,
   type NeoGeoFirmwareStatusSummary,
   type NeoGeoServerConfigPatch,
@@ -580,6 +662,8 @@ export class WasmulatorApp {
   private readonly ms0: VirtualMemoryStickStore;
   private readonly x68kCow: CowOverlayPersistenceStore;
   private readonly pc98Cow: CowOverlayPersistenceStore;
+  private readonly dosCow: CowOverlayPersistenceStore;
+  private readonly fmtownsCow: CowOverlayPersistenceStore;
   private readonly audio = new AudioEngine();
   private readonly pacer = new FramePacer();
   private readonly input: InputManager;
@@ -656,6 +740,13 @@ export class WasmulatorApp {
   private wsActiveVertical = false;
   private ngpConfig: NgpRuntimeConfig = resolveNgpRuntimeConfig(null);
   private vbConfig: VbRuntimeConfig = resolveVbRuntimeConfig(null);
+  private dosConfig: DosRuntimeConfig = resolveDosRuntimeConfig(null);
+  private dosCowStats: DosCowStats | null = null;
+  private dosJitStats: DosJitStats | null = null;
+  private fmtownsConfig: FmTownsRuntimeConfig = resolveFmTownsRuntimeConfig(null);
+  private fmtownsCowStats: FmTownsCowStats | null = null;
+  private fmtownsJitStats: FmTownsJitStats | null = null;
+  private mcdConfig: McdRuntimeConfig = resolveMcdRuntimeConfig(null);
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -736,6 +827,46 @@ export class WasmulatorApp {
             info.dirty = false;
           }
           this.dirtyFloppySlots.delete(PC98_MEDIA_SLOT.HDD0);
+        },
+      },
+      2000,
+    );
+    this.dosCow = new CowOverlayPersistenceStore(
+      this.opfs,
+      this.locks,
+      {
+        exportOverlayBytes: async (reason) => {
+          if (!this.workerClient) return null;
+          const bytes = await this.workerClient.flushMediaSlot(DOS_MEDIA_SLOT.HDD_C, reason);
+          if (!bytes || bytes.byteLength === 0) return null;
+          return bytes;
+        },
+        onOverlayFlushed: () => {
+          const info = this.mountedSlots.get(DOS_MEDIA_SLOT.HDD_C);
+          if (info) {
+            info.dirty = false;
+          }
+          this.dirtyFloppySlots.delete(DOS_MEDIA_SLOT.HDD_C);
+        },
+      },
+      2000,
+    );
+    this.fmtownsCow = new CowOverlayPersistenceStore(
+      this.opfs,
+      this.locks,
+      {
+        exportOverlayBytes: async (reason) => {
+          if (!this.workerClient) return null;
+          const bytes = await this.workerClient.flushMediaSlot(FMTOWNS_MEDIA_SLOT.HDD0, reason);
+          if (!bytes || bytes.byteLength === 0) return null;
+          return bytes;
+        },
+        onOverlayFlushed: () => {
+          const info = this.mountedSlots.get(FMTOWNS_MEDIA_SLOT.HDD0);
+          if (info) {
+            info.dirty = false;
+          }
+          this.dirtyFloppySlots.delete(FMTOWNS_MEDIA_SLOT.HDD0);
         },
       },
       2000,
@@ -866,6 +997,24 @@ export class WasmulatorApp {
     if (savedVbConfig) {
       this.vbConfig = resolveVbRuntimeConfig(savedVbConfig);
     }
+    const savedDosConfig = await this.opfs.loadJson<DosRuntimeConfig>(
+      DOS_CONFIG_STORAGE_KEY,
+    );
+    if (savedDosConfig) {
+      this.dosConfig = resolveDosRuntimeConfig(savedDosConfig);
+    }
+    const savedFmTownsConfig = await this.opfs.loadJson<FmTownsRuntimeConfig>(
+      FMTOWNS_CONFIG_STORAGE_KEY,
+    );
+    if (savedFmTownsConfig) {
+      this.fmtownsConfig = resolveFmTownsRuntimeConfig(savedFmTownsConfig);
+    }
+    const savedMcdConfig = await this.opfs.loadJson<McdRuntimeConfig>(
+      MCD_CONFIG_STORAGE_KEY,
+    );
+    if (savedMcdConfig) {
+      this.mcdConfig = resolveMcdRuntimeConfig(savedMcdConfig);
+    }
     this.ms0.onChange(() => {
       if (this.systemSlug === "psp") {
         void this.refreshStoragePanel();
@@ -878,6 +1027,16 @@ export class WasmulatorApp {
     });
     this.pc98Cow.onChange(() => {
       if (this.systemSlug === "pc98") {
+        void this.refreshStoragePanel();
+      }
+    });
+    this.dosCow.onChange(() => {
+      if (this.systemSlug === "dos") {
+        void this.refreshStoragePanel();
+      }
+    });
+    this.fmtownsCow.onChange(() => {
+      if (this.systemSlug === "fmtowns") {
         void this.refreshStoragePanel();
       }
     });
@@ -991,6 +1150,25 @@ export class WasmulatorApp {
         }
         if (ev.vbConfig && this.systemSlug !== "vb") {
           this.vbConfig = resolveVbRuntimeConfig(ev.vbConfig);
+        }
+        if (ev.dosConfig && this.systemSlug !== "dos") {
+          this.dosConfig = resolveDosRuntimeConfig(ev.dosConfig);
+        }
+        this.dosCowStats = ev.dosCowStats ?? null;
+        this.dosJitStats = ev.dosJitStats ?? null;
+        if (this.systemSlug === "dos") {
+          this.workerClient?.setDosTelemetryActive(this.activePanel === "storage");
+        }
+        if (ev.fmtownsConfig && this.systemSlug !== "fmtowns") {
+          this.fmtownsConfig = resolveFmTownsRuntimeConfig(ev.fmtownsConfig);
+        }
+        this.fmtownsCowStats = ev.fmtownsCowStats ?? null;
+        this.fmtownsJitStats = ev.fmtownsJitStats ?? null;
+        if (this.systemSlug === "fmtowns") {
+          this.workerClient?.setFmTownsTelemetryActive(this.activePanel === "storage");
+        }
+        if (ev.mcdConfig && this.systemSlug !== "mcd") {
+          this.mcdConfig = resolveMcdRuntimeConfig(ev.mcdConfig);
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -1987,6 +2165,235 @@ export class WasmulatorApp {
           vbConfig: this.vbConfig,
         });
       },
+      onDosConfigUpdated: (ev) => {
+        this.dosConfig = resolveDosRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          dosConfig: this.dosConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onDosVideoOptionsUpdated: (cgaComposite) => {
+        this.dosConfig = { ...this.dosConfig, cgaComposite };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          dosConfig: this.dosConfig,
+        });
+      },
+      onDosWasmJitUpdated: (enabled) => {
+        this.dosConfig = { ...this.dosConfig, useWasmJit: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          dosConfig: this.dosConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onDosCowStats: (stats) => {
+        this.dosCowStats = stats;
+        void this.refreshStoragePanel();
+      },
+      onDosJitStats: (stats) => {
+        this.dosJitStats = stats;
+        if (this.activePanel === "storage" && this.systemSlug === "dos") {
+          void this.refreshStoragePanel();
+        }
+      },
+      onDosDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(DOS_MEDIA_SLOT.CDROM, {
+          slotId: DOS_MEDIA_SLOT.CDROM,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `dos-cdrom-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Swapped MS-DOS CD-ROM disc to '${ev.name}' (${ev.backing}).`,
+          "info",
+          3200,
+        );
+        void this.refreshStoragePanel();
+      },
+      onFmTownsConfigUpdated: (ev) => {
+        this.fmtownsConfig = resolveFmTownsRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          displayName: ev.displayName,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          fmtownsConfig: this.fmtownsConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onFmTownsVideoOptionsUpdated: (scanlineMode) => {
+        this.fmtownsConfig = { ...this.fmtownsConfig, scanlineMode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          fmtownsConfig: this.fmtownsConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onFmTownsWasmJitUpdated: (enabled) => {
+        this.fmtownsConfig = { ...this.fmtownsConfig, useWasmJit: enabled };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          fmtownsConfig: this.fmtownsConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onFmTownsCowStats: (stats) => {
+        this.fmtownsCowStats = stats;
+        void this.refreshStoragePanel();
+      },
+      onFmTownsJitStats: (stats) => {
+        this.fmtownsJitStats = stats;
+        if (this.activePanel === "storage" && this.systemSlug === "fmtowns") {
+          void this.refreshStoragePanel();
+        }
+      },
+      onFmTownsDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+          slotId: FMTOWNS_MEDIA_SLOT.CDROM,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `fmtowns-cdrom-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Swapped FM Towns CD-ROM disc to '${ev.name}' (${ev.backing}).`,
+          "info",
+          3200,
+        );
+        void this.refreshStoragePanel();
+      },
+      onMcdConfigUpdated: (ev) => {
+        this.mcdConfig = resolveMcdRuntimeConfig(ev.config);
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.calibration = {
+          ...this.calibration,
+          deinterlace: this.mcdConfig.videoOptions.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          mcdConfig: this.mcdConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onMcdRegionUpdated: (ev) => {
+        this.mcdConfig = { ...this.mcdConfig, region: ev.region };
+        this.descriptor = {
+          ...this.descriptor,
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        };
+        this.pacer.updateConfig({
+          nativeFpsNum: ev.nativeFpsNum,
+          nativeFpsDen: ev.nativeFpsDen,
+        });
+        this.pacer.resetClock();
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          mcdConfig: this.mcdConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onMcdPadModeUpdated: (mode) => {
+        this.mcdConfig = { ...this.mcdConfig, padMode: mode };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          mcdConfig: this.mcdConfig,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+        void this.refreshStoragePanel();
+      },
+      onMcdVideoOptionsUpdated: (options) => {
+        this.mcdConfig = { ...this.mcdConfig, videoOptions: options };
+        this.calibration = {
+          ...this.calibration,
+          deinterlace: options.deinterlace,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          calibration: this.calibration,
+          mcdConfig: this.mcdConfig,
+        });
+      },
+      onMcdBramCartUpdated: (ev) => {
+        this.mcdConfig = { ...this.mcdConfig, bramCartEnabled: ev.enabled };
+        this.descriptor = {
+          ...this.descriptor,
+          defaultRewindStride: ev.recommendedRewindStride,
+        };
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          mcdConfig: this.mcdConfig,
+        });
+        void this.refreshStoragePanel();
+      },
+      onMcdDiscSwapped: (ev) => {
+        this.currentMediaName = ev.name;
+        this.currentMediaBacking = ev.backing;
+        this.hasMountedMedia = true;
+        this.mountedSlots.set(MCD_MEDIA_SLOT.DISC, {
+          slotId: MCD_MEDIA_SLOT.DISC,
+          name: ev.name,
+          sizeBytes: ev.byteLength,
+          writable: false,
+          dirty: false,
+          opfsKey: `mcd-disc-${ev.name}`,
+        });
+        this.toolbarEl.update({ mediaName: ev.name });
+        this.toast.show(
+          `Swapped Sega Mega-CD disc to '${ev.name}' (${ev.backing}).`,
+          "info",
+          3200,
+        );
+        void this.refreshStoragePanel();
+      },
       onPsxDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
         this.currentMediaBacking = ev.backing;
@@ -2159,7 +2566,13 @@ export class WasmulatorApp {
                         ? `BYO WonderSwan Boot ROM '${uploadedFilename}' stored — click Reset to reboot with Boot ROM.`
                         : this.systemSlug === "ngp"
                           ? `BYO Neo Geo Pocket BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
-                          : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
+                          : this.systemSlug === "dos"
+                            ? `BYO PC BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
+                            : this.systemSlug === "fmtowns"
+                              ? `BYO FM Towns ROM '${uploadedFilename}' stored — click Reset to reboot with local ROM.`
+                              : this.systemSlug === "mcd"
+                                ? `BYO Mega-CD BIOS '${uploadedFilename}' stored — click Reset to reboot with local BIOS.`
+                                : `Firmware '${uploadedFilename}' stored — click Reset to reboot with new BIOS.${moonsoundSuffix}`,
               "info",
               4500,
             );
@@ -2295,6 +2708,8 @@ export class WasmulatorApp {
       void this.ms0.flushNow(reason);
       void this.x68kCow.flushNow(reason);
       void this.pc98Cow.flushNow(reason);
+      void this.dosCow.flushNow(reason);
+      void this.fmtownsCow.flushNow(reason);
       if (reason === "visibility-hidden") {
         void this.audio.suspend();
       }
@@ -2377,10 +2792,10 @@ export class WasmulatorApp {
       </main>
       <footer class="wmul-footer">
         <span><strong>wasmulator</strong> (MIT Clean-Room) — Local browser execution; zero ROMs/BIOS/saves leave your device.</span>
-        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy) belong to their respective owners.</span>
+        <span>Independent project not affiliated with or endorsed by any hardware manufacturer. All trademarks (NES, MSX, SNES, NDS, PSP, GBA, GB/GBC, PS1/PSX, PCE/TG-16, PC-8801, PC-9801/PC-9821, Mega Drive, SMS/Game Gear, X68000/X68030, N64, Dreamcast, Saturn, 32X, Neo Geo, CPS, WonderSwan, Neo Geo Pocket, Virtual Boy, MS-DOS/IBM PC, FM Towns, Mega-CD/Sega CD) belong to their respective owners.</span>
       </footer>
       <wmul-utility-modal hidden></wmul-utility-modal>
-      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy" />
+      <input type="file" multiple hidden data-el="rom-input" accept=".nes,.unf,.fds,.rom,.mx1,.mx2,.dsk,.cas,.sfc,.smc,.fig,.swc,.nds,.srl,.ids,.iso,.cso,.pbp,.elf,.prx,.gba,.gb,.gbc,.cue,.chd,.bin,.raw,.wav,.psexe,.psx,.m3u,.mcr,.mcd,.pce,.sgx,.d88,.d77,.t88,.cmt,.d98,.fdi,.hdm,.nfd,.xdf,.flp,.hdi,.nhd,.thd,.md,.gen,.smd,.sms,.gg,.sg,.dim,.hdf,.hds,.z64,.n64,.v64,.gdi,.cdi,.vmu,.vms,.dci,.32x,.bup,.neo,.cps,.cps1,.cps2,.zip,.mem,.nv,.nvram,.eep,.ws,.wsc,.ngp,.ngc,.npc,.ngf,.fla,.vb,.vboy,.exe,.com,.ima,.img,.vhd,.hd0,.cmos,.brm" />
     `;
 
     this.toolbarEl = this.root.querySelector("wmul-toolbar") as WmulToolbarElement;
@@ -2440,6 +2855,12 @@ export class WasmulatorApp {
       if (this.pc98Cow.getActiveOverlayKey()) {
         await this.pc98Cow.claimLock();
       }
+      if (this.dosCow.getActiveOverlayKey()) {
+        await this.dosCow.claimLock();
+      }
+      if (this.fmtownsCow.getActiveOverlayKey()) {
+        await this.fmtownsCow.claimLock();
+      }
       const extraConflictKeys = new Set<string>(this.locks.getConflictingKeys());
       for (const slot of this.mountedSlots.values()) {
         if (slot.writable && slot.opfsKey && this.locks.isReadOnly(slot.opfsKey)) {
@@ -2452,14 +2873,32 @@ export class WasmulatorApp {
       const pc98CowLockKey = this.pc98Cow.getActiveOverlayKey()
         ? `cow/${this.pc98Cow.getActiveOverlayKey()}`
         : null;
+      const dosCowLockKey = this.dosCow.getActiveOverlayKey()
+        ? `cow/${this.dosCow.getActiveOverlayKey()}`
+        : null;
+      const fmtownsCowLockKey = this.fmtownsCow.getActiveOverlayKey()
+        ? `cow/${this.fmtownsCow.getActiveOverlayKey()}`
+        : null;
       for (const key of extraConflictKeys) {
-        if (key === this.currentMediaKey || key === x68kCowLockKey || key === pc98CowLockKey) {
+        if (
+          key === this.currentMediaKey ||
+          key === x68kCowLockKey ||
+          key === pc98CowLockKey ||
+          key === dosCowLockKey ||
+          key === fmtownsCowLockKey
+        ) {
           continue;
         }
         await this.locks.acquire(key);
       }
       this.syncReadOnlyConflictBanner();
-      if (!this.readOnlyConflict && !this.x68kCow.isReadOnly() && !this.pc98Cow.isReadOnly()) {
+      if (
+        !this.readOnlyConflict &&
+        !this.x68kCow.isReadOnly() &&
+        !this.pc98Cow.isReadOnly() &&
+        !this.dosCow.isReadOnly() &&
+        !this.fmtownsCow.isReadOnly()
+      ) {
         this.toast.show("OPFS exclusive save lock acquired.", "info");
       } else {
         this.toast.show("Another tab still holds the lock. Close the other tab and retry.", "warn");
@@ -2533,7 +2972,11 @@ export class WasmulatorApp {
             ? "PC-8801"
             : this.systemSlug === "x68k"
               ? "X68000"
-              : "MSX";
+              : this.systemSlug === "dos"
+                ? "MS-DOS"
+                : this.systemSlug === "fmtowns"
+                  ? "FM Towns"
+                  : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         next
@@ -4021,6 +4464,303 @@ export class WasmulatorApp {
         vbConfig: this.vbConfig,
       });
     });
+    this.root.addEventListener("wmul:dos-profile-change", (ev) => {
+      const { profile, ramMb } = (
+        ev as CustomEvent<{ profile: DosMachineProfile; ramMb?: number }>
+      ).detail;
+      this.dosConfig = resolveDosRuntimeConfig({
+        ...this.dosConfig,
+        profile,
+        ramMb: ramMb ?? this.dosConfig.ramMb,
+      });
+      void this.opfs.saveJson(DOS_CONFIG_STORAGE_KEY, this.dosConfig);
+      this.workerClient?.setDosProfile(this.dosConfig.profile, this.dosConfig.ramMb);
+      this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dosConfig: this.dosConfig,
+      });
+      void this.refreshStoragePanel();
+      const label =
+        this.dosConfig.profile === "pcxt8086"
+          ? "IBM PC/XT (8086)"
+          : this.dosConfig.profile === "pcat286"
+            ? "IBM PC/AT (286)"
+            : "386DX PC";
+      this.toast.show(`${label} · ${this.dosConfig.ramMb} MiB RAM.`, "info", 2400);
+    });
+    this.root.addEventListener("wmul:dos-video-options-change", (ev) => {
+      const { cgaComposite } = (ev as CustomEvent<{ cgaComposite: boolean }>).detail;
+      this.dosConfig = resolveDosRuntimeConfig({ ...this.dosConfig, cgaComposite });
+      void this.opfs.saveJson(DOS_CONFIG_STORAGE_KEY, this.dosConfig);
+      this.workerClient?.setDosVideoOptions(this.dosConfig.cgaComposite);
+      this.forwardServerConfig({ dosCgaComposite: this.dosConfig.cgaComposite });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dosConfig: this.dosConfig,
+      });
+    });
+    this.root.addEventListener("wmul:dos-wasm-jit-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.dosConfig = resolveDosRuntimeConfig({ ...this.dosConfig, useWasmJit: enabled });
+      void this.opfs.saveJson(DOS_CONFIG_STORAGE_KEY, this.dosConfig);
+      this.workerClient?.setDosUseWasmJit(this.dosConfig.useWasmJit);
+      this.forwardServerConfig({ useWasmJit: this.dosConfig.useWasmJit });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        dosConfig: this.dosConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.dosConfig.useWasmJit
+          ? "MS-DOS experimental WASM JIT enabled."
+          : "MS-DOS WASM JIT disabled (interpreter mode).",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:dos-reset-cow-overlay", async (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      if (this.dosCow.isReadOnly() || this.readOnlyConflict) {
+        this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
+        return;
+      }
+      const hddInfo = this.mountedSlots.get(slotId);
+      if (this.dosCow.getActiveOverlayKey()) {
+        await this.dosCow.resetPersistedOverlay();
+      } else if (hddInfo) {
+        await this.opfs.deleteCowOverlay(hddInfo.opfsKey);
+      }
+      if (hddInfo) {
+        hddInfo.dirty = false;
+      }
+      this.dirtyFloppySlots.delete(slotId);
+      this.workerClient?.resetDosCowOverlay(slotId, hddInfo?.name);
+      this.toast.show("Reset MS-DOS HDD C: CoW OPFS overlay back to clean base image.", "info", 2800);
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:dos-disc-swap", (ev) => {
+      const { file, files } = (ev as CustomEvent<{ file: File; files?: File[] }>).detail;
+      const allFiles = files && files.length > 0 ? files : [file];
+      const selection = partitionDroppedMediaFiles(allFiles, "dos");
+      if (selection?.kind === "dos-cue-bundle") {
+        void this.handleDosCueBundle(selection.cueFile, selection.companionFiles, true);
+        return;
+      }
+      if (file.name.toLowerCase().endsWith(".cue")) {
+        void this.handleDosCueBundle(file, [], true);
+        return;
+      }
+      this.currentFile = file;
+      this.workerClient?.swapDosDiscFile(file);
+    });
+    this.root.addEventListener("wmul:fmtowns-profile-change", (ev) => {
+      const { profile, ramMb } = (
+        ev as CustomEvent<{ profile: FmTownsMachineProfile; ramMb?: number }>
+      ).detail;
+      this.fmtownsConfig = resolveFmTownsRuntimeConfig({
+        ...this.fmtownsConfig,
+        profile,
+        ramMb: ramMb ?? this.fmtownsConfig.ramMb,
+      });
+      void this.opfs.saveJson(FMTOWNS_CONFIG_STORAGE_KEY, this.fmtownsConfig);
+      this.workerClient?.setFmTownsProfile(this.fmtownsConfig.profile, this.fmtownsConfig.ramMb);
+      this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        fmtownsConfig: this.fmtownsConfig,
+      });
+      void this.refreshStoragePanel();
+      const label =
+        this.fmtownsConfig.profile === "fmtowns16"
+          ? "FM Towns 16 MHz"
+          : this.fmtownsConfig.profile === "fmtowns20"
+            ? "FM Towns II UX (20 MHz)"
+            : "FM Towns II MX (33 MHz)";
+      this.toast.show(`${label} · ${this.fmtownsConfig.ramMb} MiB RAM.`, "info", 2400);
+    });
+    this.root.addEventListener("wmul:fmtowns-video-options-change", (ev) => {
+      const { scanlineMode } = (ev as CustomEvent<{ scanlineMode: FmTownsScanlineMode }>).detail;
+      this.fmtownsConfig = resolveFmTownsRuntimeConfig({ ...this.fmtownsConfig, scanlineMode });
+      void this.opfs.saveJson(FMTOWNS_CONFIG_STORAGE_KEY, this.fmtownsConfig);
+      this.workerClient?.setFmTownsVideoOptions(this.fmtownsConfig.scanlineMode);
+      this.forwardServerConfig({ fmtownsScanlineMode: this.fmtownsConfig.scanlineMode });
+      const targetShader: BuiltInShaderId =
+        this.fmtownsConfig.scanlineMode === "off" ? "nearest-integer" : "lightweight-crt";
+      const params: [number, number, number, number] =
+        this.fmtownsConfig.scanlineMode === "15khz"
+          ? [...FMTOWNS_SCANLINE_15KHZ_PARAMS]
+          : this.fmtownsConfig.scanlineMode === "31khz"
+            ? [...FMTOWNS_SCANLINE_31KHZ_PARAMS]
+            : [0, 0, 0, 0];
+      this.activeShaderId = targetShader;
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        shaderId: targetShader,
+        params,
+        fmtownsConfig: this.fmtownsConfig,
+      });
+      void this.workerClient?.setBuiltInShader(targetShader, params);
+      void this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:fmtowns-wasm-jit-change", (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.fmtownsConfig = resolveFmTownsRuntimeConfig({
+        ...this.fmtownsConfig,
+        useWasmJit: enabled,
+      });
+      void this.opfs.saveJson(FMTOWNS_CONFIG_STORAGE_KEY, this.fmtownsConfig);
+      this.workerClient?.setFmTownsUseWasmJit(this.fmtownsConfig.useWasmJit);
+      this.forwardServerConfig({ useWasmJit: this.fmtownsConfig.useWasmJit });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        fmtownsConfig: this.fmtownsConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.fmtownsConfig.useWasmJit
+          ? "FM Towns experimental WASM JIT enabled."
+          : "FM Towns WASM JIT disabled (interpreter mode).",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:fmtowns-reset-cow-overlay", async (ev) => {
+      const { slotId } = (ev as CustomEvent<{ slotId: number }>).detail;
+      if (this.fmtownsCow.isReadOnly() || this.readOnlyConflict) {
+        this.toast.show("Cannot reset CoW overlay while in Read-Only Lock Conflict mode.", "warn");
+        return;
+      }
+      const hddInfo = this.mountedSlots.get(slotId);
+      if (this.fmtownsCow.getActiveOverlayKey()) {
+        await this.fmtownsCow.resetPersistedOverlay();
+      } else if (hddInfo) {
+        await this.opfs.deleteCowOverlay(hddInfo.opfsKey);
+      }
+      if (hddInfo) {
+        hddInfo.dirty = false;
+      }
+      this.dirtyFloppySlots.delete(slotId);
+      this.workerClient?.resetFmTownsCowOverlay(slotId, hddInfo?.name);
+      this.toast.show("Reset FM Towns SCSI HDD0 CoW OPFS overlay back to clean base image.", "info", 2800);
+      await this.refreshStoragePanel();
+    });
+    this.root.addEventListener("wmul:fmtowns-disc-swap", (ev) => {
+      const { file, files } = (ev as CustomEvent<{ file: File; files?: File[] }>).detail;
+      const allFiles = files && files.length > 0 ? files : [file];
+      const selection = partitionDroppedMediaFiles(allFiles, "fmtowns");
+      if (selection?.kind === "fmtowns-cue-bundle") {
+        void this.handleFmTownsCueBundle(selection.cueFile, selection.companionFiles, true);
+        return;
+      }
+      if (file.name.toLowerCase().endsWith(".cue")) {
+        void this.handleFmTownsCueBundle(file, [], true);
+        return;
+      }
+      this.currentFile = file;
+      this.workerClient?.swapFmTownsDiscFile(file);
+    });
+    this.root.addEventListener("wmul:mcd-region-change", (ev) => {
+      const { region } = (ev as CustomEvent<{ region: McdRegion }>).detail;
+      this.mcdConfig = resolveMcdRuntimeConfig({ ...this.mcdConfig, region });
+      void this.opfs.saveJson(MCD_CONFIG_STORAGE_KEY, this.mcdConfig);
+      this.workerClient?.setMcdRegion(this.mcdConfig.region);
+      this.forwardServerConfig({ mcdRegion: this.mcdConfig.region });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        mcdConfig: this.mcdConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(`Mega-CD region set to ${this.mcdConfig.region.toUpperCase()}.`, "info", 2200);
+    });
+    this.root.addEventListener("wmul:mcd-pad-mode-change", (ev) => {
+      const { mode } = (ev as CustomEvent<{ mode: McdPadMode }>).detail;
+      this.mcdConfig = resolveMcdRuntimeConfig({ ...this.mcdConfig, padMode: mode });
+      void this.opfs.saveJson(MCD_CONFIG_STORAGE_KEY, this.mcdConfig);
+      this.workerClient?.setMcdPadMode(this.mcdConfig.padMode);
+      this.forwardServerConfig({ mcdPadMode: this.mcdConfig.padMode });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        mcdConfig: this.mcdConfig,
+      });
+      this.rebuildVirtualPad();
+      this.refreshInputPanel();
+      void this.refreshStoragePanel();
+      this.toast.show(
+        `Mega-CD controller set to ${this.mcdConfig.padMode === "6button" ? "6-Button Pad" : "3-Button Pad"}.`,
+        "info",
+        2200,
+      );
+    });
+    this.root.addEventListener("wmul:mcd-video-options-change", (ev) => {
+      const { options } = (ev as CustomEvent<{ options: McdVideoOptions }>).detail;
+      this.mcdConfig = resolveMcdRuntimeConfig({
+        ...this.mcdConfig,
+        videoOptions: options,
+      });
+      this.calibration = {
+        ...this.calibration,
+        deinterlace: this.mcdConfig.videoOptions.deinterlace,
+      };
+      void this.opfs.saveJson(MCD_CONFIG_STORAGE_KEY, this.mcdConfig);
+      void this.opfs.saveJson(`calibration-${this.systemSlug}`, this.calibration);
+      this.workerClient?.setMcdVideoOptions(this.mcdConfig.videoOptions);
+      this.workerClient?.setCalibration(this.calibration);
+      this.forwardServerConfig({
+        mcdDeinterlace: this.mcdConfig.videoOptions.deinterlace,
+        mcdCompositeBlend: this.mcdConfig.videoOptions.compositeBlend,
+      });
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        calibration: this.calibration,
+        mcdConfig: this.mcdConfig,
+      });
+    });
+    this.root.addEventListener("wmul:mcd-bram-cart-change", async (ev) => {
+      const { enabled } = (ev as CustomEvent<{ enabled: boolean }>).detail;
+      this.mcdConfig = resolveMcdRuntimeConfig({ ...this.mcdConfig, bramCartEnabled: enabled });
+      void this.opfs.saveJson(MCD_CONFIG_STORAGE_KEY, this.mcdConfig);
+      this.workerClient?.setMcdBramCartEnabled(this.mcdConfig.bramCartEnabled);
+      this.forwardServerConfig({ mcdBramCartEnabled: this.mcdConfig.bramCartEnabled });
+      if (this.mcdConfig.bramCartEnabled) {
+        const savedCart = await this.opfs.readBytes("saves", mcdCartBramFilename());
+        if (savedCart) {
+          this.workerClient?.mountMediaBytes(
+            MCD_MEDIA_SLOT.BRAM_CART,
+            mcdCartBramFilename(),
+            savedCart,
+            true,
+          );
+        }
+      }
+      this.displayPanelEl.update({
+        systemSlug: this.systemSlug,
+        mcdConfig: this.mcdConfig,
+      });
+      void this.refreshStoragePanel();
+      this.toast.show(
+        this.mcdConfig.bramCartEnabled
+          ? "Mega-CD 128 KiB BRAM Cartridge enabled."
+          : "Mega-CD 128 KiB BRAM Cartridge disabled.",
+        "info",
+        2400,
+      );
+    });
+    this.root.addEventListener("wmul:mcd-disc-swap", (ev) => {
+      const { file, files } = (ev as CustomEvent<{ file: File; files?: File[] }>).detail;
+      const allFiles = files && files.length > 0 ? files : [file];
+      const selection = partitionDroppedMediaFiles(allFiles, "mcd");
+      if (selection?.kind === "mcd-cue-bundle") {
+        void this.handleMcdCueBundle(selection.cueFile, selection.companionFiles, true);
+        return;
+      }
+      if (file.name.toLowerCase().endsWith(".cue")) {
+        void this.handleMcdCueBundle(file, [], true);
+        return;
+      }
+      this.currentFile = file;
+      this.workerClient?.swapMcdDiscFile(file);
+    });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
       const flushed = await this.x68kCow.flushNow("manual-save");
       this.toast.show(
@@ -4125,7 +4865,11 @@ export class WasmulatorApp {
             ? "PC-8801"
             : this.systemSlug === "x68k"
               ? "X68000"
-              : "MSX";
+              : this.systemSlug === "dos"
+                ? "MS-DOS"
+                : this.systemSlug === "fmtowns"
+                  ? "FM Towns"
+                  : "MSX";
       const releaseHint = getKeyboardCaptureReleaseHint(this.systemSlug);
       this.toast.show(
         enabled
@@ -4221,6 +4965,42 @@ export class WasmulatorApp {
           selection.cueFile,
           selection.companionFiles,
           this.mountedSlots.has(SATURN_MEDIA_SLOT.DISC),
+        );
+        return;
+      }
+      if (
+        this.systemSlug === "dos" &&
+        slotId === DOS_MEDIA_SLOT.CDROM &&
+        selection?.kind === "dos-cue-bundle"
+      ) {
+        void this.handleDosCueBundle(
+          selection.cueFile,
+          selection.companionFiles,
+          this.mountedSlots.has(DOS_MEDIA_SLOT.CDROM),
+        );
+        return;
+      }
+      if (
+        this.systemSlug === "fmtowns" &&
+        slotId === FMTOWNS_MEDIA_SLOT.CDROM &&
+        selection?.kind === "fmtowns-cue-bundle"
+      ) {
+        void this.handleFmTownsCueBundle(
+          selection.cueFile,
+          selection.companionFiles,
+          this.mountedSlots.has(FMTOWNS_MEDIA_SLOT.CDROM),
+        );
+        return;
+      }
+      if (
+        this.systemSlug === "mcd" &&
+        slotId === MCD_MEDIA_SLOT.DISC &&
+        selection?.kind === "mcd-cue-bundle"
+      ) {
+        void this.handleMcdCueBundle(
+          selection.cueFile,
+          selection.companionFiles,
+          this.mountedSlots.has(MCD_MEDIA_SLOT.DISC),
         );
         return;
       }
@@ -4321,6 +5101,8 @@ export class WasmulatorApp {
       void this.flushCtrl.flushNow("manual-save");
       void this.x68kCow.flushNow("manual-save");
       void this.pc98Cow.flushNow("manual-save");
+      void this.dosCow.flushNow("manual-save");
+      void this.fmtownsCow.flushNow("manual-save");
     });
     this.root.addEventListener("wmul:pin-media", () => void this.pinCurrentMedia());
     this.root.addEventListener("wmul:eject-media", () => void this.ejectCurrentMedia());
@@ -4582,6 +5364,8 @@ export class WasmulatorApp {
     await this.x68kCow.detach("eject");
     this.x68kCowStats = null;
     await this.pc98Cow.detach("eject");
+    await this.dosCow.detach("eject");
+    await this.fmtownsCow.detach("eject");
     this.locks.release(this.currentMediaKey);
     for (const slotId of Array.from(this.mountedSlots.keys())) {
       this.workerClient?.ejectMedia(slotId);
@@ -4596,6 +5380,10 @@ export class WasmulatorApp {
     this.pc98CowStats = null;
     this.pc98JitStats = null;
     this.pc98LastVideoHeight = 0;
+    this.dosCowStats = null;
+    this.dosJitStats = null;
+    this.fmtownsCowStats = null;
+    this.fmtownsJitStats = null;
     this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.currentFile = null;
@@ -4730,6 +5518,12 @@ export class WasmulatorApp {
     const isVbSram = this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.SRAM;
     const isX68kHdd = this.systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0;
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+    const isFmTownsCmos = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS;
+    const isMcdBram =
+      this.systemSlug === "mcd" &&
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
     if (isX68kHdd) {
       await this.x68kCow.detach("eject");
       this.x68kCowStats = null;
@@ -4737,6 +5531,14 @@ export class WasmulatorApp {
     } else if (isPc98Hdd) {
       await this.pc98Cow.detach("eject");
       this.pc98CowStats = null;
+      this.syncReadOnlyConflictBanner();
+    } else if (isDosHdd) {
+      await this.dosCow.detach("eject");
+      this.dosCowStats = null;
+      this.syncReadOnlyConflictBanner();
+    } else if (isFmTownsHdd) {
+      await this.fmtownsCow.detach("eject");
+      this.fmtownsCowStats = null;
       this.syncReadOnlyConflictBanner();
     } else if (
       isSnesSram ||
@@ -4776,6 +5578,8 @@ export class WasmulatorApp {
       isDcVmu ||
       isSaturnBup ||
       isNeoGeoSave ||
+      isFmTownsCmos ||
+      isMcdBram ||
       (slotInfo?.writable && slotInfo.dirty)
     ) {
       await this.flushSingleFloppySlot(slotId, "eject");
@@ -4787,6 +5591,10 @@ export class WasmulatorApp {
     this.pc98DiskInfoBySlot.delete(slotId);
     if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
       this.pc98CowStats = null;
+    } else if (this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+      this.dosCowStats = null;
+    } else if (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+      this.fmtownsCowStats = null;
     }
     this.clearDependentSlotsOnPrimaryEject(slotId);
     if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
@@ -4845,6 +5653,12 @@ export class WasmulatorApp {
       this.systemSlug === "psx" &&
       (slotId === PSX_MEDIA_SLOT.MC0 || slotId === PSX_MEDIA_SLOT.MC1);
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
+    const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+    const isFmTownsCmos = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS;
+    const isMcdBram =
+      this.systemSlug === "mcd" &&
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
     let bytes = await this.workerClient.flushMediaSlot(slotId, "manual-save");
     if (
       (!bytes || bytes.byteLength === 0) &&
@@ -4910,13 +5724,21 @@ export class WasmulatorApp {
                                                 ? "No Virtual Boy SRAM save data available to export."
                                                 : isPc98Hdd
                                                   ? "No PC-98 CoW HDD overlay data available to export."
-                                                  : "No disk image data available to export.",
+                                                  : isDosHdd
+                                                    ? "No MS-DOS CoW IDE HDD overlay data available to export."
+                                                    : isFmTownsHdd
+                                                      ? "No FM Towns CoW SCSI HDD overlay data available to export."
+                                                      : isFmTownsCmos
+                                                        ? "No FM Towns 8 KiB CMOS RAM data available to export."
+                                                        : isMcdBram
+                                                          ? `No Mega-CD ${slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL ? "Internal 8 KiB" : "128 KiB Cart"} BRAM data available to export.`
+                                                          : "No disk image data available to export.",
         "warn",
       );
       return;
     }
     const baseStem = (
-      (isPc98Hdd ? slotInfo?.name : undefined) ??
+      (isPc98Hdd || isDosHdd || isFmTownsHdd ? slotInfo?.name : undefined) ??
       this.currentMediaName ??
       (isNdsSave
         ? "nds-save"
@@ -4946,42 +5768,57 @@ export class WasmulatorApp {
                                 ? "vb-save"
                                 : isPc98Hdd
                                   ? "pc98-hdd0"
-                                  : "snes-save")
-    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy)$/i, "");
-    const name = isPc98Hdd
-      ? `${baseStem}.wcov`
-      : (slotInfo?.name ??
-        (isSnesSram || isMdSave || is32xSave
-          ? `${baseStem}.srm`
-          : isPceBram
-            ? `${baseStem}.brm`
-            : isCpsEeprom
-              ? `${baseStem}.eep`
-              : isNgpFlash
-                ? `${baseStem}.ngf`
-                : isNeoGeoMemcard
-                  ? neogeoMemcardFilename()
-                  : isNeoGeoNvram
-                    ? neogeoNvramFilename()
-                    : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save || isWsSram || isVbSram
-                      ? `${baseStem}.sav`
-                    : isN64Mempak
-                      ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
-                      : isDcVmu
-                        ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
-                        : isSaturnBup
-                          ? slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
-                            ? saturnInternalBupFilename()
-                            : saturnCartBupFilename()
-                          : isPsxMc
-                            ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
-                            : this.systemSlug === "pc88"
-                              ? `pc88-drive${slotId + 1}.d88`
-                              : this.systemSlug === "pc98"
-                                ? `pc98-fdd${slotId}.fdi`
-                                : this.systemSlug === "x68k"
-                                  ? `x68k-fdd${slotId}.xdf`
-                                  : `msx-slot${slotId}.dsk`));
+                                  : isDosHdd
+                                    ? "dos-hdd-c"
+                                    : isFmTownsHdd
+                                      ? "fmtowns-hdd0"
+                                      : "snes-save")
+    ).replace(/\.(sfc|smc|fig|swc|nds|srl|ids|iso|cso|pbp|elf|prx|gba|gb|gbc|pce|sgx|cue|bin|chd|md|gen|smd|32x|sms|gg|sg|hdi|nhd|thd|z64|n64|v64|neo|cps|cps1|cps2|zip|rom|ws|wsc|ngp|ngc|npc|vb|vboy|img|ima|vhd|hd0|exe|com|cmos|brm)$/i, "");
+    const name =
+      isPc98Hdd || isDosHdd || isFmTownsHdd
+        ? `${baseStem}.wcov`
+        : (slotInfo?.name ??
+          (isSnesSram || isMdSave || is32xSave
+            ? `${baseStem}.srm`
+            : isPceBram
+              ? `${baseStem}.brm`
+              : isCpsEeprom
+                ? `${baseStem}.eep`
+                : isNgpFlash
+                  ? `${baseStem}.ngf`
+                  : isNeoGeoMemcard
+                    ? neogeoMemcardFilename()
+                    : isNeoGeoNvram
+                      ? neogeoNvramFilename()
+                      : isFmTownsCmos
+                        ? fmtownsCmosFilename()
+                        : isMcdBram
+                          ? slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+                            ? mcdInternalBramFilename()
+                            : mcdCartBramFilename()
+                          : isNdsSave || isPspMs || isGbaSave || isGbSave || isSmsSave || isN64Save || isWsSram || isVbSram
+                            ? `${baseStem}.sav`
+                          : isN64Mempak
+                            ? n64MempakFilename(slotId - N64_MEDIA_SLOT.MEMPAK1)
+                            : isDcVmu
+                              ? dcVmuFilename(slotId - DC_MEDIA_SLOT.VMU_A1)
+                              : isSaturnBup
+                                ? slotId === SATURN_MEDIA_SLOT.BUP_INTERNAL
+                                  ? saturnInternalBupFilename()
+                                  : saturnCartBupFilename()
+                                : isPsxMc
+                                  ? psxMemoryCardFilename(slotId === PSX_MEDIA_SLOT.MC0 ? "mc0" : "mc1")
+                                  : this.systemSlug === "pc88"
+                                    ? `pc88-drive${slotId + 1}.d88`
+                                    : this.systemSlug === "pc98"
+                                      ? `pc98-fdd${slotId}.fdi`
+                                      : this.systemSlug === "x68k"
+                                        ? `x68k-fdd${slotId}.xdf`
+                                        : this.systemSlug === "dos"
+                                          ? `dos-fdd${slotId}.img`
+                                          : this.systemSlug === "fmtowns"
+                                            ? `fmtowns-fdd${Math.max(0, slotId - 1)}.fdi`
+                                            : `msx-slot${slotId}.dsk`));
     triggerDownload(name, bytes);
     this.toast.show(`Exported '${name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`, "info");
   }
@@ -4993,6 +5830,8 @@ export class WasmulatorApp {
     await this.x68kCow.detach("eject");
     this.x68kCowStats = null;
     await this.pc98Cow.detach("eject");
+    await this.dosCow.detach("eject");
+    await this.fmtownsCow.detach("eject");
     this.utilityModalEl.clear();
     this.locks.release(this.currentMediaKey);
     this.input.stopAllRumble();
@@ -5010,6 +5849,10 @@ export class WasmulatorApp {
     this.pc98CowStats = null;
     this.pc98JitStats = null;
     this.pc98LastVideoHeight = 0;
+    this.dosCowStats = null;
+    this.dosJitStats = null;
+    this.fmtownsCowStats = null;
+    this.fmtownsJitStats = null;
     this.wsActiveVertical = false;
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
@@ -5057,6 +5900,15 @@ export class WasmulatorApp {
           this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
         } else if (slug === "vb") {
           this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
+        } else if (slug === "dos") {
+          await this.syncServerOpfsFirmware("dos");
+          this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+        } else if (slug === "fmtowns") {
+          await this.syncServerOpfsFirmware("fmtowns");
+          this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+        } else if (slug === "mcd") {
+          await this.syncServerOpfsFirmware("mcd");
+          this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
         }
         this.syncServerDisplayCalibration();
         this.pacer.resetClock();
@@ -5101,7 +5953,12 @@ export class WasmulatorApp {
     }
 
     const occupiedBefore = new Set(this.mountedSlots.keys());
-    const targetSlot = detectMediaSlotForFilename(this.systemSlug, name, occupiedBefore);
+    const targetSlot = detectMediaSlotForFilename(
+      this.systemSlug,
+      name,
+      occupiedBefore,
+      sizeBytes > 0 ? sizeBytes : undefined,
+    );
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === targetSlot);
     const isWritable = Boolean(slotDesc?.writable);
     const isHotSwappable = Boolean(slotDesc?.hotSwappable);
@@ -5121,22 +5978,28 @@ export class WasmulatorApp {
 
     const isPc98Hdd = this.systemSlug === "pc98" && targetSlot === PC98_MEDIA_SLOT.HDD0;
     const isX68kHdd = this.systemSlug === "x68k" && targetSlot === X68K_MEDIA_SLOT.HDD0;
+    const isDosHdd = this.systemSlug === "dos" && targetSlot === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTownsHdd = this.systemSlug === "fmtowns" && targetSlot === FMTOWNS_MEDIA_SLOT.HDD0;
     const opfsKey = isPc98Hdd
       ? pc98CowOverlayKey(name)
       : isX68kHdd
         ? x68kCowOverlayKey(name)
-        : `${this.systemSlug}-dsk-${name}`;
+        : isDosHdd
+          ? dosCowOverlayKey(name)
+          : isFmTownsHdd
+            ? fmtownsCowOverlayKey(name)
+            : `${this.systemSlug}-dsk-${name}`;
     const persistedFloppy = await readPersistedPinnedFloppyOverride(
       this.opfs,
       opfsKey,
       isWritable,
-      isPc98Hdd || isX68kHdd,
+      isPc98Hdd || isX68kHdd || isDosHdd || isFmTownsHdd,
     );
     this.mountedSlots.set(targetSlot, {
       slotId: targetSlot,
       name,
       sizeBytes: persistedFloppy ? persistedFloppy.byteLength : sizeBytes,
-      writable: isX68kHdd || isPc98Hdd ? true : isWritable,
+      writable: isX68kHdd || isPc98Hdd || isDosHdd || isFmTownsHdd ? true : isWritable,
       dirty: false,
       opfsKey,
     });
@@ -5149,6 +6012,24 @@ export class WasmulatorApp {
         this.setReadOnlyConflict(
           true,
           lockState.reason ?? "PC-98 CoW HDD overlay locked by another tab.",
+        );
+      }
+      this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
+    } else if (isDosHdd) {
+      const { lockState } = await this.dosCow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "MS-DOS CoW HDD overlay locked by another tab.",
+        );
+      }
+      this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
+    } else if (isFmTownsHdd) {
+      const { lockState } = await this.fmtownsCow.attach(opfsKey);
+      if (lockState.status === "read-only-conflict") {
+        this.setReadOnlyConflict(
+          true,
+          lockState.reason ?? "FM Towns CoW HDD overlay locked by another tab.",
         );
       }
       this.workerClient?.mountPinnedMedia(targetSlot, name, key, true);
@@ -5243,6 +6124,15 @@ export class WasmulatorApp {
         this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
       } else if (this.systemSlug === "vb") {
         this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
+      } else if (this.systemSlug === "dos") {
+        await this.syncServerOpfsFirmware("dos");
+        this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+      } else if (this.systemSlug === "fmtowns") {
+        await this.syncServerOpfsFirmware("fmtowns");
+        this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+      } else if (this.systemSlug === "mcd") {
+        await this.syncServerOpfsFirmware("mcd");
+        this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
@@ -5312,6 +6202,23 @@ export class WasmulatorApp {
       this.systemSlug === "psx" &&
       slotId === PSX_MEDIA_SLOT.DISC &&
       this.mountedSlots.has(PSX_MEDIA_SLOT.DISC);
+    const isDosCdHotSwap =
+      this.systemSlug === "dos" &&
+      slotId === DOS_MEDIA_SLOT.CDROM &&
+      this.mountedSlots.has(DOS_MEDIA_SLOT.CDROM);
+    const isFmTownsCdHotSwap =
+      this.systemSlug === "fmtowns" &&
+      slotId === FMTOWNS_MEDIA_SLOT.CDROM &&
+      this.mountedSlots.has(FMTOWNS_MEDIA_SLOT.CDROM);
+    const isFmTownsCmos =
+      this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS;
+    const isMcdDiscHotSwap =
+      this.systemSlug === "mcd" &&
+      slotId === MCD_MEDIA_SLOT.DISC &&
+      this.mountedSlots.has(MCD_MEDIA_SLOT.DISC);
+    const isMcdBram =
+      this.systemSlug === "mcd" &&
+      (slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL || slotId === MCD_MEDIA_SLOT.BRAM_CART);
     const occupiedBefore = new Set(this.mountedSlots.keys());
     const autoBootReset = shouldHardResetOnMediaMount(this.systemSlug, slotId, occupiedBefore);
 
@@ -5333,6 +6240,51 @@ export class WasmulatorApp {
     if (isSaturnDiscHotSwap) {
       this.currentFile = file;
       this.workerClient?.swapSaturnDiscFile(file);
+      return;
+    }
+
+    if (
+      this.systemSlug === "dos" &&
+      slotId === DOS_MEDIA_SLOT.CDROM &&
+      file.name.toLowerCase().endsWith(".cue")
+    ) {
+      await this.handleDosCueBundle(file, [], isDosCdHotSwap);
+      return;
+    }
+
+    if (isDosCdHotSwap) {
+      this.currentFile = file;
+      this.workerClient?.swapDosDiscFile(file);
+      return;
+    }
+
+    if (
+      this.systemSlug === "fmtowns" &&
+      slotId === FMTOWNS_MEDIA_SLOT.CDROM &&
+      file.name.toLowerCase().endsWith(".cue")
+    ) {
+      await this.handleFmTownsCueBundle(file, [], isFmTownsCdHotSwap);
+      return;
+    }
+
+    if (isFmTownsCdHotSwap) {
+      this.currentFile = file;
+      this.workerClient?.swapFmTownsDiscFile(file);
+      return;
+    }
+
+    if (
+      this.systemSlug === "mcd" &&
+      slotId === MCD_MEDIA_SLOT.DISC &&
+      file.name.toLowerCase().endsWith(".cue")
+    ) {
+      await this.handleMcdCueBundle(file, [], isMcdDiscHotSwap);
+      return;
+    }
+
+    if (isMcdDiscHotSwap) {
+      this.currentFile = file;
+      this.workerClient?.swapMcdDiscFile(file);
       return;
     }
 
@@ -5498,6 +6450,53 @@ export class WasmulatorApp {
       return;
     }
 
+    if (isFmTownsCmos) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const opfsKey = fmtownsCmosFilename();
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded FM Towns 8 KiB CMOS RAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
+    if (isMcdBram) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const isInternal = slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL;
+      const opfsKey = isInternal ? mcdInternalBramFilename() : mcdCartBramFilename();
+      this.workerClient?.mountMediaBytes(slotId, file.name, bytes, true);
+      if (!this.readOnlyConflict) {
+        await this.opfs.writeBytes("saves", opfsKey, bytes);
+      }
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: file.name,
+        sizeBytes: bytes.byteLength,
+        writable: true,
+        dirty: false,
+        opfsKey,
+      });
+      this.toast.show(
+        `Loaded Sega Mega-CD ${isInternal ? "Internal 8 KiB" : "128 KiB Cart"} BRAM '${file.name}' (${(bytes.byteLength / 1024).toFixed(1)} KiB).`,
+        "info",
+      );
+      await this.refreshStoragePanel();
+      return;
+    }
+
     if (isNeoGeoSave) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const isMemcard = slotId === NEOGEO_MEDIA_SLOT.MEMCARD;
@@ -5619,9 +6618,12 @@ export class WasmulatorApp {
     }
 
     const isPc98Hdd = this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0;
-    // Flush existing dirty floppy in this slot before hot-swapping (PC-98 HDD0 is flushed via pc98Cow.attach)
+    const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
+    const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
+    const isCowHddSlot = isPc98Hdd || isDosHdd || isFmTownsHdd;
+    // Flush existing dirty floppy in this slot before hot-swapping (CoW HDD slots are flushed via *.attach)
     const prevSlot = this.mountedSlots.get(slotId);
-    if (!isPc98Hdd && prevSlot?.writable && prevSlot.dirty) {
+    if (!isCowHddSlot && prevSlot?.writable && prevSlot.dirty) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
 
@@ -5632,21 +6634,28 @@ export class WasmulatorApp {
       this.currentMediaKey = `${this.systemSlug}-${file.name}`;
       await this.acquireSaveLock(this.currentMediaKey);
     } else if (shouldAllowPinningMediaFile(this.systemSlug, slotId, isHotSwappable)) {
-      // Always allow pinning hot-swappable optical discs (PCE CD-ROM² / PC-9821 IDE CD-ROM) to OPFS Library
+      // Always allow pinning hot-swappable optical discs (PCE CD-ROM² / PC-9821 / DOS / FM Towns / MCD CD-ROM) to OPFS Library
       this.currentFile = file;
     }
 
     const opfsKey = isPc98Hdd
       ? pc98CowOverlayKey(file.name)
-      : `${this.systemSlug}-dsk-${file.name}`;
-    if (isPc98Hdd) {
-      // Acquire dedicated PC-98 HDD0 CoW lock (survives later FDD0 mounts) and flush any previous HDD0 overlay
-      const { lockState } = await this.pc98Cow.attach(opfsKey);
+      : isDosHdd
+        ? dosCowOverlayKey(file.name)
+        : isFmTownsHdd
+          ? fmtownsCowOverlayKey(file.name)
+          : `${this.systemSlug}-dsk-${file.name}`;
+    if (isPc98Hdd || isDosHdd || isFmTownsHdd) {
+      const cowStore = isPc98Hdd ? this.pc98Cow : isDosHdd ? this.dosCow : this.fmtownsCow;
+      const conflictLabel = isPc98Hdd
+        ? "PC-98 CoW HDD overlay locked by another tab."
+        : isDosHdd
+          ? "MS-DOS CoW IDE HDD overlay locked by another tab."
+          : "FM Towns CoW SCSI HDD overlay locked by another tab.";
+      // Acquire dedicated CoW lock and flush any previous HDD overlay
+      const { lockState } = await cowStore.attach(opfsKey);
       if (lockState.status === "read-only-conflict") {
-        this.setReadOnlyConflict(
-          true,
-          lockState.reason ?? "PC-98 CoW HDD overlay locked by another tab.",
-        );
+        this.setReadOnlyConflict(true, lockState.reason ?? conflictLabel);
       }
       // Stream base HDD (>64 MiB FileReaderSync or <=64 MiB RAM) directly in Worker without
       // duplicating the immutable base HDD into OPFS; worker auto-restores sparse WCOV overlay.
@@ -5917,6 +6926,18 @@ export class WasmulatorApp {
       await this.handleSaturnCueBundle(selection.cueFile, selection.companionFiles, false);
       return;
     }
+    if (selection.kind === "dos-cue-bundle") {
+      await this.handleDosCueBundle(selection.cueFile, selection.companionFiles, false);
+      return;
+    }
+    if (selection.kind === "fmtowns-cue-bundle") {
+      await this.handleFmTownsCueBundle(selection.cueFile, selection.companionFiles, false);
+      return;
+    }
+    if (selection.kind === "mcd-cue-bundle") {
+      await this.handleMcdCueBundle(selection.cueFile, selection.companionFiles, false);
+      return;
+    }
     if (selection.kind === "neogeo-rom-bundle") {
       await this.handleArcadeRomBundle("neogeo", selection.files);
       for (const saveFile of selection.companionSaveFiles ?? []) {
@@ -5931,7 +6952,7 @@ export class WasmulatorApp {
       }
       return;
     }
-    // Also detect multi-file Saturn .cue + companion .bin/.iso drops when another system is active.
+    // Also detect multi-file Saturn / Mega-CD / FM Towns .cue + companion .bin/.iso drops when another system is active.
     if (files.length > 1) {
       const cueFile = files.find((f) => f.name.toLowerCase().endsWith(".cue"));
       if (cueFile) {
@@ -5947,8 +6968,17 @@ export class WasmulatorApp {
             try {
               const sliceLen = Math.min(comp.size, 40960);
               const sample = new Uint8Array(await comp.slice(0, sliceLen).arrayBuffer());
-              if (detectSystemFromMedia(comp.name, sample) === "saturn") {
+              const detectedCue = detectSystemFromMedia(comp.name, sample);
+              if (detectedCue === "saturn") {
                 await this.handleSaturnCueBundle(cueFile, companions, false);
+                return;
+              }
+              if (detectedCue === "mcd") {
+                await this.handleMcdCueBundle(cueFile, companions, false);
+                return;
+              }
+              if (detectedCue === "fmtowns") {
+                await this.handleFmTownsCueBundle(cueFile, companions, false);
                 return;
               }
             } catch {
@@ -6041,6 +7071,256 @@ export class WasmulatorApp {
     }
     this.toolbarEl.update({ mediaName: cueFile.name });
     this.workerClient?.mountSaturnCueBundle(
+      cueFile.name,
+      cueText,
+      matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+      swap,
+    );
+    await this.refreshStoragePanel();
+  }
+
+  private async handleDosCueBundle(
+    cueFile: File,
+    companionFiles: readonly File[],
+    swap: boolean,
+  ): Promise<void> {
+    if (this.systemSlug !== "dos") {
+      await this.switchSystem("dos");
+      if ((this.systemSlug as SystemSlug) !== "dos") {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const cueText = await cueFile.text();
+    const matchRes = matchCueTrackFiles(cueText, companionFiles);
+    if (matchRes.referencedTracks.length === 0) {
+      this.toast.show(
+        `'${cueFile.name}' does not contain valid MS-DOS .cue FILE entries.`,
+        "error",
+        5500,
+      );
+      return;
+    }
+    if (matchRes.missingRequired.length > 0 || matchRes.matched.length === 0) {
+      const missingList =
+        matchRes.missingRequired.length > 0 ? matchRes.missingRequired : matchRes.missing;
+      this.toast.show(
+        `MS-DOS .cue '${cueFile.name}' is missing companion track file(s): ${missingList.join(", ")}. Select or drop the .cue together with its companion .bin/.iso/.wav/.raw track files.`,
+        "error",
+        6500,
+      );
+      return;
+    }
+    if (matchRes.missingOptionalAudio.length > 0) {
+      this.toast.show(
+        `MS-DOS .cue '${cueFile.name}' is missing optional CD-DA audio track(s): ${matchRes.missingOptionalAudio.join(", ")}. Continuing with available tracks.`,
+        "warn",
+        5500,
+      );
+    }
+
+    if (this.serverConnected && this.serverCore) {
+      this.toast.show(
+        `Multi-track MS-DOS .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
+    this.currentFile = cueFile;
+    this.mountedSlots.set(DOS_MEDIA_SLOT.CDROM, {
+      slotId: DOS_MEDIA_SLOT.CDROM,
+      name: cueFile.name,
+      sizeBytes: totalSize,
+      writable: false,
+      dirty: false,
+      opfsKey: `dos-cdrom-${cueFile.name}`,
+    });
+    this.hasMountedMedia = true;
+    const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(DOS_MEDIA_SLOT.CDROM);
+    this.currentMediaName = primarySlot?.name ?? cueFile.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: this.currentMediaName });
+    this.workerClient?.mountDosCueBundle(
+      cueFile.name,
+      cueText,
+      matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+      swap,
+    );
+    await this.refreshStoragePanel();
+  }
+
+  private async handleFmTownsCueBundle(
+    cueFile: File,
+    companionFiles: readonly File[],
+    swap: boolean,
+  ): Promise<void> {
+    if (this.systemSlug !== "fmtowns") {
+      await this.switchSystem("fmtowns");
+      if ((this.systemSlug as SystemSlug) !== "fmtowns") {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const cueText = await cueFile.text();
+    const matchRes = matchCueTrackFiles(cueText, companionFiles);
+    if (matchRes.referencedTracks.length === 0) {
+      this.toast.show(
+        `'${cueFile.name}' does not contain valid FM Towns .cue FILE entries.`,
+        "error",
+        5500,
+      );
+      return;
+    }
+    if (matchRes.missingRequired.length > 0 || matchRes.matched.length === 0) {
+      const missingList =
+        matchRes.missingRequired.length > 0 ? matchRes.missingRequired : matchRes.missing;
+      this.toast.show(
+        `FM Towns .cue '${cueFile.name}' is missing companion track file(s): ${missingList.join(", ")}. Select or drop the .cue together with its companion .bin/.iso/.wav/.raw track files.`,
+        "error",
+        6500,
+      );
+      return;
+    }
+    if (matchRes.missingOptionalAudio.length > 0) {
+      this.toast.show(
+        `FM Towns .cue '${cueFile.name}' is missing optional CD-DA audio track(s): ${matchRes.missingOptionalAudio.join(", ")}. Continuing with available tracks.`,
+        "warn",
+        5500,
+      );
+    }
+
+    if (this.serverConnected && this.serverCore) {
+      this.toast.show(
+        `Multi-track FM Towns .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
+    if (!swap) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentMediaKey = `fmtowns-${cueFile.name}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+    this.currentFile = cueFile;
+    this.mountedSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+      slotId: FMTOWNS_MEDIA_SLOT.CDROM,
+      name: cueFile.name,
+      sizeBytes: totalSize,
+      writable: false,
+      dirty: false,
+      opfsKey: `fmtowns-cdrom-${cueFile.name}`,
+    });
+    this.hasMountedMedia = true;
+    this.currentMediaName = cueFile.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: cueFile.name });
+    this.workerClient?.mountFmTownsCueBundle(
+      cueFile.name,
+      cueText,
+      matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+      swap,
+    );
+    await this.refreshStoragePanel();
+  }
+
+  private async handleMcdCueBundle(
+    cueFile: File,
+    companionFiles: readonly File[],
+    swap: boolean,
+  ): Promise<void> {
+    if (this.systemSlug !== "mcd") {
+      await this.switchSystem("mcd");
+      if ((this.systemSlug as SystemSlug) !== "mcd") {
+        return;
+      }
+    } else {
+      await this.systemInitBarrier.promise;
+    }
+
+    const cueText = await cueFile.text();
+    const matchRes = matchCueTrackFiles(cueText, companionFiles);
+    if (matchRes.referencedTracks.length === 0) {
+      this.toast.show(
+        `'${cueFile.name}' does not contain valid Mega-CD .cue FILE entries.`,
+        "error",
+        5500,
+      );
+      return;
+    }
+    if (matchRes.missingRequired.length > 0 || matchRes.matched.length === 0) {
+      const missingList =
+        matchRes.missingRequired.length > 0 ? matchRes.missingRequired : matchRes.missing;
+      this.toast.show(
+        `Mega-CD .cue '${cueFile.name}' is missing companion track file(s): ${missingList.join(", ")}. Select or drop the .cue together with its companion .bin/.iso/.wav/.raw track files.`,
+        "error",
+        6500,
+      );
+      return;
+    }
+    if (matchRes.missingOptionalAudio.length > 0) {
+      this.toast.show(
+        `Mega-CD .cue '${cueFile.name}' is missing optional CD-DA audio track(s): ${matchRes.missingOptionalAudio.join(", ")}. Continuing with available tracks.`,
+        "warn",
+        5500,
+      );
+    }
+
+    if (this.serverConnected && this.serverCore) {
+      this.toast.show(
+        `Multi-track Mega-CD .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
+        "warn",
+        6500,
+      );
+      return;
+    }
+
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
+    if (!swap) {
+      await this.flushCtrl.flushNow("eject");
+      this.locks.release(this.currentMediaKey);
+      this.currentMediaKey = `mcd-${cueFile.name}`;
+      await this.acquireSaveLock(this.currentMediaKey);
+    }
+    this.currentFile = cueFile;
+    this.mountedSlots.set(MCD_MEDIA_SLOT.DISC, {
+      slotId: MCD_MEDIA_SLOT.DISC,
+      name: cueFile.name,
+      sizeBytes: totalSize,
+      writable: false,
+      dirty: false,
+      opfsKey: `mcd-disc-${cueFile.name}`,
+    });
+    this.hasMountedMedia = true;
+    this.currentMediaName = cueFile.name;
+    this.pacer.resetClock();
+    this.syncEmptyStateOverlay();
+    if (this.running) {
+      void this.audio.resume();
+    }
+    this.toolbarEl.update({ mediaName: cueFile.name });
+    this.workerClient?.mountMcdCueBundle(
       cueFile.name,
       cueText,
       matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
@@ -6196,6 +7476,18 @@ export class WasmulatorApp {
       await this.handleSaturnCueBundle(file, [], false);
       return;
     }
+    if (lower.endsWith(".cue") && this.systemSlug === "dos") {
+      await this.handleDosCueBundle(file, [], false);
+      return;
+    }
+    if (lower.endsWith(".cue") && this.systemSlug === "fmtowns") {
+      await this.handleFmTownsCueBundle(file, [], false);
+      return;
+    }
+    if (lower.endsWith(".cue") && this.systemSlug === "mcd") {
+      await this.handleMcdCueBundle(file, [], false);
+      return;
+    }
     if (lower.endsWith(".wshader.json")) {
       this.applyCustomShaderJson(file.name, await file.text());
       return;
@@ -6235,6 +7527,8 @@ export class WasmulatorApp {
       lower.endsWith(".iso") ||
       lower.endsWith(".bin") ||
       lower.endsWith(".img") ||
+      lower.endsWith(".vhd") ||
+      lower.endsWith(".hd0") ||
       lower.endsWith(".exe") ||
       lower.endsWith(".psexe") ||
       lower.endsWith(".psx") ||
@@ -6275,6 +7569,7 @@ export class WasmulatorApp {
       this.systemSlug,
       file.name,
       new Set(this.mountedSlots.keys()),
+      file.size,
     );
     if (this.serverConnected && this.serverCore) {
       await this.mountServerFileIntoSlot(targetSlot, file);
@@ -6386,6 +7681,8 @@ export class WasmulatorApp {
     let flushedDcVmuA1 = false;
     let flushedSaturnBupInt = false;
     let flushedNeoGeoMemcard = false;
+    let flushedFmTownsCmos = false;
+    let flushedMcdBramInt = false;
     if (bytes) {
       const saveKey = resolveBatteryFlushFilename(this.systemSlug, this.currentMediaKey);
       try {
@@ -6406,6 +7703,22 @@ export class WasmulatorApp {
             bupInt.sizeBytes = bytes.byteLength;
           }
           this.dirtyFloppySlots.delete(SATURN_MEDIA_SLOT.BUP_INTERNAL);
+        } else if (this.systemSlug === "fmtowns") {
+          flushedFmTownsCmos = true;
+          const cmos = this.mountedSlots.get(FMTOWNS_MEDIA_SLOT.CMOS);
+          if (cmos) {
+            cmos.dirty = false;
+            cmos.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(FMTOWNS_MEDIA_SLOT.CMOS);
+        } else if (this.systemSlug === "mcd") {
+          flushedMcdBramInt = true;
+          const bramInt = this.mountedSlots.get(MCD_MEDIA_SLOT.BRAM_INTERNAL);
+          if (bramInt) {
+            bramInt.dirty = false;
+            bramInt.sizeBytes = bytes.byteLength;
+          }
+          this.dirtyFloppySlots.delete(MCD_MEDIA_SLOT.BRAM_INTERNAL);
         } else if (this.systemSlug === "neogeo") {
           flushedNeoGeoMemcard = true;
           const memcard = this.mountedSlots.get(NEOGEO_MEDIA_SLOT.MEMCARD);
@@ -6534,6 +7847,8 @@ export class WasmulatorApp {
         flushedNeoGeoMemcard,
         flushedDcVmuA1,
         flushedSaturnBupInt,
+        flushedFmTownsCmos,
+        flushedMcdBramInt,
       }),
     );
     for (const slotId of slotsToFlush) {
@@ -6548,7 +7863,11 @@ export class WasmulatorApp {
     const bytes = await this.workerClient.flushMediaSlot(slotId, reason);
     if (!bytes || bytes.byteLength === 0) return;
     try {
-      if (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) {
+      if (
+        (this.systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+        (this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+        (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
+      ) {
         await this.opfs.writeCowOverlay(info.opfsKey, bytes);
         info.dirty = false;
         this.dirtyFloppySlots.delete(slotId);
@@ -6559,6 +7878,15 @@ export class WasmulatorApp {
           this.systemSlug === "saturn" &&
           slotId === SATURN_MEDIA_SLOT.BUP_CART &&
           !shouldPersistSaturnCartBackupRam(this.saturnConfig.cartSlot, bytes)
+        ) {
+          info.dirty = false;
+          this.dirtyFloppySlots.delete(slotId);
+          return;
+        }
+        if (
+          this.systemSlug === "mcd" &&
+          slotId === MCD_MEDIA_SLOT.BRAM_CART &&
+          !this.mcdConfig.bramCartEnabled
         ) {
           info.dirty = false;
           this.dirtyFloppySlots.delete(slotId);
@@ -6594,6 +7922,7 @@ export class WasmulatorApp {
       dcConfig: this.dcConfig,
       saturnConfig: this.saturnConfig,
       cpsConfig: this.cpsConfig,
+      mcdConfig: this.mcdConfig,
     });
     if (slug === "nds") {
       this.input.setLidClosed(this.ndsConfig.lidClosed);
@@ -6638,6 +7967,9 @@ export class WasmulatorApp {
       wsConfig: this.wsConfig,
       ngpConfig: this.ngpConfig,
       vbConfig: this.vbConfig,
+      dosConfig: this.dosConfig,
+      fmtownsConfig: this.fmtownsConfig,
+      mcdConfig: this.mcdConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
 
@@ -6932,6 +8264,92 @@ export class WasmulatorApp {
     } else if (descriptor.slug === "vb") {
       this.workerClient?.setVbConfig(this.vbConfig);
       this.rebuildVirtualPad();
+    } else if (descriptor.slug === "dos") {
+      this.workerClient?.setDosConfig(this.dosConfig);
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "fmtowns") {
+      this.workerClient?.setFmTownsConfig(this.fmtownsConfig);
+      const targetShader: BuiltInShaderId =
+        this.fmtownsConfig.scanlineMode === "off" ? "nearest-integer" : "lightweight-crt";
+      if (this.activeShaderId !== targetShader) {
+        const params: [number, number, number, number] =
+          this.fmtownsConfig.scanlineMode === "15khz"
+            ? [...FMTOWNS_SCANLINE_15KHZ_PARAMS]
+            : this.fmtownsConfig.scanlineMode === "31khz"
+              ? [...FMTOWNS_SCANLINE_31KHZ_PARAMS]
+              : [0, 0, 0, 0];
+        this.activeShaderId = targetShader;
+        this.displayPanelEl.update({
+          systemSlug: descriptor.slug,
+          shaderId: targetShader,
+          params,
+          fmtownsConfig: this.fmtownsConfig,
+        });
+        void this.workerClient?.setBuiltInShader(targetShader, params);
+      }
+      const savedCmos = await this.opfs.readBytes("saves", fmtownsCmosFilename());
+      if (savedCmos) {
+        this.workerClient?.mountMediaBytes(
+          FMTOWNS_MEDIA_SLOT.CMOS,
+          fmtownsCmosFilename(),
+          savedCmos,
+          true,
+        );
+      }
+      const cmosEntry = createInitialFmTownsCmosSlotEntry(savedCmos?.byteLength);
+      this.mountedSlots.set(cmosEntry.slotId, {
+        slotId: cmosEntry.slotId,
+        name: cmosEntry.name,
+        sizeBytes: cmosEntry.sizeBytes,
+        writable: true,
+        dirty: false,
+        opfsKey: cmosEntry.opfsKey,
+      });
+      if (shouldResetAfterOpfsFirmwareAutoMount(descriptor.slug, mountedByoCount)) {
+        this.pendingBiosHardReset = false;
+        this.workerClient?.reset("hard");
+      }
+      this.rebuildVirtualPad();
+    } else if (descriptor.slug === "mcd") {
+      this.workerClient?.setMcdConfig(this.mcdConfig);
+      const persistedSizes = new Map<number, number>();
+      const savedInt = await this.opfs.readBytes("saves", mcdInternalBramFilename());
+      if (savedInt) {
+        this.workerClient?.mountMediaBytes(
+          MCD_MEDIA_SLOT.BRAM_INTERNAL,
+          mcdInternalBramFilename(),
+          savedInt,
+          true,
+        );
+        persistedSizes.set(MCD_MEDIA_SLOT.BRAM_INTERNAL, savedInt.byteLength);
+      }
+      const savedCart = await this.opfs.readBytes("saves", mcdCartBramFilename());
+      if (savedCart) {
+        persistedSizes.set(MCD_MEDIA_SLOT.BRAM_CART, savedCart.byteLength);
+        if (this.mcdConfig.bramCartEnabled) {
+          this.workerClient?.mountMediaBytes(
+            MCD_MEDIA_SLOT.BRAM_CART,
+            mcdCartBramFilename(),
+            savedCart,
+            true,
+          );
+        }
+      }
+      for (const entry of createInitialMcdBramSlotEntries(persistedSizes)) {
+        this.mountedSlots.set(entry.slotId, {
+          slotId: entry.slotId,
+          name: entry.name,
+          sizeBytes: entry.sizeBytes,
+          writable: true,
+          dirty: false,
+          opfsKey: entry.opfsKey,
+        });
+      }
+      this.rebuildVirtualPad();
     }
 
     await this.refreshStoragePanel();
@@ -6978,6 +8396,8 @@ export class WasmulatorApp {
       void this.ms0.flushNow("pause");
       void this.x68kCow.flushNow("pause");
       void this.pc98Cow.flushNow("pause");
+      void this.dosCow.flushNow("pause");
+      void this.fmtownsCow.flushNow("pause");
     }
   }
 
@@ -7005,6 +8425,10 @@ export class WasmulatorApp {
     this.toolbarEl.update({ activePanel: this.activePanel });
     if (this.systemSlug === "pc98") {
       this.workerClient?.setPc98TelemetryActive(this.activePanel === "storage");
+    } else if (this.systemSlug === "dos") {
+      this.workerClient?.setDosTelemetryActive(this.activePanel === "storage");
+    } else if (this.systemSlug === "fmtowns") {
+      this.workerClient?.setFmTownsTelemetryActive(this.activePanel === "storage");
     }
     if (this.activePanel === "storage") {
       void this.refreshStoragePanel();
@@ -7023,6 +8447,7 @@ export class WasmulatorApp {
       smsProfile: this.smsConfig.profile,
       x68kJoypadMode: this.x68kConfig.joypadMode,
       neogeoMachineMode: this.neogeoConfig.machineMode,
+      mcdPadMode: this.mcdConfig.padMode,
       wsVertical:
         this.wsConfig.orientation === "vertical" ||
         (this.wsConfig.orientation === "auto" && this.wsActiveVertical),
@@ -7075,6 +8500,9 @@ export class WasmulatorApp {
       wsConfig: this.wsConfig,
       ngpConfig: this.ngpConfig,
       vbConfig: this.vbConfig,
+      dosConfig: this.dosConfig,
+      fmtownsConfig: this.fmtownsConfig,
+      mcdConfig: this.mcdConfig,
       autoFrameskip: this.pacer.getConfig().autoFrameskip,
     });
     this.syncServerCanvases();
@@ -7111,6 +8539,7 @@ export class WasmulatorApp {
         cpsTateRotateControls: this.cpsConfig.tateRotateControls,
         wsOrientation: this.wsConfig.orientation,
         wsAutoRotateControls: this.wsConfig.autoRotateControls,
+        mcdPadMode: this.mcdConfig.padMode,
       },
     );
   }
@@ -7210,6 +8639,15 @@ export class WasmulatorApp {
       wsConfig: this.systemSlug === "ws" ? this.wsConfig : null,
       ngpConfig: this.systemSlug === "ngp" ? this.ngpConfig : null,
       vbConfig: this.systemSlug === "vb" ? this.vbConfig : null,
+      dosConfig: this.systemSlug === "dos" ? this.dosConfig : null,
+      dosCowStats: this.systemSlug === "dos" ? this.dosCowStats : null,
+      dosCowReadOnly: this.systemSlug === "dos" ? this.dosCow.isReadOnly() : false,
+      dosJitStats: this.systemSlug === "dos" ? this.dosJitStats : null,
+      fmtownsConfig: this.systemSlug === "fmtowns" ? this.fmtownsConfig : null,
+      fmtownsCowStats: this.systemSlug === "fmtowns" ? this.fmtownsCowStats : null,
+      fmtownsCowReadOnly: this.systemSlug === "fmtowns" ? this.fmtownsCow.isReadOnly() : false,
+      fmtownsJitStats: this.systemSlug === "fmtowns" ? this.fmtownsJitStats : null,
+      mcdConfig: this.systemSlug === "mcd" ? this.mcdConfig : null,
       stateSlots,
       pinnedFiles,
       firmwareSlots: this.descriptor.firmwareSlots,
@@ -7240,32 +8678,34 @@ export class WasmulatorApp {
 
   private async syncServerOpfsFirmware(slug: SystemSlug): Promise<void> {
     if (!this.serverConnected || !this.serverCore) return;
-    const slotKey =
+    const slotKeys: readonly string[] =
       slug === "neogeo"
-        ? "neogeo-bios"
+        ? ["neogeo-bios"]
         : slug === "ws"
-          ? "ws-boot"
+          ? ["ws-boot"]
           : slug === "ngp"
-            ? "ngp-bios"
-            : null;
-    if (!slotKey) return;
-    const bytes =
-      (await this.opfs.readFirmware(slug, slotKey)) ??
-      (await this.opfs.readBytes("bios", slotKey));
-    if (!bytes) return;
-    try {
-      await this.serverCore.mountFirmware(slotKey, bytes);
-    } catch (err) {
-      const label =
-        slug === "neogeo"
-          ? "Neo Geo BIOS"
-          : slug === "ws"
-            ? "WonderSwan Boot ROM"
-            : "Neo Geo Pocket BIOS";
-      this.toast.show(
-        `Server ${label} auto-mount failed: ${err instanceof Error ? err.message : String(err)}`,
-        "warn",
-      );
+            ? ["ngp-bios"]
+            : slug === "dos"
+              ? ["dos-bios", "dos-vgabios"]
+              : slug === "fmtowns"
+                ? ["fmtowns-sys", "fmtowns-dos", "fmtowns-f20", "fmtowns-fnt"]
+                : slug === "mcd"
+                  ? ["mcd-bios-jp", "mcd-bios-us", "mcd-bios-eu"]
+                  : [];
+    if (slotKeys.length === 0) return;
+    for (const slotKey of slotKeys) {
+      const bytes =
+        (await this.opfs.readFirmware(slug, slotKey)) ??
+        (await this.opfs.readBytes("bios", slotKey));
+      if (!bytes) continue;
+      try {
+        await this.serverCore.mountFirmware(slotKey, bytes);
+      } catch (err) {
+        this.toast.show(
+          `Server firmware '${slotKey}' auto-mount failed: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      }
     }
   }
 
@@ -7359,6 +8799,37 @@ export class WasmulatorApp {
         }
       }
     }
+    if (this.systemSlug === "dos") {
+      const prevCow = this.dosCowStats;
+      const prevJit = this.dosJitStats;
+      if (ev.dosCowStats !== undefined) {
+        this.dosCowStats = ev.dosCowStats;
+      }
+      if (ev.dosJitStats !== undefined) {
+        this.dosJitStats = ev.dosJitStats;
+      }
+      if (
+        this.activePanel === "storage" &&
+        hasDosTelemetryChanged(prevCow, this.dosCowStats, prevJit, this.dosJitStats)
+      ) {
+        void this.refreshStoragePanel();
+      }
+    } else if (this.systemSlug === "fmtowns") {
+      const prevCow = this.fmtownsCowStats;
+      const prevJit = this.fmtownsJitStats;
+      if (ev.fmtownsCowStats !== undefined) {
+        this.fmtownsCowStats = ev.fmtownsCowStats;
+      }
+      if (ev.fmtownsJitStats !== undefined) {
+        this.fmtownsJitStats = ev.fmtownsJitStats;
+      }
+      if (
+        this.activePanel === "storage" &&
+        hasFmTownsTelemetryChanged(prevCow, this.fmtownsCowStats, prevJit, this.fmtownsJitStats)
+      ) {
+        void this.refreshStoragePanel();
+      }
+    }
     if (ev.x68kCowStats) {
       const prevBlocks = this.x68kCowStats?.dirtyBlockCount ?? -1;
       const prevBytes = this.x68kCowStats?.overlayBytes ?? -1;
@@ -7386,6 +8857,22 @@ export class WasmulatorApp {
             const info = this.mountedSlots.get(slotId);
             if (info) info.dirty = true;
             this.pc98Cow.markDirty();
+          }
+          continue;
+        }
+        if (this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) {
+          if (!this.dosCow.isReadOnly() && !this.readOnlyConflict) {
+            const info = this.mountedSlots.get(slotId);
+            if (info) info.dirty = true;
+            this.dosCow.markDirty();
+          }
+          continue;
+        }
+        if (this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) {
+          if (!this.fmtownsCow.isReadOnly() && !this.readOnlyConflict) {
+            const info = this.mountedSlots.get(slotId);
+            if (info) info.dirty = true;
+            this.fmtownsCow.markDirty();
           }
           continue;
         }
@@ -7497,6 +8984,15 @@ export class WasmulatorApp {
         } else if (this.systemSlug === "cps") {
           promptEl.textContent =
             "Drop a .cps / .cps1 / .cps2 / .zip unencrypted arcade ROM set here or click Open ROM";
+        } else if (this.systemSlug === "dos") {
+          promptEl.textContent =
+            "Drop an .exe / .com program, .img / .ima floppy, .vhd / .img HDD, or .cue / .iso / .chd CD-ROM here or click Open ROM";
+        } else if (this.systemSlug === "fmtowns") {
+          promptEl.textContent =
+            "Drop a .cue / .bin / .chd / .iso CD-ROM, .d88 / .fdi floppy, or .hdi / .hd0 SCSI HDD image here or click Open ROM";
+        } else if (this.systemSlug === "mcd") {
+          promptEl.textContent =
+            "Drop a .cue / .bin / .chd / .iso / .m3u Mega-CD disc image here or click Open ROM";
         } else {
           const rawExt = this.descriptor.mediaSlots[0]?.extensions[0] ?? ".nes";
           const ext = rawExt.startsWith(".") ? rawExt : `.${rawExt}`;
@@ -7632,7 +9128,10 @@ export class WasmulatorApp {
       SaturnServerConfigPatch &
       Sega32xServerConfigPatch &
       NeoGeoServerConfigPatch &
-      CpsServerConfigPatch,
+      CpsServerConfigPatch &
+      DosServerConfigPatch &
+      FmTownsServerConfigPatch &
+      McdServerConfigPatch,
   ): void {
     if (!this.serverConnected || !this.serverCore) return;
     void this.serverCore.setConfig(patch).catch((err) => {
@@ -7714,6 +9213,15 @@ export class WasmulatorApp {
         this.forwardServerConfig(buildNgpServerConfigPayload(this.ngpConfig));
       } else if (desc.slug === "vb") {
         this.forwardServerConfig(buildVbServerConfigPayload(this.vbConfig));
+      } else if (desc.slug === "dos") {
+        await this.syncServerOpfsFirmware("dos");
+        this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+      } else if (desc.slug === "fmtowns") {
+        await this.syncServerOpfsFirmware("fmtowns");
+        this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+      } else if (desc.slug === "mcd") {
+        await this.syncServerOpfsFirmware("mcd");
+        this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
       }
       this.syncServerDisplayCalibration();
       this.toolbarEl.update({

@@ -13,6 +13,7 @@ import {
   type DcMaplePorts,
   type DcMapleSlotKind,
   type KeyboardLayoutId,
+  type McdPadMode,
   type MdPadMode,
   type N64ControllerPaks,
   type N64PakKind,
@@ -28,6 +29,10 @@ import {
   type X68kJoypadMode,
 } from "../../abi/types.js";
 import {
+  getDosLayoutDisplayName,
+  getDosLayoutHint,
+  getFmTownsLayoutDisplayName,
+  getFmTownsLayoutHint,
   getMsxLayoutDisplayName,
   getMsxLayoutHint,
   getPc88LayoutDisplayName,
@@ -63,6 +68,7 @@ export interface InputMapperExtraState {
   readonly cpsTateRotateControls?: boolean;
   readonly wsOrientation?: WsOrientation;
   readonly wsAutoRotateControls?: boolean;
+  readonly mcdPadMode?: McdPadMode;
 }
 
 export class WmulInputMapperElement extends HTMLElement {
@@ -95,6 +101,7 @@ export class WmulInputMapperElement extends HTMLElement {
   private cpsTateRotateControls = true;
   private wsOrientation: WsOrientation = "auto";
   private wsAutoRotateControls = true;
+  private mcdPadMode: McdPadMode = "6button";
   private capturing: { portId: number; button: string } | null = null;
   private capturingAnalogDir: keyof AnalogKeyBindings | null = null;
   private keyCaptureHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -150,6 +157,9 @@ export class WmulInputMapperElement extends HTMLElement {
       }
       if (extra.wsAutoRotateControls !== undefined) {
         this.wsAutoRotateControls = extra.wsAutoRotateControls;
+      }
+      if (extra.mcdPadMode !== undefined) {
+        this.mcdPadMode = extra.mcdPadMode;
       }
     } else if (bindings.keyboardLayout) {
       this.keyboardLayout = bindings.keyboardLayout;
@@ -258,30 +268,44 @@ export class WmulInputMapperElement extends HTMLElement {
     const isPc88 = this.descriptor?.slug === "pc88";
     const isPc98 = this.descriptor?.slug === "pc98";
     const isX68k = this.descriptor?.slug === "x68k";
+    const isDos = this.descriptor?.slug === "dos";
+    const isFmTowns = this.descriptor?.slug === "fmtowns";
     const layoutDisplayName = (layout: KeyboardLayoutId): string =>
-      isPc98
-        ? getPc98LayoutDisplayName(layout)
-        : isPc88
-          ? getPc88LayoutDisplayName(layout)
-          : isX68k
-            ? getX68kLayoutDisplayName(layout)
-            : getMsxLayoutDisplayName(layout);
-    const layoutHint = isPc98
-      ? getPc98LayoutHint(this.keyboardLayout)
-      : isPc88
-        ? getPc88LayoutHint(this.keyboardLayout)
-        : isX68k
-          ? getX68kLayoutHint(this.keyboardLayout)
-          : getMsxLayoutHint(this.keyboardLayout);
-    const kbdPassthroughHint = isPc98
-      ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-      : isPc88
-        ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
-        : isX68k
-          ? "Space, Enter, Arrows, Numpad, Esc, OPT.1/OPT.2 (Alt), and Function keys work in X68000 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into X68000."
-          : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
+      isDos
+        ? getDosLayoutDisplayName(layout)
+        : isFmTowns
+          ? getFmTownsLayoutDisplayName(layout)
+          : isPc98
+            ? getPc98LayoutDisplayName(layout)
+            : isPc88
+              ? getPc88LayoutDisplayName(layout)
+              : isX68k
+                ? getX68kLayoutDisplayName(layout)
+                : getMsxLayoutDisplayName(layout);
+    const layoutHint = isDos
+      ? getDosLayoutHint(this.keyboardLayout)
+      : isFmTowns
+        ? getFmTownsLayoutHint(this.keyboardLayout)
+        : isPc98
+          ? getPc98LayoutHint(this.keyboardLayout)
+          : isPc88
+            ? getPc88LayoutHint(this.keyboardLayout)
+            : isX68k
+              ? getX68kLayoutHint(this.keyboardLayout)
+              : getMsxLayoutHint(this.keyboardLayout);
+    const kbdPassthroughHint = isDos
+      ? "Space, Enter, Arrows, Ctrl/Alt, Esc, and F1–F5 work in MS-DOS immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 128-key XT/AT typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+      : isFmTowns
+        ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in FM Towns immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full JIS/Intl typing (PF1–PF20, Kana/Kanji/Break) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+        : isPc98
+          ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-98 software immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full 16×8 PC-98 typing (NFER/XFER/VF1–5/ROLL/HELP/COPY) & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+          : isPc88
+            ? "Space, Enter, Arrows, Numpad, Esc, and F1–F5 work in PC-8801 games immediately (press P to Pause, F6 to Quick-Save). Enable Capture for full A–Z/0–9/JIS typing & unshifted Esc (press Shift+Esc or Ctrl+Shift+K to release)."
+            : isX68k
+              ? "Space, Enter, Arrows, Numpad, Esc, OPT.1/OPT.2 (Alt), and Function keys work in X68000 games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/JIS typing into X68000."
+              : "Space, Enter, Arrows, and F1–F4 work in MSX games immediately (press P to Pause). Enable Capture to route full A–Z/0–9/IME typing into MSX.";
     const kbdCaptureOnLabel =
-      isPc88 || isPc98
+      isPc88 || isPc98 || isDos || isFmTowns
         ? "Keyboard Capture: ON (Shift+Esc or Ctrl+Shift+K to release)"
         : "Keyboard Capture: ON (Esc to release)";
 
@@ -626,6 +650,41 @@ export class WmulInputMapperElement extends HTMLElement {
         `
       : "";
 
+    const dosControlsHtml = isDos
+      ? `
+          <div class="wmul-port-card" data-el="dos-controls-card">
+            <h4>MS-DOS 2P Gameport Joystick &amp; PS/2 / Serial 3-Button Mouse</h4>
+            <p class="wmul-hint">Supports 128-key US/Intl PC keyboard matrix, 3-button relative PS/2 / Serial mouse (Pointer Lock), and 2P analog Gameport joysticks (LX/LY + 4 buttons) with neutral MIT SVG touch overlay.</p>
+          </div>
+        `
+      : "";
+
+    const fmtownsControlsHtml = isFmTowns
+      ? `
+          <div class="wmul-port-card" data-el="fmtowns-controls-card">
+            <h4>FM Towns 2P 6-Button Towns Pad &amp; Bus Mouse</h4>
+            <p class="wmul-hint">Supports 2P 6-button Towns Pads (A/B/C/X/Y/Z, SELECT, RUN), 2-button Bus Mouse (Pointer Lock), and JIS/Intl keyboard matrix over 128B InputFrame with neutral MIT SVG touch overlay.</p>
+          </div>
+        `
+      : "";
+
+    const isMcd = this.descriptor?.slug === "mcd";
+    const mcdControlsHtml = isMcd
+      ? `
+          <div class="wmul-port-card" data-el="mcd-controls-card">
+            <h4>Sega Mega-CD 2P/4P 3-Button &amp; 6-Button Pad</h4>
+            <div class="wmul-field">
+              <label for="wmul-mcd-pad-mode">Controller Mode</label>
+              <select id="wmul-mcd-pad-mode" class="wmul-select" data-el="mcd-pad-mode">
+                <option value="6button" ${this.mcdPadMode === "6button" ? "selected" : ""}>6-Button Pad (A/B/C/X/Y/Z, Start, Mode)</option>
+                <option value="3button" ${this.mcdPadMode === "3button" ? "selected" : ""}>3-Button Pad (A/B/C, Start)</option>
+              </select>
+            </div>
+            <p class="wmul-hint">Supports 2P/4P Mega Drive / Mega-CD 3-button and 6-button pads over 128B InputFrame. Switching modes updates the neutral MIT SVG touch pad immediately.</p>
+          </div>
+        `
+      : "";
+
     const hasAnalog = Boolean(this.bindings.analogKeys);
     const circularityOn = this.bindings.analogCircularityClamp ?? true;
     const analogCardHtml =
@@ -696,6 +755,9 @@ export class WmulInputMapperElement extends HTMLElement {
         ${wsControlsHtml}
         ${ngpControlsHtml}
         ${vbControlsHtml}
+        ${dosControlsHtml}
+        ${fmtownsControlsHtml}
+        ${mcdControlsHtml}
         ${portsHtml}
       </section>
     `;
@@ -807,6 +869,12 @@ export class WmulInputMapperElement extends HTMLElement {
       const mode = (ev.target as HTMLSelectElement).value as Sega32xPadMode;
       this.sega32xPadMode = mode;
       this.emit("wmul:32x-pad-mode-change", { mode });
+    });
+
+    this.querySelector<HTMLSelectElement>('[data-el="mcd-pad-mode"]')?.addEventListener("change", (ev) => {
+      const mode = (ev.target as HTMLSelectElement).value as McdPadMode;
+      this.mcdPadMode = mode;
+      this.emit("wmul:mcd-pad-mode-change", { mode });
     });
 
     this.querySelector<HTMLSelectElement>('[data-el="cps-input-players"]')?.addEventListener("change", (ev) => {

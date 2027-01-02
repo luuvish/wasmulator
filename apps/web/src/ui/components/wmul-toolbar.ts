@@ -118,7 +118,13 @@ export class WmulToolbarElement extends HTMLElement {
                                     ? "Neo Geo Pocket"
                                     : slug === "vb"
                                       ? "Virtual Boy"
-                                      : slug.toUpperCase();
+                                      : slug === "dos"
+                                        ? "MS-DOS / PC"
+                                        : slug === "fmtowns"
+                                          ? "FM Towns"
+                                          : slug === "mcd"
+                                            ? "Mega-CD / Sega CD"
+                                            : slug.toUpperCase();
       return `<option value="${slug}">${label}</option>`;
     }).join("");
 
@@ -331,7 +337,11 @@ export class WmulToolbarElement extends HTMLElement {
           ? "Quick Save Slot 1 (F6; F5 passes through to PC-8801)"
           : this.state.systemSlug === "pc98"
             ? "Quick Save Slot 1 (F6; F5 passes through to PC-98)"
-            : "Quick Save Slot 1 (F5)";
+            : this.state.systemSlug === "dos"
+              ? "Quick Save Slot 1 (F6; F5 passes through to MS-DOS)"
+              : this.state.systemSlug === "fmtowns"
+                ? "Quick Save Slot 1 (F6; F5 passes through to FM Towns)"
+                : "Quick Save Slot 1 (F5)";
     }
 
     const pc98Controls = this.querySelector<HTMLElement>('[data-el="pc98-toolbar-controls"]');
@@ -362,7 +372,11 @@ export class WmulToolbarElement extends HTMLElement {
           ? "Capture Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC-88 ESC)"
           : this.state.systemSlug === "pc98"
             ? "Capture Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC-98 ESC)"
-            : "Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)";
+            : this.state.systemSlug === "dos"
+              ? "Capture PC Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends PC ESC)"
+              : this.state.systemSlug === "fmtowns"
+                ? "Capture FM Towns Keyboard Matrix (Ctrl+Shift+K / Shift+Esc to release; Esc sends FM Towns ESC)"
+                : "Capture Keyboard Matrix (Ctrl+Shift+K / Esc to release)";
     }
 
     const mouseBtn = this.querySelector<HTMLButtonElement>('[data-el="mouse-btn"]');
@@ -381,7 +395,11 @@ export class WmulToolbarElement extends HTMLElement {
                 ? "Lock X68000 Bus Mouse (Pointer Lock)"
                 : this.state.systemSlug === "pc98"
                   ? "Lock PC-98 Bus Mouse (Pointer Lock)"
-                  : "Lock Mouse (Pointer Lock)";
+                  : this.state.systemSlug === "dos"
+                    ? "Lock PS/2 / Serial Mouse (Pointer Lock)"
+                    : this.state.systemSlug === "fmtowns"
+                      ? "Lock FM Towns Bus Mouse (Pointer Lock)"
+                      : "Lock Mouse (Pointer Lock)";
     }
 
     const isNds = this.state.systemSlug === "nds";

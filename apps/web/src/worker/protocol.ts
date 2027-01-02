@@ -16,6 +16,15 @@ import type {
   DcRegion,
   DcRuntimeConfig,
   DcVideoOptions,
+  DosCowStats,
+  DosJitStats,
+  DosMachineProfile,
+  DosRuntimeConfig,
+  FmTownsCowStats,
+  FmTownsJitStats,
+  FmTownsMachineProfile,
+  FmTownsRuntimeConfig,
+  FmTownsScanlineMode,
   FrameStats,
   GbDmgPaletteColors,
   GbDmgPalettePreset,
@@ -24,6 +33,10 @@ import type {
   GbaRuntimeConfig,
   GbaVideoOptions,
   InterlaceField,
+  McdPadMode,
+  McdRegion,
+  McdRuntimeConfig,
+  McdVideoOptions,
   MdPadMode,
   MdRegion,
   MdRuntimeConfig,
@@ -290,6 +303,79 @@ export type MainToWorkerMessage =
   | { type: "set-vb-eye-select"; eyeSelect: VbEyeSelect }
   | { type: "set-vb-anaglyph-ghosting"; anaglyphGhosting: number }
   | { type: "set-vb-parallax-scale"; parallaxScale: number }
+  | { type: "set-dos-config"; config: DosRuntimeConfig }
+  | { type: "set-dos-profile"; profile: DosMachineProfile; ramMb?: number }
+  | { type: "set-dos-video-options"; cgaComposite: boolean }
+  | { type: "set-dos-wasm-jit"; enabled: boolean }
+  | { type: "dos-import-cow-overlay"; slotId: number; bytes: Uint8Array }
+  | { type: "dos-reset-cow-overlay"; slotId: number; imageName?: string }
+  | { type: "set-dos-telemetry-active"; active: boolean }
+  | {
+      type: "dos-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
+  | {
+      type: "mount-dos-cue";
+      cueName: string;
+      cueText: string;
+      tracks: ReadonlyArray<{
+        readonly name: string;
+        readonly file?: File;
+        readonly bytes?: Uint8Array;
+      }>;
+      swap?: boolean;
+    }
+  | { type: "set-fmtowns-config"; config: FmTownsRuntimeConfig }
+  | { type: "set-fmtowns-profile"; profile: FmTownsMachineProfile; ramMb?: number }
+  | { type: "set-fmtowns-video-options"; scanlineMode: FmTownsScanlineMode }
+  | { type: "set-fmtowns-wasm-jit"; enabled: boolean }
+  | { type: "fmtowns-import-cow-overlay"; slotId: number; bytes: Uint8Array }
+  | { type: "fmtowns-reset-cow-overlay"; slotId: number; imageName?: string }
+  | { type: "set-fmtowns-telemetry-active"; active: boolean }
+  | {
+      type: "fmtowns-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
+  | {
+      type: "mount-fmtowns-cue";
+      cueName: string;
+      cueText: string;
+      tracks: ReadonlyArray<{
+        readonly name: string;
+        readonly file?: File;
+        readonly bytes?: Uint8Array;
+      }>;
+      swap?: boolean;
+    }
+  | { type: "set-mcd-config"; config: McdRuntimeConfig }
+  | { type: "set-mcd-region"; region: McdRegion }
+  | { type: "set-mcd-pad-mode"; mode: McdPadMode }
+  | { type: "set-mcd-video-options"; options: McdVideoOptions }
+  | { type: "set-mcd-bram-cart-enabled"; enabled: boolean }
+  | {
+      type: "mcd-swap-disc";
+      name: string;
+      file?: File;
+      bytes?: Uint8Array;
+      pinnedKey?: string;
+    }
+  | {
+      type: "mount-mcd-cue";
+      cueName: string;
+      cueText: string;
+      tracks: ReadonlyArray<{
+        readonly name: string;
+        readonly file?: File;
+        readonly bytes?: Uint8Array;
+      }>;
+      swap?: boolean;
+    }
   | { type: "psp-utility-response"; response: PspUtilityDialogResponse }
   | {
       type: "psp-mpeg-submit";
@@ -373,6 +459,13 @@ export type WorkerToMainMessage =
       wsConfig?: WsRuntimeConfig;
       ngpConfig?: NgpRuntimeConfig;
       vbConfig?: VbRuntimeConfig;
+      dosConfig?: DosRuntimeConfig;
+      dosCowStats?: DosCowStats | null;
+      dosJitStats?: DosJitStats | null;
+      fmtownsConfig?: FmTownsRuntimeConfig;
+      fmtownsCowStats?: FmTownsCowStats | null;
+      fmtownsJitStats?: FmTownsJitStats | null;
+      mcdConfig?: McdRuntimeConfig;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -413,6 +506,10 @@ export type WorkerToMainMessage =
       pspUtilityDialog?: PspUtilityDialogRequest;
       pc98CowStats?: Pc98CowStats | null;
       pc98JitStats?: Pc98JitStats | null;
+      dosCowStats?: DosCowStats | null;
+      dosJitStats?: DosJitStats | null;
+      fmtownsCowStats?: FmTownsCowStats | null;
+      fmtownsJitStats?: FmTownsJitStats | null;
     }
   | { type: "step-skipped"; rewindStats?: RewindStats }
   | { type: "shader-result"; result: ShaderApplyResult }
@@ -854,6 +951,100 @@ export type WorkerToMainMessage =
   | {
       type: "vb-parallax-scale-updated";
       parallaxScale: number;
+    }
+  | {
+      type: "dos-config-updated";
+      config: DosRuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "dos-video-options-updated";
+      cgaComposite: boolean;
+    }
+  | {
+      type: "dos-wasm-jit-updated";
+      enabled: boolean;
+    }
+  | {
+      type: "dos-cow-stats";
+      stats: DosCowStats;
+    }
+  | {
+      type: "dos-jit-stats";
+      stats: DosJitStats;
+    }
+  | {
+      type: "dos-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
+    }
+  | {
+      type: "fmtowns-config-updated";
+      config: FmTownsRuntimeConfig;
+      displayName: string;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+      rewindStats?: RewindStats;
+    }
+  | {
+      type: "fmtowns-video-options-updated";
+      scanlineMode: FmTownsScanlineMode;
+    }
+  | {
+      type: "fmtowns-wasm-jit-updated";
+      enabled: boolean;
+    }
+  | {
+      type: "fmtowns-cow-stats";
+      stats: FmTownsCowStats;
+    }
+  | {
+      type: "fmtowns-jit-stats";
+      stats: FmTownsJitStats;
+    }
+  | {
+      type: "fmtowns-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
+    }
+  | {
+      type: "mcd-config-updated";
+      config: McdRuntimeConfig;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "mcd-region-updated";
+      region: McdRegion;
+      nativeFpsNum: number;
+      nativeFpsDen: number;
+    }
+  | {
+      type: "mcd-pad-mode-updated";
+      mode: McdPadMode;
+    }
+  | {
+      type: "mcd-video-options-updated";
+      options: McdVideoOptions;
+    }
+  | {
+      type: "mcd-bram-cart-updated";
+      enabled: boolean;
+      recommendedRewindStride: number;
+    }
+  | {
+      type: "mcd-disc-swapped";
+      name: string;
+      backing: "memory" | "file-reader-sync" | "opfs-sync-handle";
+      byteLength: number;
     }
   | {
       type: "psp-utility-dialog";

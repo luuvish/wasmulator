@@ -4,6 +4,9 @@
 
 import {
   DEFAULT_PC98_RUNTIME_CONFIG,
+  DOS_MEDIA_SLOT,
+  FMTOWNS_MEDIA_SLOT,
+  MCD_MEDIA_SLOT,
   PC98_MEDIA_SLOT,
   PCE_MEDIA_SLOT,
   X68K_MEDIA_SLOT,
@@ -98,7 +101,9 @@ export function shouldOpenPinnedBlockDeviceWritable(
 ): boolean {
   if (
     (systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
-    (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0)
+    (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+    (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0)
   ) {
     return false;
   }
@@ -120,7 +125,15 @@ export function resolveActiveMediaBackingAfterEject(
     (systemSlug === "pce" && ejectedSlotId === PCE_MEDIA_SLOT.CDROM_DISC) ||
     (systemSlug === "x68k" && ejectedSlotId === X68K_MEDIA_SLOT.HDD0) ||
     (systemSlug === "pc98" &&
-      (ejectedSlotId === PC98_MEDIA_SLOT.HDD0 || ejectedSlotId === PC98_MEDIA_SLOT.CDROM));
+      (ejectedSlotId === PC98_MEDIA_SLOT.HDD0 || ejectedSlotId === PC98_MEDIA_SLOT.CDROM)) ||
+    (systemSlug === "dos" &&
+      (ejectedSlotId === DOS_MEDIA_SLOT.HDD_C ||
+        ejectedSlotId === DOS_MEDIA_SLOT.CDROM ||
+        ejectedSlotId === DOS_MEDIA_SLOT.EXEC)) ||
+    (systemSlug === "fmtowns" &&
+      (ejectedSlotId === FMTOWNS_MEDIA_SLOT.CDROM ||
+        ejectedSlotId === FMTOWNS_MEDIA_SLOT.HDD0)) ||
+    (systemSlug === "mcd" && ejectedSlotId === MCD_MEDIA_SLOT.DISC);
   if (!affectsPrimaryBacking) {
     return currentBacking;
   }
@@ -138,6 +151,24 @@ export function resolveActiveMediaBackingAfterEject(
       blockStorage.get(PC98_MEDIA_SLOT.CDROM)?.kind ??
       blockStorage.get(PC98_MEDIA_SLOT.FDD1)?.kind
     );
+  }
+  if (systemSlug === "dos") {
+    return (
+      blockStorage.get(DOS_MEDIA_SLOT.HDD_C)?.kind ??
+      blockStorage.get(DOS_MEDIA_SLOT.CDROM)?.kind ??
+      blockStorage.get(DOS_MEDIA_SLOT.EXEC)?.kind ??
+      blockStorage.get(DOS_MEDIA_SLOT.FDD_B)?.kind
+    );
+  }
+  if (systemSlug === "fmtowns") {
+    return (
+      blockStorage.get(FMTOWNS_MEDIA_SLOT.HDD0)?.kind ??
+      blockStorage.get(FMTOWNS_MEDIA_SLOT.FDD0)?.kind ??
+      blockStorage.get(FMTOWNS_MEDIA_SLOT.FDD1)?.kind
+    );
+  }
+  if (systemSlug === "mcd") {
+    return blockStorage.get(MCD_MEDIA_SLOT.DISC)?.kind;
   }
   return undefined;
 }

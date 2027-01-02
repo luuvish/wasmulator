@@ -6,6 +6,12 @@ import {
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
+  DOS_FIRMWARE_KEYS,
+  DOS_FIRMWARE_SIZES,
+  FMTOWNS_FIRMWARE_KEYS,
+  FMTOWNS_FIRMWARE_SIZES,
+  MCD_BIOS_SIZE_BYTES,
+  MCD_FIRMWARE_KEYS,
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_FIRMWARE_KEYS,
   NGP_BIOS_SIZE_BYTES,
@@ -27,6 +33,9 @@ import {
 import {
   classifyFirmwareSlotStatus,
   getDcFirmwareSlotHint,
+  getDosFirmwareSlotHint,
+  getFmTownsFirmwareSlotHint,
+  getMcdFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
   getNgpFirmwareSlotHint,
   getPc88FirmwareSlotHint,
@@ -35,6 +44,9 @@ import {
   getSega32xFirmwareSlotHint,
   getWsFirmwareSlotHint,
   validateDcFirmwareBytes,
+  validateDosFirmwareBytes,
+  validateFmTownsFirmwareBytes,
+  validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
@@ -49,7 +61,14 @@ export {
   DC_BIOS_SIZE_BYTES,
   DC_FIRMWARE_KEYS,
   DC_FLASH_SIZE_BYTES,
+  DOS_FIRMWARE_KEYS,
+  DOS_FIRMWARE_SIZES,
+  FMTOWNS_FIRMWARE_KEYS,
+  FMTOWNS_FIRMWARE_SIZES,
   getDcFirmwareSlotHint,
+  getDosFirmwareSlotHint,
+  getFmTownsFirmwareSlotHint,
+  getMcdFirmwareSlotHint,
   getNeoGeoFirmwareSlotHint,
   getNgpFirmwareSlotHint,
   getPc88FirmwareSlotHint,
@@ -57,6 +76,8 @@ export {
   getSaturnFirmwareSlotHint,
   getSega32xFirmwareSlotHint,
   getWsFirmwareSlotHint,
+  MCD_BIOS_SIZE_BYTES,
+  MCD_FIRMWARE_KEYS,
   NEOGEO_BIOS_SIZE_BYTES,
   NEOGEO_FIRMWARE_KEYS,
   NGP_BIOS_SIZE_BYTES,
@@ -70,6 +91,9 @@ export {
   SEGA32X_BOOT_S_SIZE_BYTES,
   SEGA32X_FIRMWARE_KEYS,
   validateDcFirmwareBytes,
+  validateDosFirmwareBytes,
+  validateFmTownsFirmwareBytes,
+  validateMcdFirmwareBytes,
   validateNeoGeoFirmwareBytes,
   validateNgpFirmwareBytes,
   validatePc88FirmwareBytes,
@@ -167,6 +191,15 @@ export function getFirmwareSlotSizeHint(
   }
   if (systemSlug === "ngp") {
     return getNgpFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "dos") {
+    return getDosFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "fmtowns") {
+    return getFmTownsFirmwareSlotHint(slotKey);
+  }
+  if (systemSlug === "mcd") {
+    return getMcdFirmwareSlotHint(slotKey);
   }
   return undefined;
 }
@@ -527,6 +560,229 @@ export function formatNgpFirmwareStatus(
     badgeText: NGP_HLE_BIOS_BADGE,
     noticeText:
       "Clean-Room HLE NGP BIOS implements System Vector Table syscalls, Flash write/erase, RTC, and embedded 8×8 font out of the box (zero proprietary BIOS shipped). Optional local 64 KiB ngp-bios stays strictly in OPFS.",
+    loadedKeys,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 19: MS-DOS, FM Towns, and Sega Mega-CD BYO Firmware Registries
+// ---------------------------------------------------------------------------
+
+export const DOS_HLE_BIOS_BADGE =
+  "Clean-Room HLE PC BIOS & DOS Kernel Active (INT 10h–21h / EMS / XMS / DPMI / MSCDEX + CP437 Font)";
+
+export interface DosFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getDosFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "dos-bios",
+      label: "PC/AT System BIOS ROM (64 KiB / 128 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: DOS_FIRMWARE_SIZES.BIOS_64K,
+      category: "bios",
+    },
+    {
+      slotId: 1,
+      key: "dos-vgabios",
+      label: "VGA / VBE Video BIOS ROM (32 KiB / 64 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: DOS_FIRMWARE_SIZES.VGABIOS_32K,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatDosFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): DosFirmwareStatusSummary {
+  const loadedKeys = DOS_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: DOS_HLE_BIOS_BADGE,
+      noticeText:
+        "Clean-Room HLE PC BIOS & DOS Kernel (INT 10h/13h/15h/16h/21h, INT 33h mouse, EMS/XMS/DPMI/MSCDEX) + embedded permissive CP437 bitmap font run standalone .exe/.com, floppies, HDDs, and CD-ROMs out of the box (zero proprietary ROMs shipped). Optional local BYO dos-bios & dos-vgabios stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === DOS_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO MS-DOS BIOS & VGA BIOS Loaded (${loadedKeys.length}/${DOS_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO PC/AT System BIOS and VGA BIOS are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE PC BIOS & DOS Kernel.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO MS-DOS BIOS Loaded (${loadedKeys.length}/${DOS_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slot`,
+    noticeText:
+      "Optional local BYO dos-bios / dos-vgabios override HLE cleanly per slot while unpopulated slots continue running Clean-Room HLE PC BIOS & CP437 font.",
+    loadedKeys,
+  };
+}
+
+export const FMTOWNS_HLE_BIOS_BADGE =
+  "Clean-Room HLE Towns BIOS & Towns OS Boot Stub Active (Embedded JIS Kanji Font)";
+
+export interface FmTownsFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getFmTownsFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "fmtowns-sys",
+      label: "FM Towns System Boot ROM (256 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.SYS,
+      category: "bios",
+    },
+    {
+      slotId: 1,
+      key: "fmtowns-dos",
+      label: "FM Towns DOS / OS ROM (512 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.DOS,
+      category: "bios",
+    },
+    {
+      slotId: 2,
+      key: "fmtowns-f20",
+      label: "FM Towns 20-dot Kanji Font ROM (512 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.F20,
+      category: "extension",
+    },
+    {
+      slotId: 3,
+      key: "fmtowns-fnt",
+      label: "FM Towns 16-dot Kanji Font ROM (256 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: FMTOWNS_FIRMWARE_SIZES.FNT,
+      category: "extension",
+    },
+  ];
+}
+
+export function formatFmTownsFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): FmTownsFirmwareStatusSummary {
+  const loadedKeys = FMTOWNS_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: FMTOWNS_HLE_BIOS_BADGE,
+      noticeText:
+        "Clean-Room HLE Towns BIOS / Towns OS IPL boot stub ($FFFC0000+) + embedded permissive JIS Kanji font run out of the box with zero proprietary ROMs. Optional local BYO fmtowns-sys, fmtowns-dos, fmtowns-f20 & fmtowns-fnt stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === FMTOWNS_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO FM Towns ROMs Loaded (${loadedKeys.length}/${FMTOWNS_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO FM Towns System, DOS, 20-dot Font, and 16-dot Font ROMs are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO FM Towns ROMs Loaded (${loadedKeys.length}/${FMTOWNS_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for remaining slots`,
+    noticeText:
+      "Optional local BYO FM Towns ROMs override HLE cleanly per slot while unpopulated slots continue running Clean-Room HLE Towns BIOS + embedded JIS font.",
+    loadedKeys,
+  };
+}
+
+export const MCD_HLE_BIOS_BADGE =
+  "Clean-Room HLE Mega-CD Boot Stub Active (_CDBIOS / _CDBOOT / BRAM)";
+
+export interface McdFirmwareStatusSummary {
+  readonly mode: "hle" | "byo-partial" | "byo-all";
+  readonly badgeText: string;
+  readonly noticeText: string;
+  readonly loadedKeys: readonly string[];
+}
+
+export function getMcdFirmwareSlots(): readonly FirmwareSlotDescriptor[] {
+  return [
+    {
+      slotId: 0,
+      key: "mcd-bios-jp",
+      label: "Mega-CD Japan BIOS ROM (128 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+    {
+      slotId: 1,
+      key: "mcd-bios-us",
+      label: "Sega CD USA BIOS ROM (128 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+    {
+      slotId: 2,
+      key: "mcd-bios-eu",
+      label: "Mega-CD Europe BIOS ROM (128 KiB, optional BYO)",
+      required: false,
+      hleAvailable: true,
+      expectedSizeBytes: MCD_BIOS_SIZE_BYTES,
+      category: "bios",
+    },
+  ];
+}
+
+export function formatMcdFirmwareStatus(
+  installedFirmwareKeys: ReadonlySet<string>,
+): McdFirmwareStatusSummary {
+  const loadedKeys = MCD_FIRMWARE_KEYS.filter((k) => installedFirmwareKeys.has(k));
+  if (loadedKeys.length === 0) {
+    return {
+      mode: "hle",
+      badgeText: MCD_HLE_BIOS_BADGE,
+      noticeText:
+        "Clean-Room HLE Mega-CD boot stub handles IP/SP disc bootstrap, PRG-RAM/Word RAM setup, and _CDBIOS/_CDBOOT/BRAM entry points out of the box (zero proprietary BIOS shipped). Optional local BYO mcd-bios-jp / mcd-bios-us / mcd-bios-eu (128 KiB each) stay strictly in OPFS.",
+      loadedKeys,
+    };
+  }
+  if (loadedKeys.length === MCD_FIRMWARE_KEYS.length) {
+    return {
+      mode: "byo-all",
+      badgeText: `BYO Mega-CD BIOS ROMs Loaded (${loadedKeys.length}/${MCD_FIRMWARE_KEYS.length})`,
+      noticeText:
+        "Local BYO Mega-CD JP, US, and EU BIOS ROMs (128 KiB each) are active in OPFS (strictly local, never uploaded). Clear slots below to return to Clean-Room HLE Boot Stub.",
+      loadedKeys,
+    };
+  }
+  return {
+    mode: "byo-partial",
+    badgeText: `BYO Mega-CD BIOS Loaded (${loadedKeys.length}/${MCD_FIRMWARE_KEYS.length}) · Clean-Room HLE Active for other regions`,
+    noticeText:
+      "Optional local BYO Mega-CD BIOS images auto-select by disc region or profile while unpopulated regions continue running Clean-Room HLE Boot Stub.",
     loadedKeys,
   };
 }
