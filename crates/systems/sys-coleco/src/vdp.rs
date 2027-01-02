@@ -71,6 +71,8 @@ pub struct Tms9918aState {
     pub frame_count: u64,
     pub region: ColecoRegion,
     pub border_colors: Vec<u8>,
+    pub next_top_border: [u8; COLECO_OVERSCAN_TOP as usize],
+    pub has_next_top_border: bool,
 }
 
 /// Complete scanline / mid-line catch-up TI TMS9918A VDP.
@@ -102,6 +104,10 @@ pub struct Tms9918a {
     pub fb_active: Vec<u8>,
     /// Per-scanline backdrop color (`0..=15`) across all `216` overscan rows (`12 top + 192 active + 12 bottom`).
     pub border_colors: [u8; COLECO_OVERSCAN_HEIGHT as usize],
+    /// Staged top-overscan border colors captured during the final 12 VBlank lines of the preceding frame.
+    next_top_border: [u8; COLECO_OVERSCAN_TOP as usize],
+    /// True once `next_top_border` has been populated by a preceding frame's VBlank lines.
+    has_next_top_border: bool,
 }
 
 impl Tms9918a {
@@ -126,6 +132,8 @@ impl Tms9918a {
             present_video: true,
             fb_active: vec![0u8; VDP_ACTIVE_PIXELS],
             border_colors: [0u8; COLECO_OVERSCAN_HEIGHT as usize],
+            next_top_border: [0u8; COLECO_OVERSCAN_TOP as usize],
+            has_next_top_border: false,
         }
     }
 
@@ -149,6 +157,15 @@ impl Tms9918a {
         self.line_sprites.fill(0);
         self.fb_active.fill(0);
         self.border_colors.fill(0);
+        self.next_top_border.fill(0);
+        self.has_next_top_border = false;
+    }
+
+    /// Returns `true` when undocumented `M1 && M3` bits are both set (`R1 & 0x18 == 0x18`),
+    /// which blanks active video output and suppresses sprites on real TMS9918A silicon.
+    #[inline]
+    pub const fn is_undocumented_blank(&self) -> bool {
+        (self.regs[1] & 0x18) == 0x18
     }
 
     /// Decodes the active [`TmsMode`] from `R0` bit 1 (`M2`) and `R1` bits 4,3 (`M1`, `M3`).
@@ -266,11 +283,12 @@ impl Tms9918a {
         self.addr_reg = (self.addr_reg + 1) & 0x3FFF;
     }
 
-    /// Reads the VDP Status Register (`$BF` / odd `$A1..$BF`), clearing `F`, `5S`, `C`, and control latch.
+    /// Reads the VDP Status Register (`$BF` / odd `$A1..$BF`), clearing `F`, `5S`, `C`, and control
+    /// latch while preserving bits `4..0` (5th/last sprite index) per authentic TMS9918A hardware.
     pub fn read_status(&mut self) -> u8 {
         self.ctrl_latch = false;
         let out = self.status;
-        self.status = 0;
+        self.status &= 0x1F;
         out
     }
 
@@ -281,10 +299,13 @@ impl Tms9918a {
     }
 
     /// Writes the VDP Control Port (`$BF` / odd `$A1..$BF`) with 2-byte latch and mid-line catch-up.
+    ///
+    /// Authentic TI TMS9918A behavior: Byte 1 latches into the temporary byte buffer without
+    /// modifying `addr_reg`; Byte 2 updates `addr_reg` ONLY on `code == 0 | 1` (preserving the
+    /// active VRAM pointer across register writes `code == 2` and ignoring `code == 3`).
     pub fn write_control(&mut self, val: u8) {
         if !self.ctrl_latch {
             self.ctrl_latch_byte = val;
-            self.addr_reg = (self.addr_reg & 0x3F00) | u16::from(val);
             self.ctrl_latch = true;
         } else {
             self.ctrl_latch = false;
@@ -310,9 +331,7 @@ impl Tms9918a {
                     self.regs[reg] = self.ctrl_latch_byte;
                 }
                 _ => {
-                    // Code 3 behaves like register write / undefined on TMS9918A; update addr safely.
-                    self.addr_reg =
-                        (u16::from(val & 0x3F) << 8) | u16::from(self.ctrl_latch_byte);
+                    // Code 3 is ignored on real TI TMS9918A (preserves active `addr_reg` & regs).
                 }
             }
         }
@@ -328,6 +347,8 @@ impl Tms9918a {
     /// Direct VRAM write helper used by Clean-Room HLE OS7 BIOS (`FILL_VRAM`, `WRITE_VRAM`, `LOAD_ASCII`).
     #[inline]
     pub fn write_vram_byte(&mut self, addr: u16, val: u8) {
+        self.catch_up_midline();
+        self.ctrl_latch = false;
         self.vram[usize::from(addr & 0x3FFF)] = val;
     }
 
@@ -381,6 +402,16 @@ impl Tms9918a {
 
         if y < COLECO_ACTIVE_HEIGHT {
             let uy = usize::from(y);
+            if uy == 0 {
+                // Commit top overscan rows captured during the preceding frame's final 12 VBlank
+                // lines so the presented frame's top border matches its own pre-line-0 R7.
+                let top = usize::from(COLECO_OVERSCAN_TOP);
+                if self.has_next_top_border {
+                    self.border_colors[..top].copy_from_slice(&self.next_top_border);
+                } else {
+                    self.border_colors[..top].fill(bd);
+                }
+            }
             self.border_colors[usize::from(COLECO_OVERSCAN_TOP) + uy] = bd;
 
             // Always evaluate hardware sprites on active lines so 5th-sprite & collision flags are exact
@@ -393,16 +424,19 @@ impl Tms9918a {
             }
         } else if y < COLECO_ACTIVE_HEIGHT + 12 {
             // Bottom overscan border (12 scanlines below active display).
-            let bottom_idx =
-                usize::from(COLECO_OVERSCAN_TOP) + usize::from(COLECO_ACTIVE_HEIGHT) + usize::from(y - COLECO_ACTIVE_HEIGHT);
+            let bottom_idx = usize::from(COLECO_OVERSCAN_TOP)
+                + usize::from(COLECO_ACTIVE_HEIGHT)
+                + usize::from(y - COLECO_ACTIVE_HEIGHT);
             if bottom_idx < self.border_colors.len() {
                 self.border_colors[bottom_idx] = bd;
             }
         } else if y >= total_lines.saturating_sub(COLECO_OVERSCAN_TOP) {
-            // Top overscan border (final 12 scanlines preceding active line 0).
+            // Stage top overscan border for the NEXT frame (do not overwrite current frame's
+            // `border_colors[0..12]` before `present_video` displays this frame!).
             let top_idx = usize::from(y - (total_lines - COLECO_OVERSCAN_TOP));
-            if top_idx < usize::from(COLECO_OVERSCAN_TOP) {
-                self.border_colors[top_idx] = bd;
+            if top_idx < self.next_top_border.len() {
+                self.next_top_border[top_idx] = bd;
+                self.has_next_top_border = true;
             }
         }
 
@@ -429,8 +463,12 @@ impl Tms9918a {
         self.line_sprites_eval = true;
         self.line_sprites.fill(0);
 
-        // Display blanked (`R1` bit 6 == 0) or Text mode (`M1 == 1`): sprites suppressed.
-        if !self.display_enabled() || matches!(self.mode(), TmsMode::Text) {
+        // Display blanked (`R1` bit 6 == 0), Text mode (`M1 == 1`), or undocumented `M1 && M3`:
+        // sprites are suppressed.
+        if !self.display_enabled()
+            || self.is_undocumented_blank()
+            || matches!(self.mode(), TmsMode::Text)
+        {
             return;
         }
 
@@ -440,6 +478,10 @@ impl Tms9918a {
         let mag = self.sprites_magnified();
         let base_dim: u8 = if size16 { 16 } else { 8 };
         let eff_dim: u8 = if mag { base_dim * 2 } else { base_dim };
+        // Authentic TMS9918A Graphics II `R4 & 0x03 != 0x03` 8-sprite cloning quirk:
+        // SAT indices wrap modulo 8 across the 32 sprite slots.
+        let g2_clone_8 =
+            matches!(self.mode(), TmsMode::Graphics2) && (self.regs[4] & 0x03) != 0x03;
 
         let mut active_indices = [0u8; 32];
         let mut active_rows = [0u8; 32];
@@ -449,8 +491,9 @@ impl Tms9918a {
         let mut last_idx = 0u8;
 
         for i in 0..32usize {
+            let sat_idx = if g2_clone_8 { i & 7 } else { i };
             last_idx = i as u8;
-            let y_raw = self.vram[(sat_base + i * 4) & 0x3FFF];
+            let y_raw = self.vram[(sat_base + sat_idx * 4) & 0x3FFF];
             if y_raw == 0xD0 {
                 break;
             }
@@ -462,7 +505,7 @@ impl Tms9918a {
                     overflow_recorded = true;
                 }
                 if active_count < max_draw {
-                    active_indices[active_count] = i as u8;
+                    active_indices[active_count] = sat_idx as u8;
                     active_rows[active_count] = if mag { diff >> 1 } else { diff };
                     active_count += 1;
                 } else {
@@ -475,7 +518,9 @@ impl Tms9918a {
         }
 
         // Rasterize sprites in ascending index order (lower index = higher priority).
-        // `occupied` tracks hardware collision across the first 4 sprites (even color 0!).
+        // `occupied` tracks hardware collision strictly across the first 4 sprites (even color 0!),
+        // kept separate from visual priority so transparent (`color == 0`) sprites never mask
+        // lower-priority visible sprites behind them.
         let mut occupied = [false; 256];
         let dim = i32::from(eff_dim);
         for s in 0..active_count {
@@ -510,15 +555,15 @@ impl Tms9918a {
                 };
                 if ((bit_byte >> (7 - (src_x & 7))) & 1) != 0 {
                     let ux = screen_x as usize;
-                    if occupied[ux] {
-                        if s < 4 {
+                    if s < 4 {
+                        if occupied[ux] {
                             self.status |= 0x20; // Hardware TMS9918A collision latch
+                        } else {
+                            occupied[ux] = true;
                         }
-                    } else {
-                        occupied[ux] = true;
-                        if color != 0 {
-                            self.line_sprites[ux] = color;
-                        }
+                    }
+                    if color != 0 && self.line_sprites[ux] == 0 {
+                        self.line_sprites[ux] = color;
                     }
                 }
             }
@@ -536,7 +581,7 @@ impl Tms9918a {
         let row_base = y * 256;
         let bd = self.backdrop_color();
 
-        if !self.display_enabled() {
+        if !self.display_enabled() || self.is_undocumented_blank() {
             self.fb_active[row_base + x0..row_base + x1].fill(bd);
             return;
         }
@@ -803,6 +848,8 @@ impl Tms9918a {
             frame_count: self.frame_count,
             region: self.region,
             border_colors: self.border_colors.to_vec(),
+            next_top_border: self.next_top_border,
+            has_next_top_border: self.has_next_top_border,
         }
     }
 
@@ -828,5 +875,7 @@ impl Tms9918a {
         if state.border_colors.len() == self.border_colors.len() {
             self.border_colors.copy_from_slice(&state.border_colors);
         }
+        self.next_top_border = state.next_top_border;
+        self.has_next_top_border = state.has_next_top_border;
     }
 }

@@ -138,6 +138,12 @@ pub struct Os7SoundChannel {
     pub freq: u16,
     pub atten: u8,
     pub pending_write: bool,
+    pub freq_sweep_step: i8,
+    pub freq_sweep_rate: u8,
+    pub freq_sweep_cnt: u8,
+    pub atten_sweep_step: i8,
+    pub atten_sweep_rate: u8,
+    pub atten_sweep_cnt: u8,
 }
 
 /// Serializable clean-room HLE OS7 BIOS runtime state (included in SaveState `"HLE_OS7"`).
@@ -277,14 +283,14 @@ pub const fn decode_keypad_nibble(nibble: u8) -> u8 {
     }
 }
 
-/// Pop a 16-bit return address from the Z80 stack into `cpu.pc`.
+/// Pop a 16-bit little-endian word from the Z80 stack and advance `SP` by 2.
 #[inline]
-fn pop_ret<B: BusZ80>(cpu: &mut CpuZ80, bus: &mut B) {
+fn pop_u16<B: BusZ80>(cpu: &mut CpuZ80, bus: &mut B) -> u16 {
     let lo = bus.read_mem(cpu.sp);
     cpu.sp = cpu.sp.wrapping_add(1);
     let hi = bus.read_mem(cpu.sp);
     cpu.sp = cpu.sp.wrapping_add(1);
-    cpu.pc = u16::from_le_bytes([lo, hi]);
+    u16::from_le_bytes([lo, hi])
 }
 
 /// Reads a 16-bit LE word from Z80 memory space.
@@ -303,6 +309,13 @@ fn write_u16<B: BusZ80>(bus: &mut B, addr: u16, val: u16) {
     bus.write_mem(addr.wrapping_add(1), hi);
 }
 
+/// Reads a live OS7 VRAM table base address from OS7 RAM `$73F2 + 2 * tid` (`tid` in `0..=4`).
+#[inline]
+fn read_os7_vram_table<H: HleOs7Host>(host: &mut H, tid: usize) -> u16 {
+    let idx = tid.min(4);
+    read_u16(host, os7_ram::VRAM_TABLES_BASE + (idx as u16) * 2)
+}
+
 /// Trait providing HLE OS7 routines direct zero-overhead access to ColecoVision peripherals.
 pub trait HleOs7Host: BusZ80 {
     fn hle_state_mut(&mut self) -> &mut HleOs7State;
@@ -312,7 +325,6 @@ pub trait HleOs7Host: BusZ80 {
     fn vdp_read_vram(&self, addr: u16) -> u8;
     fn audio_write_sn76489(&mut self, val: u8);
     fn audio_silence_sn76489(&mut self);
-    fn take_spinner_deltas(&mut self) -> (i8, i8);
     fn region(&self) -> ColecoRegion;
 }
 
@@ -338,8 +350,11 @@ pub fn maybe_execute_hle_trap<H: HleOs7Host>(cpu: &mut CpuZ80, host: &mut H) -> 
         return None;
     }
     let vec_addr = os7_vec::PLAY_SONGS + (idx as u16) * 3;
+    // Pop caller's return PC first so Pascal (`*P`) vectors can pop their pushed stack parameters
+    // directly and leave `SP` cleanly restored above all arguments before returning to `ret_pc`.
+    let ret_pc = pop_u16(cpu, host);
     execute_os7_vector(vec_addr, cpu, host);
-    pop_ret(cpu, host);
+    cpu.pc = ret_pc;
     Some(24)
 }
 
@@ -432,7 +447,7 @@ fn init_mode_1<H: HleOs7Host>(host: &mut H, enable_display: bool) {
 }
 
 fn upload_clean_room_font<H: HleOs7Host>(host: &mut H) {
-    let pat_base = host.hle_state_mut().vram_tables[2];
+    let pat_base = read_os7_vram_table(host, 2);
     let start = pat_base.wrapping_add(u16::from(FONT_FIRST_ASCII) * 8);
     for (i, glyph) in CLEAN_ROOM_FONT_8X8.iter().enumerate() {
         let base = start.wrapping_add((i as u16) * 8);
@@ -449,17 +464,165 @@ fn write_vram_banner<H: HleOs7Host>(host: &mut H, name_base: u16, row: u16, col:
     }
 }
 
-fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut H) {
+/// Maps an OS7 `*P` Pascal/stack-parameter vector to its register-passing counterpart after
+/// popping all caller-pushed 16-bit arguments off the Z80 stack in authentic Pascal order
+/// (caller pushes arguments left-to-right before `CALL`; popped right-to-left here).
+fn unpack_pascal_args<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut H) -> u16 {
     match vec_addr {
+        os7_vec::ACTIVATEP => {
+            let obj_ptr = pop_u16(cpu, host);
+            cpu.set_hl(obj_ptr);
+            os7_vec::ACTIVATE
+        }
+        os7_vec::PUTOBJP => {
+            let obj_ptr = pop_u16(cpu, host);
+            cpu.set_hl(obj_ptr);
+            os7_vec::PUTOBJ
+        }
+        os7_vec::INIT_TABLEP => {
+            // (table_code, vram_base)
+            let vram_base = pop_u16(cpu, host);
+            let table_code = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.set_hl(vram_base);
+            cpu.a = table_code;
+            os7_vec::INIT_TABLE
+        }
+        os7_vec::GET_VRAMP => {
+            // (table_code, index, ram_dst, count)
+            let count = pop_u16(cpu, host);
+            let ram_dst = pop_u16(cpu, host);
+            let index = pop_u16(cpu, host);
+            let table_code = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.iy = count;
+            cpu.set_hl(ram_dst);
+            cpu.set_de(index);
+            cpu.a = table_code;
+            os7_vec::GET_VRAM
+        }
+        os7_vec::PUT_VRAMP => {
+            // (table_code, index, ram_src, count)
+            let count = pop_u16(cpu, host);
+            let ram_src = pop_u16(cpu, host);
+            let index = pop_u16(cpu, host);
+            let table_code = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.iy = count;
+            cpu.set_hl(ram_src);
+            cpu.set_de(index);
+            cpu.a = table_code;
+            os7_vec::PUT_VRAM
+        }
+        os7_vec::INIT_SPR_ORDERP => {
+            // (count)
+            cpu.a = (pop_u16(cpu, host) & 0xFF) as u8;
+            os7_vec::INIT_SPR_ORDER
+        }
+        os7_vec::WR_SPR_NM_TBLP => {
+            // (count)
+            cpu.a = (pop_u16(cpu, host) & 0xFF) as u8;
+            os7_vec::WR_SPR_NM_TBL
+        }
+        os7_vec::INIT_TIMERP => {
+            // (timer_tbl, timer_data_tbl)
+            let data_tbl = pop_u16(cpu, host);
+            let timer_tbl = pop_u16(cpu, host);
+            cpu.set_de(data_tbl);
+            cpu.set_hl(timer_tbl);
+            os7_vec::INIT_TIMER
+        }
+        os7_vec::FREE_SIGNALP => {
+            // (signal_id)
+            cpu.a = (pop_u16(cpu, host) & 0xFF) as u8;
+            os7_vec::FREE_SIGNAL
+        }
+        os7_vec::REQUEST_SIGNALP => {
+            // (repeat_flag, period)
+            let period = pop_u16(cpu, host);
+            let repeat_flag = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.set_hl(period);
+            cpu.a = repeat_flag;
+            os7_vec::REQUEST_SIGNAL
+        }
+        os7_vec::TEST_SIGNALP => {
+            // (signal_id)
+            cpu.a = (pop_u16(cpu, host) & 0xFF) as u8;
+            os7_vec::TEST_SIGNAL
+        }
+        os7_vec::WRITE_REGISTERP => {
+            // (reg_num, reg_val)
+            let reg_val = (pop_u16(cpu, host) & 0xFF) as u8;
+            let reg_num = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.c = reg_val;
+            cpu.b = reg_num;
+            os7_vec::WRITE_REGISTER
+        }
+        os7_vec::WRITE_VRAMP => {
+            // (vram_dst, ram_src, count)
+            let count = pop_u16(cpu, host);
+            let ram_src = pop_u16(cpu, host);
+            let vram_dst = pop_u16(cpu, host);
+            cpu.set_bc(count);
+            cpu.set_hl(ram_src);
+            cpu.set_de(vram_dst);
+            os7_vec::WRITE_VRAM
+        }
+        os7_vec::READ_VRAMP => {
+            // (vram_src, ram_dst, count)
+            let count = pop_u16(cpu, host);
+            let ram_dst = pop_u16(cpu, host);
+            let vram_src = pop_u16(cpu, host);
+            cpu.set_bc(count);
+            cpu.set_hl(ram_dst);
+            cpu.set_de(vram_src);
+            os7_vec::READ_VRAM
+        }
+        os7_vec::INIT_WRITERP => {
+            // (vram_base, cursor_offset)
+            let cursor = pop_u16(cpu, host);
+            let vram_base = pop_u16(cpu, host);
+            cpu.set_de(cursor);
+            cpu.set_hl(vram_base);
+            os7_vec::INIT_WRITER
+        }
+        os7_vec::SOUND_INITP => {
+            // (max_channels, sound_table_addr)
+            let tbl = pop_u16(cpu, host);
+            let max_ch = (pop_u16(cpu, host) & 0xFF) as u8;
+            cpu.set_hl(tbl);
+            cpu.b = max_ch;
+            os7_vec::SOUND_INIT
+        }
+        os7_vec::PLAY_ITP => {
+            // (song_num)
+            cpu.b = (pop_u16(cpu, host) & 0xFF) as u8;
+            os7_vec::PLAY_IT
+        }
+        other => other,
+    }
+}
+
+/// Stages an 8-byte pattern slice into cartridge header `($8006)` `WORK_BUFFER` if it points to RAM.
+#[inline]
+fn stage_work_buffer<H: HleOs7Host>(host: &mut H, work_buf: u16, bytes: &[u8]) {
+    if (0x2000..=0x7FDF).contains(&work_buf) {
+        for (i, &b) in bytes.iter().enumerate() {
+            host.write_mem(work_buf.wrapping_add(i as u16), b);
+        }
+    }
+}
+
+fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut H) {
+    let resolved = unpack_pascal_args(vec_addr, cpu, host);
+    match resolved {
         os7_vec::TURN_OFF_SOUND => {
             host.audio_silence_sn76489();
             for ch in &mut host.hle_state_mut().sound_channels {
-                ch.active = false;
-                ch.pending_write = false;
-                ch.atten = 0x0F;
+                *ch = Os7SoundChannel {
+                    atten: 0x0F,
+                    ..Os7SoundChannel::default()
+                };
             }
         }
-        os7_vec::WRITE_REGISTER | os7_vec::WRITE_REGISTERP => {
+        os7_vec::WRITE_REGISTER => {
             let reg = cpu.b & 0x07;
             let val = cpu.c;
             host.vdp_write_reg(reg, val);
@@ -484,8 +647,8 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 addr = (addr.wrapping_add(1)) & 0x3FFF;
             }
         }
-        os7_vec::WRITE_VRAM | os7_vec::WRITE_VRAMP => {
-            // HL = RAM src, DE = VRAM dst, BC = byte count.
+        os7_vec::WRITE_VRAM => {
+            // Authentic OS7: HL = RAM src, DE = VRAM dst, BC = byte count.
             let mut src = cpu.hl();
             let mut dst = cpu.de();
             let count = cpu.bc();
@@ -496,10 +659,10 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 dst = (dst.wrapping_add(1)) & 0x3FFF;
             }
         }
-        os7_vec::READ_VRAM | os7_vec::READ_VRAMP => {
-            // HL = VRAM src, DE = RAM dst, BC = byte count.
-            let mut src = cpu.hl();
-            let mut dst = cpu.de();
+        os7_vec::READ_VRAM => {
+            // Authentic OS7: DE = VRAM src, HL = RAM dst, BC = byte count (same DE=VRAM convention as WRITE_VRAM).
+            let mut src = cpu.de();
+            let mut dst = cpu.hl();
             let count = cpu.bc();
             for _ in 0..count {
                 let b = host.vdp_read_vram(src);
@@ -514,15 +677,25 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
         os7_vec::LOAD_ASCII => {
             upload_clean_room_font(host);
         }
-        os7_vec::INIT_TABLE | os7_vec::INIT_TABLEP => {
+        os7_vec::INIT_TABLE => {
+            // Authentic OS7: A = table_id (0..=4), HL = VRAM base.
+            // Updates live OS7 RAM `$73F2 + 2*A` AND programs matching TMS9918A VDP register.
             let tid = usize::from(cpu.a);
             let base = cpu.hl();
             if tid < 5 {
                 host.hle_state_mut().vram_tables[tid] = base;
                 write_u16(host, os7_ram::VRAM_TABLES_BASE + (tid as u16) * 2, base);
+                let (vdp_reg, vdp_val) = match tid {
+                    0 => (6u8, ((base >> 11) & 0x07) as u8),
+                    1 => (5u8, ((base >> 7) & 0x7F) as u8),
+                    2 => (4u8, ((base >> 11) & 0x07) as u8),
+                    3 => (2u8, ((base >> 10) & 0x0F) as u8),
+                    _ => (3u8, ((base >> 6) & 0xFF) as u8),
+                };
+                host.vdp_write_reg(vdp_reg, vdp_val);
             }
         }
-        os7_vec::PUT_VRAM | os7_vec::PUT_VRAMP => {
+        os7_vec::PUT_VRAM => {
             // A = table_id (0..=4), DE = first item index, HL = RAM src, IY = item count.
             let tid = usize::from(cpu.a).min(4);
             let stride: u16 = match tid {
@@ -530,7 +703,7 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 1 => 4,     // Sprite attr (4 bytes/item)
                 _ => 1,     // Name table / Color table (1 byte/item)
             };
-            let base = host.hle_state_mut().vram_tables[tid];
+            let base = read_os7_vram_table(host, tid);
             let mut dst = base.wrapping_add(cpu.de().wrapping_mul(stride));
             let mut src = cpu.hl();
             let bytes = cpu.iy.wrapping_mul(stride);
@@ -541,14 +714,15 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 dst = (dst.wrapping_add(1)) & 0x3FFF;
             }
         }
-        os7_vec::GET_VRAM | os7_vec::GET_VRAMP => {
+        os7_vec::GET_VRAM => {
+            // A = table_id (0..=4), DE = first item index, HL = RAM dst, IY = item count.
             let tid = usize::from(cpu.a).min(4);
             let stride: u16 = match tid {
                 0 | 2 => 8,
                 1 => 4,
                 _ => 1,
             };
-            let base = host.hle_state_mut().vram_tables[tid];
+            let base = read_os7_vram_table(host, tid);
             let mut src = base.wrapping_add(cpu.de().wrapping_mul(stride));
             let mut dst = cpu.hl();
             let bytes = cpu.iy.wrapping_mul(stride);
@@ -560,16 +734,24 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             }
         }
         os7_vec::REFLECT_VERTICAL => {
-            // Reverse 8-byte pattern rows in VRAM from HL to DE for BC patterns.
-            let count = cpu.bc().max(1);
-            let mut src = cpu.hl();
-            let mut dst = cpu.de();
+            // Authentic OS7: A = table_id (0=SprPat, 2=PatGen, 4=Color), DE = src pattern index,
+            // HL = dst pattern index, BC = count; stages through WORK_BUFFER `($8006)`.
+            let base = read_os7_vram_table(host, usize::from(cpu.a));
+            let work_buf = read_u16(host, 0x8006);
+            let count = cpu.bc();
+            let mut src = base.wrapping_add(cpu.de().wrapping_mul(8));
+            let mut dst = base.wrapping_add(cpu.hl().wrapping_mul(8));
             for _ in 0..count {
                 let mut tmp = [0u8; 8];
                 for (i, slot) in tmp.iter_mut().enumerate() {
                     *slot = host.vdp_read_vram(src.wrapping_add(i as u16));
                 }
+                let mut out = [0u8; 8];
                 for (i, &b) in tmp.iter().rev().enumerate() {
+                    out[i] = b;
+                }
+                stage_work_buffer(host, work_buf, &out);
+                for (i, &b) in out.iter().enumerate() {
                     host.vdp_write_vram(dst.wrapping_add(i as u16), b);
                 }
                 src = src.wrapping_add(8);
@@ -577,22 +759,32 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             }
         }
         os7_vec::REFLECT_HORIZONTAL => {
-            // Bit-reverse each byte in 8-byte pattern(s) from HL to DE for BC patterns.
-            let count = cpu.bc().max(1);
-            let mut src = cpu.hl();
-            let mut dst = cpu.de();
-            for _ in 0..(count.saturating_mul(8)) {
-                let b = host.vdp_read_vram(src).reverse_bits();
-                host.vdp_write_vram(dst, b);
-                src = src.wrapping_add(1);
-                dst = dst.wrapping_add(1);
+            // Authentic OS7: A = table_id, DE = src pattern index, HL = dst pattern index, BC = count.
+            let base = read_os7_vram_table(host, usize::from(cpu.a));
+            let work_buf = read_u16(host, 0x8006);
+            let count = cpu.bc();
+            let mut src = base.wrapping_add(cpu.de().wrapping_mul(8));
+            let mut dst = base.wrapping_add(cpu.hl().wrapping_mul(8));
+            for _ in 0..count {
+                let mut out = [0u8; 8];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = host.vdp_read_vram(src.wrapping_add(i as u16)).reverse_bits();
+                }
+                stage_work_buffer(host, work_buf, &out);
+                for (i, &b) in out.iter().enumerate() {
+                    host.vdp_write_vram(dst.wrapping_add(i as u16), b);
+                }
+                src = src.wrapping_add(8);
+                dst = dst.wrapping_add(8);
             }
         }
         os7_vec::ROTATE_90 => {
-            // Rotate 8×8 monochrome pattern 90° clockwise from VRAM HL to VRAM DE.
-            let count = cpu.bc().max(1);
-            let mut src = cpu.hl();
-            let mut dst = cpu.de();
+            // Authentic OS7: A = table_id, DE = src pattern index, HL = dst pattern index, BC = count.
+            let base = read_os7_vram_table(host, usize::from(cpu.a));
+            let work_buf = read_u16(host, 0x8006);
+            let count = cpu.bc();
+            let mut src = base.wrapping_add(cpu.de().wrapping_mul(8));
+            let mut dst = base.wrapping_add(cpu.hl().wrapping_mul(8));
             for _ in 0..count {
                 let mut in_rows = [0u8; 8];
                 for (r, slot) in in_rows.iter_mut().enumerate() {
@@ -606,6 +798,7 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                         }
                     }
                 }
+                stage_work_buffer(host, work_buf, &out_rows);
                 for (r, &b) in out_rows.iter().enumerate() {
                     host.vdp_write_vram(dst.wrapping_add(r as u16), b);
                 }
@@ -614,32 +807,41 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             }
         }
         os7_vec::ENLARGE => {
-            // Enlarge 8×8 pattern at VRAM HL into 4×8=32 bytes (16×16) at VRAM DE.
-            let src = cpu.hl();
-            let dst = cpu.de();
-            for r in 0..8u16 {
-                let b = host.vdp_read_vram(src.wrapping_add(r));
-                let mut hi = 0u8;
-                let mut lo = 0u8;
-                for bit in 0..4u8 {
-                    if ((b >> (7 - bit)) & 1) != 0 {
-                        hi |= 0xC0 >> (bit * 2);
+            // Authentic OS7: A = table_id, DE = src pattern index, HL = dst pattern index, BC = count.
+            // Expands each 8×8 pattern into 4 consecutive 8-byte quadrants (32 bytes = 16×16).
+            let base = read_os7_vram_table(host, usize::from(cpu.a));
+            let work_buf = read_u16(host, 0x8006);
+            let count = cpu.bc().max(1);
+            let mut src = base.wrapping_add(cpu.de().wrapping_mul(8));
+            let mut dst = base.wrapping_add(cpu.hl().wrapping_mul(8));
+            for _ in 0..count {
+                let mut out = [0u8; 32];
+                for r in 0..8usize {
+                    let b = host.vdp_read_vram(src.wrapping_add(r as u16));
+                    let mut hi = 0u8;
+                    let mut lo = 0u8;
+                    for bit in 0..4u8 {
+                        if ((b >> (7 - bit)) & 1) != 0 {
+                            hi |= 0xC0 >> (bit * 2);
+                        }
+                        if ((b >> (3 - bit)) & 1) != 0 {
+                            lo |= 0xC0 >> (bit * 2);
+                        }
                     }
-                    if ((b >> (3 - bit)) & 1) != 0 {
-                        lo |= 0xC0 >> (bit * 2);
-                    }
+                    let q_off = if r < 4 { r * 2 } else { (r - 4) * 2 };
+                    let left_off = if r < 4 { 0 } else { 8 };
+                    let right_off = if r < 4 { 16 } else { 24 };
+                    out[left_off + q_off] = hi;
+                    out[left_off + q_off + 1] = hi;
+                    out[right_off + q_off] = lo;
+                    out[right_off + q_off + 1] = lo;
                 }
-                let q_off = if r < 4 { r * 2 } else { (r - 4) * 2 };
-                let base_left = if r < 4 { dst } else { dst.wrapping_add(8) };
-                let base_right = if r < 4 {
-                    dst.wrapping_add(16)
-                } else {
-                    dst.wrapping_add(24)
-                };
-                host.vdp_write_vram(base_left.wrapping_add(q_off), hi);
-                host.vdp_write_vram(base_left.wrapping_add(q_off + 1), hi);
-                host.vdp_write_vram(base_right.wrapping_add(q_off), lo);
-                host.vdp_write_vram(base_right.wrapping_add(q_off + 1), lo);
+                stage_work_buffer(host, work_buf, &out);
+                for (i, &b) in out.iter().enumerate() {
+                    host.vdp_write_vram(dst.wrapping_add(i as u16), b);
+                }
+                src = src.wrapping_add(8);
+                dst = dst.wrapping_add(32);
             }
         }
         os7_vec::CONTROLLER_SCAN | os7_vec::POLLER => {
@@ -662,19 +864,93 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             host.write_mem(os7_ram::JOY_2, joy2);
             host.write_mem(os7_ram::KEY_1, key1);
             host.write_mem(os7_ram::KEY_2, key2);
+
+            // Authentic OS7 POLLER populates the 12-byte game CONTROLLER_MAP at `($8008)`:
+            // [0]=P1 enable, [1]=P2 enable,
+            // [2..6]=P1 (fire1, joy, spinner, arm/fire2, keypad),
+            // [7..11]=P2 (fire1, joy, spinner, arm/fire2, keypad).
+            if resolved == os7_vec::POLLER {
+                let map_ptr = read_u16(host, 0x8008);
+                if (0x2000..=0x7FF4).contains(&map_ptr) {
+                    let players = [
+                        (0u16, joy1, key1, os7_ram::PULSE_CNT_1),
+                        (1u16, joy2, key2, os7_ram::PULSE_CNT_2),
+                    ];
+                    for (p, joy, key, pulse_addr) in players {
+                        let en = host.read_mem(map_ptr.wrapping_add(p));
+                        if en == 0 {
+                            continue;
+                        }
+                        let all_en = (en & 0x80) != 0 && (en & 0x1F) == 0;
+                        let base = map_ptr.wrapping_add(2 + p * 5);
+                        if all_en || (en & 0x81) != 0 {
+                            host.write_mem(base, joy & 0x40);
+                        }
+                        if all_en || (en & 0x02) != 0 {
+                            host.write_mem(base.wrapping_add(1), joy & 0x0F);
+                        }
+                        if all_en || (en & 0x08) != 0 {
+                            let spin = host.read_mem(pulse_addr);
+                            host.write_mem(base.wrapping_add(2), spin);
+                            host.write_mem(pulse_addr, 0);
+                        }
+                        if all_en || (en & 0x04) != 0 {
+                            host.write_mem(base.wrapping_add(3), key & 0x40);
+                        }
+                        if all_en || (en & 0x10) != 0 {
+                            host.write_mem(base.wrapping_add(4), key & 0x0F);
+                        }
+                    }
+                }
+            }
+
             cpu.d = joy1;
             cpu.e = key1;
             cpu.h = joy2;
             cpu.l = key2;
         }
         os7_vec::DECODER => {
-            // Decode raw keypad port byte in A -> decoded key index in A (`0..=13` or `0x0F`).
-            cpu.a = decode_keypad_nibble(cpu.a);
+            // Authentic OS7 DECODER (`$1F79`):
+            // Input:  H = port (0 = P1, 1 = P2), L = segment (0 = joystick/L-fire, 1 = keypad/R-fire)
+            // Output: H = fire button (`0x40` pressed / `0x00` released),
+            //         L = decoded 4-bit active-high direction (segment 0) or key code 0..=13/0x0F (segment 1).
+            let port_addr = if cpu.h == 0 { 0xFCu16 } else { 0xFFu16 };
+            let is_keypad = cpu.l != 0;
+            if is_keypad {
+                host.write_io(0x80, 0x00);
+                let raw = host.read_io(port_addr);
+                host.write_io(0xC0, 0x00);
+                cpu.h = (!raw) & 0x40;
+                cpu.l = decode_keypad_nibble(raw);
+            } else {
+                host.write_io(0xC0, 0x00);
+                let raw = host.read_io(port_addr);
+                cpu.h = (!raw) & 0x40;
+                cpu.l = (!raw) & 0x0F;
+            }
         }
         os7_vec::UPDATE_SPINNER => {
-            let (dx, dy) = host.take_spinner_deltas();
-            let p1 = host.read_mem(os7_ram::PULSE_CNT_1).wrapping_add(dx as u8);
-            let p2 = host.read_mem(os7_ram::PULSE_CNT_2).wrapping_add(dy as u8);
+            // Authentic OS7 UPDATE_SPINNER (`$1F88`), invoked from `$801E` INT ISR:
+            // Reads hardware ports `$FC` (P1) and `$FF` (P2), decoding active `bit 4 == 0` pulses
+            // (`bit 5 != 0` => `+1`, `bit 5 == 0` => `-1`) into `PULSE_CNT_1` / `PULSE_CNT_2`.
+            let raw1 = host.read_io(0xFC);
+            let raw2 = host.read_io(0xFF);
+            let mut p1 = host.read_mem(os7_ram::PULSE_CNT_1);
+            let mut p2 = host.read_mem(os7_ram::PULSE_CNT_2);
+            if (raw1 & 0x10) == 0 {
+                if (raw1 & 0x20) != 0 {
+                    p1 = p1.wrapping_add(1);
+                } else {
+                    p1 = p1.wrapping_sub(1);
+                }
+            }
+            if (raw2 & 0x10) == 0 {
+                if (raw2 & 0x20) != 0 {
+                    p2 = p2.wrapping_add(1);
+                } else {
+                    p2 = p2.wrapping_sub(1);
+                }
+            }
             host.write_mem(os7_ram::PULSE_CNT_1, p1);
             host.write_mem(os7_ram::PULSE_CNT_2, p2);
             cpu.h = p1;
@@ -687,16 +963,19 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             host.write_io(0xC0, 0x00);
             cpu.a = if (1..=8).contains(&k1) { k1 } else { 1 };
         }
-        os7_vec::INIT_SPR_ORDER | os7_vec::INIT_SPR_ORDERP => {
+        os7_vec::INIT_SPR_ORDER => {
+            // Authentic OS7: A = count (`0..=32`); writes `0..count` into cartridge header `($8004)` (`SPRITE_ORDER`).
             let count = cpu.a.min(32);
-            let base = cpu.hl();
-            for i in 0..count {
-                host.write_mem(base.wrapping_add(u16::from(i)), i);
+            let order_tbl = read_u16(host, 0x8004);
+            if (0x2000..=0x7FE0).contains(&order_tbl) {
+                for i in 0..count {
+                    host.write_mem(order_tbl.wrapping_add(u16::from(i)), i);
+                }
             }
         }
-        os7_vec::WR_SPR_NM_TBL | os7_vec::WR_SPR_NM_TBLP => {
+        os7_vec::WR_SPR_NM_TBL => {
             let count = cpu.a.min(32);
-            let sat_base = host.hle_state_mut().vram_tables[1];
+            let sat_base = read_os7_vram_table(host, 1);
             let local_sat = read_u16(host, 0x8002);
             let order_tbl = read_u16(host, 0x8004);
             if local_sat >= 0x2000 && order_tbl >= 0x2000 {
@@ -709,15 +988,16 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 }
             }
         }
-        os7_vec::INIT_TIMER | os7_vec::INIT_TIMERP => {
+        os7_vec::INIT_TIMER => {
             for slot in &mut host.hle_state_mut().timers {
                 *slot = Os7TimerSlot::default();
             }
         }
-        os7_vec::REQUEST_SIGNAL | os7_vec::REQUEST_SIGNALP => {
+        os7_vec::REQUEST_SIGNAL => {
+            // Authentic OS7: returns 1-based signal handle (`1..=16`), or `A = 0` on allocation failure.
             let repeating = cpu.a != 0;
             let period = cpu.hl().max(1);
-            let mut allocated = 0xFFu8;
+            let mut allocated = 0u8;
             for (idx, slot) in host.hle_state_mut().timers.iter_mut().enumerate() {
                 if !slot.active {
                     *slot = Os7TimerSlot {
@@ -727,30 +1007,36 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                         period,
                         remaining: period,
                     };
-                    allocated = idx as u8;
+                    allocated = (idx + 1) as u8;
                     break;
                 }
             }
             cpu.a = allocated;
         }
-        os7_vec::FREE_SIGNAL | os7_vec::FREE_SIGNALP => {
-            let idx = usize::from(cpu.a);
-            if idx < 16 {
-                host.hle_state_mut().timers[idx] = Os7TimerSlot::default();
+        os7_vec::FREE_SIGNAL => {
+            // Authentic OS7: 1-based signal handle (`1..=16`; `0` = no-op).
+            if let Some(idx) = cpu.a.checked_sub(1).map(usize::from) {
+                if idx < 16 {
+                    host.hle_state_mut().timers[idx] = Os7TimerSlot::default();
+                }
             }
         }
-        os7_vec::TEST_SIGNAL | os7_vec::TEST_SIGNALP => {
-            let idx = usize::from(cpu.a);
-            let expired = if idx < 16 {
-                let slot = &mut host.hle_state_mut().timers[idx];
-                let e = slot.expired;
-                if e {
-                    slot.expired = false;
-                    if !slot.repeating {
-                        slot.active = false;
+        os7_vec::TEST_SIGNAL => {
+            // Authentic OS7: 1-based signal handle (`1..=16`); returns `A = 1` (`Z=0`) if expired else `A = 0` (`Z=1`).
+            let expired = if let Some(idx) = cpu.a.checked_sub(1).map(usize::from) {
+                if idx < 16 {
+                    let slot = &mut host.hle_state_mut().timers[idx];
+                    let e = slot.expired;
+                    if e {
+                        slot.expired = false;
+                        if !slot.repeating {
+                            slot.active = false;
+                        }
                     }
+                    e
+                } else {
+                    false
                 }
-                e
             } else {
                 false
             };
@@ -774,7 +1060,7 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                 }
             }
         }
-        os7_vec::INIT_WRITER | os7_vec::INIT_WRITERP => {
+        os7_vec::INIT_WRITER => {
             let st = host.hle_state_mut();
             st.writer_vram_base = cpu.hl();
             st.writer_cursor = cpu.de();
@@ -789,7 +1075,7 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             };
             host.vdp_write_vram(base.wrapping_add(cur), cpu.a);
         }
-        os7_vec::SOUND_INIT | os7_vec::SOUND_INITP => {
+        os7_vec::SOUND_INIT => {
             let max_ch = cpu.b.clamp(1, 4);
             let tbl = cpu.hl();
             let st = host.hle_state_mut();
@@ -800,7 +1086,7 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             }
             host.audio_silence_sn76489();
         }
-        os7_vec::PLAY_IT | os7_vec::PLAY_ITP => {
+        os7_vec::PLAY_IT => {
             // B = 1-based song index in sound table (`sound_table_addr`), each entry is 4 bytes:
             // `[ptr_lo, ptr_hi, ram_lo, ram_hi]`.
             let song_num = cpu.b;
@@ -819,6 +1105,12 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
                         freq: 0,
                         atten: 0x0F,
                         pending_write: false,
+                        freq_sweep_step: 0,
+                        freq_sweep_rate: 0,
+                        freq_sweep_cnt: 0,
+                        atten_sweep_step: 0,
+                        atten_sweep_rate: 0,
+                        atten_sweep_cnt: 0,
                     };
                 }
             }
@@ -848,15 +1140,19 @@ fn execute_os7_vector<H: HleOs7Host>(vec_addr: u16, cpu: &mut CpuZ80, host: &mut
             cpu.set_hl(s);
             cpu.a = (s & 0xFF) as u8;
         }
-        os7_vec::ACTIVATE | os7_vec::ACTIVATEP | os7_vec::PUTOBJ | os7_vec::PUTOBJP => {
+        os7_vec::ACTIVATE | os7_vec::PUTOBJ => {
             // Lightweight no-op/preserved registers for Pascal object manager compatibility.
         }
         _ => {}
     }
 }
 
-/// Steps all active OS7 sound channels by one VBlank frame (parsing compact OS7 sound records).
+/// Steps all active OS7 sound channels by one VBlank frame (parsing authentic OS7 sound records:
+/// Simple Note `0x00`, Rest `0x08`, End `0x10`, zero-gap Repeat/Jump `0x18`, and Freq/Atten
+/// Sweep notes `0x20`/`0x28`/`0x30`/`0x38`).
 fn step_os7_sound_manager<H: HleOs7Host>(host: &mut H) {
+    const MAX_JUMP_HOPS: u8 = 8;
+
     for ch_idx in 0..4usize {
         let (active, mut ptr, dur) = {
             let ch = host.hle_state_mut().sound_channels[ch_idx];
@@ -866,55 +1162,125 @@ fn step_os7_sound_manager<H: HleOs7Host>(host: &mut H) {
             continue;
         }
         if dur > 1 {
-            host.hle_state_mut().sound_channels[ch_idx].duration = dur - 1;
+            let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
+            ch.duration = dur - 1;
+            if ch.freq_sweep_rate > 0 {
+                if ch.freq_sweep_cnt > 1 {
+                    ch.freq_sweep_cnt -= 1;
+                } else {
+                    ch.freq_sweep_cnt = ch.freq_sweep_rate;
+                    let next_f = i32::from(ch.freq) + i32::from(ch.freq_sweep_step);
+                    let max_f = if ch_idx == 0 { 7 } else { 1023 };
+                    ch.freq = next_f.clamp(0, max_f) as u16;
+                    ch.pending_write = true;
+                }
+            }
+            if ch.atten_sweep_rate > 0 {
+                if ch.atten_sweep_cnt > 1 {
+                    ch.atten_sweep_cnt -= 1;
+                } else {
+                    ch.atten_sweep_cnt = ch.atten_sweep_rate;
+                    let next_a = i32::from(ch.atten) + i32::from(ch.atten_sweep_step);
+                    ch.atten = next_a.clamp(0, 15) as u8;
+                    ch.pending_write = true;
+                }
+            }
             continue;
         }
 
-        // Parse next record at `ptr`:
-        // Standard OS7 sound note record:
-        // - `ctrl = 0x00` or `(ctrl & 0x3F) == 0x10`: end of stream (mute channel)
-        // - Tone channels (`ch 1..=3` -> SN76489 ch `0..=2`): `[ctrl, freq_lo, (atten<<4)|freq_hi, dur]`
-        // - Noise channel (`ch 0` -> SN76489 ch `3`): `[ctrl, noise_data_atten, dur]`
-        let ctrl = host.read_mem(ptr);
-        let cmd = ctrl & 0x3F;
-        if ctrl == 0 || cmd == 0x10 {
-            let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
-            ch.active = false;
-            ch.atten = 0x0F;
-            ch.pending_write = true;
-            continue;
-        }
-        if cmd == 0x18 {
-            // Repeat / jump to 16-bit target address.
-            ptr = read_u16(host, ptr.wrapping_add(1));
-            host.hle_state_mut().sound_channels[ch_idx].data_ptr = ptr;
-            host.hle_state_mut().sound_channels[ch_idx].duration = 1;
-            continue;
-        }
+        // Parse next record at `ptr`, following `0x18` Repeat/Jump records immediately in the same
+        // tick (zero 1-frame silence gap) with a hop cap against malformed infinite jump loops.
+        for _hop in 0..MAX_JUMP_HOPS {
+            let ctrl = host.read_mem(ptr);
+            let cmd = ctrl & 0x38;
 
-        if ch_idx == 0 {
-            // Noise channel
-            let b1 = host.read_mem(ptr.wrapping_add(1));
-            let b2 = host.read_mem(ptr.wrapping_add(2)).max(1);
-            let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
-            ch.freq = u16::from(b1 & 0x07);
-            ch.atten = (b1 >> 4) & 0x0F;
-            ch.duration = u16::from(b2);
-            ch.data_ptr = ptr.wrapping_add(3);
-            ch.pending_write = true;
-        } else {
-            // Tone channel
-            let b1 = host.read_mem(ptr.wrapping_add(1));
-            let b2 = host.read_mem(ptr.wrapping_add(2));
-            let b3 = host.read_mem(ptr.wrapping_add(3)).max(1);
-            let freq = u16::from(b1) | (u16::from(b2 & 0x03) << 8);
-            let atten = (b2 >> 4) & 0x0F;
+            if cmd == 0x10 {
+                // End of stream (`0x10`, `0x50`, `0x90`, `0xD0` — NEVER `0x00`, which is Noise Simple Note!)
+                let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
+                ch.active = false;
+                ch.atten = 0x0F;
+                ch.freq_sweep_rate = 0;
+                ch.atten_sweep_rate = 0;
+                ch.pending_write = true;
+                break;
+            }
+            if cmd == 0x18 {
+                // Repeat / Jump (`[ctrl, target_lo, target_hi]`): follow immediately in this tick.
+                ptr = read_u16(host, ptr.wrapping_add(1));
+                host.hle_state_mut().sound_channels[ch_idx].data_ptr = ptr;
+                continue;
+            }
+            if cmd == 0x08 {
+                // Rest record (`[ctrl, dur]`, 2 bytes): mute channel for `dur` ticks.
+                let rest_dur = host.read_mem(ptr.wrapping_add(1)).max(1);
+                let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
+                ch.atten = 0x0F;
+                ch.duration = u16::from(rest_dur);
+                ch.data_ptr = ptr.wrapping_add(2);
+                ch.freq_sweep_rate = 0;
+                ch.atten_sweep_rate = 0;
+                ch.pending_write = true;
+                break;
+            }
+
+            // Simple Note (`0x00`) or Sweep Note (`0x20` Freq, `0x28` Atten, `0x30`/`0x38` Both).
+            let (freq, atten, note_dur, base_len) = if ch_idx == 0 {
+                // Noise channel: `[ctrl, (atten<<4)|(noise_bits&7), dur]` (3 base bytes)
+                let b1 = host.read_mem(ptr.wrapping_add(1));
+                let b2 = host.read_mem(ptr.wrapping_add(2)).max(1);
+                (u16::from(b1 & 0x07), (b1 >> 4) & 0x0F, u16::from(b2), 3u16)
+            } else {
+                // Tone channel: `[ctrl, freq_lo, (atten<<4)|(freq_hi&3), dur]` (4 base bytes)
+                let b1 = host.read_mem(ptr.wrapping_add(1));
+                let b2 = host.read_mem(ptr.wrapping_add(2));
+                let b3 = host.read_mem(ptr.wrapping_add(3)).max(1);
+                (
+                    u16::from(b1) | (u16::from(b2 & 0x03) << 8),
+                    (b2 >> 4) & 0x0F,
+                    u16::from(b3),
+                    4u16,
+                )
+            };
+
+            let (extra_len, f_step, f_rate, a_step, a_rate) = match cmd {
+                0x20 => {
+                    // Frequency sweep (`+2` bytes: `[freq_step_signed, (steps<<4)|rate]`)
+                    let step = host.read_mem(ptr.wrapping_add(base_len)) as i8;
+                    let cfg = host.read_mem(ptr.wrapping_add(base_len + 1));
+                    let rate = (cfg & 0x0F).max(1);
+                    (2u16, step, rate, 0i8, 0u8)
+                }
+                0x28 => {
+                    // Attenuation sweep (`+1` byte: `[(step<<4)|rate]`)
+                    let cfg = host.read_mem(ptr.wrapping_add(base_len));
+                    let step = ((cfg >> 4) as i8).max(1);
+                    let rate = (cfg & 0x0F).max(1);
+                    (1u16, 0i8, 0u8, step, rate)
+                }
+                0x30 | 0x38 => {
+                    // Combined frequency + attenuation sweep (`+2` bytes: `[freq_step_signed, (atten_step<<4)|rate]`)
+                    let f_st = host.read_mem(ptr.wrapping_add(base_len)) as i8;
+                    let a_cfg = host.read_mem(ptr.wrapping_add(base_len + 1));
+                    let a_st = ((a_cfg >> 4) as i8).max(1);
+                    let a_rt = (a_cfg & 0x0F).max(1);
+                    (2u16, f_st, 1u8, a_st, a_rt)
+                }
+                _ => (0u16, 0i8, 0u8, 0i8, 0u8),
+            };
+
             let ch = &mut host.hle_state_mut().sound_channels[ch_idx];
             ch.freq = freq;
             ch.atten = atten;
-            ch.duration = u16::from(b3);
-            ch.data_ptr = ptr.wrapping_add(4);
+            ch.duration = note_dur;
+            ch.data_ptr = ptr.wrapping_add(base_len + extra_len);
+            ch.freq_sweep_step = f_step;
+            ch.freq_sweep_rate = f_rate;
+            ch.freq_sweep_cnt = f_rate;
+            ch.atten_sweep_step = a_step;
+            ch.atten_sweep_rate = a_rate;
+            ch.atten_sweep_cnt = a_rate;
             ch.pending_write = true;
+            break;
         }
     }
 }

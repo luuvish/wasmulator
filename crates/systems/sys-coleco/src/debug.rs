@@ -102,6 +102,7 @@ impl DebugInspector for ColecoMachine {
             RegisterEntry::new("IM", u32::from(c.im.as_u8()), 8),
             RegisterEntry::new("IFF1", u32::from(c.iff1), 1),
             RegisterEntry::new("IFF2", u32::from(c.iff2), 1),
+            RegisterEntry::new("WZ", u32::from(c.wz), 16),
             RegisterEntry::new("HALT", u32::from(c.halted), 1),
             RegisterEntry::new("CYC", (c.cycles & 0xFFFF_FFFF) as u32, 32),
         ]
@@ -137,6 +138,18 @@ impl DebugInspector for ColecoMachine {
         } else if name.eq_ignore_ascii_case("IY") {
             self.cpu.iy = v16;
             true
+        } else if name.eq_ignore_ascii_case("AF'") {
+            self.cpu.af_ = v16;
+            true
+        } else if name.eq_ignore_ascii_case("BC'") {
+            self.cpu.bc_ = v16;
+            true
+        } else if name.eq_ignore_ascii_case("DE'") {
+            self.cpu.de_ = v16;
+            true
+        } else if name.eq_ignore_ascii_case("HL'") {
+            self.cpu.hl_ = v16;
+            true
         } else if name.eq_ignore_ascii_case("A") {
             self.cpu.a = v8;
             true
@@ -151,6 +164,18 @@ impl DebugInspector for ColecoMachine {
             true
         } else if name.eq_ignore_ascii_case("IM") {
             self.cpu.im = InterruptMode::from_u8(v8);
+            true
+        } else if name.eq_ignore_ascii_case("IFF1") {
+            self.cpu.iff1 = value != 0;
+            true
+        } else if name.eq_ignore_ascii_case("IFF2") {
+            self.cpu.iff2 = value != 0;
+            true
+        } else if name.eq_ignore_ascii_case("WZ") {
+            self.cpu.wz = v16;
+            true
+        } else if name.eq_ignore_ascii_case("HALT") {
+            self.cpu.halted = value != 0;
             true
         } else {
             false
@@ -299,6 +324,7 @@ impl DebugInspector for ColecoMachine {
                 }
                 let n = data.len().min(8 - off);
                 self.bus.vdp.regs[off..off + n].copy_from_slice(&data[..n]);
+                self.cpu.set_nmi_line(self.bus.vdp.nmi_line());
                 n
             }
             6 => {

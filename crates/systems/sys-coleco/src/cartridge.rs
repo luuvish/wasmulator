@@ -62,6 +62,34 @@ impl ColecoMapperKind {
             Self::CartSram => "Cartridge SRAM PCB",
         }
     }
+
+    #[inline]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::MegaCart => "megacart",
+            Self::ActivisionEeprom => "activision",
+            Self::CartSram => "sram",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let s = slug.trim();
+        if s.eq_ignore_ascii_case("standard") || s.eq_ignore_ascii_case("flat") {
+            Some(Self::Standard)
+        } else if s.eq_ignore_ascii_case("megacart") || s.eq_ignore_ascii_case("mega") {
+            Some(Self::MegaCart)
+        } else if s.eq_ignore_ascii_case("activision")
+            || s.eq_ignore_ascii_case("activision-eeprom")
+            || s.eq_ignore_ascii_case("eeprom")
+        {
+            Some(Self::ActivisionEeprom)
+        } else if s.eq_ignore_ascii_case("sram") || s.eq_ignore_ascii_case("cart-sram") {
+            Some(Self::CartSram)
+        } else {
+            None
+        }
+    }
 }
 
 /// Supported ColecoVision cartridge serial I²C EEPROM chip models.
@@ -94,6 +122,31 @@ impl ColecoEepromKind {
         match self {
             Self::X24c08 => "24C08 (1 KiB)",
             Self::X24c256 => "24C256 (32 KiB)",
+        }
+    }
+
+    #[inline]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::X24c08 => "24c08",
+            Self::X24c256 => "24c256",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let s = slug.trim();
+        if s.eq_ignore_ascii_case("24c08")
+            || s.eq_ignore_ascii_case("x24c08")
+            || s.eq_ignore_ascii_case("1k")
+        {
+            Some(Self::X24c08)
+        } else if s.eq_ignore_ascii_case("24c256")
+            || s.eq_ignore_ascii_case("x24c256")
+            || s.eq_ignore_ascii_case("32k")
+        {
+            Some(Self::X24c256)
+        } else {
+            None
         }
     }
 }
@@ -366,10 +419,10 @@ impl ColecoI2cEeprom {
         self.sda_out = (self.shift_reg & 0x80) != 0;
     }
 
-    /// Reads the current live `SDA` pin state (`true = high`, `false = low`).
+    /// Reads the current live open-drain wired-AND `SDA` pin state (`true = high`, `false = low`).
     #[inline]
     pub const fn read_sda(&self) -> bool {
-        self.sda_out
+        self.sda_in && self.sda_out
     }
 
     /// Returns current `(scl, sda_in, sda_out)` line telemetry for `DebugInspector`.
@@ -447,6 +500,7 @@ pub struct ColecoCartridgeState {
     pub upper_bank: u8,
     pub eeprom_active: bool,
     pub eeprom: ColecoI2cEeprom,
+    pub sram_capable: bool,
     pub sram_enabled: bool,
     pub sram_used: bool,
     pub sram_dirty: bool,
@@ -476,10 +530,12 @@ pub struct ColecoCartridge {
     /// Switchable upper 16 KiB bank mapped at `$C000..=$FFFF`.
     pub upper_bank: u8,
 
-    /// True once I²C EEPROM pins are activated (Activision PCB, Slot 1 save load, or pin write).
+    /// True when I²C EEPROM hardware is present (Activision PCB, explicit override, or EEPROM save).
     pub eeprom_active: bool,
     pub eeprom: ColecoI2cEeprom,
 
+    /// True when `$FF50` 8 KiB Cartridge SRAM hardware is present (`CartSram` PCB or SRAM save).
+    pub sram_capable: bool,
     /// Battery-backed 8 KiB cartridge SRAM (`$E000..=$FFFF` when `sram_enabled`).
     pub sram: Vec<u8>,
     pub sram_enabled: bool,
@@ -520,6 +576,7 @@ impl ColecoCartridge {
             upper_bank: 0,
             eeprom_active: matches!(header.detected_mapper, ColecoMapperKind::ActivisionEeprom),
             eeprom: ColecoI2cEeprom::new(ColecoEepromKind::X24c256),
+            sram_capable: matches!(header.detected_mapper, ColecoMapperKind::CartSram),
             sram: vec![0u8; COLECO_CART_SRAM_BYTES],
             sram_enabled: matches!(header.detected_mapper, ColecoMapperKind::CartSram),
             sram_used: false,
@@ -528,6 +585,19 @@ impl ColecoCartridge {
         };
         cart.reset();
         Ok(cart)
+    }
+
+    /// Power-of-two EPROM bank mask (`next_power_of_two(num_16k_banks) - 1`).
+    #[inline]
+    pub const fn bank_mask(&self) -> u8 {
+        (self.num_16k_banks.next_power_of_two() - 1) as u8
+    }
+
+    /// Enables combined MegaCart + I²C EEPROM + `$FF50` SRAM peripherals for the built-in
+    /// synthetic `MegaCartEeprom` smoke workload.
+    pub fn enable_smoke_combo(&mut self) {
+        self.eeprom_active = true;
+        self.sram_capable = true;
     }
 
     /// Resets volatile banking registers and I²C bus lines while preserving persistent EEPROM/SRAM.
@@ -546,10 +616,29 @@ impl ColecoCartridge {
     /// Overrides the active mapper architecture (preserving persistent save bytes).
     pub fn set_mapper(&mut self, mapper: ColecoMapperKind) {
         self.mapper = mapper;
-        if matches!(mapper, ColecoMapperKind::ActivisionEeprom) {
-            self.eeprom_active = true;
-            if self.num_16k_banks > 1 && detect_header_at(&self.rom, 0) != ColecoHeaderKind::None {
+        self.sram_capable = matches!(mapper, ColecoMapperKind::CartSram);
+        match mapper {
+            ColecoMapperKind::ActivisionEeprom => {
+                self.eeprom_active = true;
+                if self.num_16k_banks > 1 && detect_header_at(&self.rom, 0) != ColecoHeaderKind::None
+                {
+                    self.fixed_bank = 0;
+                }
+            }
+            ColecoMapperKind::CartSram => {
+                self.eeprom_active = false;
+            }
+            ColecoMapperKind::Standard => {
                 self.fixed_bank = 0;
+                if !self.eeprom.used && !self.eeprom.dirty {
+                    self.eeprom_active = false;
+                }
+            }
+            ColecoMapperKind::MegaCart => {
+                self.fixed_bank = self.header.fixed_bank;
+                if !self.eeprom.used && !self.eeprom.dirty {
+                    self.eeprom_active = false;
+                }
             }
         }
         self.reset();
@@ -617,12 +706,36 @@ impl ColecoCartridge {
 
     #[inline(always)]
     fn read_rom_16k(&self, bank: usize, offset: usize) -> u8 {
-        let b = bank % self.num_16k_banks;
+        // Power-of-two EPROM masking: unpopulated upper banks read open-bus `0xFF`.
+        let b = bank & usize::from(self.bank_mask());
         let phys = (b << 14) | (offset & 0x3FFF);
         if phys < self.rom.len() {
             self.apply_rom_cheat(phys, self.rom[phys])
         } else {
             0xFF
+        }
+    }
+
+    #[inline]
+    fn write_eeprom_pins(&mut self, addr: u16) -> bool {
+        match addr {
+            0xFFC0..=0xFFCF => {
+                self.eeprom.set_scl(false);
+                true
+            }
+            0xFFD0..=0xFFDF => {
+                self.eeprom.set_scl(true);
+                true
+            }
+            0xFFE0..=0xFFEF => {
+                self.eeprom.set_sda(false);
+                true
+            }
+            0xFFF0..=0xFFFF => {
+                self.eeprom.set_sda(true);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -681,8 +794,7 @@ impl ColecoCartridge {
             }
             ColecoMapperKind::MegaCart => {
                 if addr >= 0xFFC0 {
-                    let bank = (usize::from(addr & 0x3F)) % self.num_16k_banks;
-                    self.upper_bank = bank as u8;
+                    self.upper_bank = (addr as u8) & 0x3F & self.bank_mask();
                 }
                 let rel = usize::from(addr - 0x8000);
                 if addr < 0xC000 {
@@ -702,79 +814,84 @@ impl ColecoCartridge {
         }
     }
 
-    /// Writes to cartridge address space (`$8000..=$FFFF`):
-    /// - Cartridge SRAM (`$E000..=$FFFF` when `sram_enabled`)
-    /// - Cartridge SRAM window enable register (`$FF50` bit 0)
-    /// - Activision bank select (`$FF80/$FF90/$FFA0/$FFB0` on `> 32 KiB` ROMs)
-    /// - I²C Serial EEPROM `24C08`/`24C256` pins:
-    ///   - `$FFC0..=$FFCF`: `SCL = 0`
-    ///   - `$FFD0..=$FFDF`: `SCL = 1`
-    ///   - `$FFE0..=$FFEF`: `SDA = 0`
-    ///   - `$FFF0..=$FFFF`: `SDA = 1`
+    /// Writes to cartridge address space (`$8000..=$FFFF`), strictly gated by active mapper:
+    /// - `Standard`: read-only ROM (except explicit EEPROM override if enabled)
+    /// - `CartSram`: `$FF50` SRAM window enable + `$E000..=$FFFF` 8 KiB SRAM writes
+    /// - `ActivisionEeprom`: `$FF80/$FF90/$FFA0/$FFB0` bank select + `$FFC0..=$FFFF` I²C EEPROM pins
+    /// - `MegaCart`: write-based `$FFC0..=$FFFF` bank select (or I²C EEPROM pins when EEPROM enabled;
+    ///   `$FF50`/SRAM gated strictly to `sram_capable`)
     pub fn write(&mut self, addr: u16, val: u8) {
         if addr < 0x8000 {
             return;
         }
-        // SRAM enable toggle register (`$FF50`, bit 0 = enable 8 KiB SRAM at `$E000..=$FFFF`).
-        if addr == 0xFF50 {
-            self.sram_enabled = (val & 0x01) != 0;
-            return;
-        }
-
-        // I²C Serial EEPROM control pins (`$FFC0..=$FFFF` writes do not conflict with MegaCart reads!).
-        match addr {
-            0xFFC0..=0xFFCF => {
-                self.eeprom_active = true;
-                self.eeprom.set_scl(false);
-                return;
+        match self.mapper {
+            ColecoMapperKind::Standard => {
+                if self.eeprom_active {
+                    let _ = self.write_eeprom_pins(addr);
+                }
             }
-            0xFFD0..=0xFFDF => {
-                self.eeprom_active = true;
-                self.eeprom.set_scl(true);
-                return;
+            ColecoMapperKind::CartSram => {
+                if addr == 0xFF50 {
+                    self.sram_enabled = (val & 0x01) != 0;
+                    return;
+                }
+                if self.sram_enabled && addr >= 0xE000 {
+                    let off = usize::from(addr & 0x1FFF);
+                    if self.sram[off] != val {
+                        self.sram[off] = val;
+                        self.sram_dirty = true;
+                    }
+                    self.sram_used = true;
+                }
             }
-            0xFFE0..=0xFFEF => {
-                self.eeprom_active = true;
-                self.eeprom.set_sda(false);
-                return;
+            ColecoMapperKind::ActivisionEeprom => {
+                if self.write_eeprom_pins(addr) {
+                    return;
+                }
+                if self.num_16k_banks > 1 && matches!(addr, 0xFF80..=0xFFBF) {
+                    let bank = match addr & 0xFFF0 {
+                        0xFF80 => 0u8,
+                        0xFF90 => 1u8,
+                        0xFFA0 => 2u8,
+                        0xFFB0 => 3u8,
+                        _ => self.upper_bank,
+                    };
+                    self.upper_bank = bank & self.bank_mask();
+                }
             }
-            0xFFF0..=0xFFFF => {
-                self.eeprom_active = true;
-                self.eeprom.set_sda(true);
-                return;
+            ColecoMapperKind::MegaCart => {
+                if self.sram_capable && addr == 0xFF50 {
+                    self.sram_enabled = (val & 0x01) != 0;
+                    return;
+                }
+                if addr >= 0xFFC0 {
+                    if self.eeprom_active {
+                        let _ = self.write_eeprom_pins(addr);
+                    } else if !self.sram_enabled {
+                        self.upper_bank = (addr as u8) & 0x3F & self.bank_mask();
+                    }
+                    return;
+                }
+                if self.sram_enabled && addr >= 0xE000 {
+                    let off = usize::from(addr & 0x1FFF);
+                    if self.sram[off] != val {
+                        self.sram[off] = val;
+                        self.sram_dirty = true;
+                    }
+                    self.sram_used = true;
+                }
             }
-            _ => {}
-        }
-
-        // Activision PCB bank switching writes (`$FF80/$FF90/$FFA0/$FFB0` on banked ROMs).
-        if self.num_16k_banks > 1 && matches!(addr, 0xFF80..=0xFFBF) && !self.sram_enabled {
-            let bank = match addr & 0xFFF0 {
-                0xFF80 => 0usize,
-                0xFF90 => 1usize,
-                0xFFA0 => 2usize,
-                0xFFB0 => 3usize,
-                _ => usize::from(self.upper_bank),
-            };
-            self.upper_bank = (bank % self.num_16k_banks) as u8;
-            return;
-        }
-
-        // Battery-backed 8 KiB Cartridge SRAM write (`$E000..=$FFFF` when enabled).
-        if self.sram_enabled && addr >= 0xE000 {
-            let off = usize::from(addr & 0x1FFF);
-            if self.sram[off] != val {
-                self.sram[off] = val;
-                self.sram_dirty = true;
-            }
-            self.sram_used = true;
         }
     }
 
     /// Exports persistent save bytes for `media_slots::SAVE` (`1`) / OPFS persistence.
     pub fn export_save_bytes(&self) -> Vec<u8> {
+        if self.mapper == ColecoMapperKind::CartSram && !self.eeprom.used && !self.eeprom.dirty {
+            return self.sram.clone();
+        }
         if self.eeprom_active || self.eeprom.used || self.eeprom.dirty {
             self.eeprom.data.clone()
-        } else if self.sram_used || self.sram_dirty || self.mapper == ColecoMapperKind::CartSram {
+        } else if self.sram_used || self.sram_dirty {
             self.sram.clone()
         } else {
             Vec::new()
@@ -798,6 +915,7 @@ impl ColecoCartridge {
             self.sram.fill(0);
             let n = bytes.len().min(self.sram.len());
             self.sram[..n].copy_from_slice(&bytes[..n]);
+            self.sram_capable = true;
             self.sram_used = true;
             self.sram_dirty = false;
         } else if bytes.len() < EEPROM_24C08_BYTES {
@@ -818,6 +936,7 @@ impl ColecoCartridge {
             upper_bank: self.upper_bank,
             eeprom_active: self.eeprom_active,
             eeprom: self.eeprom.clone(),
+            sram_capable: self.sram_capable,
             sram_enabled: self.sram_enabled,
             sram_used: self.sram_used,
             sram_dirty: self.sram_dirty,
@@ -827,10 +946,12 @@ impl ColecoCartridge {
 
     pub fn load_state(&mut self, state: &ColecoCartridgeState) {
         self.mapper = state.mapper;
-        self.fixed_bank = (usize::from(state.fixed_bank) % self.num_16k_banks) as u8;
-        self.upper_bank = (usize::from(state.upper_bank) % self.num_16k_banks) as u8;
+        let mask = self.bank_mask();
+        self.fixed_bank = state.fixed_bank & mask;
+        self.upper_bank = state.upper_bank & mask;
         self.eeprom_active = state.eeprom_active;
         self.eeprom = state.eeprom.clone();
+        self.sram_capable = state.sram_capable;
         self.sram_enabled = state.sram_enabled;
         self.sram_used = state.sram_used;
         self.sram_dirty = state.sram_dirty;
@@ -872,18 +993,27 @@ pub fn inspect_coleco_header(rom: &[u8]) -> ColecoCartHeader {
     }
 
     // MegaCart (> 32 KiB): authentic Bryan Edewaard MegaCart places the fixed boot bank in the
-    // LAST 16 KiB bank (`num_16k_banks - 1`). Auto-detect bank 0 if `$AA55`/`$55AA` resides there.
+    // LAST 16 KiB bank (`num_16k_banks - 1`).
+    // Activision PCB (up to 64 KiB = 4 banks): places the fixed boot bank in bank 0 (`offset 0`)
+    // and does NOT bankswitch on `$FFC0..=$FFFF` reads.
     let last_bank = num_16k_banks - 1;
     let last_off = last_bank * COLECO_BANK_BYTES;
     let last_kind = detect_header_at(rom, last_off);
     let first_kind = detect_header_at(rom, 0);
 
-    let (fixed_bank, kind, base_off) = if last_kind != ColecoHeaderKind::None {
-        (last_bank as u8, last_kind, last_off)
+    let (fixed_bank, kind, base_off, detected_mapper) = if last_kind != ColecoHeaderKind::None {
+        (last_bank as u8, last_kind, last_off, ColecoMapperKind::MegaCart)
+    } else if first_kind != ColecoHeaderKind::None && num_16k_banks <= 4 {
+        (0u8, first_kind, 0usize, ColecoMapperKind::ActivisionEeprom)
     } else if first_kind != ColecoHeaderKind::None {
-        (0u8, first_kind, 0usize)
+        (0u8, first_kind, 0usize, ColecoMapperKind::MegaCart)
     } else {
-        (last_bank as u8, ColecoHeaderKind::None, last_off)
+        (
+            last_bank as u8,
+            ColecoHeaderKind::None,
+            last_off,
+            ColecoMapperKind::MegaCart,
+        )
     };
 
     let start_game_pc = if base_off + 12 <= rom.len() {
@@ -895,7 +1025,7 @@ pub fn inspect_coleco_header(rom: &[u8]) -> ColecoCartHeader {
     ColecoCartHeader {
         kind,
         start_game_pc,
-        detected_mapper: ColecoMapperKind::MegaCart,
+        detected_mapper,
         fixed_bank,
         num_16k_banks: num_16k_banks as u8,
     }

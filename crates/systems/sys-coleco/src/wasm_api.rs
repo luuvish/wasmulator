@@ -5,6 +5,7 @@
 
 use wasm_bindgen::prelude::{wasm_bindgen, JsValue};
 
+use crate::cartridge::{ColecoEepromKind, ColecoMapperKind};
 use crate::machine::{ColecoMachine, COLECO_SCHEMA_VERSION};
 use crate::profile::{ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoRegion};
 
@@ -98,6 +99,26 @@ impl WasmulatorColeco {
     pub fn set_coleco_controller(&mut self, controller: &str) {
         let mode = ColecoControllerMode::from_slug(controller);
         let reset_occurred = self.bridge_mut().machine_mut().set_controller(mode);
+        if reset_occurred {
+            self.bridge_mut().clear_rewind();
+        }
+        let _ = self.bridge_mut().memory_epoch();
+    }
+
+    /// Overrides the active cartridge mapper architecture (`"auto" | "standard" | "megacart" | "activision" | "sram"`).
+    pub fn set_coleco_cart_mapper(&mut self, mapper: &str) {
+        let kind = ColecoMapperKind::from_slug(mapper);
+        let reset_occurred = self.bridge_mut().machine_mut().set_cart_mapper(kind);
+        if reset_occurred {
+            self.bridge_mut().clear_rewind();
+        }
+        let _ = self.bridge_mut().memory_epoch();
+    }
+
+    /// Overrides the cartridge I²C serial EEPROM chip model (`"auto" | "24c08" | "24c256"`).
+    pub fn set_coleco_eeprom_kind(&mut self, kind: &str) {
+        let model = ColecoEepromKind::from_slug(kind);
+        let reset_occurred = self.bridge_mut().machine_mut().set_cart_eeprom_kind(model);
         if reset_occurred {
             self.bridge_mut().clear_rewind();
         }

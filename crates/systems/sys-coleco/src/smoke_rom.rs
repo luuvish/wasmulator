@@ -10,6 +10,8 @@
 //! 100% original clean-room Z80 machine code assembled programmatically (zero proprietary BIOS
 //! or commercial software bytes).
 
+use serde::{Deserialize, Serialize};
+
 use crate::cartridge::COLECO_BANK_BYTES;
 use crate::hle_os7::{os7_ram, os7_vec};
 use crate::profile::{ColecoConfig, ColecoControllerMode, ColecoRegion};
@@ -59,7 +61,7 @@ pub mod smoke_addrs {
 }
 
 /// The 5 required clean-room ColecoVision verification scenarios matching `tests/suites/coleco.toml`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColecoSmokeScenario {
     /// `coleco-smoke-ntsc-tms9918a-modes-120f`
     #[default]
@@ -429,13 +431,11 @@ impl AsmZ80 {
         self.xor_b();
         self.ld_mem_a(smoke_addrs::P2_INPUT_DIGEST);
 
-        // Keypad mode ($80)
+        // Keypad mode ($80): read raw digest + decode P1 & P2 via authentic OS7 DECODER (H=port, L=1 -> H=fire, L=key).
         self.xor_a();
         self.out_n_a(0x80);
         self.in_a_n(0xFC);
         self.ld_b_a();
-        self.call(os7_vec::DECODER);
-        self.ld_mem_a(smoke_addrs::P1_KEY_DECODED);
         self.ld_a_mem(smoke_addrs::P1_INPUT_DIGEST);
         self.rlca();
         self.xor_b();
@@ -443,12 +443,20 @@ impl AsmZ80 {
 
         self.in_a_n(0xFF);
         self.ld_b_a();
-        self.call(os7_vec::DECODER);
-        self.ld_mem_a(smoke_addrs::P2_KEY_DECODED);
         self.ld_a_mem(smoke_addrs::P2_INPUT_DIGEST);
         self.rlca();
         self.xor_b();
         self.ld_mem_a(smoke_addrs::P2_INPUT_DIGEST);
+
+        self.ld_hl_nn(0x0001); // H = 0 (Port 1), L = 1 (Keypad segment)
+        self.call(os7_vec::DECODER);
+        self.ld_a_l();
+        self.ld_mem_a(smoke_addrs::P1_KEY_DECODED);
+
+        self.ld_hl_nn(0x0101); // H = 1 (Port 2), L = 1 (Keypad segment)
+        self.call(os7_vec::DECODER);
+        self.ld_a_l();
+        self.ld_mem_a(smoke_addrs::P2_KEY_DECODED);
 
         // Back to Joystick mode
         self.xor_a();
@@ -879,12 +887,12 @@ fn build_sgm_32k_ay8910_rom() -> Vec<u8> {
     let start_pc = a.pc();
     a.patch16(start_pos, start_pc);
 
-    a.ld_a_mem(0x0069);
-    a.ld_mem_a(smoke_addrs::REGION_FPS);
-
     // 1. Enable SGM 24 KiB linear RAM via port $53 (bit 0 = 1)
     a.ld_a_n(0x01);
     a.out_n_a(0x53);
+
+    a.ld_a_mem(0x0069);
+    a.ld_mem_a(smoke_addrs::REGION_FPS);
 
     // Verify distinct non-mirrored writes at $2000, $4000, $6000, $6400
     a.ld_a_n(0x11);
@@ -1119,18 +1127,21 @@ fn build_keypad_roller_hle_os7_rom() -> Vec<u8> {
     let mut a = AsmZ80::new(0x8000);
     let (start_pos, int_pos, nmi_pos) = a.emit_header(false);
 
-    // INT (Mode 1) handler: counts Roller/Spinner hardware pulses!
+    // INT (Mode 1) handler: counts Roller/Spinner hardware pulses and calls OS7 UPDATE_SPINNER!
     let int_pc = a.pc();
     a.patch16(int_pos, int_pc);
     a.push_af();
+    a.push_hl();
+    a.call(os7_vec::UPDATE_SPINNER);
     a.ld_a_mem(smoke_addrs::SPINNER_IRQS);
     a.inc_a();
     a.ld_mem_a(smoke_addrs::SPINNER_IRQS);
+    a.pop_hl();
     a.pop_af();
     a.ei();
     a.reti();
 
-    // NMI handler: calls OS7 READ_REGISTER, TIME_MGR, SOUND_MAN, PLAY_SONGS, UPDATE_SPINNER!
+    // NMI handler: calls OS7 READ_REGISTER, TIME_MGR, SOUND_MAN, PLAY_SONGS!
     let nmi_pc = a.pc();
     a.patch16(nmi_pos, nmi_pc);
     a.push_af();
@@ -1142,7 +1153,6 @@ fn build_keypad_roller_hle_os7_rom() -> Vec<u8> {
     a.call(os7_vec::TIME_MGR);
     a.call(os7_vec::SOUND_MAN);
     a.call(os7_vec::PLAY_SONGS);
-    a.call(os7_vec::UPDATE_SPINNER);
     a.ld_a_mem(smoke_addrs::NMI_COUNT);
     a.inc_a();
     a.ld_mem_a(smoke_addrs::NMI_COUNT);
@@ -1179,20 +1189,25 @@ fn build_keypad_roller_hle_os7_rom() -> Vec<u8> {
     a.call(os7_vec::FILL_VRAM);
 
     // Test WRITE_VRAM + REFLECT_HORIZONTAL + READ_VRAM (`0x55` reflected horizontally is `0xAA`!)
+    // using authentic OS7 ABIs:
+    // - WRITE_VRAM: HL = RAM src, DE = VRAM dst, BC = count
+    // - REFLECT_HORIZONTAL: A = table_id (0 = Sprite Pattern Table @ $3800), DE = src idx, HL = dst idx, BC = count
+    // - READ_VRAM: DE = VRAM src, HL = RAM dst, BC = count
     a.ld_a_n(0x55);
     a.ld_mem_a(0x7050);
     a.ld_hl_nn(0x7050);
-    a.ld_de_nn(0x3000);
+    a.ld_de_nn(0x3800);
     a.ld_bc_nn(8);
     a.call(os7_vec::WRITE_VRAM);
 
-    a.ld_hl_nn(0x3000);
-    a.ld_de_nn(0x3008);
-    a.ld_bc_nn(1);
+    a.ld_a_n(0); // Table 0 (Sprite Pattern Generator Table @ $3800)
+    a.ld_de_nn(0); // Source pattern 0 ($3800)
+    a.ld_hl_nn(1); // Destination pattern 1 ($3808)
+    a.ld_bc_nn(1); // 1 pattern
     a.call(os7_vec::REFLECT_HORIZONTAL);
 
-    a.ld_hl_nn(0x3008);
-    a.ld_de_nn(0x7058);
+    a.ld_de_nn(0x3808); // VRAM src
+    a.ld_hl_nn(0x7058); // RAM dst
     a.ld_bc_nn(1);
     a.call(os7_vec::READ_VRAM);
     a.ld_a_mem(0x7058);

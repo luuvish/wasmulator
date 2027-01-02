@@ -24,7 +24,7 @@ use crate::cartridge::{BatterySaveSlot, ColecoCartridge};
 use crate::hle_os7::{build_hle_os7_rom, HleOs7Host, HleOs7State};
 use crate::profile::{
     coleco_buttons, ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoRegion,
-    COLECO_BIOS_BYTES, COLECO_SGM_RAM_BYTES,
+    COLECO_BASE_RAM_BYTES, COLECO_BIOS_BYTES, COLECO_SGM_RAM_BYTES,
 };
 use crate::vdp::Tms9918a;
 
@@ -37,6 +37,8 @@ pub const COLECO_DIRTY_PAGE_COUNT: usize = COLECO_SGM_RAM_BYTES / 4096;
 pub struct ColecoBusState {
     pub sgm_bios_enabled: bool,
     pub sgm_ram_24k_enabled: bool,
+    /// Inactive 1 KiB `$7000..=$73FF` bank separating motherboard 1 KiB RAM from SGM 32 KiB RAM.
+    pub sgm_alt_7000: Vec<u8>,
     pub controller_keypad_mode: bool,
     pub p1_joy_byte: u8,
     pub p2_joy_byte: u8,
@@ -44,9 +46,10 @@ pub struct ColecoBusState {
     pub p2_key_byte: u8,
     pub spinner_pulses: [i16; 2],
     pub spinner_irq_pending: bool,
-    pub spinner_pulse_phase: [bool; 2],
+    pub spinner_pulse_active: [bool; 2],
     pub spinner_dir_neg: [bool; 2],
-    pub spinner_os7_delta: [i8; 2],
+    pub spinner_pulse_ttl: u8,
+    pub spinner_line_ticked: bool,
     pub pending_audio_cycles: u32,
 }
 
@@ -54,11 +57,16 @@ pub struct ColecoBusState {
 pub struct ColecoBus {
     pub config: ColecoConfig,
 
-    /// Unified 32 KiB RAM (`0x0000..=0x7FFF`):
-    /// - Base 1 KiB Work RAM resides at canonical `0x7000..=0x73FF` (mirrored across `$6000..=$7FFF`).
-    /// - SGM 24 KiB linear RAM maps `$2000..=$7FFF` directly.
+    /// Active 32 KiB RAM view (`0x0000..=0x7FFF`):
+    /// - When `sgm_ram_24k_enabled == false`, `ram[0x7000..0x7400]` holds the motherboard's
+    ///   1 KiB Base Work RAM (mirrored across `$6000..=$7FFF`), while `sgm_alt_7000` holds the
+    ///   physically separate SGM `$7000..=$73FF` slice.
+    /// - When `sgm_ram_24k_enabled == true`, `ram[0x2000..0x8000]` holds SGM 24 KiB linear RAM,
+    ///   while `sgm_alt_7000` preserves the isolated motherboard 1 KiB Base Work RAM.
     /// - SGM 8 KiB BIOS-overlay RAM maps `$0000..=$1FFF` directly.
     pub ram: Box<[u8; COLECO_SGM_RAM_BYTES]>,
+    /// Separate 1 KiB backing slice swapped with `ram[0x7000..0x7400]` on SGM port `$53` toggles.
+    pub sgm_alt_7000: [u8; COLECO_BASE_RAM_BYTES],
     /// 4 KiB dirty-page bitset for `"MAIN_RAM"` (bits `0..8` for 32 KiB).
     pub dirty_pages: [u64; 1],
 
@@ -85,14 +93,16 @@ pub struct ColecoBus {
 
     /// Pending Roller / Spinner quadrature pulses remaining this frame (`[P1_X, P2_Y]`).
     pub spinner_pulses: [i16; 2],
-    /// True while a spinner quadrature edge asserts the Z80 maskable `INT` line (`$0038` -> `$801E`).
+    /// True while a spinner quadrature pulse asserts the Z80 maskable `/INT` line (`$0038` -> `$801E`).
     pub spinner_irq_pending: bool,
-    /// Live quadrature pulse phase (`bit 5` on port `$FC`/`$FF`).
-    pub spinner_pulse_phase: [bool; 2],
-    /// Live spinner direction (`bit 4`: `false` = positive/CW = 1, `true` = negative/CCW = 0).
+    /// True while port `i` (`0=P1 $FC`, `1=P2 $FF`) is driving an active quadrature pulse (`bit 4 = 0`).
+    pub spinner_pulse_active: [bool; 2],
+    /// Live spinner direction during an active pulse (`false` = `+1` (`bit 5 = 1`), `true` = `-1` (`bit 5 = 0`)).
     pub spinner_dir_neg: [bool; 2],
-    /// Accumulated signed spinner delta awaiting OS7 `UPDATE_SPINNER` (`$1F88`).
-    pub spinner_os7_delta: [i8; 2],
+    /// Remaining scanlines in the active spinner pulse hold window (`0` = idle `0x30` on both ports).
+    pub spinner_pulse_ttl: u8,
+    /// True once `tick_spinner_scanline` has executed for the current VDP scanline.
+    pub spinner_line_ticked: bool,
 
     pub vdp: Tms9918a,
     pub audio: ColecoAudio,
@@ -113,6 +123,7 @@ impl ColecoBus {
         Self {
             config,
             ram: Box::new([0u8; COLECO_SGM_RAM_BYTES]),
+            sgm_alt_7000: [0u8; COLECO_BASE_RAM_BYTES],
             dirty_pages: [0xFFu64],
             hle_bios: Box::new(build_hle_os7_rom(config.region)),
             byo_bios: None,
@@ -126,9 +137,10 @@ impl ColecoBus {
             p2_key_byte: 0xFF,
             spinner_pulses: [0; 2],
             spinner_irq_pending: false,
-            spinner_pulse_phase: [false; 2],
+            spinner_pulse_active: [false; 2],
             spinner_dir_neg: [false; 2],
-            spinner_os7_delta: [0; 2],
+            spinner_pulse_ttl: 0,
+            spinner_line_ticked: false,
             vdp: Tms9918a::new(config.region, config.sprite_limit),
             audio: ColecoAudio::new(config.region, config.sgm),
             cart: None,
@@ -161,15 +173,29 @@ impl ColecoBus {
         *self.hle_bios = build_hle_os7_rom(self.config.region);
     }
 
+    /// Switches SGM Port `$53` bit 0 (`24 KiB` RAM enable), cleanly isolating motherboard 1 KiB
+    /// Work RAM (`$7000..=$73FF`) from SGM's physically separate 32 KiB SRAM chip.
+    #[inline]
+    pub fn set_sgm_ram_24k_enabled(&mut self, enabled: bool) {
+        if enabled != self.sgm_ram_24k_enabled {
+            self.sgm_ram_24k_enabled = enabled;
+            self.ram[0x7000..0x7400].swap_with_slice(&mut self.sgm_alt_7000[..]);
+            self.mark_ram_dirty(0x7000);
+        }
+    }
+
     /// Resets RAM, SGM registers, VDP, audio, controller latches, and cartridge banking.
     pub fn reset(&mut self, hard: bool) {
         self.rebuild_hle_bios();
         if hard {
             self.ram.fill(0);
+            self.sgm_alt_7000.fill(0);
+            self.sgm_ram_24k_enabled = false;
+        } else {
+            self.set_sgm_ram_24k_enabled(false);
         }
         self.hle_os7.reset();
         self.sgm_bios_enabled = true;
-        self.sgm_ram_24k_enabled = false;
         self.controller_keypad_mode = false;
         self.p1_joy_byte = 0xFF;
         self.p2_joy_byte = 0xFF;
@@ -177,9 +203,10 @@ impl ColecoBus {
         self.p2_key_byte = 0xFF;
         self.spinner_pulses = [0; 2];
         self.spinner_irq_pending = false;
-        self.spinner_pulse_phase = [false; 2];
+        self.spinner_pulse_active = [false; 2];
         self.spinner_dir_neg = [false; 2];
-        self.spinner_os7_delta = [0; 2];
+        self.spinner_pulse_ttl = 0;
+        self.spinner_line_ticked = false;
         self.pending_audio_cycles = 0;
 
         self.vdp.reset(self.config.region, hard);
@@ -327,40 +354,74 @@ impl ColecoBus {
             let dy = input.pointer_y.clamp(-64, 64);
             self.spinner_pulses[0] = self.spinner_pulses[0].saturating_add(dx).clamp(-127, 127);
             self.spinner_pulses[1] = self.spinner_pulses[1].saturating_add(dy).clamp(-127, 127);
-            self.spinner_os7_delta[0] = self.spinner_os7_delta[0].saturating_add(dx as i8);
-            self.spinner_os7_delta[1] = self.spinner_os7_delta[1].saturating_add(dy as i8);
         } else {
             self.spinner_pulses = [0; 2];
             self.spinner_irq_pending = false;
+            self.spinner_pulse_active = [false; 2];
+            self.spinner_dir_neg = [false; 2];
+            self.spinner_pulse_ttl = 0;
         }
     }
 
-    /// Advances Roller/Spinner quadrature pulse generation once per scanline slice, returning
-    /// `true` if the Z80 maskable `INT` line should be asserted on this scanline.
+    /// Called when the Z80 accepts a maskable Roller/Spinner `INT` (`$0038` -> `$801E`).
+    /// Releases the `/INT` level immediately while keeping the active port's quadrature bits
+    /// latched across at least one full scanline boundary so an ISR entering near scanline end
+    /// still reads exact `$FC`/`$FF` quadrature bits before returning to idle `0x30`.
     #[inline]
-    pub fn tick_spinner_scanline(&mut self, scanline: u16) -> bool {
-        // Emit up to one quadrature pulse every 4 scanlines while pulses remain.
-        if (scanline & 0x03) != 0 {
-            self.spinner_irq_pending = false;
-            return false;
+    pub fn on_spinner_int_ack(&mut self) {
+        self.spinner_irq_pending = false;
+        self.spinner_pulse_ttl = 2;
+    }
+
+    /// Advances Roller/Spinner quadrature pulse generation once per scanline, returning `true`
+    /// while the Z80 maskable `/INT` line is asserted.
+    ///
+    /// Hardware quadrature semantics on `$FC` (P1) / `$FF` (P2):
+    /// - Idle: `bit 4 = 1`, `bit 5 = 1` (`raw & 0x30 == 0x30`)
+    /// - Active `+1` pulse on port `i`: `bit 4 = 0`, `bit 5 = 1` (`0x20`)
+    /// - Active `-1` pulse on port `i`: `bit 4 = 0`, `bit 5 = 0` (`0x00`)
+    ///
+    /// Pulses hold `/INT` across a 4-scanline window (surviving `DI`/VBlank NMI) until INTACK or
+    /// expiry, then reset both ports cleanly to idle `0x30` before emitting the next pulse.
+    #[inline]
+    pub fn tick_spinner_scanline(&mut self, _scanline: u16) -> bool {
+        if self.spinner_pulse_ttl > 0 {
+            self.spinner_pulse_ttl -= 1;
+            if self.spinner_pulse_ttl == 0 {
+                self.spinner_irq_pending = false;
+                self.spinner_pulse_active = [false; 2];
+                self.spinner_dir_neg = [false; 2];
+                return false;
+            }
+            return self.spinner_irq_pending;
         }
+
         let mut fired = false;
         for axis in 0..2usize {
             let p = self.spinner_pulses[axis];
             if p > 0 {
                 self.spinner_pulses[axis] = p - 1;
+                self.spinner_pulse_active[axis] = true;
                 self.spinner_dir_neg[axis] = false;
-                self.spinner_pulse_phase[axis] = !self.spinner_pulse_phase[axis];
                 fired = true;
             } else if p < 0 {
                 self.spinner_pulses[axis] = p + 1;
+                self.spinner_pulse_active[axis] = true;
                 self.spinner_dir_neg[axis] = true;
-                self.spinner_pulse_phase[axis] = !self.spinner_pulse_phase[axis];
                 fired = true;
+            } else {
+                self.spinner_pulse_active[axis] = false;
+                self.spinner_dir_neg[axis] = false;
             }
         }
-        self.spinner_irq_pending = fired;
-        fired
+        if fired {
+            self.spinner_pulse_ttl = 4;
+            self.spinner_irq_pending = true;
+            true
+        } else {
+            self.spinner_irq_pending = false;
+            false
+        }
     }
 
     /// Reads the live active BIOS ROM byte (`$0000..=$1FFF`).
@@ -400,12 +461,14 @@ impl ColecoBus {
             self.p2_joy_byte
         };
 
-        // Bits 4..5 reflect Roller/Spinner direction & quadrature phase when active.
-        if self.spinner_dir_neg[port_idx] {
+        // Bits 4..5 reflect Roller/Spinner quadrature state:
+        // Idle: bit 4 = 1, bit 5 = 1 (`0x30`).
+        // Active pulse on `port_idx`: bit 4 = 0 (IRQ/clock), bit 5 = 1 (`+1`) or 0 (`-1`).
+        if self.spinner_pulse_active[port_idx] {
             base &= !0x10;
-        }
-        if self.spinner_pulse_phase[port_idx] {
-            base &= !0x20;
+            if self.spinner_dir_neg[port_idx] {
+                base &= !0x20;
+            }
         }
         base | 0x80
     }
@@ -414,6 +477,7 @@ impl ColecoBus {
         ColecoBusState {
             sgm_bios_enabled: self.sgm_bios_enabled,
             sgm_ram_24k_enabled: self.sgm_ram_24k_enabled,
+            sgm_alt_7000: self.sgm_alt_7000.to_vec(),
             controller_keypad_mode: self.controller_keypad_mode,
             p1_joy_byte: self.p1_joy_byte,
             p2_joy_byte: self.p2_joy_byte,
@@ -421,9 +485,10 @@ impl ColecoBus {
             p2_key_byte: self.p2_key_byte,
             spinner_pulses: self.spinner_pulses,
             spinner_irq_pending: self.spinner_irq_pending,
-            spinner_pulse_phase: self.spinner_pulse_phase,
+            spinner_pulse_active: self.spinner_pulse_active,
             spinner_dir_neg: self.spinner_dir_neg,
-            spinner_os7_delta: self.spinner_os7_delta,
+            spinner_pulse_ttl: self.spinner_pulse_ttl,
+            spinner_line_ticked: self.spinner_line_ticked,
             pending_audio_cycles: self.pending_audio_cycles,
         }
     }
@@ -431,6 +496,11 @@ impl ColecoBus {
     pub fn load_state(&mut self, state: &ColecoBusState) {
         self.sgm_bios_enabled = state.sgm_bios_enabled;
         self.sgm_ram_24k_enabled = state.sgm_ram_24k_enabled;
+        if state.sgm_alt_7000.len() == COLECO_BASE_RAM_BYTES {
+            self.sgm_alt_7000.copy_from_slice(&state.sgm_alt_7000);
+        } else {
+            self.sgm_alt_7000.fill(0);
+        }
         self.controller_keypad_mode = state.controller_keypad_mode;
         self.p1_joy_byte = state.p1_joy_byte;
         self.p2_joy_byte = state.p2_joy_byte;
@@ -438,9 +508,10 @@ impl ColecoBus {
         self.p2_key_byte = state.p2_key_byte;
         self.spinner_pulses = state.spinner_pulses;
         self.spinner_irq_pending = state.spinner_irq_pending;
-        self.spinner_pulse_phase = state.spinner_pulse_phase;
+        self.spinner_pulse_active = state.spinner_pulse_active;
         self.spinner_dir_neg = state.spinner_dir_neg;
-        self.spinner_os7_delta = state.spinner_os7_delta;
+        self.spinner_pulse_ttl = state.spinner_pulse_ttl;
+        self.spinner_line_ticked = state.spinner_line_ticked;
         self.pending_audio_cycles = state.pending_audio_cycles;
     }
 }
@@ -541,7 +612,7 @@ impl BusZ80 for ColecoBus {
                     return;
                 }
                 0x53 => {
-                    self.sgm_ram_24k_enabled = (val & 0x01) != 0;
+                    self.set_sgm_ram_24k_enabled((val & 0x01) != 0);
                     return;
                 }
                 0x7F => {
@@ -583,6 +654,17 @@ impl BusZ80 for ColecoBus {
         // Real ColecoVision motherboard inserts 1 wait T-state on every Z80 M1 opcode fetch.
         1
     }
+
+    #[inline]
+    fn io_wait_states(&mut self, port: u16, write: bool) -> u8 {
+        // Real ColecoVision wires SN76489AN pin 4 (/READY) into Z80 /WAIT, stalling every
+        // `$E0..=$FF` sound write for 32 T-states.
+        if write && ((port & 0xE0) == 0xE0) {
+            32
+        } else {
+            0
+        }
+    }
 }
 
 impl HleOs7Host for ColecoBus {
@@ -621,13 +703,6 @@ impl HleOs7Host for ColecoBus {
     fn audio_silence_sn76489(&mut self) {
         self.catch_up_audio();
         self.audio.silence_sn76489();
-    }
-
-    #[inline]
-    fn take_spinner_deltas(&mut self) -> (i8, i8) {
-        let out = (self.spinner_os7_delta[0], self.spinner_os7_delta[1]);
-        self.spinner_os7_delta = [0; 2];
-        out
     }
 
     #[inline]

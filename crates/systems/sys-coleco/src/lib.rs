@@ -34,7 +34,7 @@ pub mod vdp;
 #[cfg(feature = "wasm")]
 pub mod wasm_api;
 
-pub use audio::{ColecoAudio, ColecoAudioState, AUDIO_STEP_CYCLES};
+pub use audio::{sn76489_unipolar_mono, ColecoAudio, ColecoAudioState, AUDIO_STEP_CYCLES};
 pub use bus::{ColecoBus, ColecoBusState, COLECO_DIRTY_PAGE_COUNT};
 pub use cartridge::{
     inspect_coleco_header, BatterySaveSlot, ColecoCartHeader, ColecoCartridge,

@@ -25,8 +25,10 @@ use wasmulator_cpu_z80::{CpuZ80, InterruptMode, CPU_Z80_STATE_BYTES};
 use wasmulator_runtime::{sha256, COLECO_CHEAT_REGION_RAM};
 
 use crate::audio::ColecoAudioState;
-use crate::bus::{ColecoBus, ColecoBusState};
-use crate::cartridge::{BatterySaveSlot, ColecoCartridge, ColecoCartridgeState};
+use crate::bus::{ColecoBus, ColecoBusState, COLECO_DIRTY_PAGE_COUNT};
+use crate::cartridge::{
+    BatterySaveSlot, ColecoCartridge, ColecoCartridgeState, ColecoEepromKind, ColecoMapperKind,
+};
 use crate::hle_os7::{maybe_execute_hle_trap, HleOs7State};
 use crate::profile::{
     firmware_ids, media_slots, ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoRegion,
@@ -46,7 +48,12 @@ struct ColecoSchedulerState {
     media_fingerprint: [u8; 32],
     user_cart_mounted: bool,
     synthetic_cart_mounted: bool,
+    synthetic_scenario: Option<ColecoSmokeScenario>,
     explicitly_ejected: bool,
+    byo_bios_active: bool,
+    byo_bios_sha256: [u8; 32],
+    mapper_override: Option<ColecoMapperKind>,
+    eeprom_override: Option<ColecoEepromKind>,
 }
 
 /// Complete clean-room ColecoVision system engine implementing [`Machine`].
@@ -55,6 +62,9 @@ pub struct ColecoMachine {
     pub(crate) cpu: CpuZ80,
     pub(crate) bus: ColecoBus,
     override_scenario: Option<ColecoSmokeScenario>,
+    active_synthetic_scenario: Option<ColecoSmokeScenario>,
+    mapper_override: Option<ColecoMapperKind>,
+    eeprom_override: Option<ColecoEepromKind>,
     user_cart_mounted: bool,
     synthetic_cart_mounted: bool,
     explicitly_ejected: bool,
@@ -89,6 +99,9 @@ impl ColecoMachine {
             cpu: CpuZ80::new(),
             bus: ColecoBus::new(config),
             override_scenario: None,
+            active_synthetic_scenario: None,
+            mapper_override: None,
+            eeprom_override: None,
             user_cart_mounted: false,
             synthetic_cart_mounted: false,
             explicitly_ejected: false,
@@ -192,9 +205,78 @@ impl ColecoMachine {
         self.set_config(cfg)
     }
 
+    /// Overrides the active cartridge mapper (`None` = auto-detect from ROM header); returns `true`
+    /// if a reset occurred.
+    pub fn set_cart_mapper(&mut self, mapper: Option<ColecoMapperKind>) -> bool {
+        if self.mapper_override == mapper {
+            return false;
+        }
+        self.mapper_override = mapper;
+        if let Some(cart) = self.bus.cart.as_mut() {
+            let target = mapper.unwrap_or(cart.header.detected_mapper);
+            cart.set_mapper(target);
+            if let Some(ek) = self.eeprom_override {
+                cart.set_eeprom_kind(ek);
+            }
+            self.reset(ResetKind::Hard);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overrides the cartridge I²C EEPROM model (`24C08` 1 KiB vs `24C256` 32 KiB; `None` = auto);
+    /// returns `true` if a reset occurred.
+    pub fn set_cart_eeprom_kind(&mut self, kind: Option<ColecoEepromKind>) -> bool {
+        if self.eeprom_override == kind {
+            return false;
+        }
+        self.eeprom_override = kind;
+        if let Some(cart) = self.bus.cart.as_mut() {
+            match kind {
+                Some(k) => cart.set_eeprom_kind(k),
+                None => {
+                    cart.eeprom.set_kind(ColecoEepromKind::X24c256);
+                    if !matches!(cart.mapper, ColecoMapperKind::ActivisionEeprom)
+                        && !cart.eeprom.used
+                        && !cart.eeprom.dirty
+                    {
+                        cart.eeprom_active = false;
+                    }
+                }
+            }
+            self.reset(ResetKind::Hard);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the currently active cartridge mapper (if a cartridge is mounted).
+    #[inline]
+    pub fn cart_mapper(&self) -> Option<ColecoMapperKind> {
+        self.bus.cart.as_ref().map(|c| c.mapper)
+    }
+
+    /// Returns the currently active cartridge EEPROM chip model (if a cartridge is mounted).
+    #[inline]
+    pub fn cart_eeprom_kind(&self) -> Option<ColecoEepromKind> {
+        self.bus.cart.as_ref().map(|c| c.eeprom.kind)
+    }
+
+    fn apply_cart_overrides(&self, cart: &mut ColecoCartridge) {
+        if let Some(m) = self.mapper_override {
+            cart.set_mapper(m);
+        }
+        if let Some(ek) = self.eeprom_override {
+            cart.set_eeprom_kind(ek);
+        }
+    }
+
     /// Loads raw `.col`/`.rom` cartridge bytes directly (CLI / unit test convenience).
     pub fn load_rom_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let mut cart = ColecoCartridge::from_bytes(bytes)?;
+        self.apply_cart_overrides(&mut cart);
         if let Some(slot) = self.bus.battery_slot.as_mut() {
             slot.load_into_cart(&mut cart)?;
         }
@@ -202,6 +284,7 @@ impl ColecoMachine {
         self.bus.cart = Some(cart);
         self.user_cart_mounted = true;
         self.synthetic_cart_mounted = false;
+        self.active_synthetic_scenario = None;
         self.explicitly_ejected = false;
         self.reset(ResetKind::Hard);
         Ok(())
@@ -267,6 +350,16 @@ impl ColecoMachine {
         &mut self.bus
     }
 
+    fn build_synthetic_cart(&self, scenario: ColecoSmokeScenario) -> Option<ColecoCartridge> {
+        let rom = build_smoke_rom(scenario);
+        let mut cart = ColecoCartridge::from_bytes(&rom).ok()?;
+        if scenario == ColecoSmokeScenario::MegaCartEeprom {
+            cart.enable_smoke_combo();
+        }
+        self.apply_cart_overrides(&mut cart);
+        Some(cart)
+    }
+
     fn setup_builtin_smoke_if_needed(&mut self) {
         if self.user_cart_mounted || self.explicitly_ejected {
             return;
@@ -274,29 +367,44 @@ impl ColecoMachine {
         let scenario = self
             .override_scenario
             .unwrap_or_else(|| scenario_for_config(self.config));
-        let rom = build_smoke_rom(scenario);
-        if let Ok(mut cart) = ColecoCartridge::from_bytes(&rom) {
+        if let Some(mut cart) = self.build_synthetic_cart(scenario) {
             if let Some(slot) = self.bus.battery_slot.as_mut() {
                 let _ = slot.load_into_cart(&mut cart);
             }
             self.media_fingerprint = [0u8; 32];
             self.bus.cart = Some(cart);
             self.synthetic_cart_mounted = true;
+            self.active_synthetic_scenario = Some(scenario);
         }
     }
 
-    fn resolve_cheat_ram_offset(&self, addr: u32) -> Option<usize> {
-        let a = addr as usize;
-        if a >= COLECO_SGM_RAM_BYTES {
+    /// Maps a single cheat byte address into canonical `self.bus.ram` offset:
+    /// - When SGM 8 KiB BIOS-overlay RAM is active (`sgm && !sgm_bios_enabled`) and `a < 0x2000`,
+    ///   maps directly to `0x0000..=0x1FFF` (even when port `$53` 24 KiB RAM is disabled).
+    /// - When SGM 24 KiB linear RAM is active (`sgm && sgm_ram_24k_enabled`), maps `0x0000..=0x7FFF` linearly.
+    /// - In base 1 KiB Work RAM mode, wraps `$6000..=$7FFF` and relative `$0000..=$03FF` cleanly
+    ///   into canonical `$7000..=$73FF` per byte.
+    fn resolve_cheat_ram_offset(&self, addr: u32, byte_index: u32) -> Option<usize> {
+        let base_a = addr as usize;
+        if base_a >= COLECO_SGM_RAM_BYTES {
             return None;
         }
-        if self.config.sgm && self.bus.sgm_ram_24k_enabled {
-            Some(a)
-        } else if (0x6000..=0x7FFF).contains(&a) || a < 0x0400 {
-            Some(0x7000 | (a & 0x03FF))
-        } else {
-            Some(a)
+        if self.config.sgm && !self.bus.sgm_bios_enabled && base_a < 0x2000 {
+            let a = addr.wrapping_add(byte_index) as usize;
+            return Some(if self.bus.sgm_ram_24k_enabled {
+                a & (COLECO_SGM_RAM_BYTES - 1)
+            } else {
+                a & 0x1FFF
+            });
         }
+        if self.config.sgm && self.bus.sgm_ram_24k_enabled {
+            return Some((addr.wrapping_add(byte_index) as usize) & (COLECO_SGM_RAM_BYTES - 1));
+        }
+        if (0x6000..=0x7FFF).contains(&base_a) || base_a < 0x0400 {
+            let a = addr.wrapping_add(byte_index) as usize;
+            return Some(0x7000 | (a & 0x03FF));
+        }
+        Some((addr.wrapping_add(byte_index) as usize) & (COLECO_SGM_RAM_BYTES - 1))
     }
 
     fn apply_ram_cheats(&mut self) {
@@ -318,53 +426,69 @@ impl ColecoMachine {
             if region_id != COLECO_CHEAT_REGION_RAM || (addr as usize) >= COLECO_SGM_RAM_BYTES {
                 continue;
             }
-            let Some(base) = self.resolve_cheat_ram_offset(addr) else {
-                continue;
+            let byte_count: usize = match width {
+                CheatWidth::U8 => 1,
+                CheatWidth::U16 => 2,
+                CheatWidth::U32 => 4,
             };
-            let mask = COLECO_SGM_RAM_BYTES - 1;
-            let cur = match width {
-                CheatWidth::U8 => u32::from(self.bus.ram[base]),
-                CheatWidth::U16 => u32::from(u16::from_le_bytes([
-                    self.bus.ram[base],
-                    self.bus.ram[(base + 1) & mask],
-                ])),
-                CheatWidth::U32 => u32::from_le_bytes([
-                    self.bus.ram[base],
-                    self.bus.ram[(base + 1) & mask],
-                    self.bus.ram[(base + 2) & mask],
-                    self.bus.ram[(base + 3) & mask],
-                ]),
+            let mut offsets = [0usize; 4];
+            let mut valid = true;
+            for (i, slot) in offsets.iter_mut().take(byte_count).enumerate() {
+                if let Some(off) = self.resolve_cheat_ram_offset(addr, i as u32) {
+                    *slot = off;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let (cur, width_mask) = match width {
+                CheatWidth::U8 => (u32::from(self.bus.ram[offsets[0]]), 0x0000_00FFu32),
+                CheatWidth::U16 => (
+                    u32::from(u16::from_le_bytes([
+                        self.bus.ram[offsets[0]],
+                        self.bus.ram[offsets[1]],
+                    ])),
+                    0x0000_FFFFu32,
+                ),
+                CheatWidth::U32 => (
+                    u32::from_le_bytes([
+                        self.bus.ram[offsets[0]],
+                        self.bus.ram[offsets[1]],
+                        self.bus.ram[offsets[2]],
+                        self.bus.ram[offsets[3]],
+                    ]),
+                    0xFFFF_FFFFu32,
+                ),
             };
             if let Some(cmp) = compare {
-                if cur != cmp {
+                if cur != (cmp & width_mask) {
                     continue;
                 }
             }
-            match width {
-                CheatWidth::U8 => {
-                    self.bus.ram[base] = (value & 0xFF) as u8;
-                    self.bus.mark_ram_dirty(base);
-                }
-                CheatWidth::U16 => {
-                    for (i, &b) in (value as u16).to_le_bytes().iter().enumerate() {
-                        let o = (base + i) & mask;
-                        self.bus.ram[o] = b;
-                        self.bus.mark_ram_dirty(o);
-                    }
-                }
-                CheatWidth::U32 => {
-                    for (i, &b) in value.to_le_bytes().iter().enumerate() {
-                        let o = (base + i) & mask;
-                        self.bus.ram[o] = b;
-                        self.bus.mark_ram_dirty(o);
-                    }
-                }
+            let val_bytes = value.to_le_bytes();
+            for i in 0..byte_count {
+                let off = offsets[i];
+                self.bus.ram[off] = val_bytes[i];
+                self.bus.mark_ram_dirty(off);
             }
         }
     }
 
     #[inline]
+    fn ensure_scanline_spinner_ticked(&mut self) {
+        if !self.bus.spinner_line_ticked {
+            self.bus.spinner_line_ticked = true;
+            let int_active = self.bus.tick_spinner_scanline(self.bus.vdp.scanline);
+            self.cpu.set_int_line(int_active);
+        }
+    }
+
+    #[inline]
     fn step_cpu_once(&mut self) -> u8 {
+        self.ensure_scanline_spinner_ticked();
         if self.bus.hle_os7_active() {
             if let Some(cyc) = maybe_execute_hle_trap(&mut self.cpu, &mut self.bus) {
                 self.cpu.cycles = self.cpu.cycles.wrapping_add(u64::from(cyc));
@@ -372,11 +496,16 @@ impl ColecoMachine {
                 return cyc;
             }
         }
+        let was_int = self.cpu.int_line();
+        let had_iff1 = self.cpu.iff1;
+        let had_ei_delay = self.cpu.ei_delay;
         let cyc = self.cpu.step(&mut self.bus);
         self.cpu.set_nmi_line(self.bus.vdp.nmi_line());
-        if self.cpu.int_line() && !self.cpu.iff1 {
-            // Spinner IRQ acknowledged; release level line until next quadrature edge.
+        // Release `/INT` ONLY when the Z80 actually accepted the maskable interrupt (never drop
+        // pending spinner pulses just because the CPU is executing under `DI` or inside VBlank NMI!).
+        if was_int && had_iff1 && !had_ei_delay && !self.cpu.iff1 && self.cpu.pc != 0x0066 {
             self.cpu.set_int_line(false);
+            self.bus.on_spinner_int_ack();
         }
         cyc
     }
@@ -440,11 +569,16 @@ impl Machine for ColecoMachine {
         if self.synthetic_cart_mounted {
             self.bus.cart = None;
             self.synthetic_cart_mounted = false;
+            self.active_synthetic_scenario = None;
         }
         self.bus.reset(hard);
         self.setup_builtin_smoke_if_needed();
 
-        self.cpu.power_on();
+        if hard {
+            self.cpu.power_on();
+        } else {
+            self.cpu.reset();
+        }
         self.cpu.pc = 0x0000;
         self.cpu.sp = 0xFFFF;
         self.cpu.im = InterruptMode::Mode0;
@@ -465,9 +599,7 @@ impl Machine for ColecoMachine {
         let mut lines_done = 0u16;
 
         loop {
-            if self.bus.tick_spinner_scanline(self.bus.vdp.scanline) {
-                self.cpu.set_int_line(true);
-            }
+            self.ensure_scanline_spinner_ticked();
 
             while self.bus.vdp.line_cycle < COLECO_Z80_CYCLES_PER_LINE {
                 let cyc = self.step_cpu_once();
@@ -480,6 +612,7 @@ impl Machine for ColecoMachine {
 
             self.bus.vdp.line_cycle -= COLECO_Z80_CYCLES_PER_LINE;
             let wrapped = self.bus.vdp.end_scanline();
+            self.bus.spinner_line_ticked = false;
             self.cpu.set_nmi_line(self.bus.vdp.nmi_line());
             self.bus.catch_up_audio();
             lines_done += 1;
@@ -557,11 +690,9 @@ impl Machine for ColecoMachine {
                     self.frame_number = self.frame_number.wrapping_add(1);
                     self.present_video(ctx);
                 }
+                self.bus.spinner_line_ticked = false;
                 self.cpu.set_nmi_line(self.bus.vdp.nmi_line());
                 self.bus.catch_up_audio();
-                if self.bus.tick_spinner_scanline(self.bus.vdp.scanline) {
-                    self.cpu.set_int_line(true);
-                }
             }
 
             if has_mem_bp {
@@ -631,9 +762,12 @@ impl Machine for ColecoMachine {
                 self.frame_number = self.frame_number.wrapping_add(1);
                 self.present_video(ctx);
             }
+            self.bus.spinner_line_ticked = false;
             self.cpu.set_nmi_line(self.bus.vdp.nmi_line());
             self.bus.catch_up_audio();
         }
+        self.bus.catch_up_audio();
+        let _ = self.bus.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
         let hit_breakpoint = self.check_exec_breakpoint();
 
         Ok(StepStats {
@@ -653,6 +787,7 @@ impl Machine for ColecoMachine {
             media_slots::CARTRIDGE => {
                 let bytes = storage.read_all()?;
                 let mut cart = ColecoCartridge::from_bytes(&bytes)?;
+                self.apply_cart_overrides(&mut cart);
                 if let Some(slot) = self.bus.battery_slot.as_mut() {
                     slot.load_into_cart(&mut cart)?;
                 }
@@ -660,6 +795,7 @@ impl Machine for ColecoMachine {
                 self.bus.cart = Some(cart);
                 self.user_cart_mounted = true;
                 self.synthetic_cart_mounted = false;
+                self.active_synthetic_scenario = None;
                 self.explicitly_ejected = false;
                 self.reset(ResetKind::Hard);
                 Ok(())
@@ -682,6 +818,7 @@ impl Machine for ColecoMachine {
                 self.bus.cart = None;
                 self.user_cart_mounted = false;
                 self.synthetic_cart_mounted = false;
+                self.active_synthetic_scenario = None;
                 self.explicitly_ejected = true;
                 self.media_fingerprint = [0u8; 32];
                 Ok(())
@@ -715,13 +852,27 @@ impl Machine for ColecoMachine {
     }
 
     fn save_state(&self, writer: &mut SaveStateWriter) -> Result<(), CoreError> {
+        let byo_bios_active = self.bus.byo_bios_active();
+        let byo_bios_sha256 = if byo_bios_active {
+            self.bus
+                .byo_bios
+                .as_deref()
+                .map_or([0u8; 32], |b| sha256(&b[..]))
+        } else {
+            [0u8; 32]
+        };
         let sched = ColecoSchedulerState {
             config: self.config,
             frame_number: self.frame_number,
             media_fingerprint: self.media_fingerprint,
             user_cart_mounted: self.user_cart_mounted,
             synthetic_cart_mounted: self.synthetic_cart_mounted,
+            synthetic_scenario: self.active_synthetic_scenario,
             explicitly_ejected: self.explicitly_ejected,
+            byo_bios_active,
+            byo_bios_sha256,
+            mapper_override: self.mapper_override,
+            eeprom_override: self.eeprom_override,
         };
         writer.write_section_serde("SCHED", 1, &sched)?;
         writer.write_section_bytes("CPU", 1, &self.cpu.to_bytes())?;
@@ -755,22 +906,69 @@ impl Machine for ColecoMachine {
         let audio_state: ColecoAudioState = reader.read_section_exact_version("AUDIO", 1)?;
         let hle_state: HleOs7State = reader.read_section_exact_version("HLE_OS7", 1)?;
 
-        // Preserve host-only visual preferences (`sprite_limit`, `overscan_border`) across load?
-        // Wait: restore guest-affecting config while preserving host overscan preference cleanly.
-        self.config = sched.config;
-        self.bus.config = sched.config;
+        // Validate BYO BIOS vs Clean-Room HLE OS7 compatibility before mutating live state.
+        let host_byo_will_be_active = self.bus.byo_bios.is_some()
+            && matches!(
+                sched.config.bios_mode,
+                ColecoBiosMode::Auto | ColecoBiosMode::Bios
+            );
+        if sched.byo_bios_active != host_byo_will_be_active {
+            return Err(CoreError::InvalidState(String::from(
+                "ColecoVision SaveState BIOS mode mismatch (BYO coleco-bios vs Clean-Room HLE OS7)",
+            )));
+        }
+        if sched.byo_bios_active {
+            let cur_hash = self
+                .bus
+                .byo_bios
+                .as_deref()
+                .map_or([0u8; 32], |b| sha256(&b[..]));
+            if cur_hash != sched.byo_bios_sha256 {
+                return Err(CoreError::InvalidState(String::from(
+                    "ColecoVision SaveState BYO coleco-bios SHA-256 mismatch",
+                )));
+            }
+        }
+
+        // Preserve host-only visual preferences (`sprite_limit`, `overscan_border`) across load.
+        let host_sprite_limit = self.config.sprite_limit;
+        let host_overscan_border = self.config.overscan_border;
+        let mut restored_cfg = sched.config;
+        restored_cfg.sprite_limit = host_sprite_limit;
+        restored_cfg.overscan_border = host_overscan_border;
+
+        self.config = restored_cfg;
+        self.bus.config = restored_cfg;
         self.bus.rebuild_hle_bios();
         self.frame_number = sched.frame_number;
         self.media_fingerprint = sched.media_fingerprint;
         self.user_cart_mounted = sched.user_cart_mounted;
         self.synthetic_cart_mounted = sched.synthetic_cart_mounted;
         self.explicitly_ejected = sched.explicitly_ejected;
+        self.mapper_override = sched.mapper_override;
+        self.eeprom_override = sched.eeprom_override;
+
+        // Reconcile ejected or synthetic smoke cartridges cleanly before restoring cart state.
+        if sched.explicitly_ejected {
+            self.bus.cart = None;
+            self.active_synthetic_scenario = None;
+        } else if sched.synthetic_cart_mounted {
+            let target_scenario = sched
+                .synthetic_scenario
+                .unwrap_or_else(|| scenario_for_config(restored_cfg));
+            if self.bus.cart.is_none() || self.active_synthetic_scenario != Some(target_scenario) {
+                self.bus.cart = self.build_synthetic_cart(target_scenario);
+                self.active_synthetic_scenario = Some(target_scenario);
+            }
+        }
 
         self.cpu = CpuZ80::from_bytes(&cpu_arr);
         self.bus.ram.copy_from_slice(main_ram);
+        // Mark all 8 dirty pages so subsequent sparse Dirty-Page Rewind deltas record the loaded RAM.
+        self.bus.dirty_pages[0] = (1u64 << COLECO_DIRTY_PAGE_COUNT) - 1;
         self.bus.load_state(&bus_state);
         self.bus.vdp.load_state(&vdp_state);
-        self.bus.vdp.sprite_limit = self.config.sprite_limit;
+        self.bus.vdp.sprite_limit = host_sprite_limit;
         self.bus.audio.load_state(&audio_state);
         self.bus.hle_os7 = hle_state;
 
@@ -821,10 +1019,11 @@ impl Machine for ColecoMachine {
     }
 
     fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
-        if let (Some(slot), Some(cart)) = (self.bus.battery_slot.as_mut(), self.bus.cart.as_mut())
-        {
+        if let Some(cart) = self.bus.cart.as_mut() {
             if cart.is_persistent_dirty() {
-                slot.flush_from_cart(cart)?;
+                if let Some(slot) = self.bus.battery_slot.as_mut() {
+                    slot.flush_from_cart(cart)?;
+                }
                 cart.clear_persistent_dirty();
             }
         }
