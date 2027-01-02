@@ -36,11 +36,14 @@ pub const HLE_BOOT_IOREQ_ADDR: u32 = 0x0000_1400;
 pub const HLE_TRAP_STUB_BASE: u32 = 0x00F8_0400;
 /// Standby loop PC inside HLE Kickstart ROM (`$F80100`).
 pub const HLE_STANDBY_LOOP_PC: u32 = 0x00F8_0100;
+/// Clean return trampoline pushed onto `SP` before jumping to a `DF0:` bootblock (`$F80120`).
+pub const HLE_BOOT_RETURN_PC: u32 = 0x00F8_0120;
 
 /// HLE hypercall IDs encoded in `$A000..$A0FF` inside HLE Kickstart ROM ONLY.
 pub mod hle_op {
     pub const COLD_BOOT: u16 = 0xA000;
     pub const STANDBY_TICK: u16 = 0xA001;
+    pub const BOOTBLOCK_RETURN: u16 = 0xA002;
     pub const EXEC_ALLOC_MEM: u16 = 0xA010;
     pub const EXEC_FREE_MEM: u16 = 0xA011;
     pub const EXEC_OPEN_LIBRARY: u16 = 0xA012;
@@ -182,6 +185,13 @@ pub fn build_hle_kickstart_rom(_config: AmigaConfig) -> Vec<u8> {
     put_be16(&mut rom, HLE_STANDBY_LOOP_PC + 2, 0x4E72);
     put_be16(&mut rom, HLE_STANDBY_LOOP_PC + 4, 0x2000);
     put_be16(&mut rom, HLE_STANDBY_LOOP_PC + 6, 0x60F8);
+
+    // Bootblock return trampoline at $F80120 (handles standard bootblocks that RTS with D0=0, A0=entry):
+    //   $A002 (HLE BOOTBLOCK_RETURN)
+    //   $4EF9 $00F8_0100 (JMP HLE_STANDBY_LOOP_PC)
+    put_be16(&mut rom, HLE_BOOT_RETURN_PC, hle_op::BOOTBLOCK_RETURN);
+    put_be16(&mut rom, HLE_BOOT_RETURN_PC + 2, 0x4EF9);
+    put_be32(&mut rom, HLE_BOOT_RETURN_PC + 4, HLE_STANDBY_LOOP_PC);
 
     // Default VBlank / Autovector ISR at $F80180:
     //   MOVE.W #$0020, $DFF09C (ack VERTB)
@@ -449,6 +459,21 @@ pub fn try_dispatch_hle_hypercall(cpu: &mut CpuM68k020Core, bus: &mut AmigaBus) 
         hle_op::STANDBY_TICK => {
             handle_standby_tick(bus);
         }
+        hle_op::BOOTBLOCK_RETURN => {
+            // Standard Amiga bootblock RTS contract: D0 == 0 and A0 == even entry address -> jump to A0!
+            let err = cpu.d()[0];
+            let entry = cpu.a()[0];
+            if err == 0 && entry != 0 && (entry & 1) == 0 {
+                let sp = cpu.a()[7].wrapping_sub(4);
+                write_bus_u32(bus, sp, HLE_STANDBY_LOOP_PC);
+                set_reg_a(cpu, 7, sp);
+                let _ = cpu.set_pc_and_prefetch(bus, entry);
+            } else {
+                bus.hle.standby_mode = true;
+                setup_standby_display(bus);
+                let _ = cpu.set_pc_and_prefetch(bus, HLE_STANDBY_LOOP_PC);
+            }
+        }
         hle_op::EXEC_ALLOC_MEM => {
             let size = (cpu.d()[0].wrapping_add(7)) & !7;
             let req = cpu.d()[1];
@@ -543,9 +568,32 @@ pub fn try_dispatch_hle_hypercall(cpu: &mut CpuM68k020Core, bus: &mut AmigaBus) 
             set_d0(cpu, avail);
         }
         hle_op::EXEC_SUPERVISOR => {
-            let sr = cpu.sr() | 0x2000;
-            cpu.set_sr(sr);
-            set_d0(cpu, 0);
+            // Real exec.library/Supervisor(A5): pops caller's JSR return PC from caller's stack,
+            // enters Supervisor mode, pushes a genuine M68k exception stack frame (6B on 68000,
+            // 8B Format $0 on 68020) onto SSP, and jumps to (A5) so its `RTE` returns to caller!
+            let caller_sp = cpu.a()[7];
+            let caller_ret_pc = read_bus_u32(bus, caller_sp);
+            set_reg_a(cpu, 7, caller_sp.wrapping_add(4));
+            let caller_sr = cpu.sr();
+            let target_pc = cpu.a()[5];
+            if target_pc != 0 && (target_pc & 1) == 0 {
+                cpu.set_sr(caller_sr | 0x2000);
+                if cpu.is_68020() {
+                    let ssp = cpu.a()[7].wrapping_sub(8);
+                    set_reg_a(cpu, 7, ssp);
+                    bus.write16(ssp, caller_sr);
+                    write_bus_u32(bus, ssp.wrapping_add(2), caller_ret_pc);
+                    bus.write16(ssp.wrapping_add(6), 0x0000); // Format $0 / Vector 0
+                } else {
+                    let ssp = cpu.a()[7].wrapping_sub(6);
+                    set_reg_a(cpu, 7, ssp);
+                    bus.write16(ssp, caller_sr);
+                    write_bus_u32(bus, ssp.wrapping_add(2), caller_ret_pc);
+                }
+                let _ = cpu.set_pc_and_prefetch(bus, target_pc);
+            } else {
+                let _ = cpu.set_pc_and_prefetch(bus, caller_ret_pc);
+            }
         }
         hle_op::GFX_WAIT_BLIT => {
             // Drain any active blit synchronously
@@ -594,6 +642,10 @@ fn handle_cold_boot(cpu: &mut CpuM68k020Core, bus: &mut AmigaBus) {
                     bus.write8(HLE_BOOTBLOCK_ADDR + (i as u32), byte);
                 }
                 bus.hle.booted_from_df0 = true;
+                // Push clean HLE return trampoline onto SP so bootblocks that `RTS` with D0=0, A0=entry work!
+                let sp = cpu.a()[7].wrapping_sub(4);
+                write_bus_u32(bus, sp, HLE_BOOT_RETURN_PC);
+                set_reg_a(cpu, 7, sp);
                 // Standard Amiga bootblock ABI: A1 = trackdisk IORequest, A6 = ExecBase, PC = bootblock + 12.
                 set_reg_a(cpu, 1, HLE_BOOT_IOREQ_ADDR);
                 set_reg_a(cpu, 6, HLE_EXECBASE_ADDR);
@@ -719,7 +771,17 @@ fn set_d0(cpu: &mut CpuM68k020Core, val: u32) {
 #[inline]
 fn set_reg_a(cpu: &mut CpuM68k020Core, idx: usize, val: u32) {
     match cpu {
-        CpuM68k020Core::Mc68000(c) => c.a[idx] = val,
-        CpuM68k020Core::Mc68020(c) => c.a[idx] = val,
+        CpuM68k020Core::Mc68000(c) => {
+            c.a[idx] = val;
+            if idx == 7 {
+                c.sync_stack_pointers();
+            }
+        }
+        CpuM68k020Core::Mc68020(c) => {
+            c.a[idx] = val;
+            if idx == 7 {
+                c.sync_stack_pointers();
+            }
+        }
     }
 }

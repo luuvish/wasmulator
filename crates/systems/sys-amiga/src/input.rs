@@ -15,7 +15,7 @@ pub struct AmigaInputState {
     /// Port 0 mouse 8-bit wrapping quadrature X & Y counters (`JOY0DAT`: Y in hi byte, X in lo byte).
     pub mouse_x: u8,
     pub mouse_y: u8,
-    /// Mouse left/right button state (`bit 0 = LMB`, `bit 1 = RMB`, active-high internally).
+    /// Mouse button state (`bit 0 = LMB`, `bit 1 = RMB`, `bit 2 = MMB`, active-high internally).
     pub mouse_buttons: u8,
     /// Whether the Bus Mouse has moved or been clicked (selects mouse vs P2 joystick on Port 0).
     pub mouse_active: bool,
@@ -83,7 +83,7 @@ impl AmigaInputState {
                 self.mouse_x = self.mouse_x.wrapping_add(dx);
                 self.mouse_y = self.mouse_y.wrapping_add(dy);
             }
-            self.mouse_buttons = input.pointer_buttons & 0x03;
+            self.mouse_buttons = input.pointer_buttons & 0x07;
         } else if self.port0_buttons != 0 {
             self.mouse_active = false;
             self.mouse_buttons = 0;
@@ -206,19 +206,25 @@ impl AmigaInputState {
         (self.port1_buttons & button_bits::A) != 0
     }
 
-    /// Reads `POTGOR` / `POTINP` (`$016`) exposing Mouse RMB (bit 10) and Port 1 Fire 2 / CD32
-    /// serial data output (bit 14), active-low.
+    /// Reads `POTGOR` / `POTINP` (`$016`) exposing Mouse MMB (bit 8, `DATLX`), Mouse RMB (bit 10,
+    /// `DATLY`), Port 1 `DATRX` (bit 12), and Port 1 Fire 2 / CD32 serial data output (bit 14,
+    /// `DATRY`), active-low, honoring all four `POTGO` `OUTxx` output-drive enables.
     pub fn read_potgor(&self, ciaa_ddra: u8) -> u16 {
         let mut val = 0x5500u16; // All 4 button/pot lines default pulled high (unpressed)
 
-        // Port 0 Right Mouse Button / Fire 2 -> bit 10 (0 = pressed)
+        // Port 0 Middle Mouse Button (MMB) -> bit 8 (`DATLX`, 0 = pressed)
+        if (self.mouse_buttons & 0x04) != 0 {
+            val &= !(1u16 << 8);
+        }
+
+        // Port 0 Right Mouse Button / Fire 2 -> bit 10 (`DATLY`, 0 = pressed)
         let rmb_pressed =
             (self.mouse_buttons & 0x02) != 0 || (self.port0_buttons & button_bits::B) != 0;
         if rmb_pressed {
             val &= !(1u16 << 10);
         }
 
-        // Port 1 Fire 2 (Blue) or CD32 7-button serial shift output -> bit 14 (0 = pressed)
+        // Port 1 Fire 2 (Blue) or CD32 7-button serial shift output -> bit 14 (`DATRY`, 0 = pressed)
         let shift_active =
             self.cd32_pad_enabled && (ciaa_ddra & 0x80) != 0 && (self.potgo & 0xC000) == 0x8000;
         if shift_active {
@@ -230,10 +236,20 @@ impl AmigaInputState {
             val &= !(1u16 << 14);
         }
 
-        // Respect POTGO output-driven pins when forced low
+        // Respect all four POTGO open-drain output-driven pins when OUTxx=1 and DATxx=0:
+        // OUTLX (bit 9) -> DATLX (bit 8)
+        if (self.potgo & 0x0200) != 0 && (self.potgo & 0x0100) == 0 {
+            val &= !(1u16 << 8);
+        }
+        // OUTLY (bit 11) -> DATLY (bit 10)
         if (self.potgo & 0x0800) != 0 && (self.potgo & 0x0400) == 0 {
             val &= !(1u16 << 10);
         }
+        // OUTRX (bit 13) -> DATRX (bit 12)
+        if (self.potgo & 0x2000) != 0 && (self.potgo & 0x1000) == 0 {
+            val &= !(1u16 << 12);
+        }
+        // OUTRY (bit 15) -> DATRY (bit 14)
         if (self.potgo & 0x8000) != 0 && (self.potgo & 0x4000) == 0 && !shift_active {
             val &= !(1u16 << 14);
         }

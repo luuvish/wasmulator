@@ -185,6 +185,8 @@ pub struct FloppyDriveSaveMeta {
     pub disk_changed: bool,
     pub track_word_pos: u32,
     pub id_shift_bit: u8,
+    pub id_reset_pending: bool,
+    pub write_mfm_buf: Vec<u16>,
 }
 
 /// Single Amiga 3.5" floppy drive (`DF0:`..`DF3:`).
@@ -198,8 +200,11 @@ pub struct FloppyDrive {
     pub motor_on: bool,
     pub disk_changed: bool,
     pub track_word_pos: u32,
-    /// Drive ID shift bit index (clocked on `/SELx` rising edge while motor off: 32-bit `0x0000_0000` DD or `0x5555_5555` HD).
+    /// Drive ID shift bit index (clocked on `/SELx` rising edge while motor off:
+    /// 32-bit `0x0000_0000` DD `DRT_AMIGA` or `0xAAAA_AAAA` HD `DRT_150RPM`).
     pub id_shift_bit: u8,
+    /// Set on motor ON->OFF pulse so the motor-off `/SELx` rising edge leaves `id_shift_bit = 0`.
+    pub id_reset_pending: bool,
     /// Cached MFM words for `(cached_track)`.
     cached_track: Option<u8>,
     mfm_cache: Vec<u16>,
@@ -226,6 +231,7 @@ impl FloppyDrive {
             disk_changed: true,
             track_word_pos: 0,
             id_shift_bit: 0,
+            id_reset_pending: false,
             cached_track: None,
             mfm_cache: Vec::new(),
             write_mfm_buf: Vec::new(),
@@ -253,8 +259,18 @@ impl FloppyDrive {
             .saturating_add(self.side & 1)
     }
 
-    /// Mounts a `.adf` image (`BlockStorage`) into this drive.
+    /// Mounts a `.adf` image (`BlockStorage`) into this drive at cold boot (`/CHNG` inactive).
     pub fn mount(&mut self, storage: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+        self.mount_with_hotswap(storage, false)
+    }
+
+    /// Mounts a `.adf` image (`BlockStorage`), setting `disk_changed = true` on runtime hot-swap
+    /// (`hot_swap == true`) so real Kickstart `trackdisk.device` observes `/CHNG` low until `STEP`.
+    pub fn mount_with_hotswap(
+        &mut self,
+        storage: Box<dyn BlockStorage>,
+        hot_swap: bool,
+    ) -> Result<(), CoreError> {
         let len = storage.len() as usize;
         if len < SECTOR_BYTES * 2 {
             return Err(CoreError::InvalidMedia(format!(
@@ -265,7 +281,7 @@ impl FloppyDrive {
         self.write_protected = !storage.is_writable();
         self.storage = Some(storage);
         self.dirty = false;
-        self.disk_changed = false; // Disk present -> /CHNG high (inactive)
+        self.disk_changed = hot_swap;
         self.cached_track = None;
         self.mfm_cache.clear();
         self.write_mfm_buf.clear();
@@ -429,6 +445,12 @@ impl FloppyDrive {
         Ok(())
     }
 
+    /// Returns the number of MFM words buffered in an in-flight write DMA transfer.
+    #[inline]
+    pub fn write_mfm_buf_len(&self) -> usize {
+        self.write_mfm_buf.len()
+    }
+
     pub fn save_meta(&self) -> FloppyDriveSaveMeta {
         FloppyDriveSaveMeta {
             cylinder: self.cylinder,
@@ -437,6 +459,8 @@ impl FloppyDrive {
             disk_changed: self.disk_changed,
             track_word_pos: self.track_word_pos,
             id_shift_bit: self.id_shift_bit,
+            id_reset_pending: self.id_reset_pending,
+            write_mfm_buf: self.write_mfm_buf.clone(),
         }
     }
 
@@ -447,6 +471,8 @@ impl FloppyDrive {
         self.disk_changed = meta.disk_changed;
         self.track_word_pos = meta.track_word_pos;
         self.id_shift_bit = meta.id_shift_bit & 31;
+        self.id_reset_pending = meta.id_reset_pending;
+        self.write_mfm_buf = meta.write_mfm_buf.clone();
         self.cached_track = None;
     }
 }
@@ -536,8 +562,10 @@ impl PaulaFloppyController {
             d.cylinder = 0;
             d.side = 0;
             d.motor_on = false;
+            d.disk_changed = !d.is_mounted();
             d.track_word_pos = 0;
             d.id_shift_bit = 0;
+            d.id_reset_pending = false;
             d.cached_track = None;
             d.write_mfm_buf.clear();
         }
@@ -570,16 +598,27 @@ impl PaulaFloppyController {
                 self.drives[i].side = side;
                 if !prev_sel {
                     // Falling edge of /SELx latches /MTR into drive motor flip-flop.
+                    let was_motor_on = self.drives[i].motor_on;
                     self.drives[i].motor_on = mtr_low;
-                    if !self.drives[i].motor_on {
-                        self.drives[i].id_shift_bit =
-                            self.drives[i].id_shift_bit.wrapping_add(1) & 31;
-                    } else {
+                    if self.drives[i].motor_on {
                         self.drives[i].id_shift_bit = 0;
+                        self.drives[i].id_reset_pending = false;
+                    } else if was_motor_on {
+                        // Motor ON -> OFF resets the 32-bit Drive ID shift register to bit 0;
+                        // suppress increment on the rising edge of this motor-off pulse.
+                        self.drives[i].id_shift_bit = 0;
+                        self.drives[i].id_reset_pending = true;
                     }
                 }
                 if step_falling {
                     self.drives[i].step(dir_outward);
+                }
+            } else if prev_sel && !self.drives[i].motor_on {
+                // Rising edge of /SELx while motor is off advances the Drive ID shift register.
+                if self.drives[i].id_reset_pending {
+                    self.drives[i].id_reset_pending = false;
+                } else {
+                    self.drives[i].id_shift_bit = self.drives[i].id_shift_bit.wrapping_add(1) & 31;
                 }
             }
         }
@@ -601,14 +640,10 @@ impl PaulaFloppyController {
                 bits &= !0x20; // /RDY active low
             }
         } else {
-            // Drive identification shift register (DD = 0x0000_0000, HD = 0x5555_5555, absent = 0xFFFF_FFFF)
-            let id_word: u32 = if !d.is_mounted() && idx > 0 {
-                0xFFFF_FFFF
-            } else if d.is_hd {
-                0x5555_5555
-            } else {
-                0x0000_0000
-            };
+            // 32-bit Drive ID shift register (Amiga HRM Appendix F):
+            // 3.5" DD (`DRT_AMIGA`, including attached empty slots DF0..DF3) = `0x0000_0000`,
+            // 3.5" HD (`DRT_150RPM`) = `0xAAAA_AAAA`.
+            let id_word: u32 = if d.is_hd { 0xAAAA_AAAA } else { 0x0000_0000 };
             let id_bit = (id_word >> (31 - (d.id_shift_bit & 31))) & 1;
             if id_bit == 0 {
                 bits &= !0x20;
@@ -670,26 +705,26 @@ impl PaulaFloppyController {
         }
     }
 
-    /// Reads `DSKBYTR` (`$01A`) exposing live status & MFM byte.
-    pub fn read_dskbytr(&mut self) -> u16 {
-        let mut val = self.dskbytr & 0x00FF;
+    /// Side-effect-free peek of `DSKBYTR` (`$01A`) for debugger inspection.
+    pub fn peek_dskbytr(&self) -> u16 {
+        let mut val = self.dskbytr & 0x90FF;
         if self.dma_active {
-            val |= 0x4000; // DMAON
+            val |= 0x4000;
             if self.dma_write {
-                val |= 0x2000; // DISKWRITE
+                val |= 0x2000;
             }
-        }
-        if (self.dskbytr & 0x8000) != 0 {
-            val |= 0x8000; // BYTEREADY
-            self.dskbytr &= !0x8000;
-        }
-        if (self.dskbytr & 0x1000) != 0 {
-            val |= 0x1000; // WORDEQUAL
         }
         val
     }
 
-    /// Steps Paula Disk DMA once per scanline.
+    /// Reads `DSKBYTR` (`$01A`) exposing live status & MFM byte.
+    pub fn read_dskbytr(&mut self) -> u16 {
+        let val = self.peek_dskbytr();
+        self.dskbytr &= !0x8000;
+        val
+    }
+
+    /// Steps floppy rotation & Paula Disk DMA once per scanline.
     /// Returns `(intreq_bits, ciab_index_pulse)` where `intreq_bits` may set `DSKSYN` (`1<<12`)
     /// and/or `DSKBLK` (`1<<1`).
     pub fn step_scanline<F>(
@@ -707,12 +742,32 @@ impl PaulaFloppyController {
             return (0, false);
         };
 
-        // Requires DMAEN (bit 9) and DSKEN (bit 4)
-        if !self.dma_active || (dmacon & 0x0210) != 0x0210 {
+        // Disk only rotates (and DMA only runs) when the selected drive's motor is spinning
+        // and a disk is inserted!
+        if !self.drives[drv_idx].motor_on || !self.drives[drv_idx].is_mounted() {
             return (0, false);
         }
 
         let words_per_line = if self.turbo { 512usize } else { 32usize };
+        let dma_enabled = self.dma_active && (dmacon & 0x0210) == 0x0210;
+
+        if !dma_enabled {
+            // Free-running disk rotation with DMA off: continuously updates DSKBYTR (`BYTEREADY`),
+            // detects DSKSYNC (`DSKSYN`), and asserts `/INDEX` (`CIAB icr::FLG`) once per revolution!
+            for _ in 0..words_per_line {
+                let (w, idx) = self.drives[drv_idx].read_next_mfm_word();
+                if idx {
+                    index_pulse = true;
+                }
+                let matched = w == self.dsksync;
+                if matched {
+                    irq_bits |= 1u16 << 12; // DSKSYN
+                }
+                self.dskbytr = 0x8000 | if matched { 0x1000 } else { 0 } | (w & 0x00FF);
+            }
+            return (irq_bits, index_pulse);
+        }
+
         let chip_mask = (chip_ram.len().saturating_sub(1)) as u32 & !1;
 
         for _ in 0..words_per_line {
@@ -720,6 +775,10 @@ impl PaulaFloppyController {
                 break;
             }
             if self.dma_write {
+                let (_, idx) = self.drives[drv_idx].read_next_mfm_word();
+                if idx {
+                    index_pulse = true;
+                }
                 let a = (self.dskpt & chip_mask) as usize;
                 let w = if a + 1 < chip_ram.len() {
                     u16::from_be_bytes([chip_ram[a], chip_ram[a + 1]])
@@ -1029,6 +1088,14 @@ impl GayleIdeController {
         (self.gayle_intchg & self.gayle_intena & 0x80) != 0
     }
 
+    /// Latches Gayle IDE interrupt bit 7 unless ATA `dev_ctrl` bit 1 (`nIEN`) suppresses IRQs.
+    #[inline]
+    fn raise_ide_irq(&mut self) {
+        if (self.dev_ctrl & 0x02) == 0 {
+            self.gayle_intchg |= 0x80;
+        }
+    }
+
     /// Computes active ATA sector LBA from LBA28 or CHS task-file registers.
     fn current_lba(&self) -> u32 {
         if (self.drive_head & 0x40) != 0 {
@@ -1127,7 +1194,7 @@ impl GayleIdeController {
                 self.build_identify_sector();
                 self.transfer_sectors_rem = 1;
                 self.status = 0x58; // DRDY | DSC | DRQ
-                self.gayle_intchg |= 0x80;
+                self.raise_ide_irq();
             }
             0x20 | 0x21 | 0xC4 => {
                 // READ SECTORS / READ MULTIPLE
@@ -1136,7 +1203,7 @@ impl GayleIdeController {
                 self.transfer_sectors_rem = count;
                 if self.load_sector_for_read(lba) {
                     self.status = 0x58; // DRDY | DSC | DRQ
-                    self.gayle_intchg |= 0x80;
+                    self.raise_ide_irq();
                 } else {
                     self.error = 0x10; // IDNF
                     self.status = 0x51;
@@ -1156,12 +1223,12 @@ impl GayleIdeController {
                 // SET MULTIPLE MODE
                 self.multiple_sectors = self.sector_count.clamp(1, 16);
                 self.status = 0x50;
-                self.gayle_intchg |= 0x80;
+                self.raise_ide_irq();
             }
             0x10 | 0x91 | 0xE7 | 0xE0 | 0xE1 => {
                 // RECALIBRATE / INIT DRIVE PARAMS / FLUSH CACHE / STANDBY / IDLE
                 self.status = 0x50;
-                self.gayle_intchg |= 0x80;
+                self.raise_ide_irq();
             }
             _ => {
                 self.error = 0x04; // ABRT
@@ -1184,7 +1251,7 @@ impl GayleIdeController {
                 self.transfer_lba = self.transfer_lba.wrapping_add(1);
                 if self.load_sector_for_read(self.transfer_lba) {
                     self.status = 0x58;
-                    self.gayle_intchg |= 0x80;
+                    self.raise_ide_irq();
                 } else {
                     self.error = 0x10;
                     self.status = 0x51;
@@ -1198,7 +1265,7 @@ impl GayleIdeController {
         w
     }
 
-    /// Writes 16-bit ATA DATA word (`$DA0000`).
+    /// Writes 16-bit ATA DATA word (`$DA0000` / `$DA2000`).
     pub fn write_data16(&mut self, val: u16) {
         if !self.transfer_write || self.buf_pos + 2 > self.buf_len {
             return;
@@ -1217,7 +1284,7 @@ impl GayleIdeController {
                 return;
             }
             self.transfer_sectors_rem = self.transfer_sectors_rem.saturating_sub(1);
-            self.gayle_intchg |= 0x80;
+            self.raise_ide_irq();
             if self.transfer_sectors_rem > 0 {
                 self.transfer_lba = self.transfer_lba.wrapping_add(1);
                 self.buf_pos = 0;
@@ -1226,6 +1293,44 @@ impl GayleIdeController {
                 self.transfer_write = false;
                 self.buf_len = 0;
                 self.status = 0x50;
+            }
+        }
+    }
+
+    /// Side-effect-free peek of Gayle IDE / Gayle status register byte (`$DA0000..$DE1FFF`).
+    pub fn peek8(&self, addr: u32) -> u8 {
+        if (addr & 0xFFFF_F000) == 0x00DE_1000 {
+            const GAYLE_ID: u8 = 0xD0;
+            let bit = (GAYLE_ID >> (7 - (self.gayle_id_bit & 7))) & 1;
+            return if bit != 0 { 0x80 } else { 0x00 };
+        }
+        let off = addr & 0xFFFF;
+        if off < 0x4000 {
+            // A1200 Gayle mirrors ATA CS1/CS2 across $DA0000..$DA1FFF and $DA2000..$DA3FFF!
+            match off & 0x1FFF {
+                0x0000 => {
+                    let p = self.buf_pos as usize;
+                    if !self.transfer_write && p < self.buf_len as usize {
+                        self.buf[p]
+                    } else {
+                        0xFF
+                    }
+                }
+                0x0004 | 0x0006 => self.error,
+                0x0008 | 0x000A => self.sector_count,
+                0x000C | 0x000E => self.lba_lo,
+                0x0010 | 0x0012 => self.lba_mid,
+                0x0014 | 0x0016 => self.lba_hi,
+                0x0018 | 0x001A => self.drive_head,
+                0x001C | 0x001E | 0x1018 | 0x101A if self.cow.is_some() => self.status,
+                _ => 0x00,
+            }
+        } else {
+            match off {
+                0x8000 => self.gayle_intchg & 0x80,
+                0x9000 => self.gayle_intchg,
+                0xA000 => self.gayle_intena,
+                _ => 0x00,
             }
         }
     }
@@ -1240,39 +1345,28 @@ impl GayleIdeController {
             return if bit != 0 { 0x80 } else { 0x00 };
         }
         let off = addr & 0xFFFF;
-        match off {
-            0x0000 => (self.read_data16() >> 8) as u8,
-            0x0004 | 0x0006 => self.error,
-            0x0008 | 0x000A => self.sector_count,
-            0x000C | 0x000E => self.lba_lo,
-            0x0010 | 0x0012 => self.lba_mid,
-            0x0014 | 0x0016 => self.lba_hi,
-            0x0018 | 0x001A => self.drive_head,
-            0x001C | 0x001E => {
-                self.gayle_intchg &= !0x80;
-                if self.cow.is_some() {
-                    self.status
-                } else {
-                    0x00
-                }
+        if off < 0x4000 {
+            // A1200 Gayle mirrors ATA CS1 ($DA0000/$DA2000) and CS2 ($DA1000/$DA3000).
+            // Note: reading ATA Status does NOT clear Gayle INTCHG ($DA9000); only writing $DA9000 clears it!
+            match off & 0x1FFF {
+                0x0000 => (self.read_data16() >> 8) as u8,
+                0x0004 | 0x0006 => self.error,
+                0x0008 | 0x000A => self.sector_count,
+                0x000C | 0x000E => self.lba_lo,
+                0x0010 | 0x0012 => self.lba_mid,
+                0x0014 | 0x0016 => self.lba_hi,
+                0x0018 | 0x001A => self.drive_head,
+                0x001C | 0x001E | 0x1018 | 0x101A if self.cow.is_some() => self.status,
+                _ => 0x00,
             }
-            0x1018 | 0x101A => {
-                if self.cow.is_some() {
-                    self.status
-                } else {
-                    0x00
-                }
+        } else {
+            match off {
+                // Gayle Status ($DA8000): bit 7 mirrors live IDE IRQ (`gayle_intchg & 0x80`).
+                0x8000 => self.gayle_intchg & 0x80,
+                0x9000 => self.gayle_intchg,
+                0xA000 => self.gayle_intena,
+                _ => 0x00,
             }
-            0x8000 => {
-                if self.cow.is_some() {
-                    0x80
-                } else {
-                    0x00
-                }
-            }
-            0x9000 => self.gayle_intchg,
-            0xA000 => self.gayle_intena,
-            _ => 0x00,
         }
     }
 
@@ -1283,24 +1377,30 @@ impl GayleIdeController {
             return;
         }
         let off = addr & 0xFFFF;
-        match off {
-            0x0004 | 0x0006 => self.features = val,
-            0x0008 | 0x000A => self.sector_count = val,
-            0x000C | 0x000E => self.lba_lo = val,
-            0x0010 | 0x0012 => self.lba_mid = val,
-            0x0014 | 0x0016 => self.lba_hi = val,
-            0x0018 | 0x001A => self.drive_head = val,
-            0x001C | 0x001E => self.execute_command(val),
-            0x1018 | 0x101A => {
-                let srst_falling = (self.dev_ctrl & 0x04) != 0 && (val & 0x04) == 0;
-                self.dev_ctrl = val;
-                if srst_falling {
-                    self.reset();
+        if off < 0x4000 {
+            match off & 0x1FFF {
+                0x0004 | 0x0006 => self.features = val,
+                0x0008 | 0x000A => self.sector_count = val,
+                0x000C | 0x000E => self.lba_lo = val,
+                0x0010 | 0x0012 => self.lba_mid = val,
+                0x0014 | 0x0016 => self.lba_hi = val,
+                0x0018 | 0x001A => self.drive_head = val,
+                0x001C | 0x001E => self.execute_command(val),
+                0x1018 | 0x101A => {
+                    let srst_falling = (self.dev_ctrl & 0x04) != 0 && (val & 0x04) == 0;
+                    self.dev_ctrl = val;
+                    if srst_falling {
+                        self.reset();
+                    }
                 }
+                _ => {}
             }
-            0x9000 => self.gayle_intchg &= val,
-            0xA000 => self.gayle_intena = val,
-            _ => {}
+        } else {
+            match off {
+                0x9000 => self.gayle_intchg &= val,
+                0xA000 => self.gayle_intena = val,
+                _ => {}
+            }
         }
     }
 
@@ -1364,6 +1464,8 @@ pub struct AutoconfigController {
     pub fast_ram_mapped: bool,
     pub fast_ram_base: u32,
     pub board_done: bool,
+    /// Latched low address nibble (A19..A16) written to `$E8004A` before `$E80048` commits base.
+    pub base_lo_nibble: u8,
 }
 
 impl Default for AutoconfigController {
@@ -1379,11 +1481,13 @@ impl AutoconfigController {
             fast_ram_mapped: false,
             fast_ram_base: 0x0020_0000,
             board_done: fast_ram_mb == 0,
+            base_lo_nibble: 0,
         }
     }
 
     pub fn reset(&mut self, fast_ram_mb: u8, pre_configure: bool) {
         self.fast_ram_mb = fast_ram_mb;
+        self.base_lo_nibble = 0;
         if fast_ram_mb == 0 {
             self.fast_ram_mapped = false;
             self.fast_ram_base = 0x0020_0000;
@@ -1401,8 +1505,9 @@ impl AutoconfigController {
 
     /// Reads an Autoconfig nibble register (`offset` in `0x00..=0x7E`, even addresses).
     pub fn read8(&self, offset: u32) -> u8 {
+        // Real Zorro II Autoconfig: terminated/empty chain MUST read `0x00` (`er_Type` is active-high!).
         if self.board_done || self.fast_ram_mb == 0 {
-            return 0xFF;
+            return 0x00;
         }
         // Zorro II RAM board type byte (`$00/$02`):
         // bits 7..6 = 11 (Zorro II), bit 5 = 1 (add to free memory list),
@@ -1411,7 +1516,7 @@ impl AutoconfigController {
             2 => 0x06,
             4 => 0x07,
             8 => 0x00,
-            _ => return 0xFF,
+            _ => return 0x00,
         };
         let er_type: u8 = 0xE0 | size_code;
         let er_product: u8 = 0x01;
@@ -1435,15 +1540,21 @@ impl AutoconfigController {
         }
     }
 
-    /// Writes an Autoconfig register (`$48` sets base address and activates board; `$4C` shutup).
+    /// Writes an Autoconfig register (`$4A` latches A19..A16 low nibble, `$48` latches A23..A20
+    /// high nibble and activates board; `$4C` shutup).
     pub fn write8(&mut self, offset: u32, val: u8) {
         if self.board_done || self.fast_ram_mb == 0 {
             return;
         }
         match offset & 0xFF {
+            0x4A => {
+                // Low nibble (A19..A16) written in bits 7..4 of $E8004A before $E80048!
+                self.base_lo_nibble = (val >> 4) & 0x0F;
+            }
             0x48 => {
-                // Base address high byte (bits 23..16) written to $E80048
-                let base = u32::from(val) << 16;
+                // High nibble (A23..A20) in bits 7..4 combined with latched A19..A16 low nibble.
+                let base_byte = (val & 0xF0) | (self.base_lo_nibble & 0x0F);
+                let base = u32::from(base_byte) << 16;
                 self.fast_ram_base = if (0x0020_0000..=0x009F_0000).contains(&base) {
                     base
                 } else {

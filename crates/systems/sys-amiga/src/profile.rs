@@ -586,11 +586,11 @@ static AMIGA_INPUT_PORTS: &[InputPortDescriptor] = &[
     },
     InputPortDescriptor {
         port_id: 3,
-        label: "Amiga 2-Button Quadrature Bus Mouse (Port 0)",
+        label: "Amiga 3-Button Quadrature Bus Mouse (Port 0)",
         kind: InputDeviceKind::Pointer {
             display_id: 0,
             relative: true,
-            buttons: 2,
+            buttons: 3,
         },
         required: false,
     },

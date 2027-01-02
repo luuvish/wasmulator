@@ -61,6 +61,8 @@ pub struct Cia8520 {
 
     /// 8-bit serial shift register (`SDR`).
     pub sdr: u8,
+    /// Remaining Timer A underflows (16 = 8 bits) for active `SPMODE=1` serial output (`0` = idle).
+    pub sp_out_shifts: u8,
     /// Pending interrupt flags (`bits 0..4`).
     pub icr_data: u8,
     /// Enabled interrupt mask (`bits 0..4`).
@@ -78,12 +80,14 @@ impl Default for Cia8520 {
 }
 
 impl Cia8520 {
-    /// Creates a power-on `CIAA` (`PRA bit 0 OVL = 1`, `DDRA = 0x03`, `PRA bit 1 LED = 0` bright/ON).
+    /// Creates a power-on `CIAA` matching real MOS 8520 reset (`DDRA = 0x00, PRA = 0x00`).
+    /// External pull-up resistors pull inputs high (`OVL` bit 0 = 1 -> Kickstart overlay active,
+    /// `/LED` bit 1 = 1 -> dim/filter OFF until Kickstart configures `DDRA`).
     pub fn new_ciaa() -> Self {
         Self {
-            pra: 0x01, // OVL = 1 (Kickstart mirrored at $000000), LED = 0 (bright / filter ON)
+            pra: 0x00,
             prb: 0xFF,
-            ddra: 0x03, // Bits 0 (OVL) and 1 (LED) are outputs on Amiga CIAA
+            ddra: 0x00,
             ddrb: 0x00,
             ta: 0xFFFF,
             ta_latch: 0xFFFF,
@@ -95,6 +99,7 @@ impl Cia8520 {
             tod_latched: false,
             tod_stopped: false,
             sdr: 0xFF,
+            sp_out_shifts: 0,
             icr_data: 0,
             icr_mask: 0,
             cra: 0,
@@ -119,6 +124,7 @@ impl Cia8520 {
             tod_latched: false,
             tod_stopped: false,
             sdr: 0,
+            sp_out_shifts: 0,
             icr_data: 0,
             icr_mask: 0,
             cra: 0,
@@ -194,6 +200,16 @@ impl Cia8520 {
                     self.ta = (cur - rem) as u16;
                     break;
                 }
+            }
+        }
+
+        // Serial Port output mode (SPMODE=1): clocks out 8 bits across 16 Timer A underflows.
+        if ta_underflows > 0 && (self.cra & 0x40) != 0 && self.sp_out_shifts > 0 {
+            if ta_underflows >= u32::from(self.sp_out_shifts) {
+                self.sp_out_shifts = 0;
+                self.icr_data |= icr::SP;
+            } else {
+                self.sp_out_shifts -= ta_underflows as u8;
             }
         }
 
@@ -367,13 +383,20 @@ impl Cia8520 {
             0x09 => {
                 if (self.crb & 0x80) != 0 {
                     self.tod_alarm = (self.tod_alarm & 0x00FF_00FF) | (u32::from(val) << 8);
+                    if self.tod == self.tod_alarm {
+                        self.icr_data |= icr::ALRM;
+                    }
                 } else {
                     self.tod = (self.tod & 0x00FF_00FF) | (u32::from(val) << 8);
+                    self.tod_stopped = true;
                 }
             }
             0x0A => {
                 if (self.crb & 0x80) != 0 {
                     self.tod_alarm = (self.tod_alarm & 0x0000_FFFF) | (u32::from(val) << 16);
+                    if self.tod == self.tod_alarm {
+                        self.icr_data |= icr::ALRM;
+                    }
                 } else {
                     self.tod = (self.tod & 0x0000_FFFF) | (u32::from(val) << 16);
                     self.tod_stopped = true;
@@ -382,9 +405,11 @@ impl Cia8520 {
             0x0B => {}
             0x0C => {
                 self.sdr = val;
-                // In serial output mode (SPMODE=1), shifting finishes after 8 bits -> SP IRQ.
+                // In serial output mode (SPMODE=1), shifting requires 16 Timer A underflows while
+                // Timer A is running (CRA bit 0 == 1). Never fire immediately when Timer A is stopped
+                // (real Kickstart keyboard.device writes 0x00 with Timer A stopped for KDAT handshake!).
                 if (self.cra & 0x40) != 0 {
-                    self.icr_data |= icr::SP;
+                    self.sp_out_shifts = 16;
                 }
             }
             0x0D => {
@@ -399,6 +424,9 @@ impl Cia8520 {
                     self.ta = self.ta_latch;
                 }
                 self.cra = val & !0x10;
+                if (self.cra & 0x40) == 0 {
+                    self.sp_out_shifts = 0;
+                }
             }
             0x0F => {
                 if (val & 0x10) != 0 {

@@ -161,8 +161,10 @@ fn blitter_minterms_shifters_fill_and_bresenham_line() {
     assert_eq!(apply_area_fill(0x8001, true, &mut carry_i), 0xFFFF);
     assert!(!carry_i);
     let mut carry_e = false;
-    // Exclusive fill leaves rightmost pixel (bit 0) off and leftmost pixel (bit 15) on -> 0xFFFE
-    assert_eq!(apply_area_fill(0x8001, false, &mut carry_e), 0xFFFE);
+    // Exclusive fill keeps rightmost pixel (bit 0) on and clears leftmost pixel (bit 15) -> 0x7FFF
+    assert_eq!(apply_area_fill(0x8001, false, &mut carry_e), 0x7FFF);
+    assert!(!carry_e);
+    assert_eq!(apply_area_fill(0x0024, false, &mut carry_e), 0x001C);
     assert!(!carry_e);
 
     // 3) Verify hardware Bresenham line draw (`LINE=1`) from (0,0) to (15,15) diagonal!
@@ -347,7 +349,13 @@ fn paula_audio_modulation_filter_and_stereo_separation() {
 #[test]
 fn cia8520_timers_cascade_tod_alarm_and_keyboard_sdr() {
     let mut cia = Cia8520::new_ciaa();
+    assert_eq!(cia.ddra, 0x00);
+    assert_eq!(cia.pra, 0x00);
     assert!(cia.ovl_active());
+    assert!(!cia.led_filter_active());
+    cia.write_reg(0x02, 0x03); // DDRA: OVL & LED outputs
+    cia.write_reg(0x00, 0x00); // PRA: OVL=0, LED=0 (bright -> filter ON)
+    assert!(!cia.ovl_active());
     assert!(cia.led_filter_active());
 
     // Timer A = 4, Timer B cascaded on TA underflow = 2 -> TB underflows after (4+1)*(2+1) = 15 E-clocks
@@ -1005,7 +1013,7 @@ fn aga_dual_playfield_4plus4_and_64px_sprites() {
     vid.sprites[0].pt = spr_addr as u32;
 
     vid.begin_frame();
-    vid.step_sprite_dma(20, 0x0320, &chip);
+    vid.step_sprite_dma(25, 0x0320, &chip);
     vid.render_scanline(44, 0x0320, &chip, true);
     let fb = vid.active_framebuffer_slice();
     // Pixel 0: PF2=1 in front -> green
@@ -1051,7 +1059,7 @@ fn ecs_extended_blitter_and_autoconfig_and_paula_mfm_write_dma() {
     assert_eq!(machine.bus_mut().read8(0x00E8_0002), 0x60); // 2 MiB size code (6 << 4)
     machine.bus_mut().write8(0x00E8_0048, 0x20); // Map at $200000
     assert!(machine.bus().autoconfig.fast_ram_mapped);
-    assert_eq!(machine.bus_mut().read8(0x00E8_0000), 0xFF); // Chain complete
+    assert_eq!(machine.bus_mut().read8(0x00E8_0000), 0x00); // Chain complete (active-high er_Type=0)
     machine.bus_mut().write16(0x0020_0000, 0xCAFE);
     assert_eq!(machine.bus_mut().read16(0x0020_0000), 0xCAFE);
 
@@ -1133,4 +1141,1221 @@ fn hle_standby_replays_wmov_smoke_inputs_deterministically() {
     }
     assert!(m1.bus().keyboard.key_events_total >= 5);
     assert_ne!(read_chip_u32(&m1, 0x0000_2000), 0);
+}
+
+// =============================================================================
+// 6. Phase 20 Real-Hardware QA Regression Suite (AMI-01..AMI-33, WH-04, WH-10)
+// =============================================================================
+
+#[test]
+fn qa_ami01_cia_byte_lanes_and_bfc_decode() {
+    let mut machine = AmigaMachine::new();
+    let bus = machine.bus_mut();
+
+    // Raise a pending CIA-A ICR flag (TA) so we can detect destructive double-reads on word access!
+    bus.ciaa.write_reg(0x0D, icr::IR | icr::TA);
+    bus.ciaa.raise_flag(icr::TA);
+
+    // 16-bit word read at $BFED00: even byte ($BFED00, A13=1) MUST be open-bus 0xFF (NOT read CIAA!),
+    // odd byte ($BFED01, A12=0) reads CIAA ICR once and sees TA | IR!
+    let w = bus.read16(0x00BF_ED00);
+    assert_eq!(w >> 8, 0xFF, "even lane at $BFED00 must be open-bus 0xFF");
+    assert_ne!(
+        w & 0xFF,
+        0,
+        "odd lane at $BFED01 must observe intact CIAA ICR flags"
+    );
+    assert_eq!(
+        (w as u8) & (icr::IR | icr::TA),
+        icr::IR | icr::TA,
+        "word read $BFED00 must not double-clear CIAA ICR"
+    );
+
+    // 16-bit word write at $BFDE00 (CIAB CRA = even lane): low byte 0x00 on odd lane must NOT clobber CIAB!
+    bus.write16(0x00BF_DE00, 0x1100);
+    assert_eq!(
+        bus.ciab.cra, 0x01,
+        "word write $BFDE00 must write high byte to CIAB CRA without odd-lane clobber"
+    );
+
+    // $BFC000..$BFCFFF selects BOTH CIA-B (even) and CIA-A (odd)!
+    bus.write8(0x00BF_C400, 0x5A); // CIAB TALO (even)
+    bus.write8(0x00BF_C401, 0xA5); // CIAA TALO (odd)
+    assert_eq!(bus.ciab.ta_latch & 0xFF, 0x5A);
+    assert_eq!(bus.ciaa.ta_latch & 0xFF, 0xA5);
+
+    // $BFF000..$BFFFFF selects neither CIA (A12=1, A13=1) -> open-bus 0xFF
+    assert_eq!(bus.read8(0x00BF_F000), 0xFF);
+    assert_eq!(bus.read8(0x00BF_F001), 0xFF);
+    assert_eq!(bus.peek8(0x00BF_F000), 0xFF);
+    assert_eq!(bus.peek8(0x00BF_E000), 0xFF);
+    assert_eq!(bus.peek8(0x00BF_D001), 0xFF);
+}
+
+#[test]
+fn qa_ami02_ami12_copper_pal_line255_vhposr_and_midline_splits() {
+    let mut machine = AmigaMachine::new();
+    // Run 1 frame first so HLE cold boot clears OVL=0 and initializes Chip RAM.
+    let _ = run_frames(&mut machine, 1, |_| InputFrame::neutral());
+
+    // Build a PAL Copper list at $0000_B000 exercising:
+    //  1) Left-edge WAIT $403F,$FFFE (H=$3E) -> COLOR00 = $0F00 (red) on line 64 (vis_y=20)
+    //  2) Mid-scanline horizontal splits on line 80 ($50, vis_y=36):
+    //     - H=$3E -> $0F00 (red), H=$70 -> $00F0 (green), H=$B0 -> $000F (blue)
+    //  3) PAL > line 255: WAIT $FFDF,$FFFE -> WAIT $1007,$FFFE (line 272, vis_y=228) -> $0FF0 (yellow)
+    let mut cop = 0x0000_B000u32;
+    let mut emit = |m: &mut AmigaMachine, ir1: u16, ir2: u16| {
+        m.bus_mut().write_chip_u16(cop, ir1);
+        m.bus_mut().write_chip_u16(cop + 2, ir2);
+        cop += 4;
+    };
+    emit(&mut machine, 0x0100, 0x0200); // 0 bitplanes (pure COLOR00)
+    emit(&mut machine, 0x0180, 0x0111); // Initial dark gray
+    emit(&mut machine, 0x403F, 0xFFFE); // WAIT V=$40, H=$3E (left edge!)
+    emit(&mut machine, 0x0180, 0x0F00); // Red
+    emit(&mut machine, 0x503F, 0xFFFE); // WAIT V=$50, H=$3E
+    emit(&mut machine, 0x0180, 0x0F00); // Left band red
+    emit(&mut machine, 0x5071, 0xFFFE); // WAIT V=$50, H=$70 (h_lores=224 -> x=95)
+    emit(&mut machine, 0x0180, 0x00F0); // Mid band green
+    emit(&mut machine, 0x50B1, 0xFFFE); // WAIT V=$50, H=$B0 (h_lores=352 -> x=223)
+    emit(&mut machine, 0x0180, 0x000F); // Right band blue
+    emit(&mut machine, 0x5107, 0xFFFE); // Restore dark gray on line $51
+    emit(&mut machine, 0x0180, 0x0111);
+    emit(&mut machine, 0xFFDF, 0xFFFE); // PAL > line 255 crossing!
+    emit(&mut machine, 0x1007, 0xFFFE); // WAIT line 256 + 16 = 272 (vis_y = 228)!
+    emit(&mut machine, 0x0180, 0x0FF0); // Yellow on line 272+
+    emit(&mut machine, 0xFFFF, 0xFFFE);
+
+    // Spin CPU on BRA.S -2 so standby tick does not overwrite COP1LC (without entering STOP state).
+    let halt_pc = 0x0000_C000u32;
+    machine.bus_mut().write_chip_u16(halt_pc, 0x60FE); // BRA.S -2
+    let bus_ptr = machine.bus_mut();
+    bus_ptr.write_custom_reg(0x096, 0x7FFF);
+    bus_ptr.write_custom_reg(0x09A, 0x7FFF);
+    bus_ptr.write_custom_reg(0x080, 0x0000);
+    bus_ptr.write_custom_reg(0x082, 0xB000);
+    bus_ptr.write_custom_reg(0x088, 0x0000);
+    bus_ptr.write_custom_reg(0x096, 0x8280); // DMAEN | COPEN
+    let _ = machine
+        .inspector()
+        .unwrap()
+        .write_register(0, "PC", halt_pc);
+
+    let (video, _) = run_frames(&mut machine, 2, |_| InputFrame::neutral());
+    let fb = video.buffer(0).unwrap();
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 320 + x) * 4;
+        [fb[o], fb[o + 1], fb[o + 2]]
+    };
+
+    // 1) Left-edge H=$3E took effect at x=0 on line $40 (vis_y = 20)!
+    assert_eq!(px(0, 20), [0xFF, 0x00, 0x00]);
+    // 2) Mid-scanline horizontal splits on line $50 (vis_y = 36): red -> green -> blue!
+    assert_eq!(px(10, 36), [0xFF, 0x00, 0x00]);
+    assert_eq!(px(140, 36), [0x00, 0xFF, 0x00]);
+    assert_eq!(px(280, 36), [0x00, 0x00, 0xFF]);
+    // 3) PAL > line 255: line 255 (vis_y=211) & line 271 (vis_y=227) still dark gray; line 272 (vis_y=228) yellow!
+    assert_eq!(px(160, 211), [0x11, 0x11, 0x11]);
+    assert_eq!(px(160, 227), [0x11, 0x11, 0x11]);
+    assert_eq!(px(160, 228), [0xFF, 0xFF, 0x00]);
+
+    // 4) Dynamic VHPOSR polling: CPU reads $DFF007 (HPOS byte) 64 times in a tight loop into $0000_D000
+    let poll_pc = 0x0000_C100u32;
+    let code: &[u16] = &[
+        0x207C, 0x0000, 0xD000, // MOVEA.L #$0000D000, A0
+        0x303C, 0x003F, // MOVE.W #63, D0
+        0x10F9, 0x00DF, 0xF007, // loop: MOVE.B $DFF007, (A0)+
+        0x51C8, 0xFFF8, // DBRA D0, loop
+        0x4E72, 0x2700, // STOP #$2700
+        0x60FA, // BRA.S -6
+    ];
+    for (i, &w) in code.iter().enumerate() {
+        machine
+            .bus_mut()
+            .write_chip_u16(poll_pc + (i as u32) * 2, w);
+    }
+    let _ = machine
+        .inspector()
+        .unwrap()
+        .write_register(0, "PC", poll_pc);
+    let _ = run_frames(&mut machine, 1, |_| InputFrame::neutral());
+    let mut distinct_h = std::collections::HashSet::new();
+    let mut max_h = 0u8;
+    for i in 0..64usize {
+        let h = machine.bus().chip_ram[0xD000 + i];
+        distinct_h.insert(h);
+        max_h = max_h.max(h);
+    }
+    assert!(
+        distinct_h.len() > 16,
+        "VHPOSR HPOS must advance dynamically (not freeze on 4 values), saw {:?}",
+        distinct_h.len()
+    );
+    assert!(
+        max_h > 172,
+        "VHPOSR HPOS must exceed old 172 ceiling across scanline, max={max_h}"
+    );
+}
+
+#[test]
+fn qa_ami03_ami26_ami33_copper_live_blt_busy_dmacon_cdang_ecs_vblank_and_skip() {
+    // 1) AMI-03: Copper CDANG+BFD Blitter queue reads live `blitter.busy` & `dmacon`
+    let mut m = AmigaMachine::with_config(AmigaConfig {
+        model: AmigaModel::Amiga500,
+        chip_ram_kb: 1024, // ECS Fat Agnus
+        ..AmigaConfig::default()
+    });
+    let _ = run_frames(&mut m, 1, |_| InputFrame::neutral());
+    let bus = m.bus_mut();
+    bus.write_custom_reg(0x096, 0x7FFF);
+    bus.write_custom_reg(0x096, 0x82C0); // DMAEN | COPEN | BLTEN
+
+    let mut addr = 0x0000_5000u32;
+    let mut emit = |b: &mut wasmulator_amiga::bus::AmigaBus, ir1: u16, ir2: u16| {
+        b.write_chip_u16(addr, ir1);
+        b.write_chip_u16(addr + 2, ir2);
+        addr += 4;
+    };
+    // CPU enables COPCON.CDANG=1 so Copper can access $000..$07E on ECS/AGA!
+    bus.write_custom_reg(0x02E, 0x0002);
+    emit(bus, 0x0020, 0x0001); // DSKPTH ($020 < $040): allowed on ECS/AGA with CDANG=1 (AMI-26)!
+    emit(bus, 0x0040, 0x01FF); // BLTCON0: USED, LF=$FF
+    emit(bus, 0x0054, 0x0000); // BLTDPT = $0000_6000
+    emit(bus, 0x0056, 0x6000);
+    emit(bus, 0x0058, (8 << 6) | 8); // BLTSIZE: 8x8 words -> IMMEDIATELY sets blitter.busy!
+    emit(bus, 0x0001, 0x0000); // WAIT BFD=0 (must stall on live blitter.busy!)
+    emit(bus, 0x0180, 0x00F0); // COLOR00 = green AFTER blit finishes
+    emit(bus, 0x0096, 0x0080); // DMACON: clear COPEN -> must stop Copper immediately!
+    emit(bus, 0x0180, 0x0F00); // Must NOT execute!
+    emit(bus, 0xFFFF, 0xFFFE);
+
+    bus.write_custom_reg(0x0180, 0x0000);
+    bus.write_custom_reg(0x080, 0x0000);
+    bus.write_custom_reg(0x082, 0x5000);
+    bus.write_custom_reg(0x088, 0x0000);
+    bus.beam_vpos = 0x40;
+    bus.beam_hpos = 0x10;
+    bus.step_copper_at_beam(32);
+
+    assert!(
+        !bus.copper.halted,
+        "ECS CDANG=1 must unlock $000..$03E (DSKPTH)"
+    );
+    assert!(bus.blitter.busy, "Copper MOVE BLTSIZE must start Blitter");
+    assert!(
+        bus.copper.waiting,
+        "Copper WAIT BFD=0 must stall on live blitter.busy inside same step!"
+    );
+    assert_eq!(
+        bus.video.palette_g[0], 0x00,
+        "MOVE after WAIT BFD=0 must not run while Blitter is busy"
+    );
+
+    // Finish blit, then step Copper -> writes green, clears COPEN, stops before red!
+    bus.step_chipset_cck(2000);
+    assert!(!bus.blitter.busy);
+    bus.step_copper_at_beam(32);
+    assert_eq!(bus.video.palette_g[0], 0xFF);
+    assert_eq!(
+        bus.video.palette_r[0], 0x00,
+        "Clearing COPEN inside Copper list must immediately stop Copper"
+    );
+
+    // 2) AMI-26: OCS CDANG=1 still blocks $000..$03E!
+    let mut cop_ocs = AmigaCopper::new();
+    cop_ocs.copcon = 0x0002;
+    assert_eq!(cop_ocs.danger_limit(false), 0x0040);
+    assert_eq!(cop_ocs.danger_limit(true), 0x0000);
+
+    // 3) AMI-26: VBlank does NOT reload COP1LC when COPEN=0!
+    let mut m_vbl = AmigaMachine::new();
+    m_vbl.bus_mut().write_custom_reg(0x080, 0x0000);
+    m_vbl.bus_mut().write_custom_reg(0x082, 0x2000);
+    m_vbl.bus_mut().copper.pc = 0x1234;
+    m_vbl.bus_mut().write_custom_reg(0x096, 0x7FFF); // COPEN = 0
+                                                     // Halt CPU so HLE standby doesn't turn COPEN back on
+    m_vbl.bus_mut().ciaa.write_reg(0x02, 0x03);
+    m_vbl.bus_mut().ciaa.write_reg(0x00, 0x00);
+    m_vbl.bus_mut().write_chip_u16(0x0000_C000, 0x4E72);
+    m_vbl.bus_mut().write_chip_u16(0x0000_C002, 0x2700);
+    m_vbl.bus_mut().write_chip_u16(0x0000_C004, 0x60FA);
+    let _ = m_vbl
+        .inspector()
+        .unwrap()
+        .write_register(0, "PC", 0x0000_C000);
+    let _ = run_frames(&mut m_vbl, 1, |_| InputFrame::neutral());
+    assert_eq!(
+        m_vbl.bus().copper.pc,
+        0x1234,
+        "VBlank must not reload COP1LC when COPEN=0"
+    );
+
+    // 4) AMI-33 item 2: Copper SKIP only inhibits a following MOVE, NOT a following WAIT!
+    let mut chip = vec![0u8; 4096];
+    let mut wp = |off: usize, ir1: u16, ir2: u16| {
+        chip[off..off + 2].copy_from_slice(&ir1.to_be_bytes());
+        chip[off + 2..off + 4].copy_from_slice(&ir2.to_be_bytes());
+    };
+    wp(0x0100, 0x2001, 0xFFFF); // SKIP V>=$20 (true at V=$30)
+    wp(0x0104, 0x8007, 0xFFFE); // WAIT V=$80 (MUST NOT BE SKIPPED!)
+    wp(0x0108, 0x0180, 0x0F00); // MOVE COLOR00 = red (only after V=$80!)
+    wp(0x010C, 0xFFFF, 0xFFFE);
+    let mut cop = AmigaCopper::new();
+    cop.cop1lc = 0x0100;
+    cop.on_vblank_start(0x0FFE);
+    let mut writes = Vec::new();
+    cop.step_at_raster(0x30, 0x10, 0x0280, false, &chip, 16, |r, v| {
+        writes.push((r, v))
+    });
+    assert!(
+        cop.waiting && writes.is_empty(),
+        "SKIP before WAIT must NOT skip the WAIT instruction"
+    );
+}
+
+#[test]
+fn qa_ami04_ami11_ami27_blitter_all_8_octants_exclusive_fill_and_useb0_bltbhold() {
+    // 1) AMI-04: Verify all 8 Blitter Line-Draw octants (HRM SUD/SUL/AUL mapping)
+    //    Draw 9-pixel line from (32, 32) in each octant with dx_major=8, dy_minor=4 (2:1 slope)
+    //    and verify the exact endpoint pixel (ex, ey)!
+    let octants: [(u16, i32, i32); 8] = [
+        // (SUD<<4 | SUL<<3 | AUL<<2, expected_dx, expected_dy)
+        (0b100 << 2, 8, 4),   // Octant 0: +X major, +Y minor
+        (0b000 << 2, 4, 8),   // Octant 1: +Y major, +X minor
+        (0b010 << 2, -4, 8),  // Octant 2: +Y major, -X minor
+        (0b101 << 2, -8, 4),  // Octant 3: -X major, +Y minor
+        (0b111 << 2, -8, -4), // Octant 4: -X major, -Y minor
+        (0b011 << 2, -4, -8), // Octant 5: -Y major, -X minor
+        (0b001 << 2, 4, -8),  // Octant 6: -Y major, +X minor
+        (0b110 << 2, 8, -4),  // Octant 7: +X major, -Y minor
+    ];
+    let stride = 16usize; // 128 pixels wide
+    for (oct_bits, exp_dx, exp_dy) in octants {
+        let mut chip = vec![0u8; 4096];
+        let mut blt = AmigaBlitter::new();
+        let mask = 0x0FFEu32;
+        let sx = 32usize;
+        let sy = 32usize;
+        let start_addr = (sy * stride + (sx / 16) * 2) as u32;
+        let ash = ((sx & 15) as u16) << 12;
+        // dmax = 8, dmin = 4 -> BLTAMOD = 4*(4-8) = -16, BLTBMOD = 4*4 = 16, err = 4*4 - 2*8 = 0
+        blt.write_reg(0x040, ash | 0x0BCA, mask);
+        blt.write_reg(0x042, 0xF001 | oct_bits, mask); // BSH=15, LINE=1
+        blt.write_reg(0x044, 0xFFFF, mask);
+        blt.write_reg(0x046, 0xFFFF, mask);
+        blt.write_reg(0x074, 0x8000, mask);
+        blt.write_reg(0x072, 0xFFFF, mask);
+        blt.write_reg(0x064, (-16i16) as u16, mask);
+        blt.write_reg(0x062, 16, mask);
+        blt.write_reg(0x060, stride as u16, mask);
+        blt.write_reg(0x066, stride as u16, mask);
+        blt.write_reg(0x050, 0, mask);
+        blt.write_reg(0x052, 0, mask);
+        blt.write_reg(0x048, 0, mask);
+        blt.write_reg(0x04A, start_addr as u16, mask);
+        blt.write_reg(0x054, 0, mask);
+        blt.write_reg(0x056, start_addr as u16, mask);
+        blt.write_reg(0x058, (9 << 6) | 2, mask); // 9 dots (0..=8)
+        let (done, _) = blt.step_cck(5000, 0x0240, &mut chip, |_| {});
+        assert!(done);
+
+        let ex = (sx as i32 + exp_dx) as usize;
+        let ey = (sy as i32 + exp_dy) as usize;
+        let byte = chip[ey * stride + (ex / 8)];
+        let bit = (byte >> (7 - (ex & 7))) & 1;
+        assert_eq!(
+            bit, 1,
+            "octant bits 0x{oct_bits:02X}: expected endpoint ({ex},{ey}) to be lit"
+        );
+    }
+
+    // 2) AMI-27: USEB=0 with BSH!=0 holds latched BLTBHOLD constant (word 0 not corrupted!)
+    let mut chip = vec![0u8; 4096];
+    let mut blt = AmigaBlitter::new();
+    let mask = 0x0FFEu32;
+    blt.write_reg(0x042, 0x0000, mask); // BSH=0 when writing BLTBDAT
+    blt.write_reg(0x072, 0xFFFF, mask); // Latches BLTBHOLD = 0xFFFF
+    blt.write_reg(0x042, 0x4000, mask); // Now set BSH=4 with USEB=0!
+    blt.write_reg(0x040, 0x01CC, mask); // USEB=0, USED=1, LF=$CC (copy B -> D)
+    blt.write_reg(0x054, 0, mask);
+    blt.write_reg(0x056, 0x0200, mask);
+    blt.write_reg(0x066, 0, mask);
+    blt.write_reg(0x058, (1 << 6) | 4, mask); // 4 words
+    let (done, _) = blt.step_cck(500, 0x0240, &mut chip, |_| {});
+    assert!(done);
+    for w in 0..4usize {
+        let got = u16::from_be_bytes([chip[0x200 + w * 2], chip[0x200 + w * 2 + 1]]);
+        assert_eq!(
+            got, 0xFFFF,
+            "USEB=0 word {w} must keep latched BLTBHOLD 0xFFFF"
+        );
+    }
+
+    // 3) AMI-27: BLTPRI (Blitter Nasty) finishes short blit mid-segment without starving CPU!
+    let mut m_pri = AmigaMachine::new();
+    let _ = run_frames(&mut m_pri, 1, |_| InputFrame::neutral());
+    // Install small M68k program at $0000_C200: starts 2-word Blitter blit with BLTPRI=1,
+    // then increments Chip RAM counter at $0000_C300 in a loop!
+    let pc_pri = 0x0000_C200u32;
+    let prog_pri: &[u16] = &[
+        0x33FC, 0x8640, 0x00DF, 0xF096, // MOVE.W #$8640, DMACON (DMAEN|BLTEN|BLTPRI)
+        0x33FC, 0x01FF, 0x00DF, 0xF040, // BLTCON0 = USED, LF=$FF
+        0x23FC, 0x0000, 0xC400, 0x00DF, 0xF054, // BLTDPT = $C400
+        0x33FC, 0x0042, 0x00DF, 0xF058, // BLTSIZE = 1x2 words (4 CCK total!)
+        0x52B9, 0x0000, 0xC300, // loop: ADDQ.L #1, $0000C300
+        0x60F8, // BRA.S loop
+    ];
+    for (i, &w) in prog_pri.iter().enumerate() {
+        m_pri.bus_mut().write_chip_u16(pc_pri + (i as u32) * 2, w);
+    }
+    let _ = m_pri.inspector().unwrap().write_register(0, "PC", pc_pri);
+    let _ = run_frames(&mut m_pri, 1, |_| InputFrame::neutral());
+    assert_eq!(m_pri.bus().read_chip_u16(0xC400), 0xFFFF);
+    assert!(
+        read_chip_u32(&m_pri, 0xC300) > 1000,
+        "CPU must resume immediately after BLTPRI blit finishes mid-segment"
+    );
+}
+
+#[test]
+fn qa_ami05_ami06_ami13_ami14_video_ddfstrt_7plane_bplcon1_fmode_shres() {
+    let mut chip = vec![0u8; 256 * 1024];
+
+    // 1) AMI-05: Signed DDFSTRT=$30 LoRes scroll hides word 0 (0xFFFF) off-screen left!
+    let mut vid = AmigaVideo::new(false, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    vid.write_reg(0x180, 0x0000, 0x3FFFE); // COLOR00 = black
+    vid.write_reg(0x182, 0x0FFF, 0x3FFFE); // COLOR01 = white
+    vid.write_reg(0x092, 0x0030, 0x3FFFE); // DDFSTRT = $30 (-16px scroll buffer!)
+    vid.write_reg(0x094, 0x00D0, 0x3FFFE);
+    vid.write_reg(0x100, 0x1200, 0x3FFFE); // 1 bitplane LoRes
+    chip[0x1000] = 0xFF;
+    chip[0x1001] = 0xFF; // Hidden word 0 = white
+    chip[0x1002] = 0x00;
+    chip[0x1003] = 0x00; // Visible word 1 = black
+    vid.bplpt[0] = 0x1000;
+    vid.begin_frame();
+    vid.render_scanline(44, 0x0300, &chip, true);
+    let fb = vid.active_framebuffer_slice();
+    assert_eq!(
+        &fb[0..4],
+        &[0x00, 0x00, 0x00, 0xFF],
+        "DDFSTRT=$30 BPLCON1=0 must hide word 0 off-screen left"
+    );
+    // With BPLCON1=4, pixels 0..3 reveal the rightmost 4 bits of word 0!
+    vid.bplpt[0] = 0x1000;
+    vid.write_reg(0x102, 0x0004, 0x3FFFE);
+    vid.render_scanline(44, 0x0300, &chip, true);
+    let fb2 = vid.active_framebuffer_slice();
+    assert_eq!(&fb2[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(&fb2[3 * 4..4 * 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(&fb2[4 * 4..5 * 4], &[0x00, 0x00, 0x00, 0xFF]);
+
+    // 2) AMI-06: AGA 7-bitplane mode (128 colors & 7-plane HAM8) not clamped to 6 planes!
+    let mut aga = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    aga.write_reg(0x100, 0x7200, 0x3FFFE); // BPU=7 (128 colors), !HAM
+    assert_eq!(aga.active_bitplanes(), 7);
+    // Set palette[65] (bank 2, reg 1) = (0x11, 0xEE, 0x77)
+    aga.write_reg(0x106, (2 << 13) | 0x0C00, 0x3FFFE);
+    aga.write_reg(0x182, 0x01E7, 0x3FFFE);
+    aga.write_reg(0x106, 0x0C00, 0x3FFFE);
+    // Pixel 0 = 65 (plane 0 = 1, plane 6 = 1)
+    for p in 0..7usize {
+        let base = 0x2000 + p * 0x100;
+        chip[base] = if p == 0 || p == 6 { 0x80 } else { 0x00 };
+        aga.bplpt[p] = base as u32;
+    }
+    aga.begin_frame();
+    aga.render_scanline(44, 0x0300, &chip, true);
+    assert_eq!(
+        &aga.active_framebuffer_slice()[0..4],
+        &[0x11, 0xEE, 0x77, 0xFF],
+        "AGA 7-plane must index color 65 without clamping to 6-plane EHB"
+    );
+
+    // 3) AMI-13: HiRes BPLCON1 = 2 HiRes px per LoRes unit + AGA bit 9 fine 1-HiRes-px scroll!
+    let mut hr = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    hr.write_reg(0x180, 0x0000, 0x3FFFE);
+    hr.write_reg(0x182, 0x0F00, 0x3FFFE);
+    hr.write_reg(0x092, 0x003C, 0x3FFFE);
+    hr.write_reg(0x094, 0x00D4, 0x3FFFE);
+    hr.write_reg(0x100, 0x9200, 0x3FFFE); // 1 plane HiRes
+    hr.write_reg(0x102, 0x0201, 0x3FFFE); // PF1 coarse=1 (2 HiRes px) + AGA bit 9 (+1 HiRes px) = 3 HiRes px!
+    chip[0x3000] = 0x80; // Only bit 0 (x=0) set -> shifted right by 3 HiRes px -> x=3!
+    hr.bplpt[0] = 0x3000;
+    hr.begin_frame();
+    hr.render_scanline(44, 0x0300, &chip, true);
+    let fb_hr = hr.active_framebuffer_slice();
+    assert_eq!(&fb_hr[2 * 4..3 * 4], &[0x00, 0x00, 0x00, 0xFF]);
+    assert_eq!(&fb_hr[3 * 4..4 * 4], &[0xFF, 0x00, 0x00, 0xFF]);
+
+    // 4) AMI-14: AGA FMODE=3 64-bit alignment & SHRES 160-byte fetch width
+    let mut fm = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    fm.write_reg(0x1FC, 0x0003, 0x3FFFE); // FMODE=3 (64-bit, 8-byte aligned)
+    fm.write_reg(0x092, 0x0038, 0x3FFFE);
+    fm.write_reg(0x094, 0x00B8, 0x3FFFE); // Standard AGA 64-bit LoRes DDFSTOP -> 5 * 8 = 40 bytes!
+    fm.write_reg(0x100, 0x1200, 0x3FFFE);
+    fm.bplpt[0] = 0x4002; // Unaligned by 2 bytes -> forced to 0x4000!
+    fm.begin_frame();
+    fm.render_scanline(44, 0x0300, &chip, false);
+    assert_eq!(
+        fm.bplpt[0],
+        0x4000 + 40,
+        "FMODE=3 must align BPLPT to 8B and fetch 40 bytes for $38..$B8"
+    );
+
+    fm.write_reg(0x1FC, 0x0000, 0x3FFFE);
+    fm.write_reg(0x092, 0x003E, 0x3FFFE);
+    fm.write_reg(0x094, 0x00D6, 0x3FFFE);
+    fm.write_reg(0x100, 0x1240, 0x3FFFE); // SHRES (bit 6)
+    fm.bplpt[0] = 0x5000;
+    fm.render_scanline(45, 0x0300, &chip, false);
+    assert_eq!(
+        fm.bplpt[0],
+        0x5000 + 160,
+        "SHRES $3E..$D6 must fetch 160 bytes/line (1280px)"
+    );
+}
+
+#[test]
+fn qa_ami07_ami15_ami16_ami17_ami28_ami33_sprites_clx_midframe_hires_bplam_weave() {
+    let mut chip = vec![0u8; 256 * 1024];
+
+    // 1) AMI-07 + AMI-15 + AMI-28: Late SPREN on line 30 (after line 25 PAL), H=$80 aligns with x=0,
+    //    AGA attached sprite uses OSPRM (not ESPRM), and AGA SPRES HiRes sprites!
+    let mut vid = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    // ESPRM=1 (bank 16..31), OSPRM=2 (bank 32..47)!
+    vid.write_reg(0x10C, 0x0012, 0x3FFFE);
+    // Palette[32 + 5 = 37] (bank 1, reg 5) = cyan (0x00, 0xFF, 0xFF)
+    vid.write_reg(0x106, (1 << 13) | 0x0C00, 0x3FFFE);
+    vid.write_reg(0x18A, 0x00FF, 0x3FFFE);
+    vid.write_reg(0x106, 0x0C00, 0x3FFFE);
+    // SPR0 & SPR1 attached at H=$80 (pos low byte = $40 -> hstart_lores = $80 = x=0!), V=44..46
+    // c0 = 1 (data_a MSB=1, data_b MSB=0), c1 = 1 -> comb = 1 | (1<<2) = 5 -> OSPRM[32+5=37]!
+    chip[0x1000..0x1008].copy_from_slice(&[0x2C, 0x40, 0x2E, 0x00, 0x80, 0x00, 0x00, 0x00]);
+    chip[0x1100..0x1108].copy_from_slice(&[0x2C, 0x40, 0x2E, 0x80, 0x80, 0x00, 0x00, 0x00]);
+    vid.sprites[0].pt = 0x1000;
+    vid.sprites[1].pt = 0x1100;
+    vid.begin_frame();
+    // Skip lines 20..29 with SPREN OFF, then enable SPREN on line 30 (AMI-07)!
+    vid.step_sprite_dma(30, 0x0220, &chip);
+    vid.render_scanline(44, 0x0220, &chip, true);
+    assert_eq!(
+        &vid.active_framebuffer_slice()[0..4],
+        &[0x00, 0xFF, 0xFF, 0xFF],
+        "Late SPREN + H=$80 at x=0 + attached sprite OSPRM palette bank must match"
+    );
+
+    // 1b) AMI-15: AGA BPLCON3 SPRES=2 (70ns HiRes sprite) renders 1-HiRes-px wide sprite pixel!
+    let mut spres_vid = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    spres_vid.write_reg(0x100, 0x8200, 0x3FFFE); // HiRes 640px
+    spres_vid.write_reg(0x106, 0x0C80, 0x3FFFE); // BPLCON3: SPRES=2 (bits 7..6 = 10 -> 70ns HiRes!)
+    spres_vid.write_reg(0x1A2, 0x0F00, 0x3FFFE); // COLOR17 (SPR0 col 1) = red
+    spres_vid.sprites[0].pos = 0x2C40; // H=$80 (x=0)
+    spres_vid.sprites[0].ctl = 0x2E00;
+    spres_vid.sprites[0].data_a = 1u64 << 63; // Only bit 0 (1 sprite pixel) set
+    spres_vid.sprites[0].data_b = 0;
+    spres_vid.sprites[0].armed = true;
+    spres_vid.begin_frame();
+    spres_vid.sprites[0].armed = true;
+    spres_vid.render_scanline(44, 0x0200, &chip, true);
+    let fb_sp = spres_vid.active_framebuffer_slice();
+    assert_eq!(
+        &fb_sp[0..4],
+        &[0xFF, 0x00, 0x00, 0xFF],
+        "HiRes sprite pixel 0 must be red"
+    );
+    assert_eq!(
+        &fb_sp[4..8],
+        &[0x00, 0x00, 0x00, 0xFF],
+        "HiRes 70ns sprite pixel must be 1 HiRes px wide, not double-wide!"
+    );
+
+    // 2) AMI-28: OCS ignores SPRxCTL bits 6..5 (SV9/EV9), ECS/AGA decodes them!
+    let spr = wasmulator_amiga::video::AmigaSprite {
+        pos: 0x2C00,
+        ctl: 0x3060, // SV9 (bit 6) and EV9 (bit 5) set!
+        ..Default::default()
+    };
+    assert_eq!(spr.vstart_for(false), 0x002C);
+    assert_eq!(spr.vstop_for(false), 0x0030);
+    assert_eq!(spr.vstart_for(true), 0x022C);
+    assert_eq!(spr.vstop_for(true), 0x0230);
+
+    // 3) AMI-28: AGA BPLAM applies to border, DPF, HAM6, and EHB!
+    let mut bplam_vid = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    bplam_vid.write_reg(0x106, 0x0C00, 0x3FFFE);
+    bplam_vid.write_reg(0x1A0, 0x0A5C, 0x3FFFE); // COLOR16 = (0xAA, 0x55, 0xCC)
+    bplam_vid.write_reg(0x10C, 0x1011, 0x3FFFE); // BPLAM = 0x10 (XOR 16!)
+    bplam_vid.write_reg(0x100, 0x0200, 0x3FFFE); // 0 bitplanes -> border / bg = 0 ^ 0x10 = 16!
+    bplam_vid.begin_frame();
+    bplam_vid.render_scanline(44, 0x0200, &chip, true);
+    assert_eq!(
+        &bplam_vid.active_framebuffer_slice()[0..4],
+        &[0xAA, 0x55, 0xCC, 0xFF]
+    );
+
+    // 4) AMI-16: CLXDAT PF1-vs-PF2 without sprites, sprite-vs-sprite with CLXCON=0 & !present_video, CLXCON2!
+    let mut clx = AmigaVideo::new(true, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    clx.write_reg(0x100, 0x0210, 0x3FFFE); // 8 planes
+    clx.write_reg(0x098, 0x0000, 0x3FFFE); // CLXCON=0
+    clx.write_reg(0x10E, 0x00C3, 0x3FFFE); // CLXCON2: ENBP7=1, ENBP8=1, MVBP7=1, MVBP8=1!
+    for p in 0..8usize {
+        let base = 0x6000 + p * 0x100;
+        chip[base] = if p == 6 || p == 7 { 0x80 } else { 0x00 };
+        clx.bplpt[p] = base as u32;
+    }
+    clx.begin_frame();
+    clx.render_scanline(44, 0x0300, &chip, false); // No sprites, !present_video!
+    let clx_res = clx.read_clxdat();
+    assert_ne!(
+        clx_res & 0x0001,
+        0,
+        "CLXDAT bit 0 must latch via CLXCON2 planes 7..8 even without sprites or present_video"
+    );
+    // Now test sprite 0 vs sprite 2 with CLXCON=0, CLXCON2=0, !present_video!
+    clx.write_reg(0x10E, 0x0000, 0x3FFFE);
+    clx.write_reg(0x100, 0x0200, 0x3FFFE);
+    clx.sprites[0].pos = 0x2C40;
+    clx.sprites[0].ctl = 0x2E00;
+    clx.sprites[0].data_a = 1u64 << 63;
+    clx.sprites[0].armed = true;
+    clx.sprites[2].pos = 0x2C40;
+    clx.sprites[2].ctl = 0x2E00;
+    clx.sprites[2].data_a = 1u64 << 63;
+    clx.sprites[2].armed = true;
+    clx.render_scanline(44, 0x0200, &chip, false);
+    let spr_clx = clx.read_clxdat();
+    assert_ne!(
+        spr_clx & (1 << 9),
+        0,
+        "Sprite 0 vs Sprite 2 collision must set CLXDAT bit 9 even when CLXCON=0 and !present_video"
+    );
+
+    // 5) AMI-17: Mid-frame LoRes -> HiRes expands top rows cleanly to 640x4 stride!
+    let mut mf = AmigaVideo::new(false, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    mf.write_reg(0x180, 0x0F00, 0x3FFFE); // Red
+    mf.write_reg(0x100, 0x0200, 0x3FFFE); // LoRes
+    mf.begin_frame();
+    assert_eq!(mf.active_width, 320);
+    mf.render_scanline(44, 0x0200, &chip, true); // Row 0 in LoRes (red)
+    mf.write_reg(0x180, 0x000F, 0x3FFFE); // Blue
+    mf.write_reg(0x100, 0x8200, 0x3FFFE); // Switch to HiRes on row 1!
+    mf.render_scanline(45, 0x0200, &chip, true);
+    assert_eq!(mf.active_width, 640);
+    let fb_mf = mf.active_framebuffer_slice();
+    // Entire row 0 (0..640) must be red (properly expanded from 320 -> 640!), row 1 blue!
+    assert_eq!(&fb_mf[0..4], &[0xFF, 0x00, 0x00, 0xFF]);
+    assert_eq!(&fb_mf[639 * 4..640 * 4], &[0xFF, 0x00, 0x00, 0xFF]);
+    assert_eq!(&fb_mf[640 * 4..641 * 4], &[0x00, 0x00, 0xFF, 0xFF]);
+
+    // 6) AMI-33 item 4: Weave interlace SaveState preserves previous field buffer!
+    let mut wv = AmigaVideo::new(false, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    wv.write_reg(0x100, 0x0204, 0x3FFFE); // LoRes LACE
+    wv.write_reg(0x180, 0x0F00, 0x3FFFE); // Field 1 = red
+    wv.begin_frame();
+    for y in 44..300u16 {
+        wv.render_scanline(y, 0x0200, &chip, true);
+    }
+    wv.end_frame(true);
+    let saved = wv.save_state();
+    assert!(
+        !saved.weave_prev_field.is_empty(),
+        "Weave interlace SaveState must serialize opposite field rows"
+    );
+    let mut wv2 = AmigaVideo::new(false, AmigaRegion::Pal, AmigaDeinterlaceMode::Weave);
+    wv2.load_state(&saved);
+    wv2.write_reg(0x180, 0x000F, 0x3FFFE); // Field 2 = blue
+    wv2.begin_frame();
+    for y in 44..300u16 {
+        wv2.render_scanline(y, 0x0200, &chip, true);
+    }
+    wv2.end_frame(true);
+    let fb_w = wv2.active_framebuffer_slice();
+    // Row 0 (even) = blue, Row 1 (odd, preserved from before SaveState!) = red!
+    assert_eq!(&fb_w[0..4], &[0x00, 0x00, 0xFF, 0xFF]);
+    assert_eq!(&fb_w[320 * 4..320 * 4 + 4], &[0xFF, 0x00, 0x00, 0xFF]);
+}
+
+#[test]
+fn qa_ami08_ami09_ami21_ami22_gayle_mirror_irq_nien_and_autoconfig() {
+    let mut m = AmigaMachine::for_model(AmigaModel::Amiga1200);
+    m.mount_media(
+        media_slots::HDF0,
+        Box::new(MemoryBlockStorage::new_read_only(build_smoke_hdf(128))),
+    )
+    .unwrap();
+
+    // 1) AMI-22: Gayle Status $DA8000 is 0x00 before any IRQ (not stuck at 0x80!)
+    assert_eq!(m.bus_mut().read8(0x00DA_8000), 0x00);
+
+    // 2) AMI-08: Issue READ SECTORS LBA 0 via $DA2000..$DA3FFF mirror (real Kickstart 3.1 scsi.device!)
+    let bus = m.bus_mut();
+    bus.write8(0x00DA_200A, 0x01); // sector_count = 1
+    bus.write8(0x00DA_200E, 0x00); // lba_lo = 0
+    bus.write8(0x00DA_2012, 0x00); // lba_mid = 0
+    bus.write8(0x00DA_2016, 0x00); // lba_hi = 0
+    bus.write8(0x00DA_201A, 0xE0); // drive 0, LBA
+    bus.write8(0x00DA_201E, 0x20); // READ SECTORS
+    assert_eq!(
+        bus.read8(0x00DA_8000),
+        0x80,
+        "$DA8000 must mirror live IDE IRQ"
+    );
+    assert_eq!(bus.read8(0x00DA_9000) & 0x80, 0x80);
+    // Reading ATA Status ($DA201E) MUST NOT clear Gayle INTCHG ($DA9000)!
+    let st = bus.read8(0x00DA_201E);
+    assert_eq!(st & 0x58, 0x58);
+    assert_eq!(
+        bus.read8(0x00DA_9000) & 0x80,
+        0x80,
+        "ATA Status read must not prematurely clear Gayle INTCHG"
+    );
+    // Read first 2 words via 16-bit $DA2000 mirror -> "RDSK"!
+    let w0 = bus.read16(0x00DA_2000);
+    let w1 = bus.read16(0x00DA_2000);
+    assert_eq!([w0, w1], [0x5244, 0x534B]);
+    // Clear INTCHG explicitly via $DA9000 write
+    bus.write8(0x00DA_9000, 0x00);
+    assert_eq!(bus.read8(0x00DA_8000), 0x00);
+
+    // 3) AMI-22: Setting dev_ctrl nIEN (bit 1 = 0x02) via $DA3018 suppresses IDE IRQ!
+    bus.write8(0x00DA_3018, 0x02);
+    bus.write8(0x00DA_201E, 0xE7); // FLUSH CACHE
+    assert_eq!(
+        bus.read8(0x00DA_9000) & 0x80,
+        0x00,
+        "nIEN=1 must suppress Gayle IDE IRQ"
+    );
+
+    // 4) AMI-09 + AMI-21: Zorro II Autoconfig $E8004A low-nibble + $E80048 high-nibble + 0x00 chain end!
+    let mut m_ac = AmigaMachine::with_config(AmigaConfig {
+        model: AmigaModel::Amiga500,
+        fast_ram_mb: 2,
+        ..AmigaConfig::default()
+    });
+    m_ac.mount_firmware(firmware_ids::KICKSTART, vec![0u8; AMIGA_KICKSTART_256K])
+        .unwrap();
+    m_ac.bus_mut().write8(0x00E8_004A, 0x80); // A19..A16 = 8
+    m_ac.bus_mut().write8(0x00E8_0048, 0x2F); // A23..A20 = 2 (garbage low nibble F masked off!)
+    assert!(m_ac.bus().autoconfig.fast_ram_mapped);
+    assert_eq!(m_ac.bus().autoconfig.fast_ram_base, 0x0028_0000);
+    assert_eq!(m_ac.bus_mut().read8(0x00E8_0000), 0x00);
+    m_ac.bus_mut().write16(0x0028_0004, 0xBEEF);
+    assert_eq!(m_ac.bus_mut().read16(0x0028_0004), 0xBEEF);
+}
+
+#[test]
+fn qa_ami10_ami19_ami20_ami32_floppy_index_id_hotswap_and_write_savestate() {
+    let mut m = AmigaMachine::new();
+    // 1) AMI-19: Empty DF1..DF3 report DRT_AMIGA (0x0000_0000), HD DF2 reports DRT_150RPM (0xAAAA_AAAA)
+    //    shifted MSB-first on /SELx rising edge after motor ON->OFF!
+    m.mount_media(
+        media_slots::DF2,
+        Box::new(MemoryBlockStorage::new_writable(vec![
+            0u8;
+            AMIGA_ADF_HD_BYTES
+        ])),
+    )
+    .unwrap();
+    let probe_drive_id = |bus: &mut wasmulator_amiga::bus::AmigaBus, drive: u8| -> u32 {
+        let sel_mask = 1u8 << (3 + drive);
+        bus.write8(0x00BF_D300, 0xFF); // DDRB output
+                                       // Motor ON pulse
+        bus.write8(0x00BF_D100, 0x7F);
+        bus.write8(0x00BF_D100, 0x7F & !sel_mask);
+        bus.write8(0x00BF_D100, 0x7F);
+        // Motor OFF pulse (resets 32-bit ID shift register to bit 0!)
+        bus.write8(0x00BF_D100, 0xFF);
+        bus.write8(0x00BF_D100, !sel_mask);
+        bus.write8(0x00BF_D100, 0xFF);
+        // Read 32 bits: select -> read /RDY -> deselect (rising edge shifts next bit!)
+        let mut id = 0u32;
+        for _ in 0..32 {
+            bus.write8(0x00BF_D100, !sel_mask);
+            let rdy = (bus.read8(0x00BF_E001) >> 5) & 1;
+            id = (id << 1) | u32::from(rdy);
+            bus.write8(0x00BF_D100, 0xFF);
+        }
+        id
+    };
+    assert_eq!(
+        probe_drive_id(m.bus_mut(), 1),
+        0x0000_0000,
+        "Empty DF1: must report DRT_AMIGA (0x0000_0000)"
+    );
+    assert_eq!(
+        probe_drive_id(m.bus_mut(), 2),
+        0xAAAA_AAAA,
+        "3.5-inch HD DF2: must report DRT_150RPM (0xAAAA_AAAA)"
+    );
+
+    // 2) AMI-10: Free-running rotation with motor_on=true & Disk DMA OFF updates DSKBYTR, DSKSYN, CIAB FLG!
+    m.mount_media(
+        media_slots::DF0,
+        Box::new(MemoryBlockStorage::new_writable(build_data_adf(
+            "INDEX-TEST",
+        ))),
+    )
+    .unwrap();
+    m.bus_mut().write8(0x00BF_D300, 0xFF);
+    m.bus_mut().write8(0x00BF_D100, 0x7F);
+    m.bus_mut().write8(0x00BF_D100, 0x77); // Select DF0 with motor ON
+    m.bus_mut().write_custom_reg(0x096, 0x7FFF); // Disk DMA OFF!
+    m.bus_mut().write_custom_reg(0x07E, 0x4489);
+    let _ = m.bus_mut().ciab.read_reg(0x0D, 0xFF, 0xFF);
+    let mut saw_index = false;
+    let mut saw_dsksyn = false;
+    let mut saw_byteready = false;
+    for _ in 0..250 {
+        m.bus_mut().step_floppy_scanline();
+        if (m.bus_mut().read_custom_reg(0x01A) & 0x8000) != 0 {
+            saw_byteready = true;
+        }
+        if (m.bus().intreq & (1 << 12)) != 0 {
+            saw_dsksyn = true;
+        }
+        if (m.bus().ciab.icr_data & icr::FLG) != 0 {
+            saw_index = true;
+        }
+    }
+    assert!(saw_byteready, "DSKBYTR BYTEREADY must update with DMA off");
+    assert!(saw_dsksyn, "DSKSYN must trigger with DMA off");
+    assert!(saw_index, "CIAB FLG (/INDEX) must pulse with DMA off");
+
+    // 2b) AMI-10: Motor OFF stalls Paula Disk DMA (must NOT complete transfer while motor_on=false!)
+    m.bus_mut().write8(0x00BF_D100, 0xFF); // Deselect
+    m.bus_mut().write8(0x00BF_D100, 0xF7); // /MTR=1 (OFF), /SEL0=0 -> latches motor_on = false!
+    m.bus_mut().write_custom_reg(0x096, 0x8210); // DMAEN | DSKEN
+    m.bus_mut().write_custom_reg(0x020, 0x0002);
+    m.bus_mut().write_custom_reg(0x022, 0x0000);
+    m.bus_mut().write_custom_reg(0x024, 0x8010);
+    m.bus_mut().write_custom_reg(0x024, 0x8010); // Start 16-word read DMA while motor OFF
+    for _ in 0..32 {
+        m.bus_mut().step_floppy_scanline();
+    }
+    assert!(
+        m.bus().floppy.dma_active && m.bus().floppy.dma_words_rem == 16,
+        "Disk DMA must stall with zero words transferred while motor_on == false"
+    );
+    m.bus_mut().write_custom_reg(0x024, 0x0000); // Stop DMA cleanly
+
+    // 3) AMI-20: Runtime hot-swap (frame_number > 0) asserts /CHNG low until STEP clears it!
+    let _ = run_frames(&mut m, 2, |_| InputFrame::neutral());
+    m.mount_media(
+        media_slots::DF1,
+        Box::new(MemoryBlockStorage::new_writable(build_data_adf("HOTSWAP"))),
+    )
+    .unwrap();
+    // Select DF1 (bit 4 = 0 -> $EF)
+    m.bus_mut().write8(0x00BF_D100, 0xEF);
+    assert_eq!(
+        m.bus_mut().read8(0x00BF_E001) & 0x04,
+        0x00,
+        "Hot-swapped disk must assert /CHNG (CIAA PRA bit 2) low"
+    );
+    // Pulse STEP (bit 0: 1 -> 0) -> clears disk_changed!
+    m.bus_mut().write8(0x00BF_D100, 0xEE);
+    m.bus_mut().write8(0x00BF_D100, 0xEF);
+    assert_ne!(
+        m.bus_mut().read8(0x00BF_E001) & 0x04,
+        0x00,
+        "Pulsing STEP while disk mounted must clear /CHNG"
+    );
+
+    // 4) AMI-32: SaveState mid-flight during Paula MFM Write DMA preserves write_mfm_buf & peek_* complete!
+    let mut m_wr = AmigaMachine::for_model(AmigaModel::Amiga1200);
+    m_wr.mount_media(
+        media_slots::DF0,
+        Box::new(MemoryBlockStorage::new_writable(build_data_adf("SAVEMFM"))),
+    )
+    .unwrap();
+    m_wr.mount_media(
+        media_slots::HDF0,
+        Box::new(MemoryBlockStorage::new_read_only(build_smoke_hdf(128))),
+    )
+    .unwrap();
+    // Verify peek_custom_reg(0x004) includes AGA Alice PAL chip ID (0x2200) and peek8 covers Gayle/RTC/Autoconfig!
+    assert_eq!(m_wr.bus().peek_custom_reg(0x004) & 0x7F00, 0x2200);
+    assert_eq!(m_wr.bus().peek8(0x00DA_201E), 0x50); // Gayle ATA status via peek8!
+    assert_eq!(m_wr.bus().peek8(0x00DC_003F), 0x04); // RTC reg $F (24h mode) via peek8!
+
+    let mut raw_trk = vec![0u8; 11 * 512];
+    raw_trk[0..12].copy_from_slice(b"MID-SAVE-OK!");
+    let mfm_words = encode_amigados_mfm_track(0, &raw_trk, 11);
+    for (i, &w) in mfm_words.iter().enumerate() {
+        m_wr.bus_mut()
+            .write_chip_u16(0x0003_0000 + (i as u32) * 2, w);
+    }
+    m_wr.bus_mut().write8(0x00BF_D300, 0xFF);
+    m_wr.bus_mut().write8(0x00BF_D100, 0x7F);
+    m_wr.bus_mut().write8(0x00BF_D100, 0x77);
+    m_wr.bus_mut().write_custom_reg(0x096, 0x8210);
+    m_wr.bus_mut().write_custom_reg(0x020, 0x0003);
+    m_wr.bus_mut().write_custom_reg(0x022, 0x0000);
+    let len_val = 0xC000u16 | (mfm_words.len() as u16);
+    m_wr.bus_mut().write_custom_reg(0x024, len_val);
+    m_wr.bus_mut().write_custom_reg(0x024, len_val);
+    // Step halfway through write DMA, SaveState -> LoadState -> finish!
+    for _ in 0..80 {
+        m_wr.bus_mut().step_floppy_scanline();
+    }
+    assert!(m_wr.bus().floppy.dma_active);
+    assert!(m_wr.bus().floppy.drives[0].write_mfm_buf_len() > 0);
+    let blob = save_machine_state(&m_wr, AMIGA_SCHEMA_VERSION, true).unwrap();
+
+    let mut m_wr2 = AmigaMachine::for_model(AmigaModel::Amiga1200);
+    m_wr2
+        .mount_media(
+            media_slots::DF0,
+            Box::new(MemoryBlockStorage::new_writable(build_data_adf("SAVEMFM"))),
+        )
+        .unwrap();
+    load_machine_state(
+        &mut m_wr2,
+        &blob,
+        AMIGA_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    )
+    .unwrap();
+    for _ in 0..300 {
+        m_wr2.bus_mut().step_floppy_scanline();
+    }
+    assert!(!m_wr2.bus().floppy.dma_active);
+    let exported = m_wr2.export_media_bytes(media_slots::DF0);
+    assert_eq!(&exported[0..12], b"MID-SAVE-OK!");
+}
+
+#[test]
+fn qa_ami18_ami24_ami25_ami29_ami30_ami31_cia_ovl_vposw_rtc_paula_hle() {
+    // 1) AMI-18: CIAA SDR write in SPMODE=1 with Timer A stopped must NOT raise SP IRQ!
+    let mut cia = Cia8520::new_ciaa();
+    cia.write_reg(0x0D, icr::IR | icr::SP);
+    cia.write_reg(0x0E, 0x40); // SPMODE=1, START=0 (Timer A stopped!)
+    cia.write_reg(0x0C, 0x00); // Kickstart keyboard.device handshake write
+    assert_eq!(
+        cia.icr_data & icr::SP,
+        0,
+        "SPMODE=1 SDR write while Timer A stopped must not raise spurious SP IRQ"
+    );
+    // Starting Timer A (latch=1 -> 2 E-clocks per underflow) raises SP after 16 underflows!
+    cia.write_reg(0x04, 1);
+    cia.write_reg(0x05, 0);
+    cia.write_reg(0x0E, 0x51); // SPMODE=1 | LOAD | START
+    cia.tick_e_clocks(30); // 15 underflows
+    assert_eq!(cia.icr_data & icr::SP, 0);
+    cia.tick_e_clocks(2); // 16th underflow -> SP IRQ!
+    assert_ne!(cia.icr_data & icr::SP, 0);
+
+    // 2) AMI-29: TODMID halts TOD until TODLO write, and TODMID/TODHI alarm writes compare immediately!
+    let mut cia2 = Cia8520::new_ciaa();
+    cia2.write_reg(0x0F, 0x00); // CRB.7 = 0 (TOD)
+    cia2.write_reg(0x09, 0x05); // Write TODMID -> MUST halt TOD!
+    assert!(cia2.tod_stopped);
+    cia2.tick_tod();
+    assert_eq!(cia2.tod, 0x0000_0500); // Frozen while stopped!
+    cia2.write_reg(0x08, 0x01); // Write TODLO -> unhalts TOD
+    assert!(!cia2.tod_stopped);
+    cia2.write_reg(0x0F, 0x80); // CRB.7 = 1 (ALARM)
+    cia2.write_reg(0x08, 0x01);
+    assert_eq!(cia2.icr_data & icr::ALRM, 0);
+    cia2.write_reg(0x09, 0x05); // Matches TOD 0x000501 immediately!
+    assert_ne!(cia2.icr_data & icr::ALRM, 0);
+
+    // 3) AMI-24 + AMI-25: OVL=1 ignores writes to $000000..$07FFFF; PAL defaults to 312 lines;
+    //    VPOSW sets LOF; RTC control regs $D..$F writable ONLY on addr & 3 == 3!
+    let mut m = AmigaMachine::new();
+    m.bus_mut().chip_ram[0x0100] = 0x5A;
+    assert!(m.bus().ciaa.ovl_active());
+    m.bus_mut().write8(0x0000_0100, 0xAA);
+    m.bus_mut().write16(0x0000_0100, 0xBEEF);
+    assert_eq!(
+        m.bus().chip_ram[0x0100],
+        0x5A,
+        "Writes to $000000..$07FFFF while OVL=1 must not bleed into Chip RAM"
+    );
+    assert_eq!(
+        m.bus().lines_per_frame(),
+        312,
+        "PAL non-interlaced must default to 312 lines"
+    );
+    m.bus_mut().write_custom_reg(0x02A, 0x8000); // VPOSW LOF=1
+    assert_eq!(m.bus().lines_per_frame(), 313);
+    m.bus_mut().write_custom_reg(0x02A, 0x0000); // VPOSW LOF=0
+    assert_eq!(m.bus().lines_per_frame(), 312);
+    // RTC control regs on addr & 3 == 3
+    assert_eq!(m.bus_mut().read8(0x00DC_003C), 0xFF); // Even address -> open bus
+    m.bus_mut().write8(0x00DC_003F, 0x05); // Reg $F
+    assert_eq!(m.bus_mut().read8(0x00DC_003F), 0x05);
+    m.bus_mut().write8(0x00DC_0037, 0x0F); // Reg $D (bit 1 BUSY stays 0!)
+    assert_eq!(m.bus_mut().read8(0x00DC_0037), 0x0D);
+
+    // 4) AMI-30: Paula CPU-driven AUDxDAT holding latch preserves word 1 low byte!
+    let chip = vec![0u8; 4096];
+    let mut paula = PaulaAudio::new(AmigaRegion::Pal, AmigaAudioFilterMode::Off, 100);
+    paula.write_reg(0, 0x6, 100); // Period = 100 CCK
+    paula.write_reg(0, 0x8, 64);
+    paula.write_reg(0, 0xA, 0x1122); // Word 1: hi=0x11, lo=0x22
+    assert_eq!(paula.channels[0].current_sample, 0x11);
+    paula.write_reg(0, 0xA, 0x3344); // Word 2 buffered into holding latch (MUST NOT clobber word 1!)
+    assert_eq!(paula.channels[0].current_sample, 0x11);
+    paula.step_cck(100, 0, 0, &chip);
+    assert_eq!(
+        paula.channels[0].current_sample, 0x22,
+        "Word 1 low byte must play before held Word 2!"
+    );
+    let irq = paula.step_cck(100, 0, 0, &chip);
+    assert_ne!(
+        irq & (1 << 7),
+        0,
+        "Consuming held word 2 must raise AUD0 IRQ"
+    );
+    assert_eq!(paula.channels[0].current_sample, 0x33);
+    paula.step_cck(100, 0, 0, &chip);
+    assert_eq!(paula.channels[0].current_sample, 0x44);
+
+    // 5) AMI-31: HLE bootblock RTS return trampoline (D0=0, A0=entry) & EXEC_SUPERVISOR (A5) on 68000 & 68020!
+    for model in [AmigaModel::Amiga500, AmigaModel::Amiga1200] {
+        // Bootblock writes a stage-2 routine at $0000_5000 that switches to User mode, calls
+        // ExecBase/Supervisor(-30) with A5=$0000_5100 (writes SR & magic to $0000_4100 then RTE),
+        // then writes completion marker to $0000_4104 and HALTs; bootblock itself returns via RTS
+        // with D0=0, A0=$0000_5000!
+        let mut adf = vec![0u8; AMIGA_ADF_DD_BYTES];
+        adf[0..4].copy_from_slice(b"DOS\0");
+        let bb_code: &[u16] = &[
+            // Copy stage-2 to $0000_5000 (writes 20 words)
+            // Stage-2 at $0000_5000:
+            //   ANDI.W #$DFFF, SR          ; drop to User mode! (027C DFFF)
+            //   LEA $0000_5100.L, A5       ; 4BF9 0000 5100
+            //   JSR -30(A6)                ; 4EAE FFE2 (exec.library/Supervisor)
+            //   MOVE.L #$509E_0001, $4104  ; 23FC 509E 0001 0000 4104
+            //   BRA.S -2                   ; 60FE
+            // Supervisor callback at $0000_5100:
+            //   MOVE.W SR, $0000_4100.L    ; 40F9 0000 4100 (only legal in Supervisor on 68020!)
+            //   RTE                        ; 4E73
+            // Bootblock writes those directly then sets D0=0, A0=$5000, RTS!
+            0x207C, 0x0000, 0x5000, // MOVEA.L #$5000, A0
+            0x20FC, 0x4E71, 0x227C, // NOP; MOVEA.L #$0007_0000, A1 (for USP)
+            0x20FC, 0x0007, 0x0000, 0x20FC, 0x4E61, 0x027C, // MOVE A1, USP; ANDI.W #$DFFF, SR
+            0x20FC, 0xDFFF, 0x4BF9, // ...; LEA $00005100, A5
+            0x20FC, 0x0000, 0x5100, 0x20FC, 0x4EAE, 0xFFE2, // JSR -30(A6)
+            0x20FC, 0x23FC, 0x509E, // MOVE.L #$509E_0001, $00004104
+            0x20FC, 0x0001, 0x0000, 0x20FC, 0x4104, 0x60FE, // ...; BRA.S -2
+            // Write Supervisor callback at $5100:
+            0x207C, 0x0000, 0x5100, 0x20FC, 0x40F9, 0x0000, // MOVE.W SR, $00004100
+            0x20FC, 0x4100, 0x4E73, // ...; RTE
+            // Bootblock returns D0=0, A0=$0000_5000 via RTS!
+            0x7000, // MOVEQ #0, D0
+            0x207C, 0x0000, 0x5000, // MOVEA.L #$5000, A0
+            0x4E75, // RTS -> HLE_BOOT_RETURN_PC -> jumps to A0 ($5000)!
+        ];
+        for (i, &w) in bb_code.iter().enumerate() {
+            adf[12 + i * 2..14 + i * 2].copy_from_slice(&w.to_be_bytes());
+        }
+        let chk = compute_amiga_bootblock_checksum(&adf[0..1024]);
+        adf[4..8].copy_from_slice(&chk.to_be_bytes());
+
+        let mut mach = AmigaMachine::for_model(model);
+        mach.mount_media(
+            media_slots::DF0,
+            Box::new(MemoryBlockStorage::new_writable(adf)),
+        )
+        .unwrap();
+        let _ = run_frames(&mut mach, 2, |_| InputFrame::neutral());
+        let sup_sr = u16::from_be_bytes([mach.bus().chip_ram[0x4100], mach.bus().chip_ram[0x4101]]);
+        assert_ne!(
+            sup_sr & 0x2000,
+            0,
+            "{model:?}: Supervisor(A5) callback must execute with SR.S=1"
+        );
+        assert_eq!(
+            read_chip_u32(&mach, 0x4104),
+            0x509E_0001,
+            "{model:?}: Supervisor(A5) RTE must return cleanly to caller"
+        );
+        assert_eq!(
+            mach.cpu().sr() & 0x2000,
+            0,
+            "{model:?}: Caller must return to User mode after Supervisor RTE"
+        );
+    }
+}
+
+#[test]
+fn qa_ami23_wh04_wh10_byo_mismatch_gdb_stepping_multipage_dirty_and_mmb() {
+    // 1) AMI-23: load_state rejects HLE <-> BYO Kickstart mismatch!
+    let mut m_hle = AmigaMachine::new();
+    let _ = run_frames(&mut m_hle, 2, |_| InputFrame::neutral());
+    let hle_blob = save_machine_state(&m_hle, AMIGA_SCHEMA_VERSION, true).unwrap();
+
+    let mut m_byo = AmigaMachine::new();
+    m_byo
+        .mount_firmware(firmware_ids::KICKSTART, vec![0u8; AMIGA_KICKSTART_256K])
+        .unwrap();
+    let res = load_machine_state(
+        &mut m_byo,
+        &hle_blob,
+        AMIGA_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    );
+    assert!(
+        res.is_err(),
+        "Loading HLE SaveState into BYO Kickstart machine must return CoreError::InvalidState"
+    );
+
+    // 2) WH-04: step_instruction advances scanlines/Copper/VBlank/floppy DMA; step_cycles reports hit_breakpoint!
+    let mut m_dbg = AmigaMachine::new();
+    m_dbg
+        .load_smoke_scenario(AmigaSmokeScenario::A500PalCopperBlitter)
+        .unwrap();
+    // Run 2 frames so VBlank ISR & STOP #$2000 loop are active, then record VBlank vector!
+    let _ = run_frames(&mut m_dbg, 2, |_| InputFrame::neutral());
+    let vbl_isr = read_chip_u32(&m_dbg, 0x0000_006C);
+    let bp_id = m_dbg
+        .inspector()
+        .unwrap()
+        .set_breakpoint(0, vbl_isr, BreakpointKind::Execute);
+    let frames_before = read_chip_u32(&m_dbg, smoke_addrs::FRAME_COUNT);
+    let mut video = make_video_sink(&m_dbg);
+    let mut audio = VecAudioSink::with_capacity_frames(2048);
+    let inp = InputFrame::neutral();
+    let mut hit = None;
+    // Step instruction-by-instruction across 1 full PAL frame (~312 lines) -> MUST reach VBlank ISR & hit BP!
+    for _ in 0..80_000 {
+        let mut ctx = FrameContext::new(&inp, &mut video, &mut audio);
+        let st = m_dbg.step_instruction(&mut ctx, None).unwrap();
+        if st.hit_breakpoint.is_some() {
+            hit = st.hit_breakpoint;
+            break;
+        }
+    }
+    assert_eq!(
+        hit,
+        Some(bp_id),
+        "step_instruction must advance scanlines/VBlank so GDB hits VBlank ISR breakpoint!"
+    );
+
+    // Now clear BP, let ISR finish, set BP again, and verify `step_cycles` reports `hit_breakpoint`!
+    let mut ctx = FrameContext::new(&inp, &mut video, &mut audio);
+    let _ = m_dbg.step_instruction(&mut ctx, None).unwrap();
+    let mut cyc_hit = None;
+    for _ in 0..200 {
+        let mut ctx = FrameContext::new(&inp, &mut video, &mut audio);
+        let st = m_dbg.step_cycles(4000, &mut ctx).unwrap();
+        if st.hit_breakpoint.is_some() {
+            cyc_hit = st.hit_breakpoint;
+            break;
+        }
+    }
+    assert_eq!(
+        cyc_hit,
+        Some(bp_id),
+        "step_cycles must detect and report hit_breakpoint!"
+    );
+    assert!(read_chip_u32(&m_dbg, smoke_addrs::FRAME_COUNT) > frames_before);
+
+    // 3) WH-04 + AMI-33 item 3: Multi-page DebugInspector::write_memory marks ALL spanned 4 KiB pages dirty!
+    let mut dirty = [0u64; wasmulator_amiga::bus::DIRTY_PAGE_WORDS];
+    m_dbg.take_dirty_pages(&mut dirty); // Clear existing dirty bits
+    let payload = vec![0xA5u8; 9000]; // Starting at 0x0FF0 spans pages 0, 1, 2, 3!
+    let written = m_dbg.inspector().unwrap().write_memory(0, 0x0FF0, &payload);
+    assert_eq!(written, 9000);
+    m_dbg.take_dirty_pages(&mut dirty);
+    assert_eq!(
+        dirty[0] & 0x0F,
+        0x0F,
+        "Multi-page write_memory must mark all 4 spanned 4 KiB pages dirty (got 0x{:X})",
+        dirty[0]
+    );
+
+    // 4) WH-10 + AMI-33 item 1: Middle Mouse Button (POTGOR bit 8) + POTGO OUTLX/OUTRX + descriptor buttons: 3!
+    let ptr_port = m_dbg
+        .descriptor()
+        .input_ports
+        .iter()
+        .find(|p| p.port_id == 3)
+        .expect("Bus Mouse port");
+    assert!(
+        matches!(
+            ptr_port.kind,
+            wasmulator_core_api::InputDeviceKind::Pointer { buttons: 3, .. }
+        ),
+        "Amiga Bus Mouse descriptor must advertise 3 buttons"
+    );
+    let mut inp_state = AmigaInputState::new();
+    let mut frame = InputFrame::neutral();
+    frame.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
+    frame.pointer_buttons = 0x04; // MMB pressed!
+    inp_state.update_from_input_frame(&frame);
+    assert_eq!(
+        inp_state.read_potgor(0x03) & (1 << 8),
+        0,
+        "MMB (pointer_buttons bit 2) must pull POTGOR bit 8 (DATLX) low"
+    );
+    frame.pointer_buttons = 0x00;
+    inp_state.update_from_input_frame(&frame);
+    assert_ne!(inp_state.read_potgor(0x03) & (1 << 8), 0);
+    // POTGO OUTLX (bit 9) + DATLX=0 pulls bit 8 low; OUTRX (bit 13) + DATRX=0 pulls bit 12 low!
+    inp_state.write_potgo(0x2200); // OUTRX=1, DATRX=0, OUTLX=1, DATLX=0
+    let pg = inp_state.read_potgor(0x03);
+    assert_eq!(
+        pg & (1 << 8),
+        0,
+        "POTGO OUTLX=1,DATLX=0 must pull bit 8 low"
+    );
+    assert_eq!(
+        pg & (1 << 12),
+        0,
+        "POTGO OUTRX=1,DATRX=0 must pull bit 12 low"
+    );
+}
+
+#[test]
+#[ignore = "manual release performance benchmark"]
+fn bench_release_1200f_a500_and_a1200() {
+    for (label, scenario, target_hz) in [
+        (
+            "A500 PAL Copper/Blitter",
+            AmigaSmokeScenario::A500PalCopperBlitter,
+            50.0f64,
+        ),
+        (
+            "A500 NTSC DPF/EHB/HAM6",
+            AmigaSmokeScenario::A500NtscDpfEhbHam6,
+            59.94f64,
+        ),
+        (
+            "A1200 PAL AGA HAM8/68020",
+            AmigaSmokeScenario::A1200PalAgaHam868020,
+            50.0f64,
+        ),
+    ] {
+        let mut m = AmigaMachine::new();
+        m.load_smoke_scenario(scenario).unwrap();
+        let mut video = make_video_sink(&m);
+        let mut audio = VecAudioSink::with_capacity_frames(2048);
+        let inp = InputFrame::neutral();
+        for _ in 0..120 {
+            audio.clear();
+            let mut ctx = FrameContext::new(&inp, &mut video, &mut audio);
+            ctx.drc_fill_ratio = 0.5;
+            m.run_frame(&mut ctx).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..1200 {
+            audio.clear();
+            let mut ctx = FrameContext::new(&inp, &mut video, &mut audio);
+            ctx.drc_fill_ratio = 0.5;
+            m.run_frame(&mut ctx).unwrap();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let fps = 1200.0 / dt;
+        let ms_per_frame = (dt * 1000.0) / 1200.0;
+        let rt_x = fps / target_hz;
+        eprintln!(
+            "[BENCH] {label}: 1200f in {dt:.3}s => {fps:.1} FPS ({ms_per_frame:.3} ms/f, {rt_x:.1}x realtime @ {target_hz} Hz)"
+        );
+        assert!(fps >= 600.0, "{label} fell below 600 FPS ({fps:.1} FPS)");
+    }
 }

@@ -64,6 +64,7 @@ pub struct AmigaMachine {
     pub(crate) bus: AmigaBus,
     pub(crate) frame_number: u64,
     current_scanline: u16,
+    step_cycle_rem: u32,
     active_cheats: CheatTable,
     media_fingerprint: [u8; 32],
     pub(crate) breakpoints: Vec<Breakpoint>,
@@ -104,6 +105,7 @@ impl AmigaMachine {
             bus,
             frame_number: 0,
             current_scanline: 0,
+            step_cycle_rem: 0,
             active_cheats: CheatTable::new(),
             media_fingerprint: [0u8; 32],
             breakpoints: Vec::new(),
@@ -332,19 +334,204 @@ impl AmigaMachine {
         self.cpu.step(&mut self.bus)
     }
 
-    fn run_cpu_budget(&mut self, target_cycles: u32) -> (u64, u64) {
+    /// Executes a scanline horizontal segment (`seg_cck` color clocks starting at `h_start`),
+    /// updating live `beam_hpos` dynamically across `0..=226` for `VHPOSR` polling loops, and
+    /// sub-stepping chipset pacing cleanly during active Blitter / `BLTPRI` contention so no
+    /// remaining segment CPU cycles are discarded when Blitter finishes mid-segment.
+    fn run_scanline_segment(&mut self, h_start: u16, seg_cck: u32, cpu_shift: u32) -> (u64, u64) {
         let mut ran_cycles = 0u64;
         let mut ran_instrs = 0u64;
-        let budget = u64::from(target_cycles);
-        while ran_cycles < budget {
+        let mut cck_done = 0u32;
+
+        // Fast path when Blitter is idle: run full segment CPU budget with live `beam_hpos`
+        // tracking, then step chipset once (dropping into sub-stepping immediately if CPU starts
+        // a blit mid-segment!).
+        while cck_done < seg_cck {
             if self.bus.should_yield() {
-                break;
+                // BLTPRI (Blitter Nasty): advance chipset in 4-CCK slices while Blitter holds
+                // the Chip bus, immediately resuming CPU for any remaining segment CCK once done!
+                let slice = (seg_cck - cck_done).min(4);
+                self.bus.beam_hpos = h_start.saturating_add(cck_done as u16).min(226);
+                self.bus.step_chipset_cck(slice);
+                cck_done += slice;
+                continue;
             }
-            let c = self.step_one_cpu_instruction();
-            ran_cycles += u64::from(c.max(1));
-            ran_instrs += 1;
+
+            // Use 8-CCK sub-slices while a Blitter operation is active for responsive BBUSY/CIA
+            // updates, or the full remaining segment when Blitter is idle (zero hot-loop overhead!).
+            let slice_cck = if self.bus.blitter.busy {
+                (seg_cck - cck_done).min(8)
+            } else {
+                seg_cck - cck_done
+            };
+            let slice_budget = u64::from(slice_cck << cpu_shift);
+            let mut slice_ran = 0u64;
+            let slice_h0 = h_start.saturating_add(cck_done as u16);
+
+            // Bit-exact O(1) fast-path when CPU is sitting in `STOP` with no unmasked IRQ pending:
+            // `CpuM68k::step` does nothing except add 4 cycles per step until chipset raises an IRQ.
+            let irq_lvl = self.bus.irq_level();
+            let stopped_idle = match &self.cpu {
+                CpuM68k020Core::Mc68000(c) => {
+                    (c.stopped || c.halted)
+                        && (irq_lvl == 0 || (irq_lvl != 7 && irq_lvl <= ((c.sr >> 8) & 7) as u8))
+                }
+                CpuM68k020Core::Mc68020(c) => {
+                    (c.stopped || c.halted)
+                        && (irq_lvl == 0 || (irq_lvl != 7 && irq_lvl <= ((c.sr >> 8) & 7) as u8))
+                }
+            };
+            if stopped_idle {
+                let n_steps = slice_budget.div_ceil(4);
+                let add_cyc = n_steps * 4;
+                match &mut self.cpu {
+                    CpuM68k020Core::Mc68000(c) => {
+                        c.total_cycles = c.total_cycles.wrapping_add(add_cyc);
+                    }
+                    CpuM68k020Core::Mc68020(c) => {
+                        c.total_cycles = c.total_cycles.wrapping_add(add_cyc);
+                    }
+                }
+                ran_cycles += add_cyc;
+                ran_instrs += n_steps;
+                self.bus.step_chipset_cck(slice_cck);
+                cck_done += slice_cck;
+                continue;
+            }
+
+            while slice_ran < slice_budget {
+                self.bus.beam_hpos = slice_h0
+                    .saturating_add((slice_ran >> cpu_shift) as u16)
+                    .min(226);
+                if self.bus.should_yield() {
+                    break;
+                }
+                let c = self.step_one_cpu_instruction();
+                let step_c = u64::from(c.max(1));
+                slice_ran += step_c;
+                ran_cycles += step_c;
+                ran_instrs += 1;
+                if self.bus.blitter.busy && slice_cck > 8 && slice_ran < slice_budget {
+                    // CPU just started a blit mid-segment -> break to step chipset promptly!
+                    break;
+                }
+            }
+
+            let cck_elapsed = if slice_ran >= slice_budget {
+                slice_cck
+            } else {
+                ((slice_ran >> cpu_shift) as u32).clamp(1, slice_cck)
+            };
+            self.bus.step_chipset_cck(cck_elapsed);
+            cck_done += cck_elapsed;
         }
+
+        self.bus.beam_hpos = h_start
+            .saturating_add(seg_cck.saturating_sub(1) as u16)
+            .min(226);
         (ran_cycles, ran_instrs)
+    }
+
+    /// Checks whether `pc` matches any enabled execute breakpoint on CPU #0.
+    #[inline]
+    fn match_execute_breakpoint(&self, pc: u32) -> Option<u32> {
+        if self.breakpoints.is_empty() {
+            return None;
+        }
+        self.breakpoints
+            .iter()
+            .find(|bp| {
+                bp.enabled && bp.cpu_id == 0 && bp.kind == BreakpointKind::Execute && bp.addr == pc
+            })
+            .map(|bp| bp.id)
+    }
+
+    /// Advances beam, Copper, chipset, floppy DMA, scanline rendering, and VBlank on line wrap
+    /// for GDB single-step (`step_instruction`) and cycle-stepping (`step_cycles`)!
+    /// Returns `true` if a frame boundary (VBlank) completed.
+    fn advance_beam_for_debug_step(&mut self, cpu_cycles: u32, ctx: &mut FrameContext<'_>) -> bool {
+        let cpu_per_cck = self.config.model.cpu_cycles_per_cck().max(1);
+        let total_cpu = self.step_cycle_rem.saturating_add(cpu_cycles);
+        let mut rem_cck = total_cpu / cpu_per_cck;
+        self.step_cycle_rem = total_cpu % cpu_per_cck;
+        if rem_cck == 0 {
+            return false;
+        }
+
+        let mut frame_completed = false;
+        let line_len = AMIGA_CCK_PER_LINE as u16;
+
+        while rem_cck > 0 {
+            let cur_h = self.bus.beam_hpos;
+            let to_eol = u32::from(line_len.saturating_sub(cur_h).max(1));
+            let chunk = rem_cck.min(to_eol);
+            let next_h = cur_h.saturating_add(chunk as u16);
+
+            self.bus.step_chipset_cck(chunk);
+            self.bus.beam_hpos = next_h.min(226);
+            self.bus.step_copper_in_span(cur_h, next_h.min(226), 64);
+
+            if next_h >= line_len {
+                // Render completed scanline & advance to next line (or VBlank wrap).
+                let line = self.current_scanline;
+                let dmacon = self.bus.dmacon;
+                self.bus
+                    .video
+                    .render_scanline(line, dmacon, &self.bus.chip_ram, ctx.present_video);
+
+                let next_line = line.saturating_add(1);
+                let total_lines = self.bus.lines_per_frame();
+                if next_line >= total_lines {
+                    self.bus.video.end_frame(ctx.present_video);
+                    if ctx.present_video {
+                        let w = self.bus.video.active_width;
+                        let h = self.bus.video.active_height;
+                        let field = self.bus.video.interlace_field();
+                        if let Some(surface) = ctx.video.surface_mut(0, w, h, PixelFormat::Rgba8888)
+                        {
+                            let src = self.bus.video.active_framebuffer_slice();
+                            let copy_len = surface.pixels.len().min(src.len());
+                            surface.pixels[..copy_len].copy_from_slice(&src[..copy_len]);
+                        }
+                        ctx.video.present(0, w, h, PixelFormat::Rgba8888, field);
+                    }
+                    let _ = self.bus.audio.flush_to_sink(ctx.drc_fill_ratio, ctx.audio);
+                    self.frame_number = self.frame_number.wrapping_add(1);
+                    self.bus.frame_counter_rtc = self.bus.frame_counter_rtc.wrapping_add(1);
+
+                    // Start-of-frame VBlank events (line 0)
+                    let chip_mask = self.bus.chip_ram_mask() & !1;
+                    self.bus.copper.moves_this_frame = 0;
+                    if (self.bus.dmacon & 0x0280) == 0x0280 {
+                        self.bus.copper.on_vblank_start(chip_mask);
+                    }
+                    self.bus.video.begin_frame();
+                    self.bus.ciaa.tick_tod();
+                    self.bus.intreq |= int_bits::VERTB;
+                    self.bus.sync_cia_irqs();
+
+                    self.current_scanline = 0;
+                    self.bus.beam_vpos = 0;
+                    frame_completed = true;
+                } else {
+                    self.current_scanline = next_line;
+                    self.bus.beam_vpos = next_line;
+                }
+
+                self.bus.beam_hpos = 0;
+                self.bus.copper_line_hpos = 0;
+
+                // HSync events for the new scanline
+                self.bus.ciab.tick_tod();
+                self.bus.keyboard.tick_scanline(&mut self.bus.ciaa);
+                self.bus.step_floppy_scanline();
+                self.bus.step_copper_in_span(0, 0, 64);
+            }
+
+            rem_cck -= chunk;
+        }
+
+        frame_completed
     }
 
     /// Applies active [`AmigaCheatDecoder`] RAM cheats (Region `0` Chip, `1` Fast, `2` Slow; Big-Endian).
@@ -403,9 +590,9 @@ impl AmigaMachine {
                 }
             }
             match region_id {
-                AMIGA_CHEAT_REGION_CHIP_RAM => self.bus.mark_chip_dirty(addr),
-                AMIGA_CHEAT_REGION_FAST_RAM => self.bus.mark_fast_dirty(addr),
-                AMIGA_CHEAT_REGION_SLOW_RAM => self.bus.mark_slow_dirty(addr),
+                AMIGA_CHEAT_REGION_CHIP_RAM => self.bus.mark_chip_range_dirty(addr, nbytes),
+                AMIGA_CHEAT_REGION_FAST_RAM => self.bus.mark_fast_range_dirty(addr, nbytes),
+                AMIGA_CHEAT_REGION_SLOW_RAM => self.bus.mark_slow_range_dirty(addr, nbytes),
                 _ => {}
             }
         }
@@ -427,9 +614,11 @@ impl Machine for AmigaMachine {
         self.cpu.reset(&mut self.bus);
         self.frame_number = 0;
         self.current_scanline = 0;
+        self.step_cycle_rem = 0;
     }
 
     fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
+        self.step_cycle_rem = 0;
         // 1) Latch host 128B InputFrame (CIAA serial keyboard + Bus Mouse + 2P Joysticks / CD32 Pad).
         self.bus.input.update_from_input_frame(ctx.input);
         self.bus
@@ -442,53 +631,67 @@ impl Machine for AmigaMachine {
             self.apply_frame_ram_cheats();
         }
 
-        // 3) Start-of-frame events (VBlank line 0: Copper reload, CIAA VSync TOD, VERTB IRQ).
-        let total_lines = self
-            .config
-            .region
-            .lines_per_frame(self.bus.video.long_frame);
+        // 3) Start-of-frame events (VBlank line 0: Copper reload when COPEN&DMAEN, CIAA TOD, VERTB IRQ).
+        let total_lines = self.bus.lines_per_frame();
         let chip_mask = self.bus.chip_ram_mask() & !1;
-        self.bus.copper.on_vblank_start(chip_mask);
+        self.bus.copper.moves_this_frame = 0;
+        if (self.bus.dmacon & 0x0280) == 0x0280 {
+            self.bus.copper.on_vblank_start(chip_mask);
+        }
         self.bus.video.begin_frame();
         self.bus.ciaa.tick_tod();
         self.bus.intreq |= int_bits::VERTB;
         self.bus.sync_cia_irqs();
 
-        let cpu_per_cck = self.config.model.cpu_cycles_per_cck();
+        let cpu_shift: u32 = if self.config.model.is_aga() { 2 } else { 1 };
         let mut total_cycles = 0u64;
         let mut total_instrs = 0u64;
 
-        // Divide 227 color clocks per scanline into 4 raster segments so mid-scanline Copper
-        // WAIT/MOVE/SKIP, Blitter pacing, Paula audio, and CIA timers interleave accurately.
-        const SEG_HPOS: [u16; 4] = [0, 56, 114, 172];
-        const SEG_CCK: [u32; 4] = [56, 58, 58, AMIGA_CCK_PER_LINE - 172];
+        // Divide 227 color clocks per scanline into 8 segments spanning full 0..=226 (0x00..=0xE2):
+        // - Segs 0..=1 (0..64 CCK): HBlank + left-edge Copper (`H=$07`, `$3E`, `$40`) BEFORE pixel 0
+        // - Segs 2..=6 (64..224 CCK): Visible display window (`DIWSTRT=$81..DIWSTOP=$1C1`) with exact
+        //   mid-scanline horizontal Copper/CPU splits + `WAIT $FFDF,$FFFE` (`HP=$DE=222`) at end of seg 6
+        // - Seg 7 (224..227 CCK): End-of-line HBlank (`H=$E0..$E2`)
+        const SEG_START: [u16; 8] = [0, 32, 64, 96, 128, 160, 192, 224];
+        const SEG_CCK: [u32; 8] = [32, 32, 32, 32, 32, 32, 32, AMIGA_CCK_PER_LINE - 224];
+        const SEG_COP_LIMIT: [u16; 8] = [31, 64, 95, 127, 159, 191, 223, 226];
 
         for line in 0..total_lines {
             self.current_scanline = line;
             self.bus.beam_vpos = line;
+            self.bus.beam_hpos = 0;
+            self.bus.copper_line_hpos = 0;
 
             // HSync events: CIAB HSync TOD, keyboard handshake watchdog, Paula MFM Disk DMA.
             self.bus.ciab.tick_tod();
             self.bus.keyboard.tick_scanline(&mut self.bus.ciaa);
             self.bus.step_floppy_scanline();
 
-            for seg in 0..4usize {
-                self.bus.beam_hpos = SEG_HPOS[seg];
-                self.bus.step_copper_at_beam(64);
-                let (c, i) = self.run_cpu_budget(SEG_CCK[seg] * cpu_per_cck);
+            for seg in 0..8usize {
+                self.bus.beam_hpos = SEG_START[seg];
+                self.bus
+                    .step_copper_in_span(SEG_START[seg], SEG_COP_LIMIT[seg], 64);
+
+                let (c, i) = self.run_scanline_segment(SEG_START[seg], SEG_CCK[seg], cpu_shift);
                 total_cycles += c;
                 total_instrs += i;
-                self.bus.step_chipset_cck(SEG_CCK[seg]);
 
-                // Render visible scanline right at the display window midpoint (after Copper
-                // has executed all H < 114 palette/mode/bitplane splits for this line!).
+                // Right at H=64 ($40, start of visible display): run Sprite DMA & Bitplane DMA fetch
+                // and enable mid-scanline visual register split recording for segs 2..=6!
                 if seg == 1 {
                     let dmacon = self.bus.dmacon;
-                    self.bus.video.render_scanline(
+                    self.bus
+                        .video
+                        .prepare_scanline(line, dmacon, &self.bus.chip_ram);
+                } else if seg == 6 {
+                    // Right at H=224 ($E0, end of visible display): render pixels replaying any
+                    // mid-scanline Copper/CPU palette/mode splits!
+                    let dmacon = self.bus.dmacon;
+                    self.bus.video.render_scanline_pixels(
                         line,
                         dmacon,
-                        &self.bus.chip_ram,
                         ctx.present_video,
+                        chip_mask,
                     );
                 }
             }
@@ -536,15 +739,42 @@ impl Machine for AmigaMachine {
         self.bus
             .keyboard
             .update_from_matrix(&ctx.input.keyboard_matrix, &mut self.bus.ciaa);
-        let (ran_cycles, ran_instrs) = self.run_cpu_budget(max_cycles);
-        let cck = (ran_cycles as u32) / self.config.model.cpu_cycles_per_cck().max(1);
-        self.bus.step_chipset_cck(cck);
+        self.bus.sync_cia_irqs();
+
+        let cpu_per_cck = self.config.model.cpu_cycles_per_cck().max(1);
+        let budget = u64::from(max_cycles);
+        let mut ran_cycles = 0u64;
+        let mut ran_instrs = 0u64;
+        let mut frame_completed = false;
+        let mut hit_breakpoint = None;
+
+        while ran_cycles < budget {
+            if self.bus.should_yield() {
+                let yield_cycles = 4 * cpu_per_cck;
+                ran_cycles += u64::from(yield_cycles);
+                if self.advance_beam_for_debug_step(yield_cycles, ctx) {
+                    frame_completed = true;
+                }
+                continue;
+            }
+            let c = self.step_one_cpu_instruction().max(1);
+            ran_cycles += u64::from(c);
+            ran_instrs += 1;
+            if self.advance_beam_for_debug_step(c, ctx) {
+                frame_completed = true;
+            }
+            if let Some(bp_id) = self.match_execute_breakpoint(self.cpu.pc()) {
+                hit_breakpoint = Some(bp_id);
+                break;
+            }
+        }
+
         let _ = self.bus.audio.flush_to_sink(ctx.drc_fill_ratio, ctx.audio);
         Ok(StepStats {
             cycles_executed: ran_cycles.min(u64::from(u32::MAX)) as u32,
             instructions_executed: ran_instrs.min(u64::from(u32::MAX)) as u32,
-            frame_completed: false,
-            hit_breakpoint: None,
+            frame_completed,
+            hit_breakpoint,
         })
     }
 
@@ -557,12 +787,12 @@ impl Machine for AmigaMachine {
         self.bus
             .keyboard
             .update_from_matrix(&ctx.input.keyboard_matrix, &mut self.bus.ciaa);
+        self.bus.sync_cia_irqs();
 
         let pc_before = self.cpu.pc();
         let op_before = self.bus.peek16(pc_before);
-        let cycles = self.step_one_cpu_instruction();
-        let cck = cycles / self.config.model.cpu_cycles_per_cck().max(1);
-        self.bus.step_chipset_cck(cck.max(1));
+        let cycles = self.step_one_cpu_instruction().max(1);
+        let frame_completed = self.advance_beam_for_debug_step(cycles, ctx);
 
         if let Some(p) = probe {
             let mut regs = [0u32; 16];
@@ -578,22 +808,12 @@ impl Machine for AmigaMachine {
             });
         }
 
-        let next_pc = self.cpu.pc();
-        let hit_breakpoint = self
-            .breakpoints
-            .iter()
-            .find(|bp| {
-                bp.enabled
-                    && bp.cpu_id == 0
-                    && bp.kind == BreakpointKind::Execute
-                    && bp.addr == next_pc
-            })
-            .map(|bp| bp.id);
+        let hit_breakpoint = self.match_execute_breakpoint(self.cpu.pc());
 
         Ok(StepStats {
             cycles_executed: cycles,
             instructions_executed: 1,
-            frame_completed: false,
+            frame_completed,
             hit_breakpoint,
         })
     }
@@ -613,9 +833,10 @@ impl Machine for AmigaMachine {
                     self.update_media_fingerprint(&sample[..n]);
                 }
                 let was_standby = self.bus.hle.standby_mode && !self.bus.using_byo_kickstart;
-                self.bus.floppy.drives[idx].mount(storage)?;
+                let hot_swap = self.frame_number > 0 && !(idx == 0 && was_standby);
+                self.bus.floppy.drives[idx].mount_with_hotswap(storage, hot_swap)?;
                 // Hot-swapping DF0: while sitting on HLE standby screen boots the disk immediately;
-                // hot-swapping DF0..DF3 during active software preserves guest RAM!
+                // hot-swapping DF0..DF3 during active software preserves guest RAM & asserts /CHNG!
                 if idx == 0 && (was_standby || self.frame_number == 0) {
                     self.reset(ResetKind::Hard);
                 }
@@ -715,6 +936,21 @@ impl Machine for AmigaMachine {
             )));
         }
         let meta: AmigaMetaSaveState = reader.read_section_exact_version("META", 1)?;
+        if meta.using_byo_kickstart != self.bus.using_byo_kickstart {
+            return Err(CoreError::InvalidState(format!(
+                "Kickstart ROM mode mismatch: state saved with {} Kickstart, machine has {} Kickstart",
+                if meta.using_byo_kickstart {
+                    "BYO"
+                } else {
+                    "HLE"
+                },
+                if self.bus.using_byo_kickstart {
+                    "BYO"
+                } else {
+                    "HLE"
+                },
+            )));
+        }
         let norm_cfg = meta.config.normalized();
         if self.config.hardware_differs(norm_cfg) {
             if self.config.model != norm_cfg.model {

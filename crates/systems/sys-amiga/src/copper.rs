@@ -63,6 +63,20 @@ impl AmigaCopper {
         (self.copcon & 0x0002) != 0
     }
 
+    /// Returns the lowest custom register offset accessible by Copper `MOVE` given `CDANG` and
+    /// whether the chipset is ECS/AGA (`$0000` when `CDANG=1` on ECS/AGA, `$0040` on OCS, `$0080`
+    /// when `CDANG=0`).
+    #[inline]
+    pub const fn danger_limit(&self, ecs_or_aga: bool) -> u16 {
+        if !self.cdang() {
+            0x0080
+        } else if ecs_or_aga {
+            0x0000
+        } else {
+            0x0040
+        }
+    }
+
     /// Triggers `COPJMP1` (`$088`) or VBlank automatic reload of `COP1LC`.
     pub fn strobe_jmp1(&mut self, chip_mask: u32) {
         self.pc = self.cop1lc & chip_mask & !1;
@@ -135,7 +149,7 @@ impl AmigaCopper {
     }
 
     /// Executes Copper instructions at raster position `(vpos, hpos)` up to `max_instrs`,
-    /// invoking `write_custom(reg, val)` for every executed `MOVE`.
+    /// invoking `write_custom(reg, val)` for every executed `MOVE` (OCS `CDANG` semantics).
     ///
     /// Zero `dyn` — monomorphizes directly over the concrete bus closure.
     #[allow(clippy::too_many_arguments)]
@@ -145,6 +159,34 @@ impl AmigaCopper {
         hpos: u16,
         dmacon: u16,
         blitter_busy: bool,
+        chip_ram: &[u8],
+        max_instrs: u32,
+        write_custom: F,
+    ) where
+        F: FnMut(u16, u16),
+    {
+        self.step_at_raster_ext(
+            vpos,
+            hpos,
+            dmacon,
+            blitter_busy,
+            false,
+            chip_ram,
+            max_instrs,
+            write_custom,
+        );
+    }
+
+    /// Executes Copper instructions at raster position `(vpos, hpos)` with explicit OCS vs ECS/AGA
+    /// `CDANG` danger protection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_at_raster_ext<F>(
+        &mut self,
+        vpos: u16,
+        hpos: u16,
+        dmacon: u16,
+        blitter_busy: bool,
+        ecs_or_aga: bool,
         chip_ram: &[u8],
         max_instrs: u32,
         mut write_custom: F,
@@ -173,15 +215,17 @@ impl AmigaCopper {
             self.pc = self.pc.wrapping_add(4) & chip_mask;
             self.total_instrs = self.total_instrs.wrapping_add(1);
 
-            if self.skip_next {
-                self.skip_next = false;
-                continue;
-            }
+            let skip = self.skip_next;
+            self.skip_next = false;
 
             if (ir1 & 0x0001) == 0 {
+                // Real Agnus hardware: SKIP only inhibits a following MOVE instruction!
+                if skip {
+                    continue;
+                }
                 // MOVE: ir1 bits 8..1 = custom register address, ir2 = 16-bit data.
                 let reg = ir1 & 0x01FE;
-                let danger_limit = if self.cdang() { 0x0040 } else { 0x0080 };
+                let danger_limit = self.danger_limit(ecs_or_aga);
                 if reg < danger_limit {
                     // Hardware Copper protection: halt until next VBlank or COPJMP.
                     self.halted = true;
@@ -205,7 +249,7 @@ impl AmigaCopper {
                     break;
                 }
             } else {
-                // SKIP: if beam already >= (vp, hp), skip the next Copper instruction.
+                // SKIP: if beam already >= (vp, hp), inhibit the next MOVE instruction.
                 if Self::beam_matches(ir1, ir2, vpos, hpos, blitter_busy) {
                     self.skip_next = true;
                 }

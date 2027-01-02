@@ -50,7 +50,7 @@ pub fn apply_area_fill(word: u16, inclusive: bool, fill_carry: &mut bool) -> u16
     let mut carry = *fill_carry;
     for bit_idx in 0..16u32 {
         let bit = ((word >> bit_idx) & 1) != 0;
-        let out_bit = if inclusive { carry | bit } else { carry };
+        let out_bit = if inclusive { carry | bit } else { carry ^ bit };
         if out_bit {
             out |= 1u16 << bit_idx;
         }
@@ -80,6 +80,9 @@ pub struct AmigaBlitter {
 
     pub bltadat: u16,
     pub bltbdat: u16,
+    /// Latched post-shifter Channel B hold register (`BLTBHOLD`), updated on CPU `$072` write
+    /// and held constant across all words when `USEB == 0`.
+    pub bltbhold: u16,
     pub bltcdat: u16,
 
     /// ECS/AGA extended vertical height latch (`BLTSIZV`).
@@ -133,6 +136,7 @@ impl AmigaBlitter {
             bltdmod: 0,
             bltadat: 0,
             bltbdat: 0,
+            bltbhold: 0,
             bltcdat: 0,
             bltsizv: 0,
             width: 0,
@@ -224,7 +228,21 @@ impl AmigaBlitter {
             0x064 => self.bltamod = (val & 0xFFFE) as i16,
             0x066 => self.bltdmod = (val & 0xFFFE) as i16,
             0x070 => self.bltcdat = val,
-            0x072 => self.bltbdat = val,
+            0x072 => {
+                // Real Agnus shifts CPU writes to BLTBDAT immediately into BLTBHOLD using current
+                // BSH/DESC and holds BLTBHOLD constant across blits when USEB == 0.
+                let bsh = ((self.bltcon1 >> 12) & 0x0F) as u32;
+                let desc = (self.bltcon1 & 0x0002) != 0;
+                self.bltbhold = if bsh == 0 {
+                    val
+                } else if desc {
+                    (val << bsh) | (self.b_old >> (16 - bsh))
+                } else {
+                    (val >> bsh) | (self.b_old << (16 - bsh))
+                };
+                self.b_old = val;
+                self.bltbdat = val;
+            }
             0x074 => self.bltadat = val,
             _ => {}
         }
@@ -239,7 +257,10 @@ impl AmigaBlitter {
         self.busy = true;
         self.bzero = true;
         self.a_old = 0;
-        self.b_old = 0;
+        // Only clear b_old when Channel B DMA is enabled; when USEB == 0, BLTBHOLD stays latched!
+        if (self.bltcon0 & 0x0400) != 0 {
+            self.b_old = 0;
+        }
         self.fill_carry = (self.bltcon1 & 0x0004) != 0; // FCI
         self.line_sing_written = false;
         self.line_first_dot = true;
@@ -383,20 +404,24 @@ impl AmigaBlitter {
         };
         self.a_old = a_masked;
 
-        // Channel B fetch + barrel shift.
-        if use_b {
+        // Channel B fetch + barrel shift (when USEB == 0, hold latched BLTBHOLD constant!).
+        let b_shifted = if use_b {
             self.bltbdat = Self::read_chip_word(chip_ram, self.bltbpt);
             self.bltbpt = self.bltbpt.wrapping_add_signed(step_bytes) & chip_mask;
-        }
-        let b_raw = self.bltbdat;
-        let b_shifted = if bsh == 0 {
-            b_raw
-        } else if desc {
-            (b_raw << bsh) | (self.b_old >> (16 - bsh))
+            let b_raw = self.bltbdat;
+            let shifted = if bsh == 0 {
+                b_raw
+            } else if desc {
+                (b_raw << bsh) | (self.b_old >> (16 - bsh))
+            } else {
+                (b_raw >> bsh) | (self.b_old << (16 - bsh))
+            };
+            self.b_old = b_raw;
+            self.bltbhold = shifted;
+            shifted
         } else {
-            (b_raw >> bsh) | (self.b_old << (16 - bsh))
+            self.bltbhold
         };
-        self.b_old = b_raw;
 
         // Channel C fetch.
         if use_c {
@@ -478,8 +503,8 @@ impl AmigaBlitter {
         let mut bsh = (self.bltcon1 >> 12) & 0x0F;
         let mut sign = (self.bltcon1 & 0x0040) != 0;
         let sud = (self.bltcon1 & 0x0010) != 0; // 1 = X major, 0 = Y major
-        let sul = (self.bltcon1 & 0x0008) != 0; // 1 = negative major axis
-        let aul = (self.bltcon1 & 0x0004) != 0; // 1 = negative minor axis
+        let sul = (self.bltcon1 & 0x0008) != 0; // 1 = negative minor ("sometimes") axis
+        let aul = (self.bltcon1 & 0x0004) != 0; // 1 = negative major ("always") axis
         let sing = (self.bltcon1 & 0x0002) != 0; // single dot per horizontal scanline
 
         let c_val = if use_c {
@@ -525,28 +550,28 @@ impl AmigaBlitter {
         let mut step_y_neg = false;
 
         if sud {
-            // Major axis = X
-            if sul {
+            // Major axis = X (AUL), minor axis = Y (SUL)
+            if aul {
                 step_x_neg = true;
             } else {
                 step_x_pos = true;
             }
             if !sign {
-                if aul {
+                if sul {
                     step_y_neg = true;
                 } else {
                     step_y_pos = true;
                 }
             }
         } else {
-            // Major axis = Y
-            if sul {
+            // Major axis = Y (AUL), minor axis = X (SUL)
+            if aul {
                 step_y_neg = true;
             } else {
                 step_y_pos = true;
             }
             if !sign {
-                if aul {
+                if sul {
                     step_x_neg = true;
                 } else {
                     step_x_pos = true;

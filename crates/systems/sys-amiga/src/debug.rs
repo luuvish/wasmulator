@@ -169,6 +169,10 @@ impl DebugInspector for AmigaMachine {
             }
         }
         if name.eq_ignore_ascii_case("PC") {
+            match &mut self.cpu {
+                CpuM68k020Core::Mc68000(c) => c.stopped = false,
+                CpuM68k020Core::Mc68020(c) => c.stopped = false,
+            }
             let _ = self.cpu.set_pc_and_prefetch(&mut self.bus, value);
             return true;
         }
@@ -262,7 +266,7 @@ impl DebugInspector for AmigaMachine {
                 let avail = self.bus.chip_ram.len().saturating_sub(off).min(data.len());
                 if avail > 0 {
                     self.bus.chip_ram[off..off + avail].copy_from_slice(&data[..avail]);
-                    self.bus.mark_chip_dirty(offset);
+                    self.bus.mark_chip_range_dirty(offset, avail);
                 }
                 avail
             }
@@ -270,7 +274,7 @@ impl DebugInspector for AmigaMachine {
                 let avail = self.bus.fast_ram.len().saturating_sub(off).min(data.len());
                 if avail > 0 {
                     self.bus.fast_ram[off..off + avail].copy_from_slice(&data[..avail]);
-                    self.bus.mark_fast_dirty(offset);
+                    self.bus.mark_fast_range_dirty(offset, avail);
                 }
                 avail
             }
@@ -278,7 +282,7 @@ impl DebugInspector for AmigaMachine {
                 let avail = self.bus.slow_ram.len().saturating_sub(off).min(data.len());
                 if avail > 0 {
                     self.bus.slow_ram[off..off + avail].copy_from_slice(&data[..avail]);
-                    self.bus.mark_slow_dirty(offset);
+                    self.bus.mark_slow_range_dirty(offset, avail);
                 }
                 avail
             }
@@ -318,13 +322,14 @@ impl DebugInspector for AmigaMachine {
 
         // Combine sprite summary + Copper list disassembly into `oam_summary` for TUI/Web views.
         let mut oam_summary = Vec::with_capacity(24);
+        let ecs_or_aga = self.bus.video.is_ecs_or_aga();
         for (i, spr) in self.bus.video.sprites.iter().enumerate() {
             oam_summary.push(format!(
                 "SPR{i}: PT=${:06X} H={} V={}..{} {}",
                 spr.pt,
                 spr.hstart_lores(),
-                spr.vstart(),
-                spr.vstop(),
+                spr.vstart_for(ecs_or_aga),
+                spr.vstop_for(ecs_or_aga),
                 if spr.attached() { "ATTACH" } else { "STD" }
             ));
         }

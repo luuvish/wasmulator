@@ -44,8 +44,12 @@ pub struct PaulaAudioChannel {
     pub mod_phase_vol: bool,
     /// Whether this channel's DMA state machine is running.
     pub dma_running: bool,
-    /// Pending `AUDxDAT` direct-CPU-write buffer flag when DMA is disabled.
+    /// Pending `AUDxDAT` direct-CPU-write active flag when DMA is disabled.
     pub cpu_dat_pending: bool,
+    /// Holding latch for CPU-driven `AUDxDAT` double-buffering (consumed after current word finishes).
+    pub cpu_dat_hold: u16,
+    /// Whether `cpu_dat_hold` holds a queued next word waiting for the active word to finish.
+    pub cpu_dat_latched: bool,
     /// Total DMA reload IRQs raised (telemetry / unit testing).
     pub irq_count: u32,
 }
@@ -85,6 +89,8 @@ impl PaulaAudioChannel {
     /// Starts DMA cleanly on `DMACON` `AUDxEN` `0 -> 1` edge.
     fn start_dma(&mut self, chip_ram: &[u8]) -> bool {
         self.dma_running = true;
+        self.cpu_dat_pending = false;
+        self.cpu_dat_latched = false;
         self.dma_ptr = self.lc & 0x001F_FFFE;
         self.dma_len_rem = self.effective_len();
         self.dat = Self::read_chip_word(chip_ram, self.dma_ptr);
@@ -262,14 +268,20 @@ impl PaulaAudio {
             0x6 => c.per = val,
             0x8 => c.vol = (val & 0x7F).min(64) as u8,
             0xA => {
-                c.dat = val;
-                c.cpu_dat_pending = true;
-                if !c.dma_running {
+                if c.dma_running {
+                    c.dat = val;
+                } else if c.cpu_dat_pending {
+                    // Double-buffered CPU ISR audio: hold next word until current word finishes
+                    // playing its low byte rather than clobbering the active sample!
+                    c.cpu_dat_hold = val;
+                    c.cpu_dat_latched = true;
+                } else {
+                    c.dat = val;
+                    c.cpu_dat_pending = true;
+                    c.cpu_dat_latched = false;
                     c.playing_low_byte = false;
                     c.current_sample = (val >> 8) as i8;
-                    if c.period_counter == 0 {
-                        c.period_counter = c.effective_period();
-                    }
+                    c.period_counter = c.effective_period();
                 }
             }
             _ => {}
@@ -378,6 +390,11 @@ impl PaulaAudio {
                         if self.channels[ch].fetch_next_word(chip_ram) {
                             irq_bits |= 1u16 << (7 + ch);
                         }
+                    } else if self.channels[ch].cpu_dat_latched {
+                        self.channels[ch].dat = self.channels[ch].cpu_dat_hold;
+                        self.channels[ch].cpu_dat_latched = false;
+                        self.channels[ch].irq_count = self.channels[ch].irq_count.wrapping_add(1);
+                        irq_bits |= 1u16 << (7 + ch);
                     } else {
                         self.channels[ch].cpu_dat_pending = false;
                         self.channels[ch].irq_count = self.channels[ch].irq_count.wrapping_add(1);
@@ -393,6 +410,12 @@ impl PaulaAudio {
                             irq_bits |= 1u16 << (7 + ch);
                         }
                         self.channels[ch].current_sample = (self.channels[ch].dat >> 8) as i8;
+                    } else if self.channels[ch].cpu_dat_latched {
+                        self.channels[ch].dat = self.channels[ch].cpu_dat_hold;
+                        self.channels[ch].cpu_dat_latched = false;
+                        self.channels[ch].current_sample = (self.channels[ch].dat >> 8) as i8;
+                        self.channels[ch].irq_count = self.channels[ch].irq_count.wrapping_add(1);
+                        irq_bits |= 1u16 << (7 + ch);
                     } else {
                         self.channels[ch].cpu_dat_pending = false;
                         self.channels[ch].current_sample = 0;

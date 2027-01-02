@@ -22,8 +22,8 @@ use crate::copper::AmigaCopper;
 use crate::hle_kickstart::{build_hle_kickstart_rom, HleKickstartState};
 use crate::input::AmigaInputState;
 use crate::profile::{
-    AmigaConfig, AmigaModel, AmigaRegion, AMIGA_KICKSTART_512K, AMIGA_MAX_CHIP_RAM_BYTES,
-    AMIGA_MAX_FAST_RAM_BYTES, AMIGA_MAX_SLOW_RAM_BYTES,
+    AmigaConfig, AmigaModel, AmigaRegion, AMIGA_CCK_PER_LINE, AMIGA_KICKSTART_512K,
+    AMIGA_MAX_CHIP_RAM_BYTES, AMIGA_MAX_FAST_RAM_BYTES, AMIGA_MAX_SLOW_RAM_BYTES,
 };
 use crate::storage::{AutoconfigController, GayleIdeController, PaulaFloppyController};
 use crate::video::AmigaVideo;
@@ -83,8 +83,10 @@ pub struct CustomControlSaveState {
     pub serper: u16,
     pub beam_vpos: u16,
     pub beam_hpos: u16,
+    pub copper_line_hpos: u16,
     pub eclk_rem: u32,
     pub frame_counter_rtc: u64,
+    pub rtc_ctrl: [u8; 3],
 }
 
 /// Complete Commodore Amiga 500 / 1200 concrete hardware bus.
@@ -112,10 +114,14 @@ pub struct AmigaBus {
     /// Live beam position exposed via `VPOSR` (`$004`) & `VHPOSR` (`$006`).
     pub beam_vpos: u16,
     pub beam_hpos: u16,
+    /// Horizontal color-clock cursor reached by Copper on the current scanline (`0..=227`).
+    pub copper_line_hpos: u16,
     /// Remainder accumulator converting CCK ticks into CIA E-clocks (`CCK / 5`).
     pub eclk_rem: u32,
     /// Deterministic frame counter used by `$DC0000` RTC (zero wall-clock entropy!).
     pub frame_counter_rtc: u64,
+    /// Writable MSM6242B RTC control registers `$D` (`[0]`), `$E` (`[1]`), `$F` (`[2]`).
+    pub rtc_ctrl: [u8; 3],
 
     pub ciaa: Cia8520,
     pub ciab: Cia8520,
@@ -153,8 +159,10 @@ impl AmigaBus {
             serper: 0,
             beam_vpos: 0,
             beam_hpos: 0,
+            copper_line_hpos: 0,
             eclk_rem: 0,
             frame_counter_rtc: 0,
+            rtc_ctrl: [0x00, 0x00, 0x04],
             ciaa: Cia8520::new_ciaa(),
             ciab: Cia8520::new_ciab(),
             keyboard: AmigaKeyboard::new(),
@@ -169,8 +177,30 @@ impl AmigaBus {
             hle: HleKickstartState::new(),
             dirty_pages: [0u64; DIRTY_PAGE_WORDS],
         };
+        bus.video.is_ecs = cfg.model.is_aga() || cfg.chip_ram_kb > 512;
         bus.apply_live_options(cfg);
         bus
+    }
+
+    /// Returns `true` when the active chipset is ECS (Fat Agnus/Super Denise, >512K Chip) or AGA.
+    #[inline]
+    pub const fn is_ecs_or_aga(&self) -> bool {
+        self.config.model.is_aga() || self.config.chip_ram_kb > 512
+    }
+
+    /// Total raster scanlines in the active frame (honoring `VPOSW` `LOF` & ECS/AGA `BEAMCON0` PAL).
+    #[inline]
+    pub const fn lines_per_frame(&self) -> u16 {
+        let effective_region = if self.is_ecs_or_aga() {
+            if (self.video.beamcon0 & 0x0020) != 0 {
+                AmigaRegion::Pal
+            } else {
+                AmigaRegion::Ntsc
+            }
+        } else {
+            self.config.region
+        };
+        effective_region.lines_per_frame(self.video.long_frame)
     }
 
     /// Reallocates Chip/Slow/Fast RAM & updates AGA/PAL/NTSC subsystems when model/region/RAM changes.
@@ -181,6 +211,7 @@ impl AmigaBus {
         self.slow_ram.resize(cfg.slow_ram_bytes(), 0);
         self.fast_ram.resize(cfg.fast_ram_bytes(), 0);
         self.video.is_aga = cfg.model.is_aga();
+        self.video.is_ecs = cfg.model.is_aga() || cfg.chip_ram_kb > 512;
         self.video.region = cfg.region;
         self.audio.set_region(cfg.region);
         self.apply_live_options(cfg);
@@ -223,8 +254,10 @@ impl AmigaBus {
         self.serper = 0;
         self.beam_vpos = 0;
         self.beam_hpos = 0;
+        self.copper_line_hpos = 0;
         self.eclk_rem = 0;
         self.frame_counter_rtc = 0;
+        self.rtc_ctrl = [0x00, 0x00, 0x04];
         self.ciaa = Cia8520::new_ciaa();
         self.ciab = Cia8520::new_ciab();
         self.keyboard.reset();
@@ -259,6 +292,18 @@ impl AmigaBus {
     }
 
     #[inline]
+    pub fn mark_chip_range_dirty(&mut self, offset: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_page = (offset as usize) >> 12;
+        let end_page = (offset as usize + len - 1) >> 12;
+        for page in start_page..=end_page {
+            self.mark_chip_dirty((page << 12) as u32);
+        }
+    }
+
+    #[inline]
     pub fn mark_slow_dirty(&mut self, offset: u32) {
         let page = SLOW_PAGE_BASE + ((offset as usize) >> 12);
         let word = page >> 6;
@@ -268,11 +313,35 @@ impl AmigaBus {
     }
 
     #[inline]
+    pub fn mark_slow_range_dirty(&mut self, offset: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_page = (offset as usize) >> 12;
+        let end_page = (offset as usize + len - 1) >> 12;
+        for page in start_page..=end_page {
+            self.mark_slow_dirty((page << 12) as u32);
+        }
+    }
+
+    #[inline]
     pub fn mark_fast_dirty(&mut self, offset: u32) {
         let page = FAST_PAGE_BASE + ((offset as usize) >> 12);
         let word = page >> 6;
         if word < self.dirty_pages.len() {
             self.dirty_pages[word] |= 1u64 << (page & 63);
+        }
+    }
+
+    #[inline]
+    pub fn mark_fast_range_dirty(&mut self, offset: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start_page = (offset as usize) >> 12;
+        let end_page = (offset as usize + len - 1) >> 12;
+        for page in start_page..=end_page {
+            self.mark_fast_dirty((page << 12) as u32);
         }
     }
 
@@ -361,35 +430,85 @@ impl AmigaBus {
         self.sync_cia_irqs();
     }
 
-    /// Advances Copper at current `(beam_vpos, beam_hpos)` executing any matched `WAIT`/`MOVE`/`SKIP`.
+    /// Advances Copper at current `(beam_vpos, beam_hpos)` (single-point helper for direct tests).
     pub fn step_copper_at_beam(&mut self, max_instrs: u32) {
-        // Temporarily extract Copper to avoid overlapping `&mut self` borrows while invoking `write_custom_reg`.
+        let h = self.beam_hpos;
+        self.step_copper_internal(h, h, false, max_instrs);
+    }
+
+    /// Advances Copper across horizontal span `[h_start..=h_limit]` on `beam_vpos`, reading live
+    /// `self.blitter.busy` and `self.dmacon` on every iteration, advancing `copper_line_hpos` by
+    /// 4 CCK per instruction, wrapping `WAIT $FFDF,$FFFE` (`HP >= $DE`) cleanly onto the next line,
+    /// and recording mid-scanline visual `MOVE` writes at their exact `h_lores`.
+    pub fn step_copper_in_span(&mut self, h_start: u16, h_limit: u16, max_instrs: u32) {
+        self.step_copper_internal(h_start, h_limit, true, max_instrs);
+    }
+
+    fn step_copper_internal(
+        &mut self,
+        h_start: u16,
+        h_limit: u16,
+        advance_h: bool,
+        max_instrs: u32,
+    ) {
+        if advance_h && self.copper_line_hpos >= AMIGA_CCK_PER_LINE as u16 {
+            return;
+        }
+        // Temporarily extract Copper to avoid overlapping `&mut self` borrows while invoking register writes.
         let mut copper = core::mem::take(&mut self.copper);
         let vpos = self.beam_vpos;
-        let hpos = self.beam_hpos;
-        let dmacon = self.dmacon;
-        let blt_busy = self.blitter.busy;
-        // Borrow chip_ram through raw index read via a thin stack buffer? Even simpler:
-        // Copper only reads 4 bytes from Chip RAM per instruction and only writes custom registers (never Chip RAM!).
-        // Clone-free split: pass a helper loop directly using fields of `self`!
+        let ecs_or_aga = self.is_ecs_or_aga();
         let chip_mask = self.chip_ram_mask() & !1;
-        if !copper.halted && (dmacon & 0x0280) == 0x0280 && !self.chip_ram.is_empty() {
+        let mut cop_h = if advance_h {
+            self.copper_line_hpos.max(h_start)
+        } else {
+            h_start
+        };
+
+        if !copper.halted && !self.chip_ram.is_empty() {
             for _ in 0..max_instrs {
-                if copper.halted {
+                // Live DMACON (DMAEN | COPEN) & live Blitter BBUSY checked on EVERY iteration!
+                if copper.halted || (self.dmacon & 0x0280) != 0x0280 {
                     break;
                 }
+                if advance_h && cop_h > h_limit {
+                    break;
+                }
+                let blt_busy = self.blitter.busy;
+                let cmp_h = if advance_h { h_limit } else { cop_h };
+
                 if copper.waiting {
                     if !AmigaCopper::beam_matches(
                         copper.wait_ir1,
                         copper.wait_ir2,
                         vpos,
-                        hpos,
+                        cmp_h,
                         blt_busy,
                     ) {
                         break;
                     }
+                    let vp = (copper.wait_ir1 >> 8) as u8;
+                    let hp = (copper.wait_ir1 & 0x00FE) as u8;
+                    let vm = (((copper.wait_ir2 >> 8) as u8) & 0x7F) | 0x80;
+                    let hm = (copper.wait_ir2 & 0x00FE) as u8;
+                    let cur_v = (vpos & 0xFF) as u8;
+                    let h_wake = if (cur_v & vm) == (vp & vm) {
+                        cop_h.max(u16::from(hp & hm)).min(cmp_h)
+                    } else {
+                        cop_h
+                    };
                     copper.waiting = false;
+                    if advance_h {
+                        if h_wake >= 0x00DE {
+                            // End-of-line WAIT (e.g. PAL `WAIT $FFDF,$FFFE` at H=$DE=222):
+                            // wake + next instruction fetch crosses CCK 227 onto line `vpos + 1`!
+                            cop_h = AMIGA_CCK_PER_LINE as u16;
+                            break;
+                        }
+                        cop_h = h_wake;
+                    }
                 }
+
                 let a1 = (copper.pc & chip_mask) as usize;
                 let a2 = (copper.pc.wrapping_add(2) & chip_mask) as usize;
                 let ir1 = u16::from_be_bytes([self.chip_ram[a1], self.chip_ram[a1 + 1]]);
@@ -397,14 +516,19 @@ impl AmigaBus {
                 copper.pc = copper.pc.wrapping_add(4) & chip_mask;
                 copper.total_instrs = copper.total_instrs.wrapping_add(1);
 
-                if copper.skip_next {
-                    copper.skip_next = false;
-                    continue;
-                }
+                let skip = copper.skip_next;
+                copper.skip_next = false;
 
                 if (ir1 & 0x0001) == 0 {
+                    // Real Agnus/Alice: SKIP only inhibits a following MOVE instruction!
+                    if skip {
+                        if advance_h {
+                            cop_h = cop_h.saturating_add(4);
+                        }
+                        continue;
+                    }
                     let reg = ir1 & 0x01FE;
-                    let danger = if copper.cdang() { 0x0040 } else { 0x0080 };
+                    let danger = copper.danger_limit(ecs_or_aga);
                     if reg < danger {
                         copper.halted = true;
                         break;
@@ -415,7 +539,6 @@ impl AmigaBus {
                     } else if reg == 0x008A {
                         copper.strobe_jmp2(chip_mask);
                     } else {
-                        // Store copper back? Only COPCON/COP1LC/COP2LC touch copper; handle them right here!
                         match reg {
                             0x02E => copper.copcon = ir2,
                             0x080 => {
@@ -438,22 +561,83 @@ impl AmigaBus {
                                     | u32::from(ir2 & 0xFFFE))
                                     & chip_mask
                             }
-                            _ => self.write_custom_reg_non_copper(reg, ir2),
+                            _ => self.write_custom_reg_non_copper_at(
+                                reg,
+                                ir2,
+                                cop_h.saturating_mul(2),
+                            ),
                         }
                     }
+                    if advance_h {
+                        cop_h = cop_h.saturating_add(4);
+                    }
                 } else if (ir2 & 0x0001) == 0 {
-                    if !AmigaCopper::beam_matches(ir1, ir2, vpos, hpos, blt_busy) {
+                    // WAIT (never skipped by SKIP!)
+                    let live_blt_busy = self.blitter.busy;
+                    if !AmigaCopper::beam_matches(ir1, ir2, vpos, cmp_h, live_blt_busy) {
                         copper.waiting = true;
                         copper.wait_ir1 = ir1;
                         copper.wait_ir2 = ir2;
                         break;
                     }
-                } else if AmigaCopper::beam_matches(ir1, ir2, vpos, hpos, blt_busy) {
-                    copper.skip_next = true;
+                    if advance_h {
+                        let vp = (ir1 >> 8) as u8;
+                        let hp = (ir1 & 0x00FE) as u8;
+                        let vm = (((ir2 >> 8) as u8) & 0x7F) | 0x80;
+                        let hm = (ir2 & 0x00FE) as u8;
+                        let cur_v = (vpos & 0xFF) as u8;
+                        let h_wake = if (cur_v & vm) == (vp & vm) {
+                            cop_h.max(u16::from(hp & hm)).min(cmp_h)
+                        } else {
+                            cop_h
+                        };
+                        if h_wake >= 0x00DE {
+                            cop_h = AMIGA_CCK_PER_LINE as u16;
+                            break;
+                        }
+                        cop_h = h_wake;
+                    }
+                } else {
+                    // SKIP (never skipped by a preceding SKIP!)
+                    let live_blt_busy = self.blitter.busy;
+                    if AmigaCopper::beam_matches(ir1, ir2, vpos, cop_h, live_blt_busy) {
+                        copper.skip_next = true;
+                    }
+                    if advance_h {
+                        cop_h = cop_h.saturating_add(4);
+                    }
                 }
             }
         }
+        if advance_h {
+            self.copper_line_hpos = cop_h;
+        }
         self.copper = copper;
+    }
+
+    /// Computes live `VPOSR` (`$004`) value (shared by `read_custom_reg` and `peek_custom_reg`).
+    #[inline]
+    pub fn vposr_value(&self) -> u16 {
+        let chip_id: u16 = match (self.config.model, self.config.region) {
+            (AmigaModel::Amiga500, AmigaRegion::Pal) => {
+                if self.config.chip_ram_kb > 512 {
+                    0x2000 // ECS Fat Agnus PAL
+                } else {
+                    0x0000 // OCS Agnus PAL
+                }
+            }
+            (AmigaModel::Amiga500, AmigaRegion::Ntsc) => {
+                if self.config.chip_ram_kb > 512 {
+                    0x3000 // ECS Fat Agnus NTSC
+                } else {
+                    0x1000 // OCS Agnus NTSC
+                }
+            }
+            (AmigaModel::Amiga1200, AmigaRegion::Pal) => 0x2200, // AGA Alice PAL
+            (AmigaModel::Amiga1200, AmigaRegion::Ntsc) => 0x3200, // AGA Alice NTSC
+        };
+        let lof = if self.video.long_frame { 0x8000 } else { 0 };
+        lof | chip_id | ((self.beam_vpos >> 8) & 0x0007)
     }
 
     /// Reads a 16-bit custom chipset register (`reg` in `0x000..=0x1FE`, even).
@@ -470,29 +654,7 @@ impl AmigaBus {
                 }
                 v
             }
-            0x004 => {
-                // VPOSR: bit 15 = LOF, bits 14..8 = Agnus/Alice chip ID, bits 2..0 = V10..V8
-                let chip_id: u16 = match (self.config.model, self.config.region) {
-                    (AmigaModel::Amiga500, AmigaRegion::Pal) => {
-                        if self.config.chip_ram_kb > 512 {
-                            0x2000 // ECS Fat Agnus PAL
-                        } else {
-                            0x0000 // OCS Agnus PAL
-                        }
-                    }
-                    (AmigaModel::Amiga500, AmigaRegion::Ntsc) => {
-                        if self.config.chip_ram_kb > 512 {
-                            0x3000 // ECS Fat Agnus NTSC
-                        } else {
-                            0x1000 // OCS Agnus NTSC
-                        }
-                    }
-                    (AmigaModel::Amiga1200, AmigaRegion::Pal) => 0x2200, // AGA Alice PAL
-                    (AmigaModel::Amiga1200, AmigaRegion::Ntsc) => 0x3200, // AGA Alice NTSC
-                };
-                let lof = if self.video.long_frame { 0x8000 } else { 0 };
-                lof | chip_id | ((self.beam_vpos >> 8) & 0x0007)
-            }
+            0x004 => self.vposr_value(),
             0x006 => {
                 // VHPOSR: V7..V0 in high byte, H8..H1 in low byte
                 ((self.beam_vpos & 0x00FF) << 8) | (self.beam_hpos & 0x00FF)
@@ -545,15 +707,15 @@ impl AmigaBus {
                 }
                 v
             }
-            0x004 => {
-                (if self.video.long_frame { 0x8000 } else { 0 }) | ((self.beam_vpos >> 8) & 0x0007)
-            }
+            0x004 => self.vposr_value(),
             0x006 => ((self.beam_vpos & 0x00FF) << 8) | (self.beam_hpos & 0x00FF),
             0x00A => self.input.read_joy0dat(),
             0x00C => self.input.read_joy1dat(),
             0x00E => self.video.clxdat | 0x8000,
             0x010 => self.adkcon & 0x7FFF,
             0x016 => self.input.read_potgor(self.ciaa.ddra),
+            0x018 => self.serdatr,
+            0x01A => self.floppy.peek_dskbytr(),
             0x01C => self.intena & 0x7FFF,
             0x01E => self.intreq & 0x7FFF,
             0x07C => {
@@ -595,15 +757,19 @@ impl AmigaBus {
             }
             0x088 => self.copper.strobe_jmp1(chip_mask),
             0x08A => self.copper.strobe_jmp2(chip_mask),
-            _ => self.write_custom_reg_non_copper(r, val),
+            _ => self.write_custom_reg_non_copper_at(r, val, self.beam_hpos.saturating_mul(2)),
         }
     }
 
-    fn write_custom_reg_non_copper(&mut self, r: u16, val: u16) {
+    fn write_custom_reg_non_copper_at(&mut self, r: u16, val: u16, h_lores: u16) {
         let chip_mask = self.chip_ram_mask() & !1;
         match r {
             0x020 | 0x022 | 0x024 | 0x07E => {
                 self.floppy.write_reg(r, val, self.adkcon, chip_mask);
+            }
+            0x02A => {
+                // VPOSW (bit 15 = LOF parity)
+                self.video.write_reg(r, val, chip_mask);
             }
             0x030 => {
                 // SERDAT
@@ -662,7 +828,9 @@ impl AmigaBus {
                     self.audio.write_reg(ch, sub, val);
                 }
             }
-            0x08E..=0x094 | 0x098 | 0x0E0..=0x1FE => {
+            0x08E..=0x094 | 0x098 | 0x0E0..=0x1FE
+                if !self.video.maybe_record_midline_write(h_lores, r, val) =>
+            {
                 self.video.write_reg(r, val, chip_mask);
             }
             _ => {}
@@ -682,8 +850,11 @@ impl AmigaBus {
         pins
     }
 
-    /// Deterministic MSM6242B BCD real-time clock read at `$DC0000` (derived solely from frame count).
+    /// Deterministic MSM6242B BCD real-time clock read at `$DC0000` (only decoded on `addr & 3 == 3`).
     fn read_rtc(&self, addr: u32) -> u8 {
+        if (addr & 3) != 3 {
+            return 0xFF;
+        }
         let reg = ((addr >> 2) & 0x0F) as u8;
         let fps = u64::from(self.config.region.vblank_frequency_hz());
         let secs = self.frame_counter_rtc / fps;
@@ -704,10 +875,24 @@ impl AmigaBus {
             0xA => 2, // Year = 92 (Amiga 1200 launch year)
             0xB => 9,
             0xC => 3, // Weekday
-            0xD => 0,
-            0xE => 0,
-            0xF => 0x04, // 24-hour mode
+            0xD => self.rtc_ctrl[0] & 0x0F,
+            0xE => self.rtc_ctrl[1] & 0x0F,
+            0xF => self.rtc_ctrl[2] & 0x0F,
             _ => 0,
+        }
+    }
+
+    /// Writes writable MSM6242B RTC control registers `$D..$F` on `addr & 3 == 3`
+    /// (required for Kickstart `battclock.resource` probe detection!).
+    fn write_rtc(&mut self, addr: u32, val: u8) {
+        if (addr & 3) != 3 {
+            return;
+        }
+        match ((addr >> 2) & 0x0F) as u8 {
+            0xD => self.rtc_ctrl[0] = val & 0x0D, // Bit 1 (BUSY) is read-only 0
+            0xE => self.rtc_ctrl[1] = val & 0x0F,
+            0xF => self.rtc_ctrl[2] = val & 0x0F,
+            _ => {}
         }
     }
 
@@ -766,8 +951,10 @@ impl AmigaBus {
             serper: self.serper,
             beam_vpos: self.beam_vpos,
             beam_hpos: self.beam_hpos,
+            copper_line_hpos: self.copper_line_hpos,
             eclk_rem: self.eclk_rem,
             frame_counter_rtc: self.frame_counter_rtc,
+            rtc_ctrl: self.rtc_ctrl,
         }
     }
 
@@ -780,8 +967,10 @@ impl AmigaBus {
         self.serper = s.serper;
         self.beam_vpos = s.beam_vpos;
         self.beam_hpos = s.beam_hpos;
+        self.copper_line_hpos = s.copper_line_hpos;
         self.eclk_rem = s.eclk_rem;
         self.frame_counter_rtc = s.frame_counter_rtc;
+        self.rtc_ctrl = s.rtc_ctrl;
     }
 }
 
@@ -817,19 +1006,21 @@ impl BusM68k for AmigaBus {
             return 0xFF;
         }
 
-        // 3) Dual CIA 8520 ($BFD000..$BFEFFF): A12=0 -> CIAA ($BFE001), A13=0 -> CIAB ($BFD000)
-        if (0x00BF_D000..0x00BF_F000).contains(&addr) {
+        // 3) Dual CIA 8520 ($BFC000..$BFFFFF):
+        //    - CIA-A (A12=0) sits exclusively on odd /LDS lane (`addr & 1 == 1`)
+        //    - CIA-B (A13=0) sits exclusively on even /UDS lane (`addr & 1 == 0`)
+        //    - $BFCxxx has both A12=0 & A13=0 (even->CIAB, odd->CIAA); mismatched lane -> open-bus 0xFF!
+        if (0x00BF_C000..0x00C0_0000).contains(&addr) {
             let reg = ((addr >> 8) & 0x0F) as u8;
-            if (addr & 0x0000_1000) == 0 {
-                // CIAA ($BFE001, odd addresses)
-                let pra_in = self.ciaa_pra_inputs();
-                let val = self.ciaa.read_reg(reg, pra_in, 0xFF);
-                return val;
-            } else {
-                // CIAB ($BFD000, even addresses)
-                let val = self.ciab.read_reg(reg, 0xFF, 0xFF);
-                return val;
+            if (addr & 1) == 1 {
+                if (addr & 0x0000_1000) == 0 {
+                    let pra_in = self.ciaa_pra_inputs();
+                    return self.ciaa.read_reg(reg, pra_in, 0xFF);
+                }
+            } else if (addr & 0x0000_2000) == 0 {
+                return self.ciab.read_reg(reg, 0xFF, 0xFF);
             }
+            return 0xFF;
         }
 
         // 4) Slow / Ranger RAM ($C00000..$D7FFFF)
@@ -922,8 +1113,8 @@ impl BusM68k for AmigaBus {
             return 0xFFFF;
         }
 
-        // Gayle IDE 16-bit DATA register (`$DA0000`)
-        if (addr & 0xFFFF_FFF0) == 0x00DA_0000
+        // Gayle IDE 16-bit DATA register (`$DA0000..$DA0003` and `$DA2000..$DA2003` mirror)
+        if (addr & 0xFFFF_DFF0) == 0x00DA_0000
             && (addr & 0x0F) < 4
             && (self.config.model.is_aga() || self.ide.is_mounted())
         {
@@ -952,8 +1143,11 @@ impl BusM68k for AmigaBus {
     fn write8(&mut self, raw_addr: u32, val: u8) {
         let addr = self.normalize_addr(raw_addr);
 
-        // 1) Chip RAM ($000000..$1FFFFF)
+        // 1) Chip RAM ($000000..$1FFFFF); writes to $000000..$07FFFF ignored while CIAA OVL == 1!
         if addr < 0x0020_0000 {
+            if self.ciaa.ovl_active() && addr < (AMIGA_KICKSTART_512K as u32) {
+                return;
+            }
             let len = self.chip_ram.len();
             if len > 0 {
                 let off = (addr as usize) & (len - 1);
@@ -978,29 +1172,32 @@ impl BusM68k for AmigaBus {
             return;
         }
 
-        // 3) Dual CIA 8520 ($BFD000..$BFEFFF): A12=0 -> CIAA ($BFE001), A13=0 -> CIAB ($BFD000)
-        if (0x00BF_D000..0x00BF_F000).contains(&addr) {
+        // 3) Dual CIA 8520 ($BFC000..$BFFFFF):
+        //    - CIA-A (A12=0) exclusively on odd /LDS lane (`addr & 1 == 1`)
+        //    - CIA-B (A13=0) exclusively on even /UDS lane (`addr & 1 == 0`)
+        if (0x00BF_C000..0x00C0_0000).contains(&addr) {
             let reg = ((addr >> 8) & 0x0F) as u8;
-            if (addr & 0x0000_1000) == 0 {
-                // CIAA ($BFE001)
-                self.ciaa.write_reg(reg, val);
-                if reg == 0x00 || reg == 0x02 {
-                    self.audio.led_filter_hw_on = self.ciaa.led_filter_active();
-                    self.input
-                        .on_ciaa_port_a_write(self.ciaa.pra, self.ciaa.ddra);
-                } else if reg == 0x0E {
-                    self.keyboard
-                        .on_ciaa_cra_write(self.ciaa.cra, &mut self.ciaa);
+            if (addr & 1) == 1 {
+                if (addr & 0x0000_1000) == 0 {
+                    self.ciaa.write_reg(reg, val);
+                    if reg == 0x00 || reg == 0x02 {
+                        self.audio.led_filter_hw_on = self.ciaa.led_filter_active();
+                        self.input
+                            .on_ciaa_port_a_write(self.ciaa.pra, self.ciaa.ddra);
+                    } else if reg == 0x0E {
+                        self.keyboard
+                            .on_ciaa_cra_write(self.ciaa.cra, &mut self.ciaa);
+                    }
+                    self.sync_cia_irqs();
                 }
-            } else {
-                // CIAB ($BFD000)
+            } else if (addr & 0x0000_2000) == 0 {
                 self.ciab.write_reg(reg, val);
                 if reg == 0x01 || reg == 0x03 {
                     let prb_out = self.ciab.effective_prb_out();
                     self.floppy.on_ciab_prb_write(prb_out);
                 }
+                self.sync_cia_irqs();
             }
-            self.sync_cia_irqs();
             return;
         }
 
@@ -1026,6 +1223,12 @@ impl BusM68k for AmigaBus {
             return;
         }
 
+        // 5b) MSM6242B RTC control registers ($DC0000..$DCFFFF, `addr & 3 == 3`)
+        if (0x00DC_0000..0x00DD_0000).contains(&addr) {
+            self.write_rtc(addr, val);
+            return;
+        }
+
         // 6) Custom Chipset byte write (rare on 68k, mirrors byte to both halves like hardware)
         if (0x00DF_F000..0x00E0_0000).contains(&addr) {
             let w = (u16::from(val) << 8) | u16::from(val);
@@ -1042,8 +1245,14 @@ impl BusM68k for AmigaBus {
     fn write16(&mut self, raw_addr: u32, val: u16) {
         let addr = self.normalize_addr(raw_addr);
 
-        // Fast-path aligned Chip RAM
+        // Fast-path aligned Chip RAM (ignore writes to $000000..$07FFFF while CIAA OVL == 1!)
         if addr < 0x0020_0000 {
+            if self.ciaa.ovl_active() && addr < (AMIGA_KICKSTART_512K as u32) {
+                if addr + 1 >= (AMIGA_KICKSTART_512K as u32) {
+                    self.write8(addr + 1, (val & 0xFF) as u8);
+                }
+                return;
+            }
             let len = self.chip_ram.len();
             if len >= 2 {
                 let off = (addr as usize) & (len - 1);
@@ -1090,8 +1299,8 @@ impl BusM68k for AmigaBus {
             return;
         }
 
-        // Gayle IDE 16-bit DATA write (`$DA0000`)
-        if (addr & 0xFFFF_FFF0) == 0x00DA_0000
+        // Gayle IDE 16-bit DATA write (`$DA0000..$DA0003` and `$DA2000..$DA2003` mirror)
+        if (addr & 0xFFFF_DFF0) == 0x00DA_0000
             && (addr & 0x0F) < 4
             && (self.config.model.is_aga() || self.ide.is_mounted())
         {
@@ -1135,17 +1344,30 @@ impl BusM68k for AmigaBus {
             }
             return 0xFF;
         }
-        if (0x00BF_D000..0x00BF_F000).contains(&addr) {
+        if (0x00BF_C000..0x00C0_0000).contains(&addr) {
             let reg = ((addr >> 8) & 0x0F) as u8;
-            return if (addr & 0x0000_1000) == 0 {
-                self.ciaa.peek_reg(reg, self.ciaa_pra_inputs(), 0xFF)
-            } else {
-                self.ciab.peek_reg(reg, 0xFF, 0xFF)
-            };
+            if (addr & 1) == 1 {
+                if (addr & 0x0000_1000) == 0 {
+                    return self.ciaa.peek_reg(reg, self.ciaa_pra_inputs(), 0xFF);
+                }
+            } else if (addr & 0x0000_2000) == 0 {
+                return self.ciab.peek_reg(reg, 0xFF, 0xFF);
+            }
+            return 0xFF;
         }
         if (0x00C0_0000..0x00D8_0000).contains(&addr) {
             let off = (addr - 0x00C0_0000) as usize;
             return self.slow_ram.get(off).copied().unwrap_or(0xFF);
+        }
+        if (0x00DA_0000..0x00DB_0000).contains(&addr) || (0x00DE_0000..0x00DE_2000).contains(&addr)
+        {
+            if self.config.model.is_aga() || self.ide.is_mounted() {
+                return self.ide.peek8(addr);
+            }
+            return 0xFF;
+        }
+        if (0x00DC_0000..0x00DD_0000).contains(&addr) {
+            return self.read_rtc(addr);
         }
         if (0x00DF_F000..0x00E0_0000).contains(&addr) {
             let w = self.peek_custom_reg((addr & 0x01FE) as u16);
@@ -1154,6 +1376,9 @@ impl BusM68k for AmigaBus {
             } else {
                 (w & 0xFF) as u8
             };
+        }
+        if (0x00E8_0000..0x00E9_0000).contains(&addr) {
+            return self.autoconfig.read8(addr & 0xFFFF);
         }
         if (0x00F8_0000..0x0100_0000).contains(&addr) {
             return self.read_kickstart_u8((addr - 0x00F8_0000) as usize);
