@@ -289,11 +289,13 @@ export function mountMcdCueBundle(
   cueName: string,
   cueText: string,
   tracks: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>,
+  swap = false,
 ): SaturnCueMountResult {
-  if (
-    typeof core.mountMcdCueTrack !== "function" ||
-    typeof core.loadMcdCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapMcdCueManifest === "function" ||
+      typeof core.loadMcdCueManifest === "function"
+    : typeof core.loadMcdCueManifest === "function";
+  if (typeof core.mountMcdCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -331,7 +333,11 @@ export function mountMcdCueBundle(
       totalBytes += track.bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadMcdCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapMcdCueManifest === "function"
+        ? core.swapMcdCueManifest(cueText)
+        : core.loadMcdCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,
@@ -359,11 +365,13 @@ export async function mountMcdCueBundleAsync(
   cueName: string,
   cueText: string,
   tracks: readonly SaturnCueTrackSource[],
+  swap = false,
 ): Promise<SaturnCueMountResult> {
-  if (
-    typeof core.mountMcdCueTrack !== "function" ||
-    typeof core.loadMcdCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapMcdCueManifest === "function" ||
+      typeof core.loadMcdCueManifest === "function"
+    : typeof core.loadMcdCueManifest === "function";
+  if (typeof core.mountMcdCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -406,7 +414,11 @@ export async function mountMcdCueBundleAsync(
       totalBytes += bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadMcdCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapMcdCueManifest === "function"
+        ? core.swapMcdCueManifest(cueText)
+        : core.loadMcdCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,

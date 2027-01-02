@@ -409,6 +409,7 @@ export interface DosConfigUpdatedEvent {
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
   readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
 }
 
 export interface DosDiscSwappedEvent {
@@ -423,6 +424,7 @@ export interface FmTownsConfigUpdatedEvent {
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
   readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
 }
 
 export interface FmTownsDiscSwappedEvent {
@@ -436,12 +438,14 @@ export interface McdConfigUpdatedEvent {
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
   readonly recommendedRewindStride: number;
+  readonly rewindStats?: RewindStats;
 }
 
 export interface McdRegionUpdatedEvent {
   readonly region: McdRegion;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
+  readonly rewindStats?: RewindStats;
 }
 
 export interface McdDiscSwappedEvent {
@@ -582,8 +586,13 @@ export interface WorkerClientCallbacks {
   onMcdRegionUpdated?(ev: McdRegionUpdatedEvent): void;
   onMcdPadModeUpdated?(mode: McdPadMode): void;
   onMcdVideoOptionsUpdated?(options: McdVideoOptions): void;
-  onMcdBramCartUpdated?(ev: { readonly enabled: boolean; readonly recommendedRewindStride: number }): void;
+  onMcdBramCartUpdated?(ev: {
+    readonly enabled: boolean;
+    readonly recommendedRewindStride: number;
+    readonly rewindStats?: RewindStats;
+  }): void;
   onMcdDiscSwapped?(ev: McdDiscSwappedEvent): void;
+  onRewindStatsUpdated?(stats: RewindStats): void;
   onPspUtilityDialog?(request: PspUtilityDialogRequest): void;
   onPspMpegStatus?(stats: PspMpegPrefetchStats): void;
   onFirmwareMounted?(ev: FirmwareMountedEvent): void;
@@ -718,6 +727,7 @@ export class EmulatorWorkerClient {
   private transportMode: TransportMode = "transferable";
   private sabInput: SabInputSlot | null = null;
   private mainRenderer: RenderBackend | null = null;
+  private lastRewindStats: RewindStats | null = null;
   private activeSystemSlug: SystemSlug = "nes";
   private handlesNativeGbColorCorrection = false;
   private handlesNativeSmsColorCorrection = false;
@@ -754,11 +764,13 @@ export class EmulatorWorkerClient {
   >();
   private readonly pendingCowReset = new Map<number, (stats: X68kCowOverlayStats) => void>();
 
-  constructor(callbacks: WorkerClientCallbacks) {
+  constructor(callbacks: WorkerClientCallbacks, workerOverride?: Worker) {
     this.callbacks = callbacks;
-    this.worker = new Worker(new URL("./emulator-worker.ts", import.meta.url), {
-      type: "module",
-    });
+    this.worker =
+      workerOverride ??
+      new Worker(new URL("./emulator-worker.ts", import.meta.url), {
+        type: "module",
+      });
     this.worker.onmessage = (ev: MessageEvent) => {
       this.handleWorkerMessage(ev.data as WorkerToMainMessage);
     };
@@ -1728,10 +1740,21 @@ export class EmulatorWorkerClient {
     this.worker.postMessage(msg);
   }
 
+  getLastRewindStats(): RewindStats | null {
+    return this.lastRewindStats;
+  }
+
+  private syncRewindStats(stats: RewindStats | undefined): void {
+    if (!stats) return;
+    this.lastRewindStats = stats;
+    this.callbacks.onRewindStatsUpdated?.(stats);
+  }
+
   private handleWorkerMessage(msg: WorkerToMainMessage): void {
     switch (msg.type) {
       case "ready": {
         this.busy = false;
+        this.syncRewindStats(msg.rewindStats);
         this.activeSystemSlug = msg.descriptor.slug;
         this.handlesNativeGbColorCorrection = Boolean(msg.handlesNativeGbColorCorrection);
         this.handlesNativeSmsColorCorrection = Boolean(msg.handlesNativeSmsColorCorrection);
@@ -1833,6 +1856,7 @@ export class EmulatorWorkerClient {
           this.callbacks.onPspUtilityDialog?.(msg.pspUtilityDialog);
         }
 
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onFrame({
           stats: msg.stats,
           rumble: msg.rumble ?? msg.stats.rumble ?? createZeroRumbleState(),
@@ -1866,6 +1890,7 @@ export class EmulatorWorkerClient {
 
       case "step-skipped": {
         this.busy = false;
+        this.syncRewindStats(msg.rewindStats);
         break;
       }
 
@@ -1956,6 +1981,7 @@ export class EmulatorWorkerClient {
       }
 
       case "pc88-profile-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onPc88ProfileUpdated?.({
           profile: msg.profile,
           mode: msg.mode,
@@ -1974,6 +2000,7 @@ export class EmulatorWorkerClient {
       }
 
       case "pc98-profile-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onPc98ProfileUpdated?.({
           profile: msg.profile,
           soundBoard: msg.soundBoard,
@@ -2525,12 +2552,14 @@ export class EmulatorWorkerClient {
       }
 
       case "dos-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onDosConfigUpdated?.({
           config: msg.config,
           displayName: msg.displayName,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
           recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
         });
         break;
       }
@@ -2565,12 +2594,14 @@ export class EmulatorWorkerClient {
       }
 
       case "fmtowns-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onFmTownsConfigUpdated?.({
           config: msg.config,
           displayName: msg.displayName,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
           recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
         });
         break;
       }
@@ -2605,38 +2636,46 @@ export class EmulatorWorkerClient {
       }
 
       case "mcd-config-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onMcdConfigUpdated?.({
           config: msg.config,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
           recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
         });
         break;
       }
 
       case "mcd-region-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onMcdRegionUpdated?.({
           region: msg.region,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
+          rewindStats: msg.rewindStats,
         });
         break;
       }
 
       case "mcd-pad-mode-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onMcdPadModeUpdated?.(msg.mode);
         break;
       }
 
       case "mcd-video-options-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onMcdVideoOptionsUpdated?.(msg.options);
         break;
       }
 
       case "mcd-bram-cart-updated": {
+        this.syncRewindStats(msg.rewindStats);
         this.callbacks.onMcdBramCartUpdated?.({
           enabled: msg.enabled,
           recommendedRewindStride: msg.recommendedRewindStride,
+          rewindStats: msg.rewindStats,
         });
         break;
       }

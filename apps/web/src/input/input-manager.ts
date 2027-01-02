@@ -2290,7 +2290,7 @@ export class InputManager {
         mask |= BUTTON_BITS.Z;
       }
       if (btnSet.includes("Z") && !btnSet.includes("L") && (mask & BUTTON_BITS.L) !== 0) {
-        mask |= BUTTON_BITS.Z;
+        mask = (mask & ~BUTTON_BITS.L) | BUTTON_BITS.Z;
       }
       if (btnSet.includes("MODE") && !btnSet.includes("SELECT") && (mask & BUTTON_BITS.SELECT) !== 0) {
         mask |= BUTTON_BITS.MODE;

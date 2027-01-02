@@ -1020,25 +1020,30 @@ export type WorkerToMainMessage =
       nativeFpsNum: number;
       nativeFpsDen: number;
       recommendedRewindStride: number;
+      rewindStats?: RewindStats;
     }
   | {
       type: "mcd-region-updated";
       region: McdRegion;
       nativeFpsNum: number;
       nativeFpsDen: number;
+      rewindStats?: RewindStats;
     }
   | {
       type: "mcd-pad-mode-updated";
       mode: McdPadMode;
+      rewindStats?: RewindStats;
     }
   | {
       type: "mcd-video-options-updated";
       options: McdVideoOptions;
+      rewindStats?: RewindStats;
     }
   | {
       type: "mcd-bram-cart-updated";
       enabled: boolean;
       recommendedRewindStride: number;
+      rewindStats?: RewindStats;
     }
   | {
       type: "mcd-disc-swapped";

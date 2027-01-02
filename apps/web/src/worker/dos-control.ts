@@ -157,11 +157,12 @@ export interface DosServerConfigPatch {
   dosProfile?: DosMachineProfile;
   dosRamMb?: number;
   dosCgaComposite?: boolean;
-  useWasmJit?: boolean;
 }
 
 /**
  * Builds the locked camelCase Local Native Server `set_config` JSON payload for MS-DOS.
+ * Browser-only `useWasmJit` is intentionally omitted so Local Native Server Cranelift JIT
+ * remains unaffected.
  */
 export function buildDosServerConfigPayload(
   config: DosRuntimeConfig,
@@ -171,7 +172,6 @@ export function buildDosServerConfigPayload(
     dosProfile: norm.profile,
     dosRamMb: norm.ramMb,
     dosCgaComposite: norm.cgaComposite,
-    useWasmJit: norm.useWasmJit,
   };
 }
 
@@ -466,11 +466,13 @@ export function mountDosCueBundle(
   cueName: string,
   cueText: string,
   tracks: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>,
+  swap = false,
 ): SaturnCueMountResult {
-  if (
-    typeof core.mountDosCueTrack !== "function" ||
-    typeof core.loadDosCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapDosCueManifest === "function" ||
+      typeof core.loadDosCueManifest === "function"
+    : typeof core.loadDosCueManifest === "function";
+  if (typeof core.mountDosCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -508,7 +510,11 @@ export function mountDosCueBundle(
       totalBytes += track.bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadDosCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapDosCueManifest === "function"
+        ? core.swapDosCueManifest(cueText)
+        : core.loadDosCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,
@@ -536,11 +542,13 @@ export async function mountDosCueBundleAsync(
   cueName: string,
   cueText: string,
   tracks: readonly SaturnCueTrackSource[],
+  swap = false,
 ): Promise<SaturnCueMountResult> {
-  if (
-    typeof core.mountDosCueTrack !== "function" ||
-    typeof core.loadDosCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapDosCueManifest === "function" ||
+      typeof core.loadDosCueManifest === "function"
+    : typeof core.loadDosCueManifest === "function";
+  if (typeof core.mountDosCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -583,7 +591,11 @@ export async function mountDosCueBundleAsync(
       totalBytes += bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadDosCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapDosCueManifest === "function"
+        ? core.swapDosCueManifest(cueText)
+        : core.loadDosCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,

@@ -600,7 +600,7 @@ export function fmtownsProfileDisplayName(profile: FmTownsMachineProfile): strin
       return "FM Towns II (20 MHz 386DX)";
     case "fmtowns33":
     default:
-      return "FM Towns II (33 MHz 486DX)";
+      return "FM Towns II (33 MHz 386DX)";
   }
 }
 
@@ -3127,7 +3127,7 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
       return {
         id: SystemId.FmTowns,
         slug: "fmtowns",
-        displayName: "FM Towns II (33 MHz 486DX)",
+        displayName: "FM Towns II (33 MHz 386DX)",
         nativeFpsNum: FMTOWNS_FPS_NTSC.num,
         nativeFpsDen: FMTOWNS_FPS_NTSC.den,
         displays: [
@@ -5425,6 +5425,12 @@ export class MockCore implements CoreInstance {
     return true;
   }
 
+  swapDosCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "dos") return false;
+    this.dosDiscSwapCount++;
+    return this.loadDosCueManifest(cueText);
+  }
+
   getDosCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
     return {
       manifest: this.dosCueManifestText,
@@ -5563,6 +5569,12 @@ export class MockCore implements CoreInstance {
     return true;
   }
 
+  swapFmTownsCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "fmtowns") return false;
+    this.fmtownsDiscSwapCount++;
+    return this.loadFmTownsCueManifest(cueText);
+  }
+
   getFmTownsCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {
     return {
       manifest: this.fmtownsCueManifestText,
@@ -5678,6 +5690,12 @@ export class MockCore implements CoreInstance {
       dirty: false,
     });
     return true;
+  }
+
+  swapMcdCueManifest(cueText: string): boolean {
+    if (this.descriptor.slug !== "mcd") return false;
+    this.mcdDiscSwapCount++;
+    return this.loadMcdCueManifest(cueText);
   }
 
   getMcdCueState(): { readonly manifest: string | null; readonly trackNames: string[] } {

@@ -272,6 +272,7 @@ import {
   dcVmuFilename,
   DOS_CONFIG_STORAGE_KEY,
   DOS_HLE_BIOS_BADGE,
+  FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_CONFIG_STORAGE_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
   fmtownsCmosFilename,
@@ -307,10 +308,12 @@ import {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getGlobalSystemSaveLockKey,
   getKeyboardCaptureReleaseHint,
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  MCD_BRAM_LOCK_KEY,
   MCD_CONFIG_STORAGE_KEY,
   MCD_HLE_BIOS_BADGE,
   mcdCartBramFilename,
@@ -357,6 +360,7 @@ import {
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveLocalServerDiscSwapSlot,
   resolveMcdRuntimeConfig,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
@@ -378,6 +382,7 @@ import {
   resolveVbRuntimeConfig,
   resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
+  sanitizeLocalServerConfigPatch,
   SATURN_CONFIG_STORAGE_KEY,
   SATURN_HLE_BIOS_BADGE,
   saturnCartBupFilename,
@@ -473,6 +478,7 @@ export {
   dcVmuFilename,
   DOS_CONFIG_STORAGE_KEY,
   DOS_HLE_BIOS_BADGE,
+  FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_CONFIG_STORAGE_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
   fmtownsCmosFilename,
@@ -508,10 +514,12 @@ export {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getGlobalSystemSaveLockKey,
   getKeyboardCaptureReleaseHint,
   hasPrimaryMountedMedia,
   isDedicatedSaveNamespaceMediaSlot,
   isIdleWaitingForMedia,
+  MCD_BRAM_LOCK_KEY,
   MCD_CONFIG_STORAGE_KEY,
   MCD_HLE_BIOS_BADGE,
   mcdCartBramFilename,
@@ -558,6 +566,7 @@ export {
   resolveGbRuntimeConfig,
   resolveGbaRuntimeConfig,
   resolveGlobalShortcut,
+  resolveLocalServerDiscSwapSlot,
   resolveMcdRuntimeConfig,
   resolveMdRuntimeConfig,
   resolveMsxExpansionAudioConfig,
@@ -579,6 +588,7 @@ export {
   resolveVbRuntimeConfig,
   resolveWsRuntimeConfig,
   resolveX68kRuntimeConfig,
+  sanitizeLocalServerConfigPatch,
   SATURN_CONFIG_STORAGE_KEY,
   SATURN_HLE_BIOS_BADGE,
   saturnCartBupFilename,
@@ -754,6 +764,7 @@ export class WasmulatorApp {
   private readonly pendingFirmwareUploads = new Map<string, string>();
   private readOnlyConflict = false;
   private readOnlyReason = "";
+  private activeGlobalSaveLockKey: string | null = null;
   private cheats: CheatEntry[] = [];
   private rewindMaxMiB = 64;
   private rafId = 0;
@@ -2179,6 +2190,16 @@ export class WasmulatorApp {
           nativeFpsDen: ev.nativeFpsDen,
         });
         this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           dosConfig: this.dosConfig,
@@ -2244,6 +2265,16 @@ export class WasmulatorApp {
           nativeFpsDen: ev.nativeFpsDen,
         });
         this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           fmtownsConfig: this.fmtownsConfig,
@@ -2309,6 +2340,16 @@ export class WasmulatorApp {
           nativeFpsDen: ev.nativeFpsDen,
         });
         this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.calibration = {
           ...this.calibration,
           deinterlace: this.mcdConfig.videoOptions.deinterlace,
@@ -2334,6 +2375,16 @@ export class WasmulatorApp {
           nativeFpsDen: ev.nativeFpsDen,
         });
         this.pacer.resetClock();
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           mcdConfig: this.mcdConfig,
@@ -2368,11 +2419,31 @@ export class WasmulatorApp {
           ...this.descriptor,
           defaultRewindStride: ev.recommendedRewindStride,
         };
+        if (ev.rewindStats) {
+          this.hudEl.update({
+            rewindUsedMiB: ev.rewindStats.usedBytes / (1024 * 1024),
+            rewindMaxMiB: Math.round(ev.rewindStats.maxBytes / (1024 * 1024)),
+          });
+          this.moviePanelEl.update({
+            rewind: ev.rewindStats,
+            rewindMode: this.pacer.getConfig().rewind,
+          });
+        }
         this.displayPanelEl.update({
           systemSlug: this.systemSlug,
           mcdConfig: this.mcdConfig,
         });
         void this.refreshStoragePanel();
+      },
+      onRewindStatsUpdated: (stats) => {
+        this.hudEl.update({
+          rewindUsedMiB: stats.usedBytes / (1024 * 1024),
+          rewindMaxMiB: Math.round(stats.maxBytes / (1024 * 1024)),
+        });
+        this.moviePanelEl.update({
+          rewind: stats,
+          rewindMode: this.pacer.getConfig().rewind,
+        });
       },
       onMcdDiscSwapped: (ev) => {
         this.currentMediaName = ev.name;
@@ -2849,6 +2920,9 @@ export class WasmulatorApp {
 
     this.root.querySelector('[data-el="claim-lock"]')?.addEventListener("click", async () => {
       await this.acquireSaveLock(this.currentMediaKey);
+      if (this.activeGlobalSaveLockKey) {
+        await this.acquireSaveLock(this.activeGlobalSaveLockKey);
+      }
       if (this.x68kCow.getActiveOverlayKey()) {
         await this.x68kCow.claimLock();
       }
@@ -2882,6 +2956,7 @@ export class WasmulatorApp {
       for (const key of extraConflictKeys) {
         if (
           key === this.currentMediaKey ||
+          key === this.activeGlobalSaveLockKey ||
           key === x68kCowLockKey ||
           key === pc98CowLockKey ||
           key === dosCowLockKey ||
@@ -4505,7 +4580,6 @@ export class WasmulatorApp {
       this.dosConfig = resolveDosRuntimeConfig({ ...this.dosConfig, useWasmJit: enabled });
       void this.opfs.saveJson(DOS_CONFIG_STORAGE_KEY, this.dosConfig);
       this.workerClient?.setDosUseWasmJit(this.dosConfig.useWasmJit);
-      this.forwardServerConfig({ useWasmJit: this.dosConfig.useWasmJit });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         dosConfig: this.dosConfig,
@@ -4552,6 +4626,42 @@ export class WasmulatorApp {
         return;
       }
       this.currentFile = file;
+      if (this.serverConnected && this.serverCore) {
+        this.syncServerCanvases("dos");
+        void this.serverCore
+          .mountDragFile(resolveLocalServerDiscSwapSlot("dos"), file, "dos")
+          .then((mode) => {
+            this.serverSystemLoaded = true;
+            this.hasMountedMedia = true;
+            this.currentMediaName = file.name;
+            this.mountedSlots.set(DOS_MEDIA_SLOT.CDROM, {
+              slotId: DOS_MEDIA_SLOT.CDROM,
+              name: file.name,
+              sizeBytes: file.size,
+              writable: false,
+              dirty: false,
+              opfsKey: `dos-cdrom-${file.name}`,
+            });
+            this.pacer.resetClock();
+            this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+            this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
+            void this.refreshStoragePanel();
+            this.toast.show(
+              mode === "remote-chunks"
+                ? `Swapped MS-DOS CD-ROM '${file.name}' on Local Server via 64 KiB on-demand chunks.`
+                : `Swapped MS-DOS CD-ROM '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+              "info",
+              3200,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Local Server MS-DOS CD-ROM swap failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          });
+        return;
+      }
       this.workerClient?.swapDosDiscFile(file);
     });
     this.root.addEventListener("wmul:fmtowns-profile-change", (ev) => {
@@ -4611,7 +4721,6 @@ export class WasmulatorApp {
       });
       void this.opfs.saveJson(FMTOWNS_CONFIG_STORAGE_KEY, this.fmtownsConfig);
       this.workerClient?.setFmTownsUseWasmJit(this.fmtownsConfig.useWasmJit);
-      this.forwardServerConfig({ useWasmJit: this.fmtownsConfig.useWasmJit });
       this.displayPanelEl.update({
         systemSlug: this.systemSlug,
         fmtownsConfig: this.fmtownsConfig,
@@ -4658,6 +4767,42 @@ export class WasmulatorApp {
         return;
       }
       this.currentFile = file;
+      if (this.serverConnected && this.serverCore) {
+        this.syncServerCanvases("fmtowns");
+        void this.serverCore
+          .mountDragFile(resolveLocalServerDiscSwapSlot("fmtowns"), file, "fmtowns")
+          .then((mode) => {
+            this.serverSystemLoaded = true;
+            this.hasMountedMedia = true;
+            this.currentMediaName = file.name;
+            this.mountedSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+              slotId: FMTOWNS_MEDIA_SLOT.CDROM,
+              name: file.name,
+              sizeBytes: file.size,
+              writable: false,
+              dirty: false,
+              opfsKey: `fmtowns-cdrom-${file.name}`,
+            });
+            this.pacer.resetClock();
+            this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+            this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
+            void this.refreshStoragePanel();
+            this.toast.show(
+              mode === "remote-chunks"
+                ? `Swapped FM Towns CD-ROM '${file.name}' on Local Server via 64 KiB on-demand chunks.`
+                : `Swapped FM Towns CD-ROM '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+              "info",
+              3200,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Local Server FM Towns CD-ROM swap failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          });
+        return;
+      }
       this.workerClient?.swapFmTownsDiscFile(file);
     });
     this.root.addEventListener("wmul:mcd-region-change", (ev) => {
@@ -4759,6 +4904,42 @@ export class WasmulatorApp {
         return;
       }
       this.currentFile = file;
+      if (this.serverConnected && this.serverCore) {
+        this.syncServerCanvases("mcd");
+        void this.serverCore
+          .mountDragFile(resolveLocalServerDiscSwapSlot("mcd"), file, "mcd")
+          .then((mode) => {
+            this.serverSystemLoaded = true;
+            this.hasMountedMedia = true;
+            this.currentMediaName = file.name;
+            this.mountedSlots.set(MCD_MEDIA_SLOT.DISC, {
+              slotId: MCD_MEDIA_SLOT.DISC,
+              name: file.name,
+              sizeBytes: file.size,
+              writable: false,
+              dirty: false,
+              opfsKey: `mcd-disc-${file.name}`,
+            });
+            this.pacer.resetClock();
+            this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
+            this.toolbarEl.update({ mediaName: file.name, serverConnected: true });
+            void this.refreshStoragePanel();
+            this.toast.show(
+              mode === "remote-chunks"
+                ? `Swapped Mega-CD disc '${file.name}' on Local Server via 64 KiB on-demand chunks.`
+                : `Swapped Mega-CD disc '${file.name}' on Local Server (${(file.size / 1024).toFixed(1)} KiB inline).`,
+              "info",
+              3200,
+            );
+          })
+          .catch((err) => {
+            this.toast.show(
+              `Local Server Mega-CD disc swap failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          });
+        return;
+      }
       this.workerClient?.swapMcdDiscFile(file);
     });
     this.root.addEventListener("wmul:x68k-cow-flush", async () => {
@@ -5833,6 +6014,10 @@ export class WasmulatorApp {
     await this.dosCow.detach("eject");
     await this.fmtownsCow.detach("eject");
     this.utilityModalEl.clear();
+    if (this.activeGlobalSaveLockKey) {
+      this.locks.release(this.activeGlobalSaveLockKey);
+      this.activeGlobalSaveLockKey = null;
+    }
     this.locks.release(this.currentMediaKey);
     this.input.stopAllRumble();
     this.input.setKeyboardCapture(false);
@@ -7121,17 +7306,56 @@ export class WasmulatorApp {
       );
     }
 
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     if (this.serverConnected && this.serverCore) {
-      this.toast.show(
-        `Multi-track MS-DOS .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
-        "warn",
-        6500,
-      );
+      try {
+        this.syncServerCanvases("dos");
+        const res = await this.serverCore.mountCueBundle(
+          cueText,
+          matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+          { systemSlug: "dos", slotId: DOS_MEDIA_SLOT.CDROM, swap },
+        );
+        this.serverSystemLoaded = true;
+        this.currentFile = cueFile;
+        this.mountedSlots.set(DOS_MEDIA_SLOT.CDROM, {
+          slotId: DOS_MEDIA_SLOT.CDROM,
+          name: cueFile.name,
+          sizeBytes: totalSize,
+          writable: false,
+          dirty: false,
+          opfsKey: `dos-cdrom-${cueFile.name}`,
+        });
+        this.hasMountedMedia = true;
+        const primarySlot = this.mountedSlots.get(0) ?? this.mountedSlots.get(DOS_MEDIA_SLOT.CDROM);
+        this.currentMediaName = primarySlot?.name ?? cueFile.name;
+        this.pacer.resetClock();
+        this.syncEmptyStateOverlay();
+        if (!swap) {
+          await this.syncServerOpfsFirmware("dos");
+        }
+        this.forwardServerConfig(buildDosServerConfigPayload(this.dosConfig));
+        this.syncServerDisplayCalibration();
+        if (this.running) {
+          void this.audio.resume();
+        }
+        this.toolbarEl.update({ mediaName: this.currentMediaName, serverConnected: true });
+        this.toast.show(
+          `${swap ? "Swapped" : "Mounted"} MS-DOS CD-ROM '${cueFile.name}' on Local Server (${res.tracksMounted} track${res.tracksMounted === 1 ? "" : "s"} · ${(res.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          "info",
+          3600,
+        );
+        await this.refreshStoragePanel();
+      } catch (err) {
+        this.toast.show(
+          `Local Server MS-DOS .cue mount failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          6500,
+        );
+      }
       return;
     }
 
-    const totalSize =
-      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     this.currentFile = cueFile;
     this.mountedSlots.set(DOS_MEDIA_SLOT.CDROM, {
       slotId: DOS_MEDIA_SLOT.CDROM,
@@ -7201,17 +7425,55 @@ export class WasmulatorApp {
       );
     }
 
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     if (this.serverConnected && this.serverCore) {
-      this.toast.show(
-        `Multi-track FM Towns .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
-        "warn",
-        6500,
-      );
+      try {
+        this.syncServerCanvases("fmtowns");
+        const res = await this.serverCore.mountCueBundle(
+          cueText,
+          matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+          { systemSlug: "fmtowns", slotId: FMTOWNS_MEDIA_SLOT.CDROM, swap },
+        );
+        this.serverSystemLoaded = true;
+        this.currentFile = cueFile;
+        this.mountedSlots.set(FMTOWNS_MEDIA_SLOT.CDROM, {
+          slotId: FMTOWNS_MEDIA_SLOT.CDROM,
+          name: cueFile.name,
+          sizeBytes: totalSize,
+          writable: false,
+          dirty: false,
+          opfsKey: `fmtowns-cdrom-${cueFile.name}`,
+        });
+        this.hasMountedMedia = true;
+        this.currentMediaName = cueFile.name;
+        this.pacer.resetClock();
+        this.syncEmptyStateOverlay();
+        if (!swap) {
+          await this.syncServerOpfsFirmware("fmtowns");
+        }
+        this.forwardServerConfig(buildFmTownsServerConfigPayload(this.fmtownsConfig));
+        this.syncServerDisplayCalibration();
+        if (this.running) {
+          void this.audio.resume();
+        }
+        this.toolbarEl.update({ mediaName: cueFile.name, serverConnected: true });
+        this.toast.show(
+          `${swap ? "Swapped" : "Mounted"} FM Towns CD-ROM '${cueFile.name}' on Local Server (${res.tracksMounted} track${res.tracksMounted === 1 ? "" : "s"} · ${(res.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          "info",
+          3600,
+        );
+        await this.refreshStoragePanel();
+      } catch (err) {
+        this.toast.show(
+          `Local Server FM Towns .cue mount failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          6500,
+        );
+      }
       return;
     }
 
-    const totalSize =
-      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     if (!swap) {
       await this.flushCtrl.flushNow("eject");
       this.locks.release(this.currentMediaKey);
@@ -7286,17 +7548,55 @@ export class WasmulatorApp {
       );
     }
 
+    const totalSize =
+      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     if (this.serverConnected && this.serverCore) {
-      this.toast.show(
-        `Multi-track Mega-CD .cue '${cueFile.name}' requires companion track files on disk in Local Server mode — boot it from the Local Server Library (--roms-dir) or drop a single-file .chd/.iso.`,
-        "warn",
-        6500,
-      );
+      try {
+        this.syncServerCanvases("mcd");
+        const res = await this.serverCore.mountCueBundle(
+          cueText,
+          matchRes.matched.map((m) => ({ name: m.trackName, file: m.file })),
+          { systemSlug: "mcd", slotId: MCD_MEDIA_SLOT.DISC, swap },
+        );
+        this.serverSystemLoaded = true;
+        this.currentFile = cueFile;
+        this.mountedSlots.set(MCD_MEDIA_SLOT.DISC, {
+          slotId: MCD_MEDIA_SLOT.DISC,
+          name: cueFile.name,
+          sizeBytes: totalSize,
+          writable: false,
+          dirty: false,
+          opfsKey: `mcd-disc-${cueFile.name}`,
+        });
+        this.hasMountedMedia = true;
+        this.currentMediaName = cueFile.name;
+        this.pacer.resetClock();
+        this.syncEmptyStateOverlay();
+        if (!swap) {
+          await this.syncServerOpfsFirmware("mcd");
+        }
+        this.forwardServerConfig(buildMcdServerConfigPayload(this.mcdConfig));
+        this.syncServerDisplayCalibration();
+        if (this.running) {
+          void this.audio.resume();
+        }
+        this.toolbarEl.update({ mediaName: cueFile.name, serverConnected: true });
+        this.toast.show(
+          `${swap ? "Swapped" : "Mounted"} Mega-CD disc '${cueFile.name}' on Local Server (${res.tracksMounted} track${res.tracksMounted === 1 ? "" : "s"} · ${(res.totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+          "info",
+          3600,
+        );
+        await this.refreshStoragePanel();
+      } catch (err) {
+        this.toast.show(
+          `Local Server Mega-CD .cue mount failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+          6500,
+        );
+      }
       return;
     }
 
-    const totalSize =
-      cueFile.size + matchRes.matched.reduce((acc, m) => acc + m.file.size, 0);
     if (!swap) {
       await this.flushCtrl.flushNow("eject");
       this.locks.release(this.currentMediaKey);
@@ -7936,6 +8236,15 @@ export class WasmulatorApp {
     await this.loadCalibrationForSystem(descriptor.slug);
     if (descriptor.slug === "psp") {
       await this.ms0.acquireLock();
+    }
+    const nextGlobalLockKey = getGlobalSystemSaveLockKey(descriptor.slug);
+    if (this.activeGlobalSaveLockKey && this.activeGlobalSaveLockKey !== nextGlobalLockKey) {
+      this.locks.release(this.activeGlobalSaveLockKey);
+      this.activeGlobalSaveLockKey = null;
+    }
+    if (nextGlobalLockKey) {
+      this.activeGlobalSaveLockKey = nextGlobalLockKey;
+      await this.acquireSaveLock(nextGlobalLockKey);
     }
     this.syncVmuBezelVisibility();
     this.workerClient?.setCalibration(this.calibration);
@@ -9122,7 +9431,7 @@ export class WasmulatorApp {
   }
 
   private forwardServerConfig(
-    patch: Record<string, unknown> &
+    rawPatch: Record<string, unknown> &
       N64ServerConfigPatch &
       DcServerConfigPatch &
       SaturnServerConfigPatch &
@@ -9134,6 +9443,8 @@ export class WasmulatorApp {
       McdServerConfigPatch,
   ): void {
     if (!this.serverConnected || !this.serverCore) return;
+    const patch = sanitizeLocalServerConfigPatch(rawPatch);
+    if (Object.keys(patch).length === 0) return;
     void this.serverCore.setConfig(patch).catch((err) => {
       this.toast.show(
         `Local Server config update failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -9381,6 +9692,12 @@ export class WasmulatorApp {
     this.ms0.dispose();
     this.x68kCow.dispose();
     this.pc98Cow.dispose();
+    this.dosCow.dispose();
+    this.fmtownsCow.dispose();
+    if (this.activeGlobalSaveLockKey) {
+      this.locks.release(this.activeGlobalSaveLockKey);
+      this.activeGlobalSaveLockKey = null;
+    }
     this.flushCtrl.dispose();
     this.locks.dispose();
     this.audio.dispose();

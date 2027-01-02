@@ -24,6 +24,7 @@ import {
   parseCheatCode,
 } from "../src/abi/cheats.js";
 import {
+  BUTTON_BITS,
   createEmptyInputFrame,
   INPUT_FRAME_BYTES,
   isMatrixKeyPressedInFrame,
@@ -33,7 +34,11 @@ import {
   unpackInputFrame,
   type InputFrame,
 } from "../src/abi/input-frame.js";
-import { createSystemDescriptor, MockCore } from "../src/abi/mock-core.js";
+import {
+  createSystemDescriptor,
+  fmtownsProfileDisplayName,
+  MockCore,
+} from "../src/abi/mock-core.js";
 import {
   decodeWmlt,
   decodeWmov,
@@ -121,13 +126,16 @@ import {
   createCalibrationForSystem,
   describeDosDisplayMode,
   describeFmTownsDisplayMode,
+  describeFramePresentation,
   describeMcdDisplayMode,
   FMTOWNS_SCANLINE_15KHZ_PARAMS,
   FMTOWNS_SCANLINE_31KHZ_PARAMS,
+  resolveLogicalDisplaySize,
   resolveMcdNativeFps,
 } from "../src/renderer/calibration.js";
 import {
   LocalServerCore,
+  SERVER_INLINE_MEDIA_LIMIT_BYTES,
   type ServerWebSocketLike,
 } from "../src/server/local-server-core.js";
 import {
@@ -182,12 +190,15 @@ import {
   createInitialFmTownsCmosSlotEntry,
   createInitialMcdBramSlotEntries,
   DOS_CONFIG_STORAGE_KEY,
+  FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_CONFIG_STORAGE_KEY,
   fmtownsCmosFilename,
   formatDosCowStatsSummary,
   formatFmTownsCowStatsSummary,
+  getGlobalSystemSaveLockKey,
   getKeyboardCaptureReleaseHint,
   isDedicatedSaveNamespaceMediaSlot,
+  MCD_BRAM_LOCK_KEY,
   MCD_CONFIG_STORAGE_KEY,
   mcdCartBramFilename,
   mcdInternalBramFilename,
@@ -195,8 +206,10 @@ import {
   resolveDosRuntimeConfig,
   resolveFmTownsRuntimeConfig,
   resolveGlobalShortcut,
+  resolveLocalServerDiscSwapSlot,
   resolveMcdRuntimeConfig,
   resolveSystemCalibrationConfig,
+  sanitizeLocalServerConfigPatch,
   shouldAllowPinningMediaFile,
   shouldFlushMediaSlotInBatteryPass,
   shouldHardResetOnMediaMount,
@@ -235,6 +248,8 @@ import {
 } from "../src/worker/mcd-control.js";
 import { shouldOpenPinnedBlockDeviceWritable } from "../src/worker/pc98-control.js";
 import { matchCueTrackFiles } from "../src/worker/saturn-control.js";
+import { EmulatorWorkerClient } from "../src/worker/worker-client.js";
+import type { WorkerToMainMessage } from "../src/worker/protocol.js";
 
 const WEB_ROOT = resolve(process.cwd());
 
@@ -1706,28 +1721,28 @@ test("LocalServerCore forwards Phase 19 config payloads & BYO firmware for dos, 
     profile: "pc386dx",
     ramMb: 16,
     cgaComposite: true,
-    useWasmJit: false,
+    useWasmJit: true,
   });
   assert.deepEqual(dosPayload, {
     dosProfile: "pc386dx",
     dosRamMb: 16,
     dosCgaComposite: true,
-    useWasmJit: false,
   });
+  assert.equal("useWasmJit" in dosPayload, false);
   await server.setConfig(dosPayload);
 
   const fmPayload = buildFmTownsServerConfigPayload({
     profile: "fmtowns33",
     ramMb: 16,
     scanlineMode: "15khz",
-    useWasmJit: false,
+    useWasmJit: true,
   });
   assert.deepEqual(fmPayload, {
     fmtownsProfile: "fmtowns33",
     fmtownsRamMb: 16,
     fmtownsScanlineMode: "15khz",
-    useWasmJit: false,
   });
+  assert.equal("useWasmJit" in fmPayload, false);
   await server.setConfig(fmPayload);
 
   const mcdPayload = buildMcdServerConfigPayload({
@@ -1760,4 +1775,661 @@ test("LocalServerCore forwards Phase 19 config payloads & BYO firmware for dos, 
   );
 
   server.disconnect("done");
+});
+
+// ============================================================================
+// 13. Phase 19 Real-Hardware QA Regression Tests (WH-02..WH-17, MCD-06, FMT-22)
+// ============================================================================
+
+test("WH-02 + MCD-06: createFormattedMcdBram emits exact 64-byte Sega Mega-CD BRAM footer for 8 KiB & 128 KiB", () => {
+  const asciiBytes = (s: string): number[] => Array.from(s, (c) => c.charCodeAt(0));
+  const expectedHeader = [...asciiBytes("___________"), 0x00, 0x00, 0x00, 0x00, 0x40];
+  const expectedMagicA = [...asciiBytes("SEGA_CD_ROM"), 0x00, 0x01, 0x00, 0x00, 0x00];
+  const expectedMagicB = asciiBytes("RAM_CARTRIDGE___");
+
+  for (const [byteLen, freeBlocks] of [
+    [MCD_BRAM_INT_SIZE_BYTES, 0x007f],
+    [MCD_BRAM_CART_SIZE_BYTES, 0x07ff],
+  ] as const) {
+    const bram = createFormattedMcdBram(byteLen);
+    assert.equal(bram.byteLength, byteLen);
+
+    // All bytes preceding the 64-byte footer must be zeroed
+    const footerOff = byteLen - 64;
+    for (let i = 0; i < footerOff; i++) {
+      assert.equal(bram[i], 0, `expected zero byte at offset ${i} for ${byteLen}B BRAM`);
+    }
+
+    const footer = bram.subarray(footerOff, byteLen);
+    assert.equal(footer.byteLength, 64);
+
+    // +0x00..+0x10: "___________\0\0\0\0\x40"
+    assert.deepEqual(Array.from(footer.subarray(0x00, 0x10)), expectedHeader);
+
+    // +0x10..+0x18: 4x 16-bit big-endian copies of freeBlocks = (byteLen / 64) - 1
+    const hi = (freeBlocks >>> 8) & 0xff;
+    const lo = freeBlocks & 0xff;
+    assert.deepEqual(Array.from(footer.subarray(0x10, 0x18)), [hi, lo, hi, lo, hi, lo, hi, lo]);
+
+    // +0x18..+0x20: 4x 16-bit big-endian copies of fileCount = 0
+    assert.deepEqual(Array.from(footer.subarray(0x18, 0x20)), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // +0x20..+0x30: "SEGA_CD_ROM\x00\x01\x00\x00\x00"
+    assert.deepEqual(Array.from(footer.subarray(0x20, 0x30)), expectedMagicA);
+
+    // +0x30..+0x40: "RAM_CARTRIDGE___"
+    assert.deepEqual(Array.from(footer.subarray(0x30, 0x40)), expectedMagicB);
+  }
+});
+
+test("WH-04c/d: WasmHybridCore.importCowOverlay syncs rewind reset & worker/client sync rewindStats on Phase 19 config updates", () => {
+  // WH-04c: WasmHybridCore::importCowOverlay calls syncRewindFramesAfterReset()
+  let rewindMemBytes = 4096;
+  const { bridge, memory } = createMinimalWasmBridge("dos", {
+    rewind_memory_bytes: () => rewindMemBytes,
+    import_cow_overlay: () => {
+      rewindMemBytes = 0;
+    },
+  });
+  const hybrid = new WasmHybridCore("dos", memory, bridge);
+  hybrid.setRewindConfig(true, 64, 1);
+  const inputBuf = packToNewBuf(createEmptyInputFrame());
+  hybrid.runFrame(inputBuf);
+  hybrid.runFrame(inputBuf);
+  assert.ok(hybrid.getRewindStats().bufferedFrames > 0);
+
+  hybrid.importCowOverlay(DOS_MEDIA_SLOT.HDD_C, new Uint8Array([0x57, 0x43, 0x4f, 0x56]));
+  assert.equal(
+    hybrid.getRewindStats().bufferedFrames,
+    0,
+    "importCowOverlay must zero rewindBufferedFrames when WASM clears rewind",
+  );
+
+  // WH-04d: EmulatorWorkerClient syncs rewindStats on dos/fmtowns/mcd config updates
+  const fakeWorker = {
+    onmessage: null as ((ev: MessageEvent<WorkerToMainMessage>) => void) | null,
+    onerror: null as ((ev: ErrorEvent) => void) | null,
+    postMessage(_msg: unknown): void {},
+    terminate(): void {},
+  };
+  const receivedRewindUpdates: Array<{ source: string; frames: number }> = [];
+  const client = new EmulatorWorkerClient(
+    {
+      onReady() {},
+      onFrame() {},
+      onShaderResult() {},
+      onOpfsLockError() {},
+      onNotice() {},
+      onDosConfigUpdated(ev) {
+        receivedRewindUpdates.push({
+          source: "dos-config",
+          frames: ev.rewindStats?.bufferedFrames ?? -1,
+        });
+      },
+      onFmTownsConfigUpdated(ev) {
+        receivedRewindUpdates.push({
+          source: "fmtowns-config",
+          frames: ev.rewindStats?.bufferedFrames ?? -1,
+        });
+      },
+      onMcdConfigUpdated(ev) {
+        receivedRewindUpdates.push({
+          source: "mcd-config",
+          frames: ev.rewindStats?.bufferedFrames ?? -1,
+        });
+      },
+      onMcdRegionUpdated(ev) {
+        receivedRewindUpdates.push({
+          source: "mcd-region",
+          frames: ev.rewindStats?.bufferedFrames ?? -1,
+        });
+      },
+      onMcdBramCartUpdated(ev) {
+        receivedRewindUpdates.push({
+          source: "mcd-bram-cart",
+          frames: ev.rewindStats?.bufferedFrames ?? -1,
+        });
+      },
+      onRewindStatsUpdated(stats) {
+        receivedRewindUpdates.push({
+          source: "global-rewind",
+          frames: stats.bufferedFrames,
+        });
+      },
+    },
+    fakeWorker as unknown as Worker,
+  );
+
+  const emit = (data: WorkerToMainMessage): void => {
+    fakeWorker.onmessage?.({ data } as MessageEvent<WorkerToMainMessage>);
+  };
+  const zeroStats = {
+    enabled: true,
+    usedBytes: 0,
+    maxBytes: 64 * 1024 * 1024,
+    bufferedFrames: 0,
+    stride: 6,
+  };
+
+  emit({
+    type: "dos-config-updated",
+    config: DEFAULT_DOS_RUNTIME_CONFIG,
+    displayName: "IBM PC 386DX (MS-DOS)",
+    nativeFpsNum: 70086,
+    nativeFpsDen: 1000,
+    recommendedRewindStride: 6,
+    rewindStats: zeroStats,
+  });
+  emit({
+    type: "fmtowns-config-updated",
+    config: DEFAULT_FMTOWNS_RUNTIME_CONFIG,
+    displayName: "FM Towns II (33 MHz 386DX)",
+    nativeFpsNum: 60,
+    nativeFpsDen: 1,
+    recommendedRewindStride: 8,
+    rewindStats: { ...zeroStats, stride: 8 },
+  });
+  emit({
+    type: "mcd-config-updated",
+    config: DEFAULT_MCD_RUNTIME_CONFIG,
+    nativeFpsNum: MCD_NTSC_FPS.num,
+    nativeFpsDen: MCD_NTSC_FPS.den,
+    recommendedRewindStride: 2,
+    rewindStats: { ...zeroStats, stride: 2 },
+  });
+  emit({
+    type: "mcd-region-updated",
+    region: "eu",
+    nativeFpsNum: MCD_PAL_FPS.num,
+    nativeFpsDen: MCD_PAL_FPS.den,
+    rewindStats: { ...zeroStats, stride: 2 },
+  });
+  emit({
+    type: "mcd-pad-mode-updated",
+    mode: "3button",
+    rewindStats: { ...zeroStats, bufferedFrames: 5, stride: 2 },
+  });
+  emit({
+    type: "mcd-video-options-updated",
+    options: { deinterlace: "bob", compositeBlend: true },
+    rewindStats: { ...zeroStats, bufferedFrames: 5, stride: 2 },
+  });
+  emit({
+    type: "mcd-bram-cart-updated",
+    enabled: false,
+    recommendedRewindStride: 1,
+    rewindStats: { ...zeroStats, bufferedFrames: 0, stride: 1 },
+  });
+
+  assert.equal(client.getLastRewindStats()?.bufferedFrames, 0);
+  assert.equal(client.getLastRewindStats()?.stride, 1);
+  assert.ok(receivedRewindUpdates.some((e) => e.source === "dos-config" && e.frames === 0));
+  assert.ok(receivedRewindUpdates.some((e) => e.source === "fmtowns-config" && e.frames === 0));
+  assert.ok(receivedRewindUpdates.some((e) => e.source === "mcd-config" && e.frames === 0));
+  assert.ok(receivedRewindUpdates.some((e) => e.source === "mcd-region" && e.frames === 0));
+  assert.ok(receivedRewindUpdates.some((e) => e.source === "mcd-bram-cart" && e.frames === 0));
+  assert.equal(
+    receivedRewindUpdates.filter((e) => e.source === "global-rewind").length,
+    7,
+  );
+  client.dispose();
+});
+
+test("WH-05: multi-disc .cue+.bin swap invokes swap_cue_manifest without hard-resetting rewind, falling back to load_cue_manifest if absent", () => {
+  const cueText = 'FILE "disc2.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n';
+  const trackData = new Uint8Array(2352);
+
+  for (const [slug, mountFn] of [
+    ["dos", mountDosCueBundle],
+    ["fmtowns", mountFmTownsCueBundle],
+    ["mcd", mountMcdCueBundle],
+  ] as const) {
+    // 1. Bridge WITH swap_cue_manifest: swap=true calls swap_cue_manifest (preserving rewind)
+    let rewindMem = 4096;
+    const { bridge: swapBridge, memory: swapMem, calls: swapCalls } = createMinimalWasmBridge(
+      slug,
+      {
+        rewind_memory_bytes: () => rewindMem,
+        swap_cue_manifest: (text: string) => {
+          swapCalls.push({ method: "swap_cue_manifest", args: [text] });
+        },
+      },
+    );
+    const hybridSwap = new WasmHybridCore(slug, swapMem, swapBridge);
+    hybridSwap.setRewindConfig(true, 64, 1);
+    hybridSwap.runFrame(packToNewBuf(createEmptyInputFrame()));
+    assert.ok(hybridSwap.getRewindStats().bufferedFrames > 0);
+
+    const swapRes = mountFn(hybridSwap, "disc2.cue", cueText, [{ name: "disc2.bin", bytes: trackData }], true);
+    assert.equal(swapRes.ok, true);
+    assert.ok(
+      swapCalls.some((c) => c.method === "swap_cue_manifest" && c.args[0] === cueText),
+      `${slug}: swap=true must invoke swap_cue_manifest`,
+    );
+    assert.ok(
+      !swapCalls.some((c) => c.method === "load_cue_manifest"),
+      `${slug}: swap=true must NOT invoke load_cue_manifest when swap_cue_manifest exists`,
+    );
+    assert.ok(
+      hybridSwap.getRewindStats().bufferedFrames > 0,
+      `${slug}: hot-swap via swap_cue_manifest must preserve rewind buffer`,
+    );
+
+    // 2. Bridge WITHOUT swap_cue_manifest: swap=true cleanly falls back to load_cue_manifest
+    const { bridge: legacyBridge, memory: legacyMem, calls: legacyCalls } =
+      createMinimalWasmBridge(slug);
+    const hybridLegacy = new WasmHybridCore(slug, legacyMem, legacyBridge);
+    const legacyRes = mountFn(
+      hybridLegacy,
+      "disc2.cue",
+      cueText,
+      [{ name: "disc2.bin", bytes: trackData }],
+      true,
+    );
+    assert.equal(legacyRes.ok, true);
+    assert.ok(
+      legacyCalls.some((c) => c.method === "load_cue_manifest" && c.args[0] === cueText),
+      `${slug}: must fall back to load_cue_manifest when swap_cue_manifest is absent`,
+    );
+
+    // 3. MockCore swap increments disc swap count without resetting state
+    const mock = new MockCore(slug);
+    const mockSwapRes = mountFn(mock, "disc2.cue", cueText, [{ name: "disc2.bin", bytes: trackData }], true);
+    assert.equal(mockSwapRes.ok, true);
+    if (slug === "dos") assert.equal(mock.getDosDiscSwapCount(), 1);
+    if (slug === "fmtowns") assert.equal(mock.getFmTownsDiscSwapCount(), 1);
+    if (slug === "mcd") assert.equal(mock.getMcdDiscSwapCount(), 1);
+    mock.dispose();
+  }
+});
+
+test("WH-06: multi-tab BroadcastChannel locks (mcd-bram, fmtowns-cmos) force Read-Only mode across different titles", async () => {
+  assert.equal(MCD_BRAM_LOCK_KEY, "mcd-bram");
+  assert.equal(FMTOWNS_CMOS_LOCK_KEY, "fmtowns-cmos");
+  assert.equal(getGlobalSystemSaveLockKey("mcd"), "mcd-bram");
+  assert.equal(getGlobalSystemSaveLockKey("fmtowns"), "fmtowns-cmos");
+  assert.equal(getGlobalSystemSaveLockKey("dos"), null);
+
+  for (const [slug, titleA, titleB, expectedGlobalKey] of [
+    ["mcd", "mcd-SonicCD.chd", "mcd-Lunar.chd", "mcd-bram"],
+    ["fmtowns", "fmtowns-ZakMcKracken.iso", "fmtowns-TatsujinOh.iso", "fmtowns-cmos"],
+  ] as const) {
+    const { chA, chB } = createMockBroadcastChannelPair();
+    const tabA = new OpfsLockManager(() => chA, `${slug}-tab-a`);
+    const tabB = new OpfsLockManager(() => chB, `${slug}-tab-b`);
+
+    // Tab A opens Title A and acquires both per-disc key and global BRAM/CMOS lock
+    const globalKey = getGlobalSystemSaveLockKey(slug)!;
+    assert.equal(globalKey, expectedGlobalKey);
+    assert.equal((await tabA.acquire(globalKey, 20)).status, "owned");
+    assert.equal((await tabA.acquire(titleA, 20)).status, "owned");
+
+    // Tab B opens a DIFFERENT Title B: per-disc key succeeds, but global BRAM/CMOS lock conflicts!
+    const tabBGlobal = await tabB.acquire(globalKey, 20);
+    assert.equal(tabBGlobal.status, "read-only-conflict");
+    const tabBDisc = await tabB.acquire(titleB, 20);
+    assert.equal(tabBDisc.status, "owned");
+
+    // Even after acquiring per-disc lock for Title B, Tab B MUST remain in Read-Only Conflict mode
+    assert.equal(tabB.isReadOnly(globalKey), true);
+    assert.equal(tabB.hasAnyConflict(), true);
+    assert.equal(tabB.getFirstConflict()?.resourceKey, globalKey);
+
+    // When Tab A switches away / disposes and releases globalKey, Tab B can reclaim it
+    tabA.release(globalKey);
+    const reclaimed = await tabB.acquire(globalKey, 20);
+    assert.equal(reclaimed.status, "owned");
+    assert.equal(tabB.hasAnyConflict(), false);
+
+    tabA.dispose();
+    tabB.dispose();
+  }
+});
+
+test("WH-08: detectSystemFromMedia inspects ISO9660 PVD before raw 2352-byte CD sync PSX fallback", () => {
+  const makeRaw2352CdImage = (
+    pvdSectorByteOffset: 16 | 24,
+    systemId: string,
+    volumeId = "",
+  ): Uint8Array => {
+    const buf = new Uint8Array(17 * 2352);
+    // Standard 12-byte CD-ROM raw sync header (00 FF*10 00) at sector 0
+    buf[0] = 0x00;
+    for (let i = 1; i <= 10; i++) buf[i] = 0xff;
+    buf[11] = 0x00;
+    // ISO9660 Primary Volume Descriptor at LBA 16
+    const pvd = 16 * 2352 + pvdSectorByteOffset;
+    buf[pvd] = 0x01;
+    for (let i = 0; i < 5; i++) buf[pvd + 1 + i] = "CD001".charCodeAt(i);
+    for (let i = 0; i < systemId.length; i++) buf[pvd + 8 + i] = systemId.charCodeAt(i);
+    for (let i = 0; i < volumeId.length; i++) buf[pvd + 40 + i] = volumeId.charCodeAt(i);
+    return buf;
+  };
+
+  // Raw 2352-byte Mode 1 (16*2352 + 16) FM Towns .bin image
+  assert.equal(
+    detectSystemFromMedia("track01.bin", makeRaw2352CdImage(16, "FM TOWNS")),
+    "fmtowns",
+  );
+  // Raw 2352-byte Mode 2 Form 1 (16*2352 + 24) FM Towns .bin image via Volume ID
+  assert.equal(
+    detectSystemFromMedia("disc.bin", makeRaw2352CdImage(24, "", "FM-TOWNS GAME")),
+    "fmtowns",
+  );
+  // Raw 2352-byte PVD-only Mega-CD / Sega CD .bin images (without sector-0 IP.BIN header)
+  assert.equal(
+    detectSystemFromMedia("track01.bin", makeRaw2352CdImage(16, "SEGA MEGA-CD")),
+    "mcd",
+  );
+  assert.equal(
+    detectSystemFromMedia("track01.bin", makeRaw2352CdImage(24, "SEGA CD")),
+    "mcd",
+  );
+  // Raw 2352-byte Saturn & PSP PVD images also beat generic PSX fallback
+  assert.equal(
+    detectSystemFromMedia("track01.bin", makeRaw2352CdImage(16, "SEGA SEGASATURN")),
+    "saturn",
+  );
+  assert.equal(
+    detectSystemFromMedia("track01.bin", makeRaw2352CdImage(16, "PSP GAME")),
+    "psp",
+  );
+  // Unidentified raw 2352-byte CD sync image still falls back cleanly to PSX
+  const genericRawCd = new Uint8Array(2352);
+  genericRawCd[0] = 0x00;
+  for (let i = 1; i <= 10; i++) genericRawCd[i] = 0xff;
+  genericRawCd[11] = 0x00;
+  assert.equal(detectSystemFromMedia("track01.bin", genericRawCd), "psx");
+});
+
+test("WH-10: FM Towns W3C Gamepad L1/LB triggers Z ONLY (clears BUTTON_BITS.L) and R1/RB triggers R (C) ONLY", () => {
+  const fmDesc = createSystemDescriptor("fmtowns");
+  const mgr = new InputManager(fmDesc);
+  const makeGamepad = (pressedIndices: number[]): Gamepad => {
+    const buttons = Array.from({ length: 16 }, (_, idx) => ({
+      pressed: pressedIndices.includes(idx),
+      touched: pressedIndices.includes(idx),
+      value: pressedIndices.includes(idx) ? 1 : 0,
+    }));
+    return {
+      id: "Standard W3C Gamepad",
+      index: 0,
+      connected: true,
+      timestamp: 0,
+      mapping: "standard",
+      axes: [0, 0, 0, 0],
+      buttons,
+    } as unknown as Gamepad;
+  };
+
+  // L1/LB (buttons[4]) must set BUTTON_BITS.Z ONLY and clear BUTTON_BITS.L so C is never fired
+  const l1State = unpackInputFrame(mgr.samplePacked([makeGamepad([4])]));
+  const l1Mask = l1State.padButtons[0]!;
+  assert.equal((l1Mask & BUTTON_BITS.Z) !== 0, true, "L1/LB must assert Z on FM Towns");
+  assert.equal((l1Mask & BUTTON_BITS.L) !== 0, false, "L1/LB must clear L bit on FM Towns");
+  assert.equal((l1Mask & BUTTON_BITS.R) !== 0, false, "L1/LB must not assert R bit on FM Towns");
+
+  // R1/RB (buttons[5]) must set BUTTON_BITS.R (C) ONLY and never assert Z or L
+  const r1State = unpackInputFrame(mgr.samplePacked([makeGamepad([5])]));
+  const r1Mask = r1State.padButtons[0]!;
+  assert.equal((r1Mask & BUTTON_BITS.R) !== 0, true, "R1/RB must assert R (C) on FM Towns");
+  assert.equal((r1Mask & BUTTON_BITS.Z) !== 0, false, "R1/RB must not assert Z on FM Towns");
+  assert.equal((r1Mask & BUTTON_BITS.L) !== 0, false, "R1/RB must not assert L on FM Towns");
+});
+
+test("WH-16: MCD_DISPLAY_MAX_HEIGHT === 480 and resolveLogicalDisplaySize preserves progressive DOS/FM Towns while keeping PAL 480i MCD & legacy consoles", () => {
+  assert.equal(MCD_DISPLAY_MAX_HEIGHT, 480);
+  assert.equal(createSystemDescriptor("mcd").displays[0]!.maxHeight, 480);
+
+  // Progressive DOS Mode X (320x400 / 320x480) must NOT be halved
+  const dos320x400 = resolveLogicalDisplaySize(320, 400, {
+    systemSlug: "dos",
+    interlacedField: "progressive",
+  });
+  assert.equal(dos320x400.logicalWidth, 320);
+  assert.equal(dos320x400.logicalHeight, 400);
+  assert.equal(dos320x400.isInterlacedHeight, false);
+
+  const dos320x480 = resolveLogicalDisplaySize(320, 480, {
+    systemSlug: "dos",
+    interlacedField: "progressive",
+  });
+  assert.equal(dos320x480.logicalWidth, 320);
+  assert.equal(dos320x480.logicalHeight, 480);
+  assert.equal(dos320x480.isInterlacedHeight, false);
+
+  const dosCal11 = createCalibrationForSystem("dos", { parMode: "1:1" });
+  const dosVp11 = computeDisplayViewport(1000, 1000, 320, 400, dosCal11, "progressive");
+  assert.ok(
+    Math.abs(dosVp11.width / dosVp11.height - 320 / 400) < 0.02,
+    "DOS 320x400 under 1:1 PAR must preserve 320:400 aspect (not halved to 320:200)",
+  );
+  const dosVpInt = computeDisplayViewport(
+    960,
+    960,
+    320,
+    400,
+    { ...dosCal11, integerScale: true },
+    "progressive",
+  );
+  assert.equal(dosVpInt.height, 800, "DOS 320x400 integer scale 2x height must be 800 (not 4x 200)");
+
+  // Progressive FM Towns 512x240 and 512x480 must NOT be halved horizontally or vertically
+  const fm512x240 = resolveLogicalDisplaySize(512, 240, {
+    systemSlug: "fmtowns",
+    interlacedField: "progressive",
+  });
+  assert.equal(fm512x240.logicalWidth, 512);
+  assert.equal(fm512x240.logicalHeight, 240);
+  assert.equal(fm512x240.isHiRes, false);
+  assert.equal(fm512x240.isInterlacedHeight, false);
+
+  const fm512x480 = resolveLogicalDisplaySize(512, 480, {
+    systemSlug: "fmtowns",
+    interlacedField: "progressive",
+  });
+  assert.equal(fm512x480.logicalWidth, 512);
+  assert.equal(fm512x480.logicalHeight, 480);
+  assert.equal(fm512x480.isHiRes, false);
+  assert.equal(fm512x480.isInterlacedHeight, false);
+
+  const fmCal11 = createCalibrationForSystem("fmtowns", { parMode: "1:1" });
+  const fmVp512x480 = computeDisplayViewport(1024, 960, 512, 480, fmCal11, "progressive");
+  assert.ok(
+    Math.abs(fmVp512x480.width / fmVp512x480.height - 512 / 480) < 0.02,
+    "FM Towns 512x480 under 1:1 PAR must preserve 512:480 aspect",
+  );
+
+  // Explicit progressive without slug also avoids halving 320x400
+  const genericProg = resolveLogicalDisplaySize(320, 400, { interlacedField: "progressive" });
+  assert.equal(genericProg.logicalHeight, 400);
+  assert.equal(genericProg.isInterlacedHeight, false);
+
+  // PAL Mega-CD 480i (320x480 interlaced) resolves cleanly to 320x240 logical interlaced
+  const mcd480i = describeFramePresentation(
+    {
+      displayId: 0,
+      width: 320,
+      height: 480,
+      strideBytes: 320 * 4,
+      format: "rgba8888",
+      pixels: new Uint8Array(0),
+      interlacedField: "odd",
+    },
+    "mcd",
+  );
+  assert.equal(mcd480i.logicalWidth, 320);
+  assert.equal(mcd480i.logicalHeight, 240);
+  assert.equal(mcd480i.isInterlaced, true);
+  assert.equal(describeMcdDisplayMode(320, 480, { region: "eu", deinterlace: "weave" }).interlaced, true);
+
+  // Saved OPFS calibration without systemSlug still gets systemSlug stamped by resolveSystemCalibrationConfig
+  const resolvedDos = resolveSystemCalibrationConfig(
+    "dos",
+    { parMode: "1:1", overscanCrop: false, integerScale: false },
+    {
+      snesConfig: DEFAULT_SNES_RUNTIME_CONFIG,
+      ndsConfig: DEFAULT_NDS_RUNTIME_CONFIG,
+      pspConfig: DEFAULT_PSP_RUNTIME_CONFIG,
+      gbConfig: DEFAULT_GB_RUNTIME_CONFIG,
+      psxConfig: DEFAULT_PSX_RUNTIME_CONFIG,
+      mdConfig: DEFAULT_MD_RUNTIME_CONFIG,
+      n64Config: DEFAULT_N64_RUNTIME_CONFIG,
+      dcConfig: DEFAULT_DC_RUNTIME_CONFIG,
+      saturnConfig: DEFAULT_SATURN_RUNTIME_CONFIG,
+      cpsConfig: DEFAULT_CPS_RUNTIME_CONFIG,
+      mcdConfig: DEFAULT_MCD_RUNTIME_CONFIG,
+    },
+  );
+  assert.equal(resolvedDos.systemSlug, "dos");
+});
+
+test("WH-11b + WH-13a + WH-15 + WH-17: LocalServerCore disc swap, mountCueBundle, useWasmJit isolation & AppShell wiring", async () => {
+  // WH-11b: disc-swap slot mapping & mountDragFile routing
+  assert.equal(resolveLocalServerDiscSwapSlot("dos"), DOS_MEDIA_SLOT.CDROM);
+  assert.equal(resolveLocalServerDiscSwapSlot("fmtowns"), FMTOWNS_MEDIA_SLOT.CDROM);
+  assert.equal(resolveLocalServerDiscSwapSlot("mcd"), MCD_MEDIA_SLOT.DISC);
+
+  // WH-13a: sanitizeLocalServerConfigPatch strips browser-only useWasmJit
+  assert.deepEqual(
+    sanitizeLocalServerConfigPatch({
+      dosProfile: "pc386dx",
+      dosRamMb: 16,
+      useWasmJit: true,
+    }),
+    { dosProfile: "pc386dx", dosRamMb: 16 },
+  );
+  assert.deepEqual(sanitizeLocalServerConfigPatch({ useWasmJit: true }), {});
+
+  const socket = new FakeServerSocket();
+  const server = new LocalServerCore({
+    webSocketFactory: () => {
+      setTimeout(() => socket.open(), 0);
+      return socket;
+    },
+  });
+  await server.connect({ hostPort: "127.0.0.1:4123", token: "test-token" });
+
+  // WH-11b: swap single-file discs over LocalServerCore.mountDragFile for dos, fmtowns & mcd
+  const makeFakeFile = (name: string, bytes: Uint8Array) => ({
+    name,
+    size: bytes.byteLength,
+    async arrayBuffer(): Promise<ArrayBuffer> {
+      return new Uint8Array(bytes).buffer as ArrayBuffer;
+    },
+    slice(start?: number, end?: number) {
+      const sub = bytes.subarray(start ?? 0, end ?? bytes.byteLength);
+      return {
+        async arrayBuffer(): Promise<ArrayBuffer> {
+          return new Uint8Array(sub).buffer as ArrayBuffer;
+        },
+      };
+    },
+  });
+
+  for (const slug of ["dos", "fmtowns", "mcd"] as const) {
+    const slotId = resolveLocalServerDiscSwapSlot(slug);
+    const mode = await server.mountDragFile(
+      slotId,
+      makeFakeFile(`${slug}_disc2.iso`, new Uint8Array(2048)),
+      slug,
+    );
+    assert.equal(mode, "inline");
+  }
+
+  // WH-17: mountCueBundle stages tracks via cue-track + finalizes via cue-manifest
+  const cueText =
+    'FILE "track01.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "track02.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n';
+  const stagedRes = await server.mountCueBundle(
+    cueText,
+    [
+      { name: "track01.bin", bytes: new Uint8Array(2352).fill(0x11) },
+      { name: "track02.bin", file: makeFakeFile("track02.bin", new Uint8Array(2352).fill(0x22)) },
+    ],
+    { systemSlug: "mcd", slotId: MCD_MEDIA_SLOT.DISC, swap: true },
+  );
+  assert.equal(stagedRes.mode, "cue-track+cue-manifest");
+  assert.equal(stagedRes.tracksMounted, 2);
+  assert.equal(stagedRes.totalBytes, new TextEncoder().encode(cueText).byteLength + 2352 * 2);
+
+  const cueReqs = socket.sentControls.filter(
+    (c) =>
+      c.op === "mount_drag_media" &&
+      ((c.params as Record<string, unknown>)?.mode === "cue-track" ||
+        (c.params as Record<string, unknown>)?.mode === "cue-manifest"),
+  );
+  assert.equal(cueReqs.length, 3);
+  assert.equal((cueReqs[0]!.params as Record<string, unknown>).mode, "cue-track");
+  assert.equal((cueReqs[0]!.params as Record<string, unknown>).fileName, "track01.bin");
+  assert.equal((cueReqs[0]!.params as Record<string, unknown>).system, "mcd");
+  assert.equal((cueReqs[1]!.params as Record<string, unknown>).mode, "cue-track");
+  assert.equal((cueReqs[1]!.params as Record<string, unknown>).fileName, "track02.bin");
+  assert.equal((cueReqs[2]!.params as Record<string, unknown>).mode, "cue-manifest");
+  assert.equal((cueReqs[2]!.params as Record<string, unknown>).cueText, cueText);
+  assert.equal((cueReqs[2]!.params as Record<string, unknown>).swap, true);
+
+  // WH-17: optional single-RPC cue-bundle mode & >64 MiB track guard
+  const bundleRes = await server.mountCueBundle(
+    cueText,
+    [{ name: "track01.bin", bytes: new Uint8Array(2352) }],
+    { systemSlug: "fmtowns", slotId: FMTOWNS_MEDIA_SLOT.CDROM, useSingleBundleRpc: true },
+  );
+  assert.equal(bundleRes.mode, "cue-bundle");
+  assert.equal(bundleRes.tracksMounted, 1);
+
+  let oversizeErr = "";
+  try {
+    await server.mountCueBundle(cueText, [
+      { name: "huge.bin", bytes: new Uint8Array(SERVER_INLINE_MEDIA_LIMIT_BYTES + 1) },
+    ]);
+  } catch (err) {
+    oversizeErr = err instanceof Error ? err.message : String(err);
+  }
+  assert.ok(/64 MiB/.test(oversizeErr), "Expected >64 MiB cue track rejection error");
+
+  // Structural AppShell wiring verification (WH-06, WH-11b, WH-13a, WH-15, WH-17)
+  const appShellSrc = readFileSync(resolve(WEB_ROOT, "src/ui/app-shell.ts"), "utf8");
+  assert.ok(appShellSrc.includes("this.dosCow.dispose();"), "WH-15: AppShell.dispose disposes dosCow");
+  assert.ok(
+    appShellSrc.includes("this.fmtownsCow.dispose();"),
+    "WH-15: AppShell.dispose disposes fmtownsCow",
+  );
+  assert.ok(
+    appShellSrc.includes('resolveLocalServerDiscSwapSlot("dos")') &&
+      appShellSrc.includes('resolveLocalServerDiscSwapSlot("fmtowns")') &&
+      appShellSrc.includes('resolveLocalServerDiscSwapSlot("mcd")'),
+    "WH-11b: AppShell routes dos/fmtowns/mcd disc swaps to LocalServerCore.mountDragFile",
+  );
+  assert.ok(
+    appShellSrc.includes("this.serverCore.mountCueBundle("),
+    "WH-17: AppShell routes handle{Dos,FmTowns,Mcd}CueBundle to serverCore.mountCueBundle",
+  );
+  assert.ok(
+    appShellSrc.includes("sanitizeLocalServerConfigPatch("),
+    "WH-13a: AppShell strips browser-only useWasmJit before forwarding to Local Native Server",
+  );
+  assert.ok(
+    appShellSrc.includes("getGlobalSystemSaveLockKey("),
+    "WH-06: AppShell acquires global mcd-bram / fmtowns-cmos BroadcastChannel locks",
+  );
+
+  server.disconnect("done");
+});
+
+test("FMT-22: FmTowns33 display label accurately reports 33 MHz 386DX across MockCore & UI panels", () => {
+  assert.equal(fmtownsProfileDisplayName("fmtowns33"), "FM Towns II (33 MHz 386DX)");
+  assert.equal(createSystemDescriptor("fmtowns").displayName, "FM Towns II (33 MHz 386DX)");
+
+  const storagePanelSrc = readFileSync(
+    resolve(WEB_ROOT, "src/ui/components/wmul-storage-panel.ts"),
+    "utf8",
+  );
+  const displayPanelSrc = readFileSync(
+    resolve(WEB_ROOT, "src/ui/components/wmul-display-panel.ts"),
+    "utf8",
+  );
+  assert.equal(storagePanelSrc.includes("486DX"), false);
+  assert.equal(displayPanelSrc.includes("486DX"), false);
+  assert.ok(storagePanelSrc.includes("FM Towns II (33 MHz 386DX)"));
+  assert.ok(displayPanelSrc.includes("33 MHz 386DX"));
 });

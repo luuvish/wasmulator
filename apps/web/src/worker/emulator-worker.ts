@@ -1810,7 +1810,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         }
       }
       if (result.response) {
-        post(result.response);
+        if (result.response.type === "dos-config-updated") {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
         if (
           result.response.type === "dos-config-updated" ||
           result.response.type === "dos-wasm-jit-updated"
@@ -1910,7 +1914,13 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "mount-dos-cue": {
       if (!core) return;
       try {
-        const result = await mountDosCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        const result = await mountDosCueBundleAsync(
+          core,
+          msg.cueName,
+          msg.cueText,
+          msg.tracks,
+          Boolean(msg.swap),
+        );
         if (!result.ok) {
           post({
             type: result.supported ? "error" : "notice",
@@ -1972,7 +1982,11 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         }
       }
       if (result.response) {
-        post(result.response);
+        if (result.response.type === "fmtowns-config-updated") {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
         if (
           result.response.type === "fmtowns-config-updated" ||
           result.response.type === "fmtowns-wasm-jit-updated"
@@ -2072,7 +2086,13 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "mount-fmtowns-cue": {
       if (!core) return;
       try {
-        const result = await mountFmTownsCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        const result = await mountFmTownsCueBundleAsync(
+          core,
+          msg.cueName,
+          msg.cueText,
+          msg.tracks,
+          Boolean(msg.swap),
+        );
         if (!result.ok) {
           post({
             type: result.supported ? "error" : "notice",
@@ -2133,7 +2153,17 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         }
       }
       if (result.response) {
-        post(result.response);
+        if (
+          result.response.type === "mcd-config-updated" ||
+          result.response.type === "mcd-region-updated" ||
+          result.response.type === "mcd-pad-mode-updated" ||
+          result.response.type === "mcd-video-options-updated" ||
+          result.response.type === "mcd-bram-cart-updated"
+        ) {
+          post({ ...result.response, rewindStats: getRewindStats() });
+        } else {
+          post(result.response);
+        }
       }
       break;
     }
@@ -2209,7 +2239,13 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
     case "mount-mcd-cue": {
       if (!core) return;
       try {
-        const result = await mountMcdCueBundleAsync(core, msg.cueName, msg.cueText, msg.tracks);
+        const result = await mountMcdCueBundleAsync(
+          core,
+          msg.cueName,
+          msg.cueText,
+          msg.tracks,
+          Boolean(msg.swap),
+        );
         if (!result.ok) {
           post({
             type: result.supported ? "error" : "notice",

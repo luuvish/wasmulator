@@ -67,6 +67,18 @@ export const DEFAULT_SERVER_HOST_PORT = `127.0.0.1:${DEFAULT_SERVER_PORT}`;
 /** Inline drag-and-drop upload threshold (64 MiB). Larger files stream via BlockReadReq/Resp. */
 export const SERVER_INLINE_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
 
+export interface ServerCueTrackInput {
+  readonly name: string;
+  readonly bytes?: Uint8Array;
+  readonly file?: ServerDragFileLike;
+}
+
+export interface ServerCueMountResult {
+  readonly mode: "cue-track+cue-manifest" | "cue-bundle";
+  readonly tracksMounted: number;
+  readonly totalBytes: number;
+}
+
 export interface ServerPairingConfig {
   readonly host: string;
   readonly port: number;
@@ -785,6 +797,97 @@ export class LocalServerCore implements CoreInstance {
       sizeBytes: bytes.byteLength,
       dataBase64: encodeBase64(bytes),
     });
+  }
+
+  /**
+   * Mounts a multi-file `.cue` + companion track bundle on the Local Native Server via the
+   * `mount_drag_media` protocol:
+   * - Default (`useSingleBundleRpc !== true`): stages each track via `mode: "cue-track"` and
+   *   finalizes via `mode: "cue-manifest"` (avoiding a single oversized JSON frame).
+   * - Optional (`useSingleBundleRpc === true`): sends all tracks + cue text in a single
+   *   `mode: "cue-bundle"` RPC.
+   */
+  async mountCueBundle(
+    cueText: string,
+    tracks: readonly ServerCueTrackInput[],
+    options?: {
+      readonly systemSlug?: SystemSlug;
+      readonly slotId?: number;
+      readonly swap?: boolean;
+      readonly useSingleBundleRpc?: boolean;
+    },
+  ): Promise<ServerCueMountResult> {
+    if (tracks.length === 0) {
+      throw new Error("Cannot mount .cue bundle on Local Native Server without companion tracks");
+    }
+    const slotId = options?.slotId;
+    if (slotId !== undefined) {
+      this.remoteDragFiles.delete(slotId);
+    }
+
+    let totalBytes = new TextEncoder().encode(cueText).byteLength;
+    const prepared: Array<{ readonly name: string; readonly bytes: Uint8Array }> = [];
+    for (const track of tracks) {
+      const bytes = track.bytes
+        ? track.bytes
+        : track.file
+          ? new Uint8Array(await track.file.arrayBuffer())
+          : new Uint8Array(0);
+      if (bytes.byteLength > SERVER_INLINE_MEDIA_LIMIT_BYTES) {
+        throw new Error(
+          `Track '${track.name}' (${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MiB) exceeds the 64 MiB per-track Local Native Server staging limit; boot from --roms-dir or use a single-file .chd/.iso.`,
+        );
+      }
+      totalBytes += bytes.byteLength;
+      prepared.push({ name: track.name, bytes });
+    }
+
+    if (options?.useSingleBundleRpc) {
+      await this.sendControl("mount_drag_media", {
+        mode: "cue-bundle",
+        cueText,
+        tracks: prepared.map((t) => ({
+          name: t.name,
+          fileName: t.name,
+          dataBase64: encodeBase64(t.bytes),
+        })),
+        ...(options.systemSlug ? { system: options.systemSlug } : {}),
+        ...(slotId !== undefined ? { slotId } : {}),
+        ...(options.swap !== undefined ? { swap: options.swap } : {}),
+      });
+      return {
+        mode: "cue-bundle",
+        tracksMounted: prepared.length,
+        totalBytes,
+      };
+    }
+
+    for (let i = 0; i < prepared.length; i++) {
+      const track = prepared[i]!;
+      await this.sendControl("mount_drag_media", {
+        mode: "cue-track",
+        fileName: track.name,
+        name: track.name,
+        sizeBytes: track.bytes.byteLength,
+        dataBase64: encodeBase64(track.bytes),
+        ...(i === 0 && options?.systemSlug ? { system: options.systemSlug } : {}),
+        ...(slotId !== undefined ? { slotId } : {}),
+      });
+    }
+
+    await this.sendControl("mount_drag_media", {
+      mode: "cue-manifest",
+      cueText,
+      ...(options?.systemSlug ? { system: options.systemSlug } : {}),
+      ...(slotId !== undefined ? { slotId } : {}),
+      ...(options?.swap !== undefined ? { swap: options.swap } : {}),
+    });
+
+    return {
+      mode: "cue-track+cue-manifest",
+      tracksMounted: prepared.length,
+      totalBytes,
+    };
   }
 
   async ejectMedia(slotId: number): Promise<void> {

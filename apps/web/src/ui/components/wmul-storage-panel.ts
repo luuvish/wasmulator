@@ -1138,7 +1138,7 @@ export class WmulStoragePanelElement extends HTMLElement {
               <select id="wmul-fmtowns-storage-profile" class="wmul-select" data-el="fmtowns-storage-profile">
                 <option value="fmtowns16" ${fmtownsProfileVal === "fmtowns16" ? "selected" : ""}>FM Towns (16 MHz 386DX)</option>
                 <option value="fmtowns20" ${fmtownsProfileVal === "fmtowns20" ? "selected" : ""}>FM Towns II (20 MHz 386DX)</option>
-                <option value="fmtowns33" ${fmtownsProfileVal === "fmtowns33" ? "selected" : ""}>FM Towns II (33 MHz 486DX)</option>
+                <option value="fmtowns33" ${fmtownsProfileVal === "fmtowns33" ? "selected" : ""}>FM Towns II (33 MHz 386DX)</option>
               </select>
             </div>
             <div class="wmul-field">

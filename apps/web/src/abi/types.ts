@@ -1535,7 +1535,7 @@ export interface FmTownsJitStats {
 export const MCD_DISPLAY_WIDTH = 320;
 export const MCD_DISPLAY_HEIGHT = 224;
 export const MCD_DISPLAY_MAX_WIDTH = 320;
-export const MCD_DISPLAY_MAX_HEIGHT = 448;
+export const MCD_DISPLAY_MAX_HEIGHT = 480;
 
 /** Mega-CD NTSC native frame rate: `53693175 / (3420 * 262) ≈ 59.9227 Hz`. */
 export const MCD_NTSC_FPS = MD_NTSC_FPS;
@@ -2038,6 +2038,7 @@ export interface CoreInstance {
   swapDosHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountDosCueTrack?(name: string, bytes: Uint8Array): boolean;
   loadDosCueManifest?(cueText: string): boolean;
+  swapDosCueManifest?(cueText: string): boolean;
   setFmTownsConfig?(config: FmTownsRuntimeConfig): void;
   getFmTownsConfig?(): FmTownsRuntimeConfig;
   setFmTownsProfile?(profile: FmTownsMachineProfile, ramMb?: number): void;
@@ -2049,6 +2050,7 @@ export interface CoreInstance {
   swapFmTownsHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountFmTownsCueTrack?(name: string, bytes: Uint8Array): boolean;
   loadFmTownsCueManifest?(cueText: string): boolean;
+  swapFmTownsCueManifest?(cueText: string): boolean;
   setMcdConfig?(config: McdRuntimeConfig): void;
   getMcdConfig?(): McdRuntimeConfig;
   setMcdRegion?(region: McdRegion): void;
@@ -2060,6 +2062,7 @@ export interface CoreInstance {
   swapMcdHostDisc?(name: string, handle: number, totalSize: number): boolean;
   mountMcdCueTrack?(name: string, bytes: Uint8Array): boolean;
   loadMcdCueManifest?(cueText: string): boolean;
+  swapMcdCueManifest?(cueText: string): boolean;
   mountHostMedia?(
     slotId: number,
     name: string,
@@ -2337,12 +2340,10 @@ export function detectSystemFromMedia(
     ) {
       return "psp";
     }
-    // Raw 2352-byte CD-ROM sync pattern (00 FF*10 00) — PSX Mode 2/Mode 1 raw disc image
-    if (hasRawCdSyncHeader(headerBytes)) {
-      return "psx";
-    }
     // Check ISO9660 Primary Volume Descriptor (PVD) at LBA 16 (2048B/sector -> 0x8000)
     // or raw 2352B/sector (Mode 2 Form 1 -> 16*2352 + 24 = 37656; Mode 1 -> 16*2352 + 16 = 37648)
+    // BEFORE falling back to raw 2352-byte CD sync -> PSX so raw FM Towns / Mega-CD / Saturn / PSP
+    // .bin disc images are classified accurately.
     const pvdOffsets = [0x8000, 16 * 2352 + 24, 16 * 2352 + 16];
     for (const pvdOff of pvdOffsets) {
       if (
@@ -2391,6 +2392,10 @@ export function detectSystemFromMedia(
           return "psx";
         }
       }
+    }
+    // Raw 2352-byte CD-ROM sync pattern (00 FF*10 00) — fallback to PSX Mode 2/Mode 1 raw disc image
+    if (hasRawCdSyncHeader(headerBytes)) {
+      return "psx";
     }
     // Mega Drive / Genesis ROM header at $0100 ("SEGA MEGA DRIVE" / "SEGA GENESIS")
     // or Super Magic Drive (.smd) 512-byte copier header magic (bytes 8..9 = AA BB)

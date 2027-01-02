@@ -522,6 +522,7 @@ export interface WasmBridgeMachineInstance {
   load_gdi_manifest?(gdiText: string): void;
   mount_cue_track?(name: string, bytes: Uint8Array): void;
   load_cue_manifest?(cueText: string): void;
+  swap_cue_manifest?(cueText: string): void;
   poll_utility_dialog_json?(): string;
   respond_utility_dialog_json?(json: string): void;
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
@@ -1733,6 +1734,7 @@ export class WasmHybridCore implements CoreInstance {
   importCowOverlay(slotId: number, overlayBytes: Uint8Array): void {
     if (typeof this.bridge.import_cow_overlay === "function") {
       this.bridge.import_cow_overlay(slotId, overlayBytes);
+      this.syncRewindFramesAfterReset();
       this.refreshLinearMemoryViews(true);
     }
   }
@@ -3288,6 +3290,15 @@ export class WasmHybridCore implements CoreInstance {
     return true;
   }
 
+  swapDosCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.swap_cue_manifest === "function") {
+      this.bridge.swap_cue_manifest(cueText);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.loadDosCueManifest(cueText);
+  }
+
   setFmTownsProfile(profile: FmTownsMachineProfile, ramMb?: number): void {
     const prevProfile = this.fmtownsConfig.profile;
     const prevRam = this.fmtownsConfig.ramMb;
@@ -3465,6 +3476,15 @@ export class WasmHybridCore implements CoreInstance {
     return true;
   }
 
+  swapFmTownsCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.swap_cue_manifest === "function") {
+      this.bridge.swap_cue_manifest(cueText);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.loadFmTownsCueManifest(cueText);
+  }
+
   setMcdRegion(region: McdRegion): void {
     const norm: McdRegion =
       region === "jp" || region === "us" || region === "eu" ? region : "auto";
@@ -3619,6 +3639,15 @@ export class WasmHybridCore implements CoreInstance {
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
     return true;
+  }
+
+  swapMcdCueManifest(cueText: string): boolean {
+    if (typeof this.bridge.swap_cue_manifest === "function") {
+      this.bridge.swap_cue_manifest(cueText);
+      this.refreshLinearMemoryViews(true);
+      return true;
+    }
+    return this.loadMcdCueManifest(cueText);
   }
 
   mountHostMedia(

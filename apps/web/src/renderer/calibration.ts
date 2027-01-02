@@ -80,6 +80,7 @@ import {
 export type ParMode = "8:7" | "1:1" | "4:3" | "3:4" | "16:9";
 
 export interface CalibrationConfig {
+  systemSlug?: SystemSlug;
   parMode: ParMode;
   overscanCrop: boolean; // NES 8px top & bottom crop (256x240 -> 256x224)
   integerScale: boolean;
@@ -185,7 +186,7 @@ export function createCalibrationForSystem(
   slug: SystemSlug,
   overrides?: Partial<CalibrationConfig>,
 ): CalibrationConfig {
-  const base = createDefaultCalibration();
+  const base: CalibrationConfig = { ...createDefaultCalibration(), systemSlug: slug };
   switch (slug) {
     case "msx":
       return {
@@ -379,20 +380,60 @@ export function createCalibrationForSystem(
 }
 
 /**
- * Computes logical display dimensions for 15 kHz retro modes where 512px hi-res horizontal dots
- * and 424i/448i/478i interlaced fields occupy the exact same CRT screen geometry as 256px / 224p.
+ * Computes logical display dimensions for 15 kHz retro console modes where 512px hi-res
+ * horizontal dots and 424i/448i/478i/480i interlaced fields occupy the exact same CRT screen
+ * geometry as 256px / 224p / 240p, while preserving native progressive dimensions on computer
+ * systems (MS-DOS `320x400`/`320x480`, FM Towns `512x240`/`512x480`, PC-88/PC-98/X68000).
  */
 export function resolveLogicalDisplaySize(
   sourceWidth: number,
   sourceHeight: number,
-): { readonly logicalWidth: number; readonly logicalHeight: number; readonly isHiRes: boolean; readonly isInterlacedHeight: boolean } {
+  options?: {
+    readonly interlacedField?: InterlaceField;
+    readonly systemSlug?: SystemSlug;
+  },
+): {
+  readonly logicalWidth: number;
+  readonly logicalHeight: number;
+  readonly isHiRes: boolean;
+  readonly isInterlacedHeight: boolean;
+} {
   const sw = Math.max(1, sourceWidth | 0);
   const sh = Math.max(1, sourceHeight | 0);
-  // 15 kHz retro console hi-res/interlaced modes (MSX 512x212/512x424, SNES 512x224/512x448,
-  // Mega Drive 320x448i, PCE 512x242, PSX 512x480) cap at 480 lines; 31 kHz X68000 CRTC
-  // 512x512 / 768x512 / 1024x512 keep their native progressive dimensions intact.
-  const isHiRes = sw === 512 && sh <= 480;
-  const isInterlacedHeight = sh >= 400 && sh <= 480 && (sw === 256 || sw === 320 || sw === 512);
+  const slug = options?.systemSlug;
+  const field = options?.interlacedField;
+  const isProgressiveComputer =
+    slug === "dos" ||
+    slug === "fmtowns" ||
+    slug === "pc88" ||
+    slug === "pc98" ||
+    slug === "x68k";
+
+  // 15 kHz retro console hi-res modes (MSX 512x212/512x424, SNES 512x224/512x448, PCE 512x242,
+  // PSX 512x480) cap at 480 lines; progressive PC CRTC modes (FM Towns 512x240/512x480, DOS,
+  // X68000 512x512) keep their native horizontal width intact.
+  const isHiRes = !isProgressiveComputer && sw === 512 && sh <= 480;
+
+  const matchesInterlaceGeometry =
+    sh >= 400 && sh <= 480 && (sw === 256 || sw === 320 || sw === 512);
+  let isInterlacedHeight = false;
+  if (matchesInterlaceGeometry) {
+    if (slug === "dos") {
+      // MS-DOS VGA Mode X (320x400 / 320x480) and SVGA modes are progressive.
+      isInterlacedHeight = false;
+    } else if (isProgressiveComputer) {
+      // FM Towns / PC-88 / PC-98 / X68000 only halve when explicitly emitting interlaced fields.
+      isInterlacedHeight = field === "even" || field === "odd";
+    } else if (slug !== undefined) {
+      // Legacy 15 kHz consoles (MD/MCD 320x448i/320x480i, SNES 256/512x448i, MSX 256/512x424i, PSX).
+      isInterlacedHeight = true;
+    } else {
+      // Without an explicit system slug, preserve backward compatibility when field is omitted
+      // or interlaced ("even"/"odd"), and do NOT halve explicit progressive frames.
+      isInterlacedHeight = field !== "progressive";
+    }
+  }
+
   return {
     logicalWidth: isHiRes ? 256 : sw,
     logicalHeight: isInterlacedHeight ? Math.round(sh / 2) : sh,
@@ -404,12 +445,16 @@ export function resolveLogicalDisplaySize(
 /**
  * Extracts structured dynamic hi-res / interlace frame presentation metadata from a VideoSurfaceView.
  */
-export function describeFramePresentation(surface: VideoSurfaceView): FramePresentationMeta {
+export function describeFramePresentation(
+  surface: VideoSurfaceView,
+  systemSlug?: SystemSlug,
+): FramePresentationMeta {
   const width = Math.max(1, surface.width | 0);
   const height = Math.max(1, surface.height | 0);
   const { logicalWidth, logicalHeight, isHiRes, isInterlacedHeight } = resolveLogicalDisplaySize(
     width,
     height,
+    { interlacedField: surface.interlacedField, systemSlug },
   );
   const isInterlaced = isInterlacedHeight || surface.interlacedField !== "progressive";
   return {
@@ -459,7 +504,10 @@ export function computeDisplayViewport(
     uvMaxY = Math.max(0, Math.min(1, uvMaxY + fieldShift));
   }
 
-  const { logicalWidth, logicalHeight } = resolveLogicalDisplaySize(sw, visibleHeight);
+  const { logicalWidth, logicalHeight } = resolveLogicalDisplaySize(sw, visibleHeight, {
+    interlacedField,
+    systemSlug: config.systemSlug,
+  });
 
   const effectivePar: ParMode = config.widescreen16x9 ? "16:9" : config.parMode;
   const isVerticalTate =

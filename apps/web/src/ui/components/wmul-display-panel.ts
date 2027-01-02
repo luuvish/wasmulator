@@ -1190,7 +1190,7 @@ export class WmulDisplayPanelElement extends HTMLElement {
             <select id="wmul-fmtowns-profile" class="wmul-select" data-el="fmtowns-profile">
               <option value="fmtowns16">FM Towns Model 1/2 (16 MHz 386DX)</option>
               <option value="fmtowns20">FM Towns II UX/MX (20 MHz 386DX)</option>
-              <option value="fmtowns33">FM Towns II Marty/Fresh (33 MHz 486DX)</option>
+              <option value="fmtowns33">FM Towns II Marty/Fresh (33 MHz 386DX)</option>
             </select>
           </div>
           <div class="wmul-field">

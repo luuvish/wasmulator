@@ -638,6 +638,8 @@ export class OpfsStore {
 }
 
 export const PSP_MS0_LOCK_KEY = "psp-ms0";
+export const MCD_BRAM_LOCK_KEY = "mcd-bram";
+export const FMTOWNS_CMOS_LOCK_KEY = "fmtowns-cmos";
 
 /**
  * Normalizes a PSP Memory Stick path (`ms0:/PSP/SAVEDATA/FOO/DATA.BIN`, `ms0:PSP/...`, or
@@ -2628,19 +2630,47 @@ export function createFormattedFmTownsCmos(
 /** Standard Sega Mega-CD formatted BRAM footer marker ("SEGA_CD_ROM"). */
 export const MCD_BRAM_FORMAT_MAGIC = "SEGA_CD_ROM";
 
+const MCD_BRAM_FOOTER_HEADER = new Uint8Array([
+  0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f,
+  0x5f, 0x5f, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x40,
+]); // "___________\0\0\0\0\x40"
+
+const MCD_BRAM_FOOTER_MAGIC_A = new Uint8Array([
+  0x53, 0x45, 0x47, 0x41, 0x5f, 0x43, 0x44, 0x5f,
+  0x52, 0x4f, 0x4d, 0x00, 0x01, 0x00, 0x00, 0x00,
+]); // "SEGA_CD_ROM\0\x01\0\0\0"
+
+const MCD_BRAM_FOOTER_MAGIC_B = new Uint8Array([
+  0x52, 0x41, 0x4d, 0x5f, 0x43, 0x41, 0x52, 0x54,
+  0x52, 0x49, 0x44, 0x47, 0x45, 0x5f, 0x5f, 0x5f,
+]); // "RAM_CARTRIDGE___"
+
 /**
  * Creates a clean-room formatted Sega Mega-CD Backup RAM buffer (8 KiB internal or
- * 128 KiB Backup RAM Cartridge) initialized with the standard tail format signature.
+ * 128 KiB Backup RAM Cartridge) initialized with the exact official 64-byte Sega Mega-CD
+ * BRAM footer matching `sys-mcd/src/bram.rs::format_bram()` byte-for-byte.
  */
 export function createFormattedMcdBram(
   sizeBytes: number = MCD_BRAM_INT_SIZE_BYTES,
 ): Uint8Array {
   const len = Math.max(MCD_BRAM_INT_SIZE_BYTES, Math.min(MCD_BRAM_CART_SIZE_BYTES, sizeBytes | 0));
   const out = new Uint8Array(len);
-  const tailBase = len - 64;
-  for (let i = 0; i < MCD_BRAM_FORMAT_MAGIC.length && tailBase + i < len; i++) {
-    out[tailBase + i] = MCD_BRAM_FORMAT_MAGIC.charCodeAt(i);
+  const footer = len - 64;
+  // +0x00..+0x10: "___________\0\0\0\0\x40"
+  out.set(MCD_BRAM_FOOTER_HEADER, footer);
+  // +0x10..+0x18: 4x 16-bit big-endian copies of freeBlocks = (byteLen / 64) - 1
+  const freeBlocks = Math.max(0, (len >>> 6) - 1) & 0xffff;
+  const fbHi = (freeBlocks >>> 8) & 0xff;
+  const fbLo = freeBlocks & 0xff;
+  for (let i = 0; i < 4; i++) {
+    out[footer + 0x10 + i * 2] = fbHi;
+    out[footer + 0x10 + i * 2 + 1] = fbLo;
   }
+  // +0x18..+0x20: 4x 16-bit big-endian copies of fileCount = 0 (already zeroed)
+  // +0x20..+0x30: "SEGA_CD_ROM\0\x01\0\0\0"
+  out.set(MCD_BRAM_FOOTER_MAGIC_A, footer + 0x20);
+  // +0x30..+0x40: "RAM_CARTRIDGE___"
+  out.set(MCD_BRAM_FOOTER_MAGIC_B, footer + 0x30);
   return out;
 }
 

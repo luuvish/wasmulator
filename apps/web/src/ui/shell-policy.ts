@@ -226,6 +226,10 @@ import {
   type WsFirmwareStatusSummary,
 } from "./firmware-registry.js";
 import {
+  FMTOWNS_CMOS_LOCK_KEY,
+  MCD_BRAM_LOCK_KEY,
+} from "../storage/opfs-store.js";
+import {
   buildDosServerConfigPayload,
   type DosServerConfigPatch,
 } from "../worker/dos-control.js";
@@ -259,7 +263,9 @@ export {
   buildWsServerConfigPayload,
   DC_HLE_BIOS_BADGE,
   DOS_HLE_BIOS_BADGE,
+  FMTOWNS_CMOS_LOCK_KEY,
   FMTOWNS_HLE_BIOS_BADGE,
+  MCD_BRAM_LOCK_KEY,
   formatDcFirmwareStatus,
   formatDosFirmwareStatus,
   formatFmTownsFirmwareStatus,
@@ -3120,7 +3126,7 @@ export function resolveSystemCalibrationConfig(
       tateRotation: undefined,
     };
   }
-  return calibration;
+  return { ...calibration, systemSlug: slug };
 }
 
 export interface BatteryFlushSlotPassFlags {
@@ -3294,4 +3300,49 @@ export async function mountServerFirmwareWithOpfsCleanup(params: {
   }
   await params.writeFirmware(params.slug, params.key, params.bytes);
   return { ok: true };
+}
+
+/**
+ * Returns the dedicated global multi-tab `BroadcastChannel` OPFS lock key for systems whose
+ * battery-backed CMOS/BRAM files are shared across all titles (`mcd-bram`, `fmtowns-cmos`),
+ * or `null` for systems whose battery saves are scoped per media key.
+ */
+export function getGlobalSystemSaveLockKey(slug: SystemSlug): string | null {
+  if (slug === "mcd") return MCD_BRAM_LOCK_KEY;
+  if (slug === "fmtowns") return FMTOWNS_CMOS_LOCK_KEY;
+  return null;
+}
+
+/**
+ * Resolves the optical disc media slot ID used when routing UI disc-swap actions through
+ * `LocalServerCore.mountDragFile`.
+ */
+export function resolveLocalServerDiscSwapSlot(
+  slug: "dos" | "fmtowns" | "mcd" | "saturn",
+): number {
+  switch (slug) {
+    case "dos":
+      return DOS_MEDIA_SLOT.CDROM;
+    case "fmtowns":
+      return FMTOWNS_MEDIA_SLOT.CDROM;
+    case "mcd":
+      return MCD_MEDIA_SLOT.DISC;
+    case "saturn":
+      return SATURN_MEDIA_SLOT.DISC;
+  }
+}
+
+/**
+ * Strips browser-only keys (such as `useWasmJit`) from Local Native Server `set_config`
+ * payloads so connecting from a browser session never disables native Cranelift JIT.
+ */
+export function sanitizeLocalServerConfigPatch(
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === "useWasmJit") continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
 }

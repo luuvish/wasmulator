@@ -165,11 +165,12 @@ export interface FmTownsServerConfigPatch {
   fmtownsProfile?: FmTownsMachineProfile;
   fmtownsRamMb?: number;
   fmtownsScanlineMode?: FmTownsScanlineMode;
-  useWasmJit?: boolean;
 }
 
 /**
  * Builds the locked camelCase Local Native Server `set_config` JSON payload for Fujitsu FM Towns.
+ * Browser-only `useWasmJit` is intentionally omitted so Local Native Server Cranelift JIT
+ * remains unaffected.
  */
 export function buildFmTownsServerConfigPayload(
   config: FmTownsRuntimeConfig,
@@ -179,7 +180,6 @@ export function buildFmTownsServerConfigPayload(
     fmtownsProfile: norm.profile,
     fmtownsRamMb: norm.ramMb,
     fmtownsScanlineMode: norm.scanlineMode,
-    useWasmJit: norm.useWasmJit,
   };
 }
 
@@ -470,11 +470,13 @@ export function mountFmTownsCueBundle(
   cueName: string,
   cueText: string,
   tracks: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>,
+  swap = false,
 ): SaturnCueMountResult {
-  if (
-    typeof core.mountFmTownsCueTrack !== "function" ||
-    typeof core.loadFmTownsCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapFmTownsCueManifest === "function" ||
+      typeof core.loadFmTownsCueManifest === "function"
+    : typeof core.loadFmTownsCueManifest === "function";
+  if (typeof core.mountFmTownsCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -512,7 +514,11 @@ export function mountFmTownsCueBundle(
       totalBytes += track.bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadFmTownsCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapFmTownsCueManifest === "function"
+        ? core.swapFmTownsCueManifest(cueText)
+        : core.loadFmTownsCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,
@@ -540,11 +546,13 @@ export async function mountFmTownsCueBundleAsync(
   cueName: string,
   cueText: string,
   tracks: readonly SaturnCueTrackSource[],
+  swap = false,
 ): Promise<SaturnCueMountResult> {
-  if (
-    typeof core.mountFmTownsCueTrack !== "function" ||
-    typeof core.loadFmTownsCueManifest !== "function"
-  ) {
+  const hasManifestFn = swap
+    ? typeof core.swapFmTownsCueManifest === "function" ||
+      typeof core.loadFmTownsCueManifest === "function"
+    : typeof core.loadFmTownsCueManifest === "function";
+  if (typeof core.mountFmTownsCueTrack !== "function" || !hasManifestFn) {
     return {
       ok: false,
       supported: false,
@@ -587,7 +595,11 @@ export async function mountFmTownsCueBundleAsync(
       totalBytes += bytes.byteLength;
       tracksMounted++;
     }
-    if (!core.loadFmTownsCueManifest(cueText)) {
+    const mounted =
+      swap && typeof core.swapFmTownsCueManifest === "function"
+        ? core.swapFmTownsCueManifest(cueText)
+        : core.loadFmTownsCueManifest?.(cueText) ?? false;
+    if (!mounted) {
       return {
         ok: false,
         supported: false,
