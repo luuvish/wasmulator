@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-sound-sid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room MOS 6581 / MOS 8580 Sound Interface Device (SID) 3-voice synthesizer and analog-modeled multimode filter core for Commodore 64 in wasmulator"
+
+[features]
+default = ["serde"]
+alloc = ["serde?/alloc"]
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+serde_json = { workspace = true }

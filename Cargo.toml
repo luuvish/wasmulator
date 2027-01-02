@@ -37,6 +37,7 @@ members = [
     "crates/chips/sound-scsp",
     "crates/chips/sound-okim6295",
     "crates/chips/sound-rf5c68",
+    "crates/chips/sound-sid",
     "crates/chips/cdrom-drive",
     "crates/chips/fdc-disk",
     "crates/chips/jis-font",
@@ -128,6 +129,7 @@ wasmulator-sound-aica = { path = "crates/chips/sound-aica" }
 wasmulator-sound-scsp = { path = "crates/chips/sound-scsp" }
 wasmulator-sound-okim6295 = { path = "crates/chips/sound-okim6295" }
 wasmulator-sound-rf5c68 = { path = "crates/chips/sound-rf5c68" }
+wasmulator-sound-sid = { path = "crates/chips/sound-sid" }
 wasmulator-cdrom-drive = { path = "crates/chips/cdrom-drive" }
 wasmulator-fdc-disk = { path = "crates/chips/fdc-disk" }
 wasmulator-jis-font = { path = "crates/chips/jis-font" }
