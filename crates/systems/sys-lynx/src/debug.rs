@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Complete [`DebugInspector`] implementation for [`LynxMachine`]:
-//! - CPU 0 = WDC 65SC02 (Mikey) registers (`PC, A, X, Y, SP, P, MAPCTL, CYC, HALT_CYC`) &
-//!   disassembly via `wasmulator_cpu_6502::disassemble_at_variant(..., Wdc65SC02)`.
+//! - CPU 0 = GTE/CMD 65SC02 (Mikey) registers (`PC, A, X, Y, SP, P, MAPCTL, CYC, HALT_CYC`) &
+//!   disassembly via `wasmulator_cpu_6502::disassemble_at_variant(..., self.cpu.variant())`.
 //! - Static [`LYNX_MEMORY_REGIONS`] with Region `0 = RAM` (`64 KiB`, `0x0000..=0xFFFF`) aligned
 //!   1:1 with `LynxCheatDecoder` (`LYNX_CHEAT_REGION_RAM = 0`), plus `CPU_BUS`, `SUZY_REGS`,
 //!   `MIKEY_REGS`, `BOOT_ROM`, `CART_BANK0`, and `EEPROM`.
@@ -13,7 +13,7 @@ use wasmulator_core_api::{
     Breakpoint, BreakpointKind, DebugInspector, DisasmLine, MemoryRegionDesc, RegisterEntry,
     VideoDebugSnapshot, VideoLayerInfo,
 };
-use wasmulator_cpu_6502::{disassemble_at_variant, Bus6502, Cpu6502Variant};
+use wasmulator_cpu_6502::{disassemble_at_variant, Bus6502};
 
 use crate::machine::LynxMachine;
 use crate::profile::{LYNX_BOOT_ROM_BYTES, LYNX_RAM_BYTES};
@@ -129,7 +129,7 @@ impl DebugInspector for LynxMachine {
         let mut out = Vec::with_capacity(count);
         let mut cur = (addr & 0xFFFF) as u16;
         for _ in 0..count {
-            let ins = disassemble_at_variant(&self.bus, cur, Cpu6502Variant::Wdc65SC02);
+            let ins = disassemble_at_variant(&self.bus, cur, self.cpu.variant());
             let mut bytes = [0u8; 8];
             bytes[0..3].copy_from_slice(&ins.bytes);
             out.push(DisasmLine {

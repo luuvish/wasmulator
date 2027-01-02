@@ -2397,3 +2397,279 @@ fn p21hw01_p21hw03_p21hw09_eeprom_flush_preserve_grow_and_effective_orientation(
     }
 }
 
+#[test]
+fn lyx16_gte_65sc02_variant_savestate_disasm_and_p21c01_page_cross() {
+    use crate::cart::build_bll_executable;
+    use wasmulator_core_api::{CpuTraceRecord, DebugProbe, ResetKind};
+    use wasmulator_cpu_6502::{flags, Cpu6502, Cpu6502Variant};
+
+    struct MemAccessProbe {
+        accesses: Vec<(u16, u8, bool)>,
+    }
+
+    impl DebugProbe for MemAccessProbe {
+        fn on_cpu_trace(&mut self, _record: &CpuTraceRecord) {}
+
+        fn on_memory_access(&mut self, _cpu_id: u8, addr: u32, value: u32, is_write: bool) {
+            self.accesses.push((addr as u16, value as u8, is_write));
+        }
+    }
+
+    // 1. All LynxMachine constructors and resets instantiate authentic GTE/CMD 65SC02 silicon.
+    let mut m_default = LynxMachine::new();
+    assert_eq!(m_default.cpu().variant(), Cpu6502Variant::Gte65SC02);
+    assert_eq!(
+        LynxMachine::with_config(LynxConfig::default())
+            .cpu()
+            .variant(),
+        Cpu6502Variant::Gte65SC02
+    );
+    assert_eq!(
+        LynxMachine::with_smoke_scenario(LynxConfig::default(), LynxSmokeScenario::SuzyScbMath)
+            .cpu()
+            .variant(),
+        Cpu6502Variant::Gte65SC02
+    );
+    m_default.reset(ResetKind::Hard);
+    assert_eq!(m_default.cpu().variant(), Cpu6502Variant::Gte65SC02);
+    m_default.reset(ResetKind::Soft);
+    assert_eq!(m_default.cpu().variant(), Cpu6502Variant::Gte65SC02);
+
+    // 2. Rockwell/WDC opcodes (`RMB0`/`SMB0`/`BBR0`/`BBS0`/`WAI`/`STP`) execute as 1-byte,
+    //    1-cycle CMOS NOPs and disassemble as 1-byte `*NOP` via `DebugInspector::disassemble`.
+    let base: u16 = 0x0400;
+    let bll = build_bll_executable(base, &[0xEA; 0x40]);
+    let mut m = LynxMachine::new();
+    m.load_rom_bytes(&bll).unwrap();
+    assert_eq!(m.cpu().variant(), Cpu6502Variant::Gte65SC02);
+    m.bus_mut().mikey.timers[0].ctla = 0;
+    m.bus_mut().mikey.timers[2].ctla = 0;
+    m.bus_mut().write(0xFD80, 0xFF); // clear any pending Mikey IRQs
+
+    let mut fb = OwnedFramebuffer::new_single(160, 160);
+    let mut audio = VecAudioSink::new();
+    let inp = InputFrame::neutral();
+    let mut ctx = FrameContext {
+        input: &inp,
+        video: &mut fb,
+        audio: &mut audio,
+        gpu_commands: None,
+        drc_fill_ratio: 0.5,
+        present_video: false,
+    };
+
+    let rockwell_wdc_cases: &[(u8, &str, u8, u8)] = &[
+        (0x07, "RMB0", 0x41, 0x5B), // bit 0 set: Rockwell RMB0 would clear bit 0
+        (0x87, "SMB0", 0x40, 0x5A), // bit 0 clear: Rockwell SMB0 would set bit 0
+        (0x0F, "BBR0", 0x40, 0x5A), // bit 0 clear: Rockwell BBR0 would branch +5
+        (0x8F, "BBS0", 0x41, 0x5B), // bit 0 set: Rockwell BBS0 would branch +5
+        (0xCB, "WAI", 0x40, 0x5A),  // WDC WAI would stall awaiting IRQ
+        (0xDB, "STP", 0x40, 0x5A),  // WDC STP would halt until reset
+    ];
+
+    for &(op, name, zp_addr, zp_val) in rockwell_wdc_cases {
+        m.bus_mut().write_ram_byte(u16::from(zp_addr), zp_val);
+        m.bus_mut().write_ram_byte(base, op);
+        m.bus_mut().write_ram_byte(base + 1, zp_addr);
+        m.bus_mut().write_ram_byte(base + 2, 0x05);
+        m.cpu_mut().pc = base;
+        m.cpu_mut().a = 0x12;
+        m.cpu_mut().x = 0x34;
+        m.cpu_mut().y = 0x56;
+        m.cpu_mut().set_p(flags::I | flags::C | flags::V);
+
+        let dis = m.disassemble(0, u32::from(base), 1);
+        assert_eq!(dis.len(), 1);
+        assert_eq!(
+            dis[0].byte_len, 1,
+            "DebugInspector must disassemble {name} ({op:#04X}) as 1-byte GTE NOP"
+        );
+        assert_eq!(
+            dis[0].text, "*NOP",
+            "DebugInspector must disassemble {name} ({op:#04X}) as *NOP on Gte65SC02"
+        );
+
+        let st = m.step_instruction(&mut ctx, None).unwrap();
+        assert_eq!(
+            st.cycles_executed, 1,
+            "Lynx Gte65SC02 {name} ({op:#04X}) must take 1 cycle"
+        );
+        assert_eq!(
+            m.cpu().pc,
+            base + 1,
+            "Lynx Gte65SC02 {name} ({op:#04X}) must advance PC by 1 byte"
+        );
+        assert_eq!(
+            m.bus().ram[usize::from(zp_addr)],
+            zp_val,
+            "Lynx Gte65SC02 {name} ({op:#04X}) must not modify zero page"
+        );
+        assert_eq!(m.cpu().a, 0x12);
+        assert_eq!(m.cpu().x, 0x34);
+        assert_eq!(m.cpu().y, 0x56);
+        assert_eq!(m.cpu().p, flags::I | flags::C | flags::V | flags::U);
+        assert!(!m.cpu().is_waiting(), "{name} must never enter WAI");
+        assert!(!m.cpu().is_stopped(), "{name} must never enter STP");
+    }
+
+    // Back-to-back sequence of all 6 opcodes followed by core CMOS `INC A` (`$1A`).
+    let seq = [0x07u8, 0x87, 0x0F, 0x8F, 0xCB, 0xDB, 0x1A];
+    for (i, &b) in seq.iter().enumerate() {
+        m.bus_mut().write_ram_byte(base + i as u16, b);
+    }
+    m.cpu_mut().pc = base;
+    m.cpu_mut().a = 0x41;
+    let mut seq_cycles = 0u32;
+    for _ in 0..seq.len() {
+        seq_cycles += m.step_instruction(&mut ctx, None).unwrap().cycles_executed;
+    }
+    assert_eq!(seq_cycles, 6 + 2);
+    assert_eq!(m.cpu().pc, base + seq.len() as u16);
+    assert_eq!(m.cpu().a, 0x42);
+
+    // 3. `WMLT` SaveState round-trip preserves `Cpu6502Variant::Gte65SC02` even when loading
+    //    into a machine whose CPU was temporarily overridden to `Wdc65SC02`.
+    m.bus_mut().write_ram_byte(base, 0xCB); // WAI
+    m.bus_mut().write_ram_byte(base + 1, 0xDB); // STP
+    m.cpu_mut().pc = base;
+    let snap = save_machine_state(&m, LYNX_SCHEMA_VERSION, true).unwrap();
+
+    let mut m_restored = LynxMachine::new();
+    m_restored.load_rom_bytes(&bll).unwrap();
+    *m_restored.cpu_mut() = Cpu6502::new_65sc02();
+    assert_eq!(m_restored.cpu().variant(), Cpu6502Variant::Wdc65SC02);
+
+    load_machine_state(
+        &mut m_restored,
+        &snap,
+        LYNX_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        m_restored.cpu().variant(),
+        Cpu6502Variant::Gte65SC02,
+        "WMLT SaveState load must restore Gte65SC02 silicon variant"
+    );
+    let st_wai = m_restored.step_instruction(&mut ctx, None).unwrap();
+    let st_stp = m_restored.step_instruction(&mut ctx, None).unwrap();
+    assert_eq!(st_wai.cycles_executed, 1);
+    assert_eq!(st_stp.cycles_executed, 1);
+    assert_eq!(m_restored.cpu().pc, base + 2);
+    assert!(!m_restored.cpu().is_waiting());
+    assert!(!m_restored.cpu().is_stopped());
+
+    // 4. End-to-end `P21C-01` + `LYX-16`: indexed `$FCFF -> $FDxx` page crosses targeting
+    //    Mikey `$FDB2`/`$FDB3` (`BLUERED2`/`BLUERED3`) must NOT issue spurious Suzy `$FCB2`
+    //    (`RCART0`) or `$FCB3` (`RCART1`) dummy reads and must NOT advance `bus.cart.counter`.
+    assert_eq!(
+        m_restored.bus().mapctl & 0x03,
+        0x00,
+        "Suzy ($FCxx) and Mikey ($FDxx) must both be mapped"
+    );
+    let cart_counter_before = m_restored.bus().cart.counter;
+    m_restored.bus_mut().write_ram_byte(0x0010, 0xFF);
+    m_restored.bus_mut().write_ram_byte(0x0011, 0xFC); // ($10) -> $FCFF
+
+    let p21c01_prog: &[u8] = &[
+        0x9D, 0xFF, 0xFC, // STA $FCFF,X (X=$B3 -> $FDB2, NMOS partial = $FCB2 RCART0)
+        0xBD, 0xFF, 0xFC, // LDA $FCFF,X (X=$B3 -> $FDB2, NMOS partial = $FCB2 RCART0)
+        0x99, 0xFF, 0xFC, // STA $FCFF,Y (Y=$B4 -> $FDB3, NMOS partial = $FCB3 RCART1)
+        0xB9, 0xFF, 0xFC, // LDA $FCFF,Y (Y=$B4 -> $FDB3, NMOS partial = $FCB3 RCART1)
+        0x91, 0x10,       // STA ($10),Y (Y=$B3 -> $FDB2, NMOS partial = $FCB2 RCART0)
+        0xB1, 0x10,       // LDA ($10),Y (Y=$B4 -> $FDB3, NMOS partial = $FCB3 RCART1)
+    ];
+    for (i, &b) in p21c01_prog.iter().enumerate() {
+        m_restored.bus_mut().write_ram_byte(base + i as u16, b);
+    }
+
+    let mut probe = MemAccessProbe {
+        accesses: Vec::new(),
+    };
+    let assert_no_suzy_access = |accesses: &[(u16, u8, bool)], label: &str| {
+        assert!(
+            accesses
+                .iter()
+                .all(|&(addr, _, _)| !(0xFC00..=0xFCFF).contains(&addr)),
+            "{label} page-cross must never access Suzy $FCxx ($FCB2/$FCB3): {accesses:?}"
+        );
+    };
+
+    // Step 1: STA $FCFF,X (A=$3A, X=$B3 -> writes Mikey $FDB2, dummy-reads PC-1 = base+2).
+    m_restored.cpu_mut().pc = base;
+    m_restored.cpu_mut().a = 0x3A;
+    m_restored.cpu_mut().x = 0xB3;
+    m_restored.cpu_mut().y = 0xB4;
+    let s1 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s1.cycles_executed, 5);
+    assert_eq!(m_restored.bus().mikey.palette_bluered[2], 0x3A);
+    assert_eq!(probe.accesses[3], (base + 2, 0xFC, false));
+    assert_no_suzy_access(&probe.accesses, "STA $FCFF,X");
+
+    // Step 2: LDA $FCFF,X (X=$B3 -> reads Mikey $FDB2 = $3A, dummy-reads PC-1 = base+5).
+    m_restored.cpu_mut().a = 0x00;
+    probe.accesses.clear();
+    let s2 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s2.cycles_executed, 5);
+    assert_eq!(m_restored.cpu().a, 0x3A);
+    assert_eq!(probe.accesses[3], (base + 5, 0xFC, false));
+    assert_no_suzy_access(&probe.accesses, "LDA $FCFF,X");
+
+    // Step 3: STA $FCFF,Y (A=$C5, Y=$B4 -> writes Mikey $FDB3, dummy-reads PC-1 = base+8).
+    m_restored.cpu_mut().a = 0xC5;
+    probe.accesses.clear();
+    let s3 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s3.cycles_executed, 5);
+    assert_eq!(m_restored.bus().mikey.palette_bluered[3], 0xC5);
+    assert_eq!(probe.accesses[3], (base + 8, 0xFC, false));
+    assert_no_suzy_access(&probe.accesses, "STA $FCFF,Y");
+
+    // Step 4: LDA $FCFF,Y (Y=$B4 -> reads Mikey $FDB3 = $C5, dummy-reads PC-1 = base+11).
+    m_restored.cpu_mut().a = 0x00;
+    probe.accesses.clear();
+    let s4 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s4.cycles_executed, 5);
+    assert_eq!(m_restored.cpu().a, 0xC5);
+    assert_eq!(probe.accesses[3], (base + 11, 0xFC, false));
+    assert_no_suzy_access(&probe.accesses, "LDA $FCFF,Y");
+
+    // Step 5: STA ($10),Y (A=$7E, Y=$B3 -> writes Mikey $FDB2, dummy-reads PC-1 = base+13).
+    m_restored.cpu_mut().a = 0x7E;
+    m_restored.cpu_mut().y = 0xB3;
+    probe.accesses.clear();
+    let s5 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s5.cycles_executed, 6);
+    assert_eq!(m_restored.bus().mikey.palette_bluered[2], 0x7E);
+    assert_eq!(probe.accesses[4], (base + 13, 0x10, false));
+    assert_no_suzy_access(&probe.accesses, "STA ($10),Y");
+
+    // Step 6: LDA ($10),Y (Y=$B4 -> reads Mikey $FDB3 = $C5, dummy-reads PC-1 = base+15).
+    m_restored.cpu_mut().a = 0x00;
+    m_restored.cpu_mut().y = 0xB4;
+    probe.accesses.clear();
+    let s6 = m_restored
+        .step_instruction(&mut ctx, Some(&mut probe))
+        .unwrap();
+    assert_eq!(s6.cycles_executed, 6);
+    assert_eq!(m_restored.cpu().a, 0xC5);
+    assert_eq!(probe.accesses[4], (base + 15, 0x10, false));
+    assert_no_suzy_access(&probe.accesses, "LDA ($10),Y");
+
+    assert_eq!(
+        m_restored.bus().cart.counter,
+        cart_counter_before,
+        "indexed $FCFF -> $FDxx page crosses must never spuriously clock RCART0/RCART1 ($FCB2/$FCB3)"
+    );
+}
+

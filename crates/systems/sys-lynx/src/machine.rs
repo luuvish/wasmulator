@@ -2,7 +2,7 @@
 //! Complete clean-room Atari Lynx (I / II) engine ([`LynxMachine`], `SystemId::Lynx = 29`)
 //! implementing [`wasmulator_core_api::Machine`] and [`wasmulator_core_api::DebugInspector`].
 //!
-//! - Reuses 100% Tier 1 `wasmulator-cpu-6502` (`Cpu6502::new_65sc02`, `Bus6502::{on_cycle,
+//! - Reuses 100% Tier 1 `wasmulator-cpu-6502` (`Cpu6502::new_gte_65sc02`, `Bus6502::{on_cycle,
 //!   halt_low, on_halt_cycle}`, `step_exact`).
 //! - Suzy Hardware Sprite Engine (SCB linked-list blitter, all 8 sprite types, literal/RLE,
 //!   1/2/3/4 bpp, 8.8 scaling/stretching/tilting, 4-bit collision buffer + depository) &
@@ -82,7 +82,7 @@ impl LynxMachine {
         let cart = LynxCartridge::from_bytes(&smoke).unwrap_or_else(|_| unreachable!());
         let mut machine = Self {
             config,
-            cpu: Cpu6502::new_65sc02(),
+            cpu: Cpu6502::new_gte_65sc02(),
             bus: LynxBus::new(config, cart),
             override_scenario: None,
             user_media_mounted: false,
@@ -101,7 +101,7 @@ impl LynxMachine {
         let cart = LynxCartridge::from_bytes(&smoke).unwrap_or_else(|_| unreachable!());
         let mut machine = Self {
             config,
-            cpu: Cpu6502::new_65sc02(),
+            cpu: Cpu6502::new_gte_65sc02(),
             bus: LynxBus::new(config, cart),
             override_scenario: Some(scenario),
             user_media_mounted: false,
@@ -446,9 +446,9 @@ impl Machine for LynxMachine {
             self.frame_number = 0;
         }
         if let Some(entry_pc) = hle_entry {
-            // Clean-Room HLE Boot post-boot WDC 65SC02 register state.
+            // Clean-Room HLE Boot post-boot GTE/CMD 65SC02 register state.
             let prev_cycles = self.cpu.cycles;
-            self.cpu = Cpu6502::new_65sc02();
+            self.cpu = Cpu6502::new_gte_65sc02();
             if !hard {
                 self.cpu.cycles = prev_cycles;
             }
