@@ -68,6 +68,7 @@ members = [
     "crates/systems/sys-ws",
     "crates/systems/sys-ngp",
     "crates/systems/sys-vb",
+    "crates/systems/sys-dos",
     "crates/host/engine",
     "crates/host/renderer-wgpu",
     "crates/host/server",
@@ -158,6 +159,7 @@ wasmulator-cps = { path = "crates/systems/sys-cps" }
 wasmulator-ws = { path = "crates/systems/sys-ws", default-features = false }
 wasmulator-ngp = { path = "crates/systems/sys-ngp", default-features = false }
 wasmulator-vb = { path = "crates/systems/sys-vb", default-features = false }
+wasmulator-dos = { path = "crates/systems/sys-dos", default-features = false }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
