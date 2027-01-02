@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-coleco"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room ColecoVision system engine (Zilog Z80A + 1 KiB Base WRAM + optional Super Game Module 32 KiB RAM & AY-3-8910 PSG, scanline/mid-line TMS9918A VDP with all 4 modes & 32 sprites, TI SN76489AN + 48 kHz Sinc DRC audio, MegaCart & 24C08/24C256 EEPROM / SRAM mappers, clean-room HLE OS7 BIOS + optional BYO coleco-bios, WasmulatorColeco) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
+wasmulator-sound-sn76489 = { workspace = true, features = ["serde"] }
+wasmulator-sound-psg = { workspace = true, features = ["serde"] }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+miniz_oxide = { workspace = true }
