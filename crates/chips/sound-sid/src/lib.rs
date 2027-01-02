@@ -52,7 +52,7 @@ pub use voice::{
     EnvelopeState, SidVoice, SidVoiceSnapshot, ADSR_EXPONENTIAL_PERIODS,
     ADSR_EXPONENTIAL_THRESHOLDS, ADSR_RATE_LFSR_RESET, ADSR_RATE_LFSR_TARGETS, ADSR_RATE_PERIODS,
     SID_NOISE_LFSR_MASK, SID_NOISE_LFSR_SEED, SID_PHASE_MASK, SID_PHASE_MSB_MASK,
-    SID_PHASE_NOISE_CLK_MASK,
+    SID_PHASE_NOISE_CLK_MASK, SID_WAVE_DECAY_6581, SID_WAVE_DECAY_8580,
 };
 
 /// Standard PAL Commodore 64 (6569 VIC-II) Φ2 clock frequency in Hz (`985,248 Hz`).
@@ -70,8 +70,14 @@ pub const SID_REG_COUNT: usize = 32;
 /// Write-only data bus decay duration on MOS 6581 in Φ2 clock cycles (`8,192` cycles ≈ 8.3 ms).
 pub const SID_BUS_DECAY_6581: u32 = 0x2000;
 
-/// Write-only data bus decay duration on MOS 8580 in Φ2 clock cycles (`40,960` cycles ≈ 41.6 ms).
-pub const SID_BUS_DECAY_8580: u32 = 0xA000;
+/// Write-only data bus decay duration on MOS 8580 in Φ2 clock cycles (`663,552` cycles ≈ 673 ms).
+pub const SID_BUS_DECAY_8580: u32 = 0xA2000;
+
+/// Upper bound for `host_bresenham_accum` enforced by [`Sid::sanitize`].
+const MAX_HOST_BRESENHAM_ACCUM: u64 = 1_000_000;
+
+/// Hard per-call cycle cap in [`Sid::step_host_sample_i16`] preventing runaway bursts on malformed state.
+const MAX_HOST_SAMPLE_CYCLES: u32 = 1_048_576;
 
 /// Intrinsic MOS 6581 mixer DC offset entering the 4-bit master volume stage, responsible for
 /// authentic `$D418` 4-bit digi-sample playback.
@@ -442,10 +448,14 @@ impl Sid {
         self.ext_in
     }
 
-    /// Live Voice 3 oscillator upper 8 bits (`$1B`, `OSC3`).
+    /// Live Voice 3 oscillator upper 8 bits (`$1B`, `OSC3`), honoring MOS 8580's 1-cycle
+    /// waveform output pipeline delay relative to MOS 6581.
     #[inline]
     pub const fn osc3(&self) -> u8 {
-        self.voices[2].osc_upper8()
+        match self.model {
+            SidModel::Mos6581 => self.voices[2].osc_upper8(),
+            SidModel::Mos8580 => self.voices[2].prev_osc_upper8(),
+        }
     }
 
     /// Live Voice 3 envelope counter (`$1C`, `ENV3`).
@@ -498,20 +508,43 @@ impl Sid {
     // Memory-Mapped Register Bus (`$D400..=$D41F`, 5-bit address `addr & 0x1F`)
     // -------------------------------------------------------------------------
 
-    /// Read a SID register (`addr & 0x1F`).
+    /// Side-effect-free read / peek of a SID register (`addr & 0x1F`).
     ///
     /// - `$19` (`POTX`): configured X potentiometer / 1351 mouse register
     /// - `$1A` (`POTY`): configured Y potentiometer / 1351 mouse register
-    /// - `$1B` (`OSC3`): live upper 8 bits of Voice 3's 12-bit waveform output
+    /// - `$1B` (`OSC3`): live upper 8 bits of Voice 3's 12-bit waveform output (1-cycle delayed on 8580)
     /// - `$1C` (`ENV3`): live 8-bit ADSR envelope level of Voice 3
-    /// - `$00..=$18` (write-only) and `$1D..=$1F` (unmapped): decaying last written bus byte
+    /// - `$00..=$18` (write-only) and `$1D..=$1F` (unmapped): decaying last bus byte
+    ///
+    /// For live CPU bus reads with authentic internal data-bus refresh on `$19..=$1C`, use
+    /// [`Sid::read_mut`].
     #[inline]
     pub const fn read(&self, addr: u8) -> u8 {
         match addr & 0x1F {
             reg::POTX => self.pot_x,
             reg::POTY => self.pot_y,
-            reg::OSC3 => self.voices[2].osc_upper8(),
+            reg::OSC3 => self.osc3(),
             reg::ENV3 => self.voices[2].env_counter(),
+            _ => self.bus_value,
+        }
+    }
+
+    /// Live CPU read of a SID register (`addr & 0x1F`) with authentic data-bus decay refresh.
+    ///
+    /// Reading `$19..=$1C` (`POTX`/`POTY`/`OSC3`/`ENV3`) drives the returned byte onto the
+    /// internal SID data bus, refreshing `bus_value` and `bus_decay_counter`. Reading write-only
+    /// (`$00..=$18`) or unmapped (`$1D..=$1F`) registers returns the currently decaying
+    /// `bus_value` without refreshing the decay counter.
+    #[inline]
+    pub fn read_mut(&mut self, addr: u8) -> u8 {
+        let offset = addr & 0x1F;
+        match offset {
+            reg::POTX | reg::POTY | reg::OSC3 | reg::ENV3 => {
+                let val = self.read(offset);
+                self.bus_value = val;
+                self.bus_decay_counter = self.model.bus_decay_cycles();
+                val
+            }
             _ => self.bus_value,
         }
     }
@@ -530,13 +563,14 @@ impl Sid {
             0x00..=0x14 => {
                 let voice_idx = usize::from(offset / 7);
                 let field = offset % 7;
+                let model = self.model;
                 let voice = &mut self.voices[voice_idx];
                 match field {
                     0 => voice.write_freq_lo(val),
                     1 => voice.write_freq_hi(val),
                     2 => voice.write_pw_lo(val),
                     3 => voice.write_pw_hi(val),
-                    4 => voice.write_control(val),
+                    4 => voice.write_control(val, model),
                     5 => voice.write_ad(val),
                     6 => voice.write_sr(val),
                     _ => unreachable!("offset % 7 is strictly 0..=6"),
@@ -993,7 +1027,7 @@ impl Sid {
         let total = self
             .host_bresenham_accum
             .saturating_add(u64::from(self.clock_hz));
-        let cycles = (total / rate) as u32;
+        let cycles = (total / rate).min(u64::from(MAX_HOST_SAMPLE_CYCLES)) as u32;
         self.host_bresenham_accum = total % rate;
 
         if cycles == 0 {
@@ -1048,6 +1082,7 @@ impl Sid {
         let max_dc = i64::from(i16::MAX) << (DC_BLOCKER_SHIFT + 4);
         self.dc_blocker_q14 = self.dc_blocker_q14.clamp(-max_dc, max_dc);
         self.bresenham_accum %= u64::from(self.clock_hz);
+        self.host_bresenham_accum = self.host_bresenham_accum.min(MAX_HOST_BRESENHAM_ACCUM);
     }
 
     /// Capture a complete deterministic [`SidSnapshot`].

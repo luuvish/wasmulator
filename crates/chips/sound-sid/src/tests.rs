@@ -9,7 +9,7 @@ use crate::{
     cutoff_hz_for_model, reg, EnvelopeState, Sid, SidModel, ADSR_EXPONENTIAL_PERIODS,
     ADSR_EXPONENTIAL_THRESHOLDS, ADSR_RATE_LFSR_RESET, ADSR_RATE_LFSR_TARGETS, ADSR_RATE_PERIODS,
     SID_BUS_DECAY_6581, SID_BUS_DECAY_8580, SID_NOISE_LFSR_MASK, SID_NOISE_LFSR_SEED,
-    SID_NTSC_CLOCK_HZ, SID_PAL_CLOCK_HZ, SID_PHASE_MASK,
+    SID_NTSC_CLOCK_HZ, SID_PAL_CLOCK_HZ, SID_PHASE_MASK, SID_WAVE_DECAY_6581, SID_WAVE_DECAY_8580,
 };
 
 /// Compute the 16-bit SID frequency register value for `hz` at `clock_hz`.
@@ -115,17 +115,35 @@ fn pure_waveforms_triangle_sawtooth_pulse_and_pwm() {
 
     // 1. Sawtooth on Voice 3 (`OSC3` lets us inspect the exact upper 8 bits!).
     // FREQ = 0x1000 -> phase increments by 0x1000 per cycle -> saw (phase >> 12) increments by 1/cycle!
+    // On MOS 8580, `OSC3` reflects the 1-cycle pipeline-delayed `prev_waveform_output`.
     setup_voice(&mut sid, 2, 0x1000, 0x0800, 0x00, 0xF0, reg::CTRL_SAW);
     sid.step_cycle();
     assert_eq!(sid.voice(2).unwrap().waveform_output(), 0x001);
+    assert_eq!(sid.voice(2).unwrap().prev_waveform_output(), 0x000);
     sid.step_cycles(0x7FF);
     assert_eq!(sid.voice(2).unwrap().waveform_output(), 0x800);
-    assert_eq!(sid.read(reg::OSC3), 0x80);
+    assert_eq!(sid.voice(2).unwrap().prev_waveform_output(), 0x7FF);
+    assert_eq!(sid.read(reg::OSC3), 0x7F); // 8580 1-cycle pipeline delay (prev = 0x7FF)
     sid.step_cycles(0x7FF);
     assert_eq!(sid.voice(2).unwrap().waveform_output(), 0xFFF);
-    assert_eq!(sid.read(reg::OSC3), 0xFF);
+    assert_eq!(sid.voice(2).unwrap().prev_waveform_output(), 0xFFE);
+    assert_eq!(sid.read(reg::OSC3), 0xFF); // prev = 0xFFE -> 0xFFE >> 4 = 0xFF
     sid.step_cycle();
     assert_eq!(sid.voice(2).unwrap().waveform_output(), 0x000);
+    assert_eq!(sid.voice(2).unwrap().prev_waveform_output(), 0xFFF);
+    assert_eq!(sid.read(reg::OSC3), 0xFF); // prev = 0xFFF (1 cycle after wrap!)
+    sid.step_cycle();
+    assert_eq!(sid.voice(2).unwrap().waveform_output(), 0x001);
+    assert_eq!(sid.voice(2).unwrap().prev_waveform_output(), 0x000);
+    assert_eq!(sid.read(reg::OSC3), 0x00); // prev = 0x000
+
+    // On MOS 6581, `OSC3` is combinational (0-cycle delay).
+    let mut sid6581 = Sid::new_6581_pal();
+    setup_voice(&mut sid6581, 2, 0x1000, 0x0800, 0x00, 0xF0, reg::CTRL_SAW);
+    sid6581.step_cycles(0x800);
+    assert_eq!(sid6581.read(reg::OSC3), 0x80);
+    sid6581.step_cycles(0x7FF);
+    assert_eq!(sid6581.read(reg::OSC3), 0xFF);
 
     // 2. Triangle: rises 0x000 -> 0xFFE (even values, bit 0 always 0) then folds down 0xFFE -> 0x000.
     sid.reset();
@@ -213,10 +231,19 @@ fn noise_lfsr_taps_lockup_and_test_bit_recovery() {
     assert_eq!(sid.voice(2).unwrap().noise_lfsr(), 0);
     assert_eq!(sid.read(reg::OSC3), 0);
 
-    // Strobing TEST (0 -> 1 -> 0) injects a 1 bit and unlocks the LFSR!
+    // Strobing TEST (0 -> 1 -> 0) clocks a 1 bit into the LFSR on the falling edge (1 -> 0)!
     sid.write(reg::V3_CTRL, reg::CTRL_TEST | reg::CTRL_NOISE);
-    assert_ne!(sid.voice(2).unwrap().noise_lfsr(), 0);
+    assert_eq!(
+        sid.voice(2).unwrap().noise_lfsr(),
+        0,
+        "TEST rising edge (0 -> 1) must not shift yet"
+    );
     sid.write(reg::V3_CTRL, reg::CTRL_NOISE);
+    assert_ne!(
+        sid.voice(2).unwrap().noise_lfsr(),
+        0,
+        "TEST falling edge (1 -> 0) must shift 1 into bit 0 and unlock the LFSR"
+    );
     sid.step_cycles(2_048);
     assert_ne!(sid.voice(2).unwrap().noise_lfsr(), 0);
 }
@@ -1144,8 +1171,11 @@ fn golden_deterministic_6581_and_8580_synthesis_checksums() {
     assert!(mean_abs_i64(&out_8580_a) > 500);
 
     // Pinned golden FNV-1a hashes (bit-identical across native CLI & wasm32 pure-integer DSP).
-    const EXPECTED_6581_HASH: u64 = 0x3C2C_6077_8A0A_09B3;
-    const EXPECTED_8580_HASH: u64 = 0x0384_F7D0_0A32_2445;
+    // Updated after Phase 20 silicon fixes (CH-05 8580 1-cycle pipeline delay, CH-17 SVF polarity):
+    // - 6581: 0x3C2C_6077_8A0A_09B3 -> 0x7820_CA9E_AC08_57AE
+    // - 8580: 0x0384_F7D0_0A32_2445 -> 0x858E_3B78_EA82_456B
+    const EXPECTED_6581_HASH: u64 = 0x7820_CA9E_AC08_57AE;
+    const EXPECTED_8580_HASH: u64 = 0x858E_3B78_EA82_456B;
 
     let hash_6581 = fnv1a_i16(&out_6581_a);
     let hash_8580 = fnv1a_i16(&out_8580_a);
@@ -1216,4 +1246,632 @@ fn runtime_model_clock_switching_and_f32_helpers() {
     assert!((single_f32 - sid.sample_f32()).abs() < f32::EPSILON);
     let dec_i16 = sid.step_decimated_i16(20);
     assert!(i32::from(dec_i16).abs() <= 32_768);
+}
+
+// ============================================================================
+// Phase 20 QA Regression Tests (CH-05, CH-06, CH-14, CH-15, CH-16, CH-17)
+// ============================================================================
+
+#[test]
+fn ch05_codebase64_sid_6581_vs_8580_detector_and_pipeline_delay() {
+    // Canonical C64 codebase64 SID revision detector sequence:
+    //   LDA #$FF     ; 2 cycles
+    //   STA $D412    ; 4 cycles (V3 CTRL = $FF: TEST=1, resets phase=0)
+    //   STA $D40E    ; 4 cycles (V3 FREQ_LO = $FF)
+    //   STA $D40F    ; 4 cycles (V3 FREQ_HI = $FF -> FREQ = $FFFF)
+    //   LDA #$20     ; 2 cycles
+    //   STA $D412    ; 4 cycles (V3 CTRL = $20: SAW, TEST=0 -> phase starts stepping)
+    //   LDA $D41B    ; 4 cycles (reads OSC3 on cycle 4 after STA $D412!)
+    // Real MOS 6581 returns `$03`; real MOS 8580 returns `$02` due to 1-cycle pipeline delay!
+    let run_detector = |model: SidModel| -> u8 {
+        let mut sid = Sid::new_pal(model);
+        sid.step_cycles(6); // LDA #$FF (2) + STA $D412 (4)
+        sid.write(reg::V3_CTRL, 0xFF);
+        sid.step_cycles(4); // STA $D40E (4)
+        sid.write(reg::V3_FREQ_LO, 0xFF);
+        sid.step_cycles(4); // STA $D40F (4)
+        sid.write(reg::V3_FREQ_HI, 0xFF);
+        sid.step_cycles(6); // LDA #$20 (2) + STA $D412 (4)
+        sid.write(reg::V3_CTRL, 0x20);
+        sid.step_cycles(4); // LDA $D41B (4 cycles -> read happens on cycle 4)
+        sid.read_mut(reg::OSC3)
+    };
+
+    assert_eq!(
+        run_detector(SidModel::Mos6581),
+        0x03,
+        "codebase64 SID detector must return $03 on MOS 6581"
+    );
+    assert_eq!(
+        run_detector(SidModel::Mos8580),
+        0x02,
+        "codebase64 SID detector must return $02 on MOS 8580"
+    );
+
+    // Also verify 8580 voice DAC output lags 6581 by 1 cycle for identical pure sawtooth.
+    let mut s6581 = Sid::new_6581_pal();
+    let mut s8580 = Sid::new_8580_pal();
+    for s in [&mut s6581, &mut s8580] {
+        setup_voice(
+            s,
+            0,
+            0x2000,
+            0x0800,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_SAW,
+        );
+    }
+    // Advance until Attack reaches 0xFF so env_counter is constant across both models.
+    s6581.step_cycles(255 * 9);
+    s8580.step_cycles(255 * 9);
+    let mut prev_6581_out = s6581.voice(0).unwrap().last_output();
+    for _ in 0..32 {
+        s6581.step_cycle();
+        s8580.step_cycle();
+        assert_eq!(
+            s8580.voice(0).unwrap().last_output(),
+            prev_6581_out,
+            "MOS 8580 voice DAC output must lag MOS 6581 by 1 cycle"
+        );
+        prev_6581_out = s6581.voice(0).unwrap().last_output();
+    }
+}
+
+#[test]
+fn ch06_combined_noise_plus_test_unlocks_on_falling_edge() {
+    // Regression for CH-06: writing combined NOISE+TEST ($FF, $F8, $A8), stepping while TEST=1
+    // (where combined waveform writeback zeroes tapped LFSR bits because phase==0), and then
+    // releasing TEST with CTRL=$80 MUST unlock the LFSR on the 1->0 edge and produce live noise!
+    for &combined_test in &[0xFFu8, 0xF8, 0xA8] {
+        let mut sid = Sid::new_6581_pal();
+        sid.write(reg::V3_FREQ_LO, 0x00);
+        sid.write(reg::V3_FREQ_HI, 0x80); // FREQ = 0x8000 -> clocks LFSR every 32 cycles
+                                          // First lock LFSR to 0 via NOISE | SAW.
+        sid.write(reg::V3_CTRL, reg::CTRL_NOISE | reg::CTRL_SAW);
+        sid.step_cycles(4_096);
+        assert_eq!(sid.voice(2).unwrap().noise_lfsr(), 0);
+
+        // Write combined NOISE+TEST and step 64 cycles while TEST=1.
+        sid.write(reg::V3_CTRL, combined_test);
+        sid.step_cycles(64);
+        assert_eq!(sid.voice(2).unwrap().phase(), 0);
+
+        // Release TEST -> pure NOISE ($80): 1->0 falling edge shifts 1 into bit 0!
+        sid.write(reg::V3_CTRL, reg::CTRL_NOISE);
+        assert_ne!(
+            sid.voice(2).unwrap().noise_lfsr(),
+            0,
+            "releasing TEST after CTRL={combined_test:#04X} must unlock noise LFSR"
+        );
+
+        // Warm past initial 23-bit shift propagation, then collect 256 noise samples.
+        sid.step_cycles(32 * 32);
+        let mut seen = [false; 256];
+        for _ in 0..256 {
+            sid.step_cycles(32);
+            seen[usize::from(sid.read(reg::OSC3))] = true;
+        }
+        let unique = seen.iter().filter(|&&b| b).count();
+        assert!(
+            unique >= 64,
+            "CTRL={combined_test:#04X} -> $80 must recover rich noise, got {unique} unique bytes"
+        );
+    }
+}
+
+#[test]
+fn ch14_read_mut_refreshes_bus_decay_and_8580_decay_duration() {
+    assert_eq!(SID_BUS_DECAY_8580, 0xA2000);
+
+    for &(model, expected_decay) in &[
+        (SidModel::Mos6581, SID_BUS_DECAY_6581),
+        (SidModel::Mos8580, SID_BUS_DECAY_8580),
+    ] {
+        let mut sid = Sid::new_pal(model);
+        sid.set_pot_x(0x6D);
+        sid.set_pot_y(0xB4);
+        setup_voice(
+            &mut sid,
+            2,
+            0x4000,
+            0x0800,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_SAW,
+        );
+        sid.step_cycles(1_000);
+
+        // Pure peek `read(&self)` must NOT alter bus_value or bus_decay_counter!
+        let old_bus_val = sid.bus_value();
+        let old_decay = sid.bus_decay_counter();
+        assert_eq!(sid.read(reg::POTX), 0x6D);
+        assert_eq!(sid.bus_value(), old_bus_val);
+        assert_eq!(sid.bus_decay_counter(), old_decay);
+
+        // Live CPU `read_mut(&mut self)` on $19..=$1C MUST refresh bus_value & bus_decay_counter!
+        for &r in &[reg::POTX, reg::POTY, reg::OSC3, reg::ENV3] {
+            sid.step_cycles(500);
+            assert!(sid.bus_decay_counter() < expected_decay);
+            let expected_val = sid.read(r);
+            let got = sid.read_mut(r);
+            assert_eq!(got, expected_val);
+            assert_eq!(sid.bus_value(), expected_val);
+            assert_eq!(sid.bus_decay_counter(), expected_decay);
+            // Subsequent read of a write-only register returns the refreshed byte!
+            assert_eq!(sid.read(0x00), expected_val);
+        }
+
+        // Reading a write-only register via `read_mut` must NOT refresh bus_decay_counter!
+        sid.step_cycles(123);
+        let before = sid.bus_decay_counter();
+        let wo = sid.read_mut(0x00);
+        assert_eq!(wo, sid.bus_value());
+        assert_eq!(sid.bus_decay_counter(), before);
+    }
+}
+
+#[test]
+fn ch15_wave_sel_zero_floating_bus_decay_and_nonzero_dac_offset() {
+    for &(model, hold_cycles) in &[
+        (SidModel::Mos6581, SID_WAVE_DECAY_6581),
+        (SidModel::Mos8580, SID_WAVE_DECAY_8580),
+    ] {
+        let mut sid = Sid::new_pal(model);
+        // Gate on Voice 3 with PULSE (PW=0 -> constant 0xFFF) and fast Attack=0, Sustain=0xF.
+        setup_voice(
+            &mut sid,
+            2,
+            0x1000,
+            0x0000,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_PULSE,
+        );
+        sid.step_cycles(255 * 9 + 4);
+        assert_eq!(sid.env3(), 0xFF);
+        assert_eq!(sid.osc3(), 0xFF);
+        assert_eq!(sid.voice(2).unwrap().waveform_output(), 0xFFF);
+
+        // Clear waveform bits (`CTRL[7:4] = 0`, keep GATE=1): floating bus must HOLD 0xFFF!
+        sid.write(reg::V3_CTRL, reg::CTRL_GATE);
+        assert_eq!(sid.voice(2).unwrap().wave_decay_counter(), hold_cycles);
+
+        sid.step_cycles(hold_cycles - 1);
+        assert_eq!(
+            sid.voice(2).unwrap().waveform_output(),
+            0xFFF,
+            "{model:?}: floating waveform bus must still hold 0xFFF 1 cycle before expiry"
+        );
+        assert_eq!(sid.osc3(), 0xFF);
+        // Floating 0xFFF with env=0xFF drives positive DAC output `((4095 - 2048) * 255) >> 4`.
+        assert_eq!(
+            sid.voice(2).unwrap().last_output(),
+            ((4095 - 2048) * 255) >> 4
+        );
+
+        // On expiry cycle, combinational waveform_output decays to 0x000 (8580 lags 1 cycle).
+        sid.step_cycle();
+        assert_eq!(sid.voice(2).unwrap().waveform_output(), 0x000);
+        if matches!(model, SidModel::Mos8580) {
+            assert_eq!(sid.osc3(), 0xFF);
+            sid.step_cycle();
+        }
+        assert_eq!(sid.osc3(), 0x00);
+        // Even at decayed 0x000, voice DAC outputs `((-2048) * 255) >> 4 = -32_640`, NOT 0!
+        assert_eq!(
+            sid.voice(2).unwrap().last_output(),
+            (-2048 * 255) >> 4,
+            "{model:?}: wave_sel==0 at 0x000 must output (-2048 * env) >> 4, not midscale 0"
+        );
+    }
+}
+
+#[test]
+fn ch16_sanitize_clamps_host_bresenham_accum_and_caps_cycles() {
+    let mut sid = Sid::new_6581_pal();
+    let mut snap = sid.save_snapshot();
+    snap.host_bresenham_accum = u64::MAX;
+    sid.load_snapshot(&snap);
+    let sanitized = sid.save_snapshot();
+    assert!(
+        sanitized.host_bresenham_accum <= 1_000_000,
+        "sanitize() must clamp host_bresenham_accum, got {}",
+        sanitized.host_bresenham_accum
+    );
+
+    // Calling step_host_sample_i16(48_000) after untrusted snapshot runs quickly and cleanly.
+    let cyc_before = sid.total_cycles();
+    let _ = sid.step_host_sample_i16(48_000);
+    let ran = sid.total_cycles() - cyc_before;
+    assert!(
+        ran <= 100,
+        "sanitized host_bresenham_accum must not cause runaway cycles, ran {ran}"
+    );
+}
+
+#[test]
+fn ch17_adsr_wraparound_exp_preservation_and_svf_inverting_polarity() {
+    // 1. Quick GATE 0 -> 1 -> 0 at env_counter == 0x00 wraps 0x00 -> 0xFF on Release rate match!
+    let mut sid = Sid::new_6581_pal();
+    setup_voice(&mut sid, 2, 0x1000, 0x0800, 0x00, 0x00, 0x00);
+    assert_eq!(sid.env3(), 0x00);
+    // GATE 0 -> 1 clears hold_zero; step fewer than 9 cycles so Attack doesn't fire yet.
+    sid.write(reg::V3_CTRL, reg::CTRL_GATE | reg::CTRL_SAW);
+    sid.step_cycles(4);
+    assert_eq!(sid.env3(), 0x00);
+    // GATE 1 -> 0 switches to Release with hold_zero still false!
+    sid.write(reg::V3_CTRL, reg::CTRL_SAW);
+    sid.step_cycles(5); // completes the 9-cycle rate period (Release=0 has period 9)
+    assert_eq!(
+        sid.env3(),
+        0xFF,
+        "quick GATE 0->1->0 at 0x00 must underflow env_counter 0x00 -> 0xFF"
+    );
+
+    // 2. Attack re-gate at env_counter == 0xFF wraps 0xFF -> 0x00!
+    sid.reset();
+    setup_voice(
+        &mut sid,
+        2,
+        0x1000,
+        0x0800,
+        0x00,
+        0xF0, // Sustain = 0xFF so env holds at 0xFF
+        reg::CTRL_GATE | reg::CTRL_SAW,
+    );
+    sid.step_cycles(255 * 9);
+    assert_eq!(sid.env3(), 0xFF);
+    assert_eq!(sid.voice(2).unwrap().env_state(), EnvelopeState::Decay);
+    // Quick GATE 1 -> 0 -> 1 while still at 0xFF enters Attack at 0xFF!
+    sid.write(reg::V3_CTRL, reg::CTRL_SAW);
+    sid.write(reg::V3_CTRL, reg::CTRL_GATE | reg::CTRL_SAW);
+    assert_eq!(sid.voice(2).unwrap().env_state(), EnvelopeState::Attack);
+    sid.step_cycles(9);
+    assert_eq!(
+        sid.env3(),
+        0x00,
+        "Attack re-gate at 0xFF must wrap env_counter 0xFF -> 0x00"
+    );
+    assert_eq!(sid.voice(2).unwrap().env_state(), EnvelopeState::Attack);
+
+    // 3. Attack does NOT reset exp_counter (preserves partial exponential count across re-gate).
+    sid.reset();
+    setup_voice(
+        &mut sid,
+        2,
+        0x1000,
+        0x0800,
+        0x00,
+        0x00,
+        reg::CTRL_GATE | reg::CTRL_SAW,
+    );
+    // Attack to 0xFF (255*9), then decay down to 0x36 (162*1 + 39*2 = 240 pulses -> exp_period=4).
+    sid.step_cycles((255 + 240) * 9);
+    assert_eq!(sid.env3(), 0x36);
+    assert_eq!(sid.voice(2).unwrap().exp_period(), 4);
+    assert_eq!(sid.voice(2).unwrap().exp_counter(), 0);
+    // Step 2 Decay rate pulses -> exp_counter advances to 2 (< 4).
+    sid.step_cycles(2 * 9);
+    assert_eq!(sid.env3(), 0x36);
+    assert_eq!(sid.voice(2).unwrap().exp_counter(), 2);
+    // Re-gate Attack for 1 step (0x36 -> 0x37): exp_counter must remain 2!
+    sid.write(reg::V3_CTRL, reg::CTRL_SAW);
+    sid.write(reg::V3_CTRL, reg::CTRL_GATE | reg::CTRL_SAW);
+    sid.step_cycles(9);
+    assert_eq!(sid.env3(), 0x37);
+    assert_eq!(
+        sid.voice(2).unwrap().exp_counter(),
+        2,
+        "Attack must not reset exp_counter"
+    );
+
+    // 4. SVF global inverting polarity relative to unfiltered_in (`-LP + BP - HP`):
+    // Identical 120 Hz triangle on Voice 0 (unfiltered) + Voice 1 (filtered LP at high FC=2047)
+    // must CANCEL strongly compared to Voice 0 alone, because LP is inverted (-LP)!
+    let measure_mix = |route_v1_to_filter: bool, mode_bits: u8, hz: f64, fc: u16| -> i64 {
+        let mut s = Sid::new_8580_pal();
+        let f = freq_for_hz(hz, SID_PAL_CLOCK_HZ);
+        setup_voice(
+            &mut s,
+            0,
+            f,
+            0x0800,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_TRI,
+        );
+        setup_voice(
+            &mut s,
+            1,
+            f,
+            0x0800,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_TRI,
+        );
+        set_cutoff(&mut s, fc);
+        s.write(
+            reg::RES_FILT,
+            if route_v1_to_filter { reg::FILT2 } else { 0 },
+        );
+        s.write(reg::MODE_VOL, mode_bits | 0x0F);
+        s.step_cycles(60_000);
+        let mut buf = vec![0i16; 1_024];
+        s.fill_host_samples_i16(48_000, &mut buf);
+        mean_abs_i64(&buf)
+    };
+
+    // Unfiltered V0 + Unfiltered V1 = 2x amplitude; Unfiltered V0 + LP(-V1) cancels!
+    let both_unfiltered = measure_mix(false, 0, 120.0, 2_047);
+    let v0_plus_lp_v1 = measure_mix(true, reg::FILTER_LP, 120.0, 2_047);
+    assert!(
+        both_unfiltered > v0_plus_lp_v1 * 8,
+        "LP must be inverted (-LP) vs unfiltered_in: 2x_unfilt={both_unfiltered}, unfilt+LP={v0_plus_lp_v1}"
+    );
+
+    // High-frequency 3,500 Hz triangle at low FC=0 (~30 Hz): Unfiltered V0 + HP(-V1) cancels!
+    let both_unfilt_hi = measure_mix(false, 0, 3_500.0, 0);
+    let v0_plus_hp_v1 = measure_mix(true, reg::FILTER_HP, 3_500.0, 0);
+    assert!(
+        both_unfilt_hi > v0_plus_hp_v1 * 8,
+        "HP must be inverted (-HP) vs unfiltered_in: 2x_unfilt={both_unfilt_hi}, unfilt+HP={v0_plus_hp_v1}"
+    );
+
+    // Band-Pass at cutoff (806 Hz, FC=128, RES=0) is IN-PHASE (+BP) with unfiltered_in,
+    // so Unfiltered V0 + BP(+V1) reinforces (louder than single unfiltered V0)!
+    let single_unfilt_bp = {
+        let mut s = Sid::new_8580_pal();
+        setup_voice(
+            &mut s,
+            0,
+            freq_for_hz(806.0, SID_PAL_CLOCK_HZ),
+            0x0800,
+            0x00,
+            0xF0,
+            reg::CTRL_GATE | reg::CTRL_TRI,
+        );
+        s.write(reg::MODE_VOL, 0x0F);
+        s.step_cycles(60_000);
+        let mut buf = vec![0i16; 1_024];
+        s.fill_host_samples_i16(48_000, &mut buf);
+        mean_abs_i64(&buf)
+    };
+    let v0_plus_bp_v1 = measure_mix(true, reg::FILTER_BP, 806.0, 128);
+    assert!(
+        v0_plus_bp_v1 > single_unfilt_bp + single_unfilt_bp / 3,
+        "BP must be in-phase (+BP) with unfiltered_in: single={single_unfilt_bp}, unfilt+BP={v0_plus_bp_v1}"
+    );
+}
+
+#[test]
+fn batch_and_chunked_bresenham_bit_exact_with_single_cycle_all_modes() {
+    // Exhaustive bit-exact equivalence test verifying `step_batch_sum` (`step_cycles`,
+    // `step_cycles_to_rate_i16`, and `step_host_sample_i16`) matches single-cycle `step_cycle()`
+    // bit-for-bit across BOTH 6581 and 8580, all waveforms, `wave_sel==0` floating decay,
+    // `TEST` 1->0 unlock, ADSR wraparounds, hard sync/ring mod, `read_mut`, and all filter modes!
+    const RATE_HZ: u32 = 48_000;
+
+    struct TripleHarness {
+        model: SidModel,
+        s_ref: Sid,
+        s_batch: Sid,
+        s_chunked: Sid,
+        ref_bres: u64,
+        ref_sum: i64,
+        ref_count: u32,
+        out_ref: Vec<i16>,
+        out_batch: Vec<i16>,
+        out_chunked: Vec<i16>,
+        chunk_idx: usize,
+    }
+
+    impl TripleHarness {
+        fn new(model: SidModel) -> Self {
+            Self {
+                model,
+                s_ref: Sid::new_pal(model).with_digi_boost(true),
+                s_batch: Sid::new_pal(model).with_digi_boost(true),
+                s_chunked: Sid::new_pal(model).with_digi_boost(true),
+                ref_bres: 0,
+                ref_sum: 0,
+                ref_count: 0,
+                out_ref: Vec::new(),
+                out_batch: Vec::new(),
+                out_chunked: Vec::new(),
+                chunk_idx: 0,
+            }
+        }
+
+        fn apply(&mut self, mut f: impl FnMut(&mut Sid)) {
+            f(&mut self.s_ref);
+            f(&mut self.s_batch);
+            f(&mut self.s_chunked);
+        }
+
+        fn advance(&mut self, cycles: u32) {
+            const CHUNKS: [u32; 8] = [1, 3, 7, 19, 41, 97, 251, 613];
+            let clk = u64::from(self.s_ref.clock_hz().max(1));
+            let rate = u64::from(RATE_HZ);
+            for _ in 0..cycles {
+                self.s_ref.step_cycle();
+                self.ref_sum += i64::from(self.s_ref.sample_i32());
+                self.ref_count += 1;
+                self.ref_bres += rate;
+                if self.ref_bres >= clk {
+                    let avg = (self.ref_sum / i64::from(self.ref_count)) as i32;
+                    let sample = avg.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    self.ref_sum = 0;
+                    self.ref_count = 0;
+                    while self.ref_bres >= clk {
+                        self.ref_bres -= clk;
+                        self.out_ref.push(sample);
+                    }
+                }
+            }
+            self.s_batch
+                .step_cycles_to_rate_i16(cycles, RATE_HZ, |x| self.out_batch.push(x));
+            let mut rem = cycles;
+            while rem > 0 {
+                let step = CHUNKS[self.chunk_idx % CHUNKS.len()].min(rem);
+                self.chunk_idx += 1;
+                self.s_chunked
+                    .step_cycles_to_rate_i16(step, RATE_HZ, |x| self.out_chunked.push(x));
+                rem -= step;
+            }
+            let model = self.model;
+            assert_eq!(self.out_ref, self.out_batch, "{model:?}: batch diverged");
+            assert_eq!(
+                self.out_ref, self.out_chunked,
+                "{model:?}: chunked diverged"
+            );
+            assert_eq!(
+                self.s_batch, self.s_chunked,
+                "{model:?}: batch vs chunked state diverged"
+            );
+            assert_eq!(self.s_ref.osc3(), self.s_batch.osc3());
+            assert_eq!(self.s_ref.env3(), self.s_batch.env3());
+            assert_eq!(self.s_ref.sample_i32(), self.s_batch.sample_i32());
+            assert_eq!(self.s_ref.bus_value(), self.s_batch.bus_value());
+            assert_eq!(
+                self.s_ref.bus_decay_counter(),
+                self.s_batch.bus_decay_counter()
+            );
+            assert_eq!(self.s_ref.voices(), self.s_batch.voices());
+            assert_eq!(self.s_ref.filter(), self.s_batch.filter());
+        }
+    }
+
+    for &model in &[SidModel::Mos6581, SidModel::Mos8580] {
+        let mut h = TripleHarness::new(model);
+
+        // Phase 1: Pure waveforms + SYNC + RING + LP|BP filter + EXT IN
+        h.apply(|s| {
+            s.set_pot_x(0x33);
+            s.set_pot_y(0xCC);
+            s.set_ext_in(1_234);
+            setup_voice(
+                s,
+                0,
+                0x2345,
+                0x0600,
+                0x01,
+                0xA2,
+                reg::CTRL_GATE | reg::CTRL_TRI | reg::CTRL_RING,
+            );
+            setup_voice(
+                s,
+                1,
+                0x1987,
+                0x0900,
+                0x00,
+                0xF0,
+                reg::CTRL_GATE | reg::CTRL_SAW | reg::CTRL_SYNC,
+            );
+            setup_voice(
+                s,
+                2,
+                0x4321,
+                0x0400,
+                0x00,
+                0x80,
+                reg::CTRL_GATE | reg::CTRL_PULSE,
+            );
+            set_cutoff(s, 777);
+            s.write(reg::RES_FILT, 0xC0 | reg::FILT1 | reg::FILT2 | reg::FILTEX);
+            s.write(reg::MODE_VOL, reg::FILTER_LP | reg::FILTER_BP | 0x0F);
+        });
+        h.advance(3_000);
+
+        // Phase 2: Combined waveforms + NOISE lockup + TEST 1->0 falling-edge unlock + HP|LP notch
+        h.apply(|s| {
+            s.write(reg::V1_CTRL, reg::CTRL_GATE | reg::CTRL_TRI | reg::CTRL_SAW);
+            s.write(
+                reg::V2_CTRL,
+                reg::CTRL_GATE | reg::CTRL_SAW | reg::CTRL_PULSE,
+            );
+            s.write(
+                reg::V3_CTRL,
+                reg::CTRL_GATE | reg::CTRL_NOISE | reg::CTRL_SAW,
+            );
+            s.write(reg::MODE_VOL, reg::FILTER_LP | reg::FILTER_HP | 0x0E);
+        });
+        h.advance(2_500);
+        h.apply(|s| {
+            s.write(reg::V3_CTRL, 0xFF); // combined NOISE+TEST
+        });
+        h.advance(37);
+        h.apply(|s| {
+            s.write(reg::V3_CTRL, reg::CTRL_GATE | reg::CTRL_NOISE); // TEST 1->0 unlock!
+            let _ = s.read_mut(reg::OSC3);
+        });
+        h.advance(1_500);
+
+        // Phase 3: wave_sel == 0 floating bus decay crossing full 6581 expiry + 3OFF + BP|HP|LP
+        h.apply(|s| {
+            s.write(reg::V1_CTRL, reg::CTRL_GATE); // wave_sel == 0 floating!
+            s.write(reg::V3_CTRL, reg::CTRL_GATE); // wave_sel == 0 floating!
+            s.write(
+                reg::MODE_VOL,
+                reg::VOICE3_OFF | reg::FILTER_LP | reg::FILTER_BP | reg::FILTER_HP | 0x0D,
+            );
+        });
+        h.advance(4_200);
+
+        // Phase 4: ADSR quick GATE 0->1->0 wrap (0x00->0xFF) and Attack re-gate wrap (0xFF->0x00)
+        h.apply(|s| {
+            setup_voice(s, 0, 0x1111, 0x0800, 0x00, 0x00, reg::CTRL_SAW);
+        });
+        h.advance(10_000); // decay/release V0 to 0x00
+        h.apply(|s| {
+            s.write(reg::V1_CTRL, reg::CTRL_GATE | reg::CTRL_SAW); // GATE 0->1
+        });
+        h.advance(4);
+        h.apply(|s| {
+            s.write(reg::V1_CTRL, reg::CTRL_SAW); // GATE 1->0 -> 0x00 -> 0xFF underflow!
+                                                  // Re-gate V2 at 0xFF -> 0xFF -> 0x00 wrap!
+            s.write(reg::V2_CTRL, reg::CTRL_SAW);
+            s.write(reg::V2_CTRL, reg::CTRL_GATE | reg::CTRL_SAW);
+        });
+        h.advance(1_200);
+
+        // Phase 5: Also verify `step_host_sample_i16` matches single-cycle `step_cycle()` bit-for-bit!
+        let mut h_ref = Sid::new_pal(model);
+        let mut h_pull = Sid::new_pal(model);
+        for s in [&mut h_ref, &mut h_pull] {
+            setup_voice(
+                s,
+                0,
+                0x1A2B,
+                0x0500,
+                0x00,
+                0xC1,
+                reg::CTRL_GATE | reg::CTRL_TRI | reg::CTRL_SAW,
+            );
+            setup_voice(s, 1, 0x2B3C, 0x0800, 0x00, 0xF0, reg::CTRL_GATE); // wave_sel==0
+            set_cutoff(s, 640);
+            s.write(reg::RES_FILT, 0xB0 | reg::FILT1 | reg::FILT2);
+            s.write(reg::MODE_VOL, reg::FILTER_LP | reg::FILTER_HP | 0x0F);
+        }
+        let mut host_accum = 0u64;
+        let clk = u64::from(h_ref.clock_hz());
+        let rate = u64::from(RATE_HZ);
+        for _ in 0..256 {
+            let total = host_accum + clk;
+            let cyc = (total / rate) as u32;
+            host_accum = total % rate;
+            let mut sum = 0i64;
+            for _ in 0..cyc {
+                h_ref.step_cycle();
+                sum += i64::from(h_ref.sample_i32());
+            }
+            let expected = ((sum / i64::from(cyc)) as i32)
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let got = h_pull.step_host_sample_i16(RATE_HZ);
+            assert_eq!(got, expected, "{model:?}: step_host_sample_i16 diverged");
+        }
+        assert_eq!(h_ref.voices(), h_pull.voices());
+        assert_eq!(h_ref.filter(), h_pull.filter());
+        assert_eq!(h_ref.total_cycles(), h_pull.total_cycles());
+    }
 }

@@ -134,7 +134,12 @@ impl<A: M68kArch> CpuM68k<A> {
                     _ => self.sr ^ imm,
                 };
                 self.set_sr(next);
-                self.advance_prefetch(bus)?;
+                if A::IS_68030 && !self.in_supervisor() {
+                    self.pc = self.pc.wrapping_add(2);
+                    self.refill_prefetch(bus, false)?;
+                } else {
+                    self.advance_prefetch(bus)?;
+                }
                 Ok((20, false, false))
             }
 
@@ -495,8 +500,9 @@ impl<A: M68kArch> CpuM68k<A> {
                 let ea = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let val = self.read_ea_checked(bus, ea, Size::Word, inst_pc, 0, mode, reg)? as u16;
                 self.set_sr(val);
-                if !A::IS_68030 {
-                    // MC68000 re-fetches both prefetch words under the new privilege/FC level.
+                if !A::IS_68030 || !self.in_supervisor() {
+                    // Re-fetch both prefetch words under the new privilege/FC level (and PMMU CRP
+                    // on MC68030 when transitioning Supervisor -> User).
                     self.pc = self.pc.wrapping_add(2);
                     self.refill_prefetch(bus, false)?;
                 } else {
@@ -1024,13 +1030,12 @@ impl<A: M68kArch> CpuM68k<A> {
                 let adj = self.fetch_ext_word(bus)?;
                 let is_mem = (op & 0x0008) != 0;
                 let cycles = if is_mem {
-                    let lo_addr = self.a[ry].wrapping_sub(stack_aligned_step(ry, Size::Byte));
-                    self.a[ry] = lo_addr;
-                    let lo = self.read_data8(bus, lo_addr)?;
-                    let hi_addr = self.a[ry].wrapping_sub(stack_aligned_step(ry, Size::Byte));
-                    self.a[ry] = hi_addr;
-                    let hi = self.read_data8(bus, hi_addr)?;
-                    let packed = alu::pack_bcd(u16::from_be_bytes([hi, lo]), adj);
+                    // Per MC68020 UM p. 4-150, source -(Ay) is a contiguous 16-bit word (always
+                    // decrements Ay by 2, including when Ay == A7); dest -(Ax) is a 1-byte operand.
+                    let src_addr = self.a[ry].wrapping_sub(2);
+                    self.a[ry] = src_addr;
+                    let src_word = self.read_data16(bus, src_addr)?;
+                    let packed = alu::pack_bcd(src_word, adj);
                     let dst_addr = self.a[rx].wrapping_sub(stack_aligned_step(rx, Size::Byte));
                     self.a[rx] = dst_addr;
                     self.write_data8(bus, dst_addr, packed)?;
@@ -1047,16 +1052,15 @@ impl<A: M68kArch> CpuM68k<A> {
                 let adj = self.fetch_ext_word(bus)?;
                 let is_mem = (op & 0x0008) != 0;
                 let cycles = if is_mem {
+                    // Per MC68020 UM p. 4-194, source -(Ay) is a 1-byte operand; dest -(Ax) is a
+                    // contiguous 16-bit word (always decrements Ax by 2, including when Ax == A7).
                     let src_addr = self.a[ry].wrapping_sub(stack_aligned_step(ry, Size::Byte));
                     self.a[ry] = src_addr;
                     let src = self.read_data8(bus, src_addr)?;
                     let unpacked = alu::unpk_bcd(src, adj);
-                    let lo_addr = self.a[rx].wrapping_sub(stack_aligned_step(rx, Size::Byte));
-                    self.a[rx] = lo_addr;
-                    self.write_data8(bus, lo_addr, unpacked as u8)?;
-                    let hi_addr = self.a[rx].wrapping_sub(stack_aligned_step(rx, Size::Byte));
-                    self.a[rx] = hi_addr;
-                    self.write_data8(bus, hi_addr, (unpacked >> 8) as u8)?;
+                    let dst_addr = self.a[rx].wrapping_sub(2);
+                    self.a[rx] = dst_addr;
+                    self.write_data16(bus, dst_addr, unpacked)?;
                     14
                 } else {
                     let unpacked = alu::unpk_bcd(self.d[ry] as u8, adj);
@@ -1409,8 +1413,16 @@ impl<A: M68kArch> CpuM68k<A> {
             return Ok((20, false, true));
         }
 
-        // MC68030 RTE: supports Format $0, $1 (throwaway -> loop on MSP), $2, $4, $6, $9, $A, $B.
-        for _ in 0..2 {
+        // MC68020/MC68030 RTE: valid formats are strictly $0, $1 (throwaway -> loop), $2, $9, $A, $B.
+        // Formats $4/$6 (68040/nonexistent) and all others trap to Vector 14 (Format Error).
+        const MAX_THROWAWAY_CHAIN: usize = 64;
+        let orig_sr = self.sr;
+        let orig_usp = self.usp();
+        let orig_ssp = self.ssp();
+        let orig_msp = self.msp();
+        let orig_a7 = self.a[7];
+
+        for _ in 0..=MAX_THROWAWAY_CHAIN {
             let sp = self.a[7];
             let new_sr = self.read_data16(bus, sp)?;
             let new_pc = self.read_data32(bus, sp.wrapping_add(2))?;
@@ -1418,8 +1430,7 @@ impl<A: M68kArch> CpuM68k<A> {
             let format = (fmt_vec >> 12) & 0xF;
             let frame_bytes: u32 = match format {
                 0 | 1 => 8,
-                2 | 6 => 12,
-                4 => 16,
+                2 => 12,
                 9 => 20,
                 0xA => 32,
                 0xB => 92,
@@ -1432,7 +1443,7 @@ impl<A: M68kArch> CpuM68k<A> {
             self.sync_stack_pointers();
             self.set_sr(new_sr);
             if format == 1 {
-                // Throwaway frame popped from ISP; SR restored (re-enabling M=1 -> MSP); pop real frame.
+                // Throwaway frame popped; SR restored (switching ISP/MSP if M changed); repeat RTE.
                 continue;
             }
             self.pc = new_pc;
@@ -1440,6 +1451,12 @@ impl<A: M68kArch> CpuM68k<A> {
             return Ok((20, false, true));
         }
 
+        // Guard against malformed infinite Format $1 loops without corrupting pre-fault state.
+        self.sr = orig_sr;
+        self.usp = orig_usp;
+        self.ssp = orig_ssp;
+        self.msp = orig_msp;
+        self.a[7] = orig_a7;
         let c = self.take_exception(bus, vectors::FORMAT_ERROR, inst_pc, None, 34);
         Ok((c, true, false))
     }
@@ -1600,10 +1617,11 @@ impl<A: M68kArch> CpuM68k<A> {
         } else {
             alu::mulu_l(dst, src, is_64, self.sr)
         };
-        self.d[dl] = lo;
+        // Write Dh first, then Dl so when Dh == Dl the low 32 bits win (MC68020 UM pp. 4-135/4-138).
         if is_64 {
             self.d[dh] = hi;
         }
+        self.d[dl] = lo;
         self.set_ccr(ccr);
         self.advance_prefetch(bus)?;
         Ok((28 + ea_cycles(mode, reg, Size::Long, false), false, false))
@@ -1791,13 +1809,14 @@ impl<A: M68kArch> CpuM68k<A> {
         let return_pc = self.pc.wrapping_add(2);
         let saved_ccr = u32::from(self.sr & sr::CCR_MASK);
 
-        // Push 20-byte Type $00 Module Stack Frame.
+        // Push 20-byte Type $00 Module Stack Frame (MC68020 UM Fig. 9-4):
+        // +0: OPT|TYPE|ACCESS|CCR, +4: ARG_COUNT|0, +8: Saved PC, +12: Descriptor Ptr, +16: Mod Data.
         let sp = self.a[7].wrapping_sub(20);
         let hdr = (opt << 29) | (mod_type << 24) | (access_level << 16) | saved_ccr;
         self.write_data32(bus, sp, hdr)?;
         self.write_data32(bus, sp.wrapping_add(4), arg_count << 16)?;
-        self.write_data32(bus, sp.wrapping_add(8), desc_addr)?;
-        self.write_data32(bus, sp.wrapping_add(12), return_pc)?;
+        self.write_data32(bus, sp.wrapping_add(8), return_pc)?;
+        self.write_data32(bus, sp.wrapping_add(12), desc_addr)?;
         self.write_data32(bus, sp.wrapping_add(16), saved_mod_data)?;
         self.a[7] = sp;
 
@@ -1837,7 +1856,7 @@ impl<A: M68kArch> CpuM68k<A> {
 
         let saved_ccr = (hdr as u16) & sr::CCR_MASK;
         let arg_count = u32::from(self.read_data16(bus, sp.wrapping_add(4))? & 0x00FF);
-        let saved_pc = self.read_data32(bus, sp.wrapping_add(12))?;
+        let saved_pc = self.read_data32(bus, sp.wrapping_add(8))?;
         let saved_mod_data = self.read_data32(bus, sp.wrapping_add(16))?;
 
         self.a[7] = sp.wrapping_add(20).wrapping_add(arg_count);
@@ -3242,7 +3261,18 @@ impl<A: M68kArch> CpuM68k<A> {
             let mut cur = start_addr;
             for i in 0..16usize {
                 if (mask & (1u16 << i)) != 0 {
-                    let val = if i < 8 { self.a[7 - i] } else { self.d[15 - i] };
+                    // On MC68000, self-storing An writes initial An; on MC68020/030 (UM p. 4-131),
+                    // it writes An decremented by the operation size (2 for .W, 4 for .L).
+                    let val = if i < 8 {
+                        let a_idx = 7 - i;
+                        if A::IS_68030 && a_idx == reg as usize {
+                            self.a[a_idx].wrapping_sub(size.bytes())
+                        } else {
+                            self.a[a_idx]
+                        }
+                    } else {
+                        self.d[15 - i]
+                    };
                     match size {
                         Size::Word => {
                             cur = cur.wrapping_sub(2);

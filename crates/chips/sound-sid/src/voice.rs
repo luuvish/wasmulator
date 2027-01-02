@@ -36,6 +36,14 @@ pub const SID_PHASE_NOISE_CLK_MASK: u32 = 0x0008_0000;
 pub(crate) const NOISE_TAPPED_BITS_MASK: u32 =
     (1 << 20) | (1 << 18) | (1 << 14) | (1 << 11) | (1 << 9) | (1 << 5) | (1 << 2) | (1 << 0);
 
+/// Floating 12-bit waveform bus hold time on MOS 6581 when `CTRL[7:4]` transitions to `0`
+/// (`4,000` Φ2 cycles ≈ 4.1 ms, matching NMOS parasitic capacitance decay).
+pub const SID_WAVE_DECAY_6581: u32 = 4_000;
+
+/// Floating 12-bit waveform bus hold time on MOS 8580 when `CTRL[7:4]` transitions to `0`
+/// (`165,000` Φ2 cycles ≈ 167 ms, matching HMOS-II capacitance hold used by 8580 digis).
+pub const SID_WAVE_DECAY_8580: u32 = 165_000;
+
 /// Initial reset value for the 15-bit ADSR rate-counter LFSR (all 15 bits set).
 pub const ADSR_RATE_LFSR_RESET: u16 = 0x7FFF;
 
@@ -109,6 +117,10 @@ pub struct SidVoiceSnapshot {
     pub phase: u32,
     pub noise_lfsr: u32,
     pub waveform_output: u16,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub prev_waveform_output: u16,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub wave_decay_counter: u32,
     pub last_output: i32,
     pub env_state: EnvelopeState,
     pub env_counter: u8,
@@ -136,8 +148,14 @@ pub struct SidVoice {
     phase: u32,
     /// 23-bit maximal-length noise LFSR (taps 22 & 17).
     noise_lfsr: u32,
-    /// Live 12-bit unsigned waveform output (`0..=0x0FFF`; upper 8 bits exposed on `OSC3`).
+    /// Live 12-bit unsigned waveform output (`0..=0x0FFF`; upper 8 bits exposed on 6581 `OSC3`).
     waveform_output: u16,
+    /// 1-cycle delayed 12-bit unsigned waveform latch (`0..=0x0FFF`; exposed on MOS 8580 `OSC3` & DAC).
+    #[cfg_attr(feature = "serde", serde(default))]
+    prev_waveform_output: u16,
+    /// Remaining Φ2 cycles before a floating (`CTRL[7:4] == 0`) waveform bus decays to `0x000`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    wave_decay_counter: u32,
     /// Signed envelope-modulated voice output (`[-32_640, +32_624]`).
     last_output: i32,
     /// Current ADSR envelope phase.
@@ -173,6 +191,8 @@ impl SidVoice {
             phase: 0,
             noise_lfsr: SID_NOISE_LFSR_SEED,
             waveform_output: 0,
+            prev_waveform_output: 0,
+            wave_decay_counter: 0,
             last_output: 0,
             env_state: EnvelopeState::Release,
             env_counter: 0,
@@ -214,32 +234,43 @@ impl SidVoice {
     }
 
     #[inline]
-    pub(crate) fn write_control(&mut self, val: u8) {
+    pub(crate) fn write_control(&mut self, val: u8, model: SidModel) {
         let prev_gate = (self.control & reg::CTRL_GATE) != 0;
         let next_gate = (val & reg::CTRL_GATE) != 0;
         let prev_test = (self.control & reg::CTRL_TEST) != 0;
         let next_test = (val & reg::CTRL_TEST) != 0;
+        let prev_wave = (self.control >> 4) & 0x0F;
+        let next_wave = (val >> 4) & 0x0F;
 
         self.control = val;
 
-        // Rising edge of TEST resets phase accumulator and shifts a `1` bit into the 23-bit
-        // noise LFSR, unlocking any all-zero lockup caused by combined-waveform writeback.
+        // Real SID silicon holds phase at 0 while TEST=1 and clocks a `1` bit into the 23-bit
+        // noise LFSR on the falling edge (`1 -> 0`) of TEST, unlocking LFSR lockup even after
+        // combined NOISE+TEST writes (`$FF`/`$F8`/`$A8`).
         if next_test {
             self.phase = 0;
-            if !prev_test {
-                self.noise_lfsr = ((self.noise_lfsr << 1) | 1) & SID_NOISE_LFSR_MASK;
-            }
+        } else if prev_test {
+            self.noise_lfsr = ((self.noise_lfsr << 1) | 1) & SID_NOISE_LFSR_MASK;
         }
 
-        // GATE edge transitions drive ADSR Attack/Release transitions.
+        // Clearing CTRL[7:4] leaves the 12-bit waveform bus floating (holding the last sample
+        // until parasitic capacitance discharges to 0x000).
+        if prev_wave != 0 && next_wave == 0 {
+            self.wave_decay_counter = match model {
+                SidModel::Mos6581 => SID_WAVE_DECAY_6581,
+                SidModel::Mos8580 => SID_WAVE_DECAY_8580,
+            };
+        } else if next_wave != 0 {
+            self.wave_decay_counter = 0;
+        }
+
+        // GATE edge transitions drive ADSR Attack/Release without prematurely re-arming
+        // `hold_zero` on 1 -> 0, allowing authentic 0x00 -> 0xFF wraparound on quick 0 -> 1 -> 0.
         if !prev_gate && next_gate {
             self.env_state = EnvelopeState::Attack;
             self.hold_zero = false;
         } else if prev_gate && !next_gate {
             self.env_state = EnvelopeState::Release;
-            if self.env_counter == 0 {
-                self.hold_zero = true;
-            }
         }
     }
 
@@ -366,10 +397,28 @@ impl SidVoice {
         self.waveform_output
     }
 
-    /// Upper 8 bits of the live 12-bit waveform output (exposed on `OSC3` for Voice 3).
+    /// 1-cycle delayed 12-bit unsigned waveform latch (`0..=0x0FFF`, used by MOS 8580 `OSC3`/DAC).
+    #[inline]
+    pub const fn prev_waveform_output(&self) -> u16 {
+        self.prev_waveform_output
+    }
+
+    /// Remaining Φ2 cycles before a floating (`CTRL[7:4] == 0`) waveform bus decays to `0x000`.
+    #[inline]
+    pub const fn wave_decay_counter(&self) -> u32 {
+        self.wave_decay_counter
+    }
+
+    /// Upper 8 bits of the live 12-bit waveform output (exposed on MOS 6581 `OSC3`).
     #[inline]
     pub const fn osc_upper8(&self) -> u8 {
         (self.waveform_output >> 4) as u8
+    }
+
+    /// Upper 8 bits of the 1-cycle delayed 12-bit waveform latch (exposed on MOS 8580 `OSC3`).
+    #[inline]
+    pub const fn prev_osc_upper8(&self) -> u8 {
+        (self.prev_waveform_output >> 4) as u8
     }
 
     /// Current ADSR envelope phase.
@@ -540,48 +589,65 @@ impl SidVoice {
         }
     }
 
-    /// Compute the 12-bit waveform output (including 6581 vs 8580 combined waveform physics and
-    /// noise-combination LFSR writeback) and return the signed envelope-scaled output.
+    /// Compute the 12-bit waveform output (including 6581 vs 8580 combined waveform physics,
+    /// MOS 8580 1-cycle output pipeline delay, floating waveform bus decay on `wave_sel == 0`,
+    /// and noise-combination LFSR writeback) and return the signed envelope-scaled DAC output.
     #[inline(always)]
     pub(crate) fn evaluate_output(&mut self, mod_phase: u32, model: SidModel) -> i32 {
+        // Latch previous cycle's 12-bit waveform output for MOS 8580's 1-cycle output pipeline.
+        self.prev_waveform_output = self.waveform_output;
+
         let wave_sel = (self.control >> 4) & 0x0F;
         if wave_sel == 0 {
-            self.waveform_output = 0;
-            self.last_output = 0;
-            return 0;
+            // Floating waveform bus: holds last 12-bit sample while capacitance decays to 0x000.
+            if self.wave_decay_counter > 0 {
+                self.wave_decay_counter -= 1;
+                if self.wave_decay_counter == 0 {
+                    self.waveform_output = 0;
+                }
+            } else {
+                self.waveform_output = 0;
+            }
+        } else {
+            let phase = self.phase;
+            let out_12: u16 = match wave_sel {
+                // Pure Sawtooth
+                0x2 => ((phase >> 12) & 0x0FFF) as u16,
+                // Pure Pulse
+                0x4 => {
+                    let saw = ((phase >> 12) & 0x0FFF) as u16;
+                    if (self.control & reg::CTRL_TEST) != 0 || saw >= self.pw {
+                        0x0FFF
+                    } else {
+                        0x0000
+                    }
+                }
+                // Pure Triangle (optionally ring-modulated)
+                0x1 => {
+                    let msb = if (self.control & reg::CTRL_RING) != 0 {
+                        (phase ^ mod_phase) & SID_PHASE_MSB_MASK
+                    } else {
+                        phase & SID_PHASE_MSB_MASK
+                    };
+                    let folded = if msb != 0 { !phase } else { phase };
+                    ((folded >> 11) & 0x0FFE) as u16
+                }
+                // Pure Noise
+                0x8 => Self::noise_from_lfsr(self.noise_lfsr),
+                // Combined waveforms (cold path)
+                _ => self.evaluate_combined_wave(wave_sel, mod_phase, model),
+            };
+            self.waveform_output = out_12;
         }
 
-        let phase = self.phase;
-        let out_12: u16 = match wave_sel {
-            // Pure Sawtooth
-            0x2 => ((phase >> 12) & 0x0FFF) as u16,
-            // Pure Pulse
-            0x4 => {
-                let saw = ((phase >> 12) & 0x0FFF) as u16;
-                if (self.control & reg::CTRL_TEST) != 0 || saw >= self.pw {
-                    0x0FFF
-                } else {
-                    0x0000
-                }
-            }
-            // Pure Triangle (optionally ring-modulated)
-            0x1 => {
-                let msb = if (self.control & reg::CTRL_RING) != 0 {
-                    (phase ^ mod_phase) & SID_PHASE_MSB_MASK
-                } else {
-                    phase & SID_PHASE_MSB_MASK
-                };
-                let folded = if msb != 0 { !phase } else { phase };
-                ((folded >> 11) & 0x0FFE) as u16
-            }
-            // Pure Noise
-            0x8 => Self::noise_from_lfsr(self.noise_lfsr),
-            // Combined waveforms (cold path)
-            _ => self.evaluate_combined_wave(wave_sel, mod_phase, model),
+        // MOS 6581 feeds combinational waveform output to the DAC; MOS 8580 feeds the 1-cycle
+        // delayed latch. Even when wave_sel == 0 and the bus has decayed to 0x000, the voice
+        // DAC outputs `((0 - 2048) * env_counter) >> 4` (not midscale 0).
+        let dac_wave = match model {
+            SidModel::Mos6581 => self.waveform_output,
+            SidModel::Mos8580 => self.prev_waveform_output,
         };
-
-        self.waveform_output = out_12;
-        let centered = i32::from(out_12) - 2048;
+        let centered = i32::from(dac_wave) - 2048;
         let scaled = (centered * i32::from(self.env_counter)) >> 4;
         self.last_output = scaled;
         scaled
@@ -685,34 +751,25 @@ impl SidVoice {
 
         match self.env_state {
             EnvelopeState::Attack => {
-                // Attack bypasses the exponential divider (linear 255-step ramp).
-                self.exp_counter = 0;
+                // Real SID Attack bypasses the exponential divider without resetting `exp_counter`
+                // and wraps `0xFF -> 0x00` if re-gated while already at `0xFF`.
+                self.env_counter = self.env_counter.wrapping_add(1);
                 if self.env_counter == 0xFF {
                     self.env_state = EnvelopeState::Decay;
-                    self.exp_period = 1;
-                } else {
-                    self.env_counter = self.env_counter.wrapping_add(1);
-                    if self.env_counter == 0xFF {
-                        self.env_state = EnvelopeState::Decay;
-                    }
-                    self.update_exp_period();
                 }
+                self.update_exp_period();
             }
             EnvelopeState::Decay => {
+                if self.hold_zero {
+                    return;
+                }
                 self.exp_counter = self.exp_counter.wrapping_add(1);
                 if self.exp_counter < self.exp_period {
                     return;
                 }
                 self.exp_counter = 0;
-                if self.hold_zero {
-                    return;
-                }
-                if self.env_counter == 0 {
-                    self.hold_zero = true;
-                    return;
-                }
                 if self.env_counter != self.sustain_level() {
-                    self.env_counter -= 1;
+                    self.env_counter = self.env_counter.wrapping_sub(1);
                     if self.env_counter == 0 {
                         self.hold_zero = true;
                     }
@@ -720,19 +777,15 @@ impl SidVoice {
                 }
             }
             EnvelopeState::Release => {
+                if self.hold_zero {
+                    return;
+                }
                 self.exp_counter = self.exp_counter.wrapping_add(1);
                 if self.exp_counter < self.exp_period {
                     return;
                 }
                 self.exp_counter = 0;
-                if self.hold_zero {
-                    return;
-                }
-                if self.env_counter == 0 {
-                    self.hold_zero = true;
-                    return;
-                }
-                self.env_counter -= 1;
+                self.env_counter = self.env_counter.wrapping_sub(1);
                 if self.env_counter == 0 {
                     self.hold_zero = true;
                 }
@@ -774,13 +827,15 @@ impl SidVoice {
         self.phase &= SID_PHASE_MASK;
         self.noise_lfsr &= SID_NOISE_LFSR_MASK;
         self.waveform_output &= 0x0FFF;
+        self.prev_waveform_output &= 0x0FFF;
+        self.wave_decay_counter = self.wave_decay_counter.min(SID_WAVE_DECAY_8580);
         if self.rate_counter == 0 || self.rate_counter > ADSR_RATE_LFSR_RESET {
             self.rate_counter = ADSR_RATE_LFSR_RESET;
         }
         if !matches!(self.exp_period, 1 | 2 | 4 | 8 | 16 | 30) {
             self.exp_period = 1;
         }
-        if self.exp_counter >= self.exp_period {
+        if self.exp_counter >= 30 {
             self.exp_counter = 0;
         }
     }
@@ -796,6 +851,8 @@ impl SidVoice {
             phase: self.phase,
             noise_lfsr: self.noise_lfsr,
             waveform_output: self.waveform_output,
+            prev_waveform_output: self.prev_waveform_output,
+            wave_decay_counter: self.wave_decay_counter,
             last_output: self.last_output,
             env_state: self.env_state,
             env_counter: self.env_counter,
@@ -816,6 +873,8 @@ impl SidVoice {
         self.phase = snap.phase;
         self.noise_lfsr = snap.noise_lfsr;
         self.waveform_output = snap.waveform_output;
+        self.prev_waveform_output = snap.prev_waveform_output;
+        self.wave_decay_counter = snap.wave_decay_counter;
         self.last_output = snap.last_output;
         self.env_state = snap.env_state;
         self.env_counter = snap.env_counter;

@@ -12,6 +12,18 @@ const MOS_6502_UNSTABLE_MAGIC: u8 = 0xEE;
 /// Magic constant for undocumented `ANE` (`$8B`) and `LXA`/`ATX` (`$AB`) on Ricoh 2A03.
 const RICOH_2A03_UNSTABLE_MAGIC: u8 = 0xFF;
 
+/// Per-instruction cycle counter and 2-stage penultimate-cycle interrupt polling shift register.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct StepCtx {
+    pub(crate) cycles: u32,
+    pub(crate) prev_irq_take: bool,
+    pub(crate) curr_irq_take: bool,
+    pub(crate) prev_nmi_take: bool,
+    pub(crate) curr_nmi_take: bool,
+    pub(crate) saw_irq_poll: bool,
+    pub(crate) saw_nmi_poll: bool,
+}
+
 impl Cpu6502 {
     #[inline]
     const fn unstable_magic(&self) -> u8 {
@@ -21,66 +33,129 @@ impl Cpu6502 {
             RICOH_2A03_UNSTABLE_MAGIC
         }
     }
+
+    #[inline(always)]
+    pub(crate) fn sample_bus_interrupts<B: Bus6502>(
+        &mut self,
+        bus: &B,
+        ctx: &mut StepCtx,
+        skip_shift: bool,
+    ) {
+        if !self.interrupts_enabled {
+            return;
+        }
+        if !skip_shift {
+            ctx.prev_irq_take = ctx.curr_irq_take;
+            ctx.prev_nmi_take = ctx.curr_nmi_take;
+        }
+        if let Some(nmi) = bus.poll_nmi_line() {
+            ctx.saw_nmi_poll = true;
+            if nmi && !self.nmi_line {
+                self.nmi_pending = true;
+            }
+            self.nmi_line = nmi;
+            if !skip_shift {
+                ctx.curr_nmi_take = self.nmi_pending;
+            }
+        }
+        if let Some(irq) = bus.poll_irq_line() {
+            ctx.saw_irq_poll = true;
+            self.irq_line = irq;
+            if !skip_shift {
+                ctx.curr_irq_take = irq && !self.get_flag(flags::I);
+            }
+        }
+    }
+
     #[inline]
-    pub(crate) fn bus_read<B: Bus6502>(&mut self, bus: &mut B, addr: u16, cyc: &mut u32) -> u8 {
+    fn bus_read_inner<B: Bus6502>(
+        &mut self,
+        bus: &mut B,
+        addr: u16,
+        cyc: &mut StepCtx,
+        skip_shift: bool,
+    ) -> u8 {
         let masked = addr & self.address_mask;
         loop {
             bus.on_cycle();
-            *cyc = cyc.saturating_add(1);
+            cyc.cycles = cyc.cycles.saturating_add(1);
             if matches!(
                 self.variant,
                 Cpu6502Variant::Sally6502C | Cpu6502Variant::Wdc65SC02
             ) && bus.halt_low()
             {
                 bus.on_halt_cycle();
+                self.sample_bus_interrupts(bus, cyc, skip_shift);
                 continue;
             }
-            if bus.rdy_low() {
-                continue;
+            if !bus.rdy_low() {
+                let val = bus.read(masked);
+                self.sample_bus_interrupts(bus, cyc, skip_shift);
+                return val;
             }
-            return bus.read(masked);
+            // MOS 6510 BA=0, AEC=1 stun cycles: CPU is stalled on read but still drives
+            // the address bus, performing a live read of `masked` before AEC tri-states it.
+            if !bus.aec_low() {
+                let _ = bus.read(masked);
+            }
+            self.sample_bus_interrupts(bus, cyc, skip_shift);
         }
     }
 
     #[inline]
-    pub(crate) fn bus_write<B: Bus6502>(&mut self, bus: &mut B, addr: u16, val: u8, cyc: &mut u32) {
+    pub(crate) fn bus_read<B: Bus6502>(&mut self, bus: &mut B, addr: u16, cyc: &mut StepCtx) -> u8 {
+        self.bus_read_inner(bus, addr, cyc, false)
+    }
+
+    #[inline]
+    pub(crate) fn bus_write<B: Bus6502>(
+        &mut self,
+        bus: &mut B,
+        addr: u16,
+        val: u8,
+        cyc: &mut StepCtx,
+    ) {
         let masked = addr & self.address_mask;
         if self.variant == Cpu6502Variant::Wdc65SC02 {
             loop {
                 bus.on_cycle();
-                *cyc = cyc.saturating_add(1);
+                cyc.cycles = cyc.cycles.saturating_add(1);
                 if bus.halt_low() {
                     bus.on_halt_cycle();
+                    self.sample_bus_interrupts(bus, cyc, false);
                     continue;
                 }
                 if bus.rdy_low() {
+                    self.sample_bus_interrupts(bus, cyc, false);
                     continue;
                 }
                 bus.write(masked, val);
+                self.sample_bus_interrupts(bus, cyc, false);
                 return;
             }
         }
         bus.on_cycle();
-        *cyc = cyc.saturating_add(1);
+        cyc.cycles = cyc.cycles.saturating_add(1);
         bus.write(masked, val);
+        self.sample_bus_interrupts(bus, cyc, false);
     }
 
     #[inline]
-    pub(crate) fn fetch_pc<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u8 {
+    pub(crate) fn fetch_pc<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u8 {
         let val = self.bus_read(bus, self.pc, cyc);
         self.pc = self.pc.wrapping_add(1);
         val
     }
 
     #[inline]
-    pub(crate) fn push<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut u32) {
+    pub(crate) fn push<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut StepCtx) {
         let addr = 0x0100 | u16::from(self.sp);
         self.sp = self.sp.wrapping_sub(1);
         self.bus_write(bus, addr, val, cyc);
     }
 
     #[inline]
-    pub(crate) fn pull<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u8 {
+    pub(crate) fn pull<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u8 {
         self.sp = self.sp.wrapping_add(1);
         let addr = 0x0100 | u16::from(self.sp);
         self.bus_read(bus, addr, cyc)
@@ -95,7 +170,7 @@ impl Cpu6502 {
     // ---- Addressing-mode helpers (exact bus access sequences) ----
 
     #[inline]
-    pub(crate) fn addr_zp<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
+    pub(crate) fn addr_zp<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
         u16::from(self.fetch_pc(bus, cyc))
     }
 
@@ -104,7 +179,7 @@ impl Cpu6502 {
         &mut self,
         bus: &mut B,
         idx: u8,
-        cyc: &mut u32,
+        cyc: &mut StepCtx,
     ) -> u16 {
         let base = self.fetch_pc(bus, cyc);
         let _ = self.bus_read(bus, u16::from(base), cyc);
@@ -112,7 +187,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    pub(crate) fn addr_abs<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
+    pub(crate) fn addr_abs<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
         u16::from_le_bytes([lo, hi])
@@ -124,7 +199,7 @@ impl Cpu6502 {
         &mut self,
         bus: &mut B,
         idx: u8,
-        cyc: &mut u32,
+        cyc: &mut StepCtx,
     ) -> u16 {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
@@ -144,7 +219,7 @@ impl Cpu6502 {
         &mut self,
         bus: &mut B,
         idx: u8,
-        cyc: &mut u32,
+        cyc: &mut StepCtx,
     ) -> (u16, u8, bool) {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
@@ -156,7 +231,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    pub(crate) fn addr_ind_x<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
+    pub(crate) fn addr_ind_x<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
         let zp = self.fetch_pc(bus, cyc);
         let _ = self.bus_read(bus, u16::from(zp), cyc);
         let ptr = zp.wrapping_add(self.x);
@@ -167,7 +242,7 @@ impl Cpu6502 {
 
     /// Indirect indexed `(zp),Y` for READ instructions (+1 cycle dummy read only on page cross).
     #[inline]
-    pub(crate) fn addr_ind_y_read<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
+    pub(crate) fn addr_ind_y_read<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
         let zp = self.fetch_pc(bus, cyc);
         let lo = self.bus_read(bus, u16::from(zp), cyc);
         let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
@@ -186,7 +261,7 @@ impl Cpu6502 {
     pub(crate) fn addr_ind_y_write<B: Bus6502>(
         &mut self,
         bus: &mut B,
-        cyc: &mut u32,
+        cyc: &mut StepCtx,
     ) -> (u16, u8, bool) {
         let zp = self.fetch_pc(bus, cyc);
         let lo = self.bus_read(bus, u16::from(zp), cyc);
@@ -306,13 +381,16 @@ impl Cpu6502 {
     }
 
     #[inline]
-    pub(crate) fn op_branch<B: Bus6502>(&mut self, bus: &mut B, cond: bool, cyc: &mut u32) {
+    pub(crate) fn op_branch<B: Bus6502>(&mut self, bus: &mut B, cond: bool, cyc: &mut StepCtx) {
         let offset = self.fetch_pc(bus, cyc) as i8;
         if cond {
-            let _ = self.bus_read(bus, self.pc, cyc);
             let target = self.pc.wrapping_add(i16::from(offset) as u16);
             let partial = (self.pc & 0xFF00) | (target & 0x00FF);
-            if partial != target {
+            let page_crossed = partial != target;
+            // Real NMOS 6502 skips interrupt polling on cycle 3 of a same-page taken branch,
+            // preserving the cycle-2 (pin state at cycle 1) poll result.
+            let _ = self.bus_read_inner(bus, self.pc, cyc, !page_crossed);
+            if page_crossed {
                 let _ = self.bus_read(bus, partial, cyc);
             }
             self.pc = target;
@@ -320,7 +398,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn op_rmw<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut u32, f: F)
+    fn op_rmw<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut StepCtx, f: F)
     where
         F: FnOnce(&mut Self, u8) -> u8,
     {
@@ -338,7 +416,7 @@ impl Cpu6502 {
         hi: u8,
         crossed: bool,
         mask_reg: u8,
-        cyc: &mut u32,
+        cyc: &mut StepCtx,
     ) {
         let val = mask_reg & hi.wrapping_add(1);
         let target = if crossed {
@@ -355,7 +433,10 @@ impl Cpu6502 {
         bus: &mut B,
         is_nmi: bool,
     ) -> u32 {
-        let mut cyc = 0u32;
+        self.nmi_pending_next = false;
+        self.irq_pending_next = false;
+        self.delayed_irq_i = None;
+        let mut cyc = StepCtx::default();
         // T0, T1: two dummy reads at PC (PC not incremented)
         let _ = self.bus_read(bus, self.pc, &mut cyc);
         let _ = self.bus_read(bus, self.pc, &mut cyc);
@@ -363,27 +444,38 @@ impl Cpu6502 {
         let [pcl, pch] = self.pc.to_le_bytes();
         self.push(bus, pch, &mut cyc);
         self.push(bus, pcl, &mut cyc);
+        // Sample NMI hijack BEFORE T4 (real NMOS 6502 hijack window ends after T3 / cycle 4;
+        // an NMI edge arriving on T4..T6 stays latched and fires after the handler's first opcode).
+        let poll_nmi_active = bus.poll_nmi_line().is_some();
+        let mut hijack_nmi = if is_nmi || (self.interrupts_enabled && self.nmi_pending) {
+            self.nmi_pending = false;
+            true
+        } else {
+            false
+        };
         // T4: push P with U=1, B=0 (preserves original D flag before CMOS clear)
         let pushed_p = (self.p | flags::U) & !flags::B;
         self.push(bus, pushed_p, &mut cyc);
-        // NMI hijacks IRQ if asserted before vector fetch (including mid-IRQ T0..T4).
-        let vector =
-            if is_nmi || (self.interrupts_enabled && (self.nmi_pending || bus.take_nmi_hijack())) {
-                self.nmi_pending = false;
-                vectors::NMI
-            } else {
-                vectors::IRQ
-            };
+        // Legacy buses without `poll_nmi_line()` (e.g. `sys-nes` with 1-cycle-delayed
+        // `prev_nmi_pending`) supply T3 hijack via `take_nmi_hijack()` after T4.
+        if self.interrupts_enabled && !poll_nmi_active && !hijack_nmi && bus.take_nmi_hijack() {
+            hijack_nmi = true;
+        }
+        let vector = if hijack_nmi {
+            vectors::NMI
+        } else {
+            vectors::IRQ
+        };
         self.set_flag(flags::I, true);
         if self.variant.is_cmos() {
             self.set_flag(flags::D, false);
         }
-        // T5, T6: fetch interrupt vector
+        // T5, T6: fetch interrupt vector (real 6502 does not poll interrupts for handler T0 here).
         let lo = self.bus_read(bus, vector, &mut cyc);
         let hi = self.bus_read(bus, vector.wrapping_add(1), &mut cyc);
         self.pc = u16::from_le_bytes([lo, hi]);
-        self.cycles = self.cycles.wrapping_add(u64::from(cyc));
-        cyc
+        self.cycles = self.cycles.wrapping_add(u64::from(cyc.cycles));
+        cyc.cycles
     }
 
     pub(crate) fn step_internal<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
@@ -398,18 +490,41 @@ impl Cpu6502 {
             return 2;
         }
 
-        // Poll hardware interrupts respecting CLI/SEI/PLP 1-instruction I-flag delay.
-        let effective_i = self.delayed_irq_i.take().unwrap_or(self.get_flag(flags::I));
+        // Check latched interrupts when external interrupt pins are bonded (disabled on MOS 6507):
+        // - Cycle-polled buses (`poll_irq_line`/`poll_nmi_line` returning `Some`) use the exact
+        //   penultimate-cycle decision latched at the end of the previous instruction.
+        // - Legacy buses (`None`) preserve backwards-compatible `set_irq_line`/`set_nmi_line` +
+        //   `delayed_irq_i` behavior.
+        let poll_nmi_active = bus.poll_nmi_line().is_some();
+        let poll_irq_active = bus.poll_irq_line().is_some();
         if self.interrupts_enabled {
-            if self.nmi_pending {
+            let take_nmi = if poll_nmi_active {
+                self.nmi_pending_next
+            } else {
+                self.nmi_pending
+            };
+            if take_nmi {
                 return self.service_hardware_interrupt(bus, true);
             }
-            if self.irq_line && !effective_i {
+
+            let take_irq = if poll_irq_active {
+                self.delayed_irq_i = None;
+                self.irq_pending_next
+            } else {
+                let effective_i = self.delayed_irq_i.take().unwrap_or(self.get_flag(flags::I));
+                self.irq_line && !effective_i
+            };
+            if take_irq {
                 return self.service_hardware_interrupt(bus, false);
             }
+        } else {
+            self.delayed_irq_i = None;
+            self.irq_pending_next = false;
+            self.nmi_pending_next = false;
         }
 
-        let mut cyc = 0u32;
+        let mut cyc = StepCtx::default();
+        let mut suppress_interrupt_poll = false;
         let opcode = self.fetch_pc(bus, &mut cyc);
 
         match opcode {
@@ -419,20 +534,32 @@ impl Cpu6502 {
                 let [pcl, pch] = self.pc.to_le_bytes();
                 self.push(bus, pch, &mut cyc);
                 self.push(bus, pcl, &mut cyc);
+                // Sample NMI hijack BEFORE T4 (T0..T3 window on real NMOS 6502/6510; ignored on 6507).
+                let mut hijack_nmi = if self.interrupts_enabled && self.nmi_pending {
+                    self.nmi_pending = false;
+                    true
+                } else {
+                    false
+                };
                 let pushed_p = self.p | flags::B | flags::U;
                 self.push(bus, pushed_p, &mut cyc);
-                // NMI hijacks BRK vector if pending before vector fetch (including mid-BRK T0..T4).
-                let vector =
-                    if self.interrupts_enabled && (self.nmi_pending || bus.take_nmi_hijack()) {
-                        self.nmi_pending = false;
-                        vectors::NMI
-                    } else {
-                        vectors::IRQ
-                    };
+                if self.interrupts_enabled
+                    && !poll_nmi_active
+                    && !hijack_nmi
+                    && bus.take_nmi_hijack()
+                {
+                    hijack_nmi = true;
+                }
+                let vector = if hijack_nmi {
+                    vectors::NMI
+                } else {
+                    vectors::IRQ
+                };
                 self.set_flag(flags::I, true);
                 let lo = self.bus_read(bus, vector, &mut cyc);
                 let hi = self.bus_read(bus, vector.wrapping_add(1), &mut cyc);
                 self.pc = u16::from_le_bytes([lo, hi]);
+                suppress_interrupt_poll = true;
             }
 
             // ---- ORA ----
@@ -932,7 +1059,9 @@ impl Cpu6502 {
                 let _ = self.bus_read(bus, 0x0100 | u16::from(self.sp), &mut cyc);
                 let val = self.pull(bus, &mut cyc);
                 self.set_p(val);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
 
             // ---- ASL ----
@@ -1172,13 +1301,17 @@ impl Cpu6502 {
                 let old_i = self.get_flag(flags::I);
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
                 self.set_flag(flags::I, false);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
             0x78 => {
                 let old_i = self.get_flag(flags::I);
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
                 self.set_flag(flags::I, true);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
             0xB8 => {
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
@@ -1446,12 +1579,26 @@ impl Cpu6502 {
             }
         }
 
-        self.cycles = self.cycles.wrapping_add(u64::from(cyc));
-        cyc
+        if suppress_interrupt_poll {
+            self.irq_pending_next = false;
+            self.nmi_pending_next = false;
+            self.delayed_irq_i = None;
+        } else {
+            if cyc.saw_irq_poll {
+                self.irq_pending_next = cyc.prev_irq_take;
+                self.delayed_irq_i = None;
+            }
+            if cyc.saw_nmi_poll {
+                self.nmi_pending_next = cyc.prev_nmi_take;
+            }
+        }
+
+        self.cycles = self.cycles.wrapping_add(u64::from(cyc.cycles));
+        cyc.cycles
     }
 
     #[inline]
-    fn addr_rmw_combo<B: Bus6502>(&mut self, bus: &mut B, opcode: u8, cyc: &mut u32) -> u16 {
+    fn addr_rmw_combo<B: Bus6502>(&mut self, bus: &mut B, opcode: u8, cyc: &mut StepCtx) -> u16 {
         match opcode & 0x1F {
             0x07 => self.addr_zp(bus, cyc),
             0x17 => self.addr_zp_indexed(bus, self.x, cyc),

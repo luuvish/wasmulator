@@ -403,14 +403,15 @@ impl SidFilter {
 
         let mut out_q12: i64 = 0;
         if (mode & reg::FILTER_LP) != 0 {
-            out_q12 += lp_q12;
+            // Real SID inverting filter input makes LP & HP inverted relative to unfiltered_in,
+            // while BP is in-phase (`-LP + BP - HP`; `LP + HP` notch cancellation is preserved).
+            out_q12 -= lp_q12;
         }
         if (mode & reg::FILTER_BP) != 0 {
-            // Match real SID inverting-integrator polarity (LP & HP in phase; BP inverted).
-            out_q12 -= bp_q12;
+            out_q12 += bp_q12;
         }
         if (mode & reg::FILTER_HP) != 0 {
-            out_q12 += hp_q12;
+            out_q12 -= hp_q12;
         }
 
         (out_q12 >> FILTER_FRAC_BITS).clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32

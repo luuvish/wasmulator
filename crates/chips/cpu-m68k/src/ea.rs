@@ -140,6 +140,7 @@ impl<A: M68kArch> CpuM68k<A> {
         bus: &mut B,
         base: u32,
         ext: u16,
+        is_pc_rel: bool,
     ) -> Result<u32, CpuFault> {
         if !A::IS_68030 || (ext & 0x0100) == 0 {
             return Ok(self.compute_brief_indexed_ea(base, ext));
@@ -200,7 +201,11 @@ impl<A: M68kArch> CpuM68k<A> {
                 0 => Ok(inner),
                 1..=3 => {
                     let od = fetch_od(self, bus, iis)?;
-                    let ptr = self.read_data32(bus, inner)?;
+                    let ptr = if is_pc_rel {
+                        self.read_prog_indirect32(bus, inner)?
+                    } else {
+                        self.read_data32(bus, inner)?
+                    };
                     Ok(ptr.wrapping_add(od))
                 }
                 _ => Ok(inner),
@@ -214,13 +219,22 @@ impl<A: M68kArch> CpuM68k<A> {
                 0 => Ok(base_val.wrapping_add(bd).wrapping_add(index_val)),
                 1..=3 => {
                     let od = fetch_od(self, bus, iis)?;
-                    let ptr =
-                        self.read_data32(bus, base_val.wrapping_add(bd).wrapping_add(index_val))?;
+                    let ptr_addr = base_val.wrapping_add(bd).wrapping_add(index_val);
+                    let ptr = if is_pc_rel {
+                        self.read_prog_indirect32(bus, ptr_addr)?
+                    } else {
+                        self.read_data32(bus, ptr_addr)?
+                    };
                     Ok(ptr.wrapping_add(od))
                 }
                 5..=7 => {
                     let od = fetch_od(self, bus, iis & 3)?;
-                    let ptr = self.read_data32(bus, base_val.wrapping_add(bd))?;
+                    let ptr_addr = base_val.wrapping_add(bd);
+                    let ptr = if is_pc_rel {
+                        self.read_prog_indirect32(bus, ptr_addr)?
+                    } else {
+                        self.read_data32(bus, ptr_addr)?
+                    };
                     Ok(ptr.wrapping_add(index_val).wrapping_add(od))
                 }
                 _ => Ok(base_val.wrapping_add(bd).wrapping_add(index_val)),
@@ -281,7 +295,7 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             6 => {
                 let ext = self.fetch_ext_word(bus)?;
-                let addr = self.resolve_indexed_ea(bus, self.a[r], ext)?;
+                let addr = self.resolve_indexed_ea(bus, self.a[r], ext, false)?;
                 Ok(ResolvedEa::Memory {
                     addr,
                     predec: false,
@@ -323,7 +337,7 @@ impl<A: M68kArch> CpuM68k<A> {
                 3 => {
                     let base = self.pc.wrapping_add(2);
                     let ext = self.fetch_ext_word(bus)?;
-                    let addr = self.resolve_indexed_ea(bus, base, ext)?;
+                    let addr = self.resolve_indexed_ea(bus, base, ext, true)?;
                     Ok(ResolvedEa::Memory {
                         addr,
                         predec: false,
@@ -366,7 +380,7 @@ impl<A: M68kArch> CpuM68k<A> {
             }
             6 => {
                 let ext = self.fetch_ext_word(bus)?;
-                self.resolve_indexed_ea(bus, self.a[r], ext)
+                self.resolve_indexed_ea(bus, self.a[r], ext, false)
             }
             7 => match r {
                 0 => Ok((self.fetch_ext_word(bus)? as i16) as i32 as u32),
@@ -383,7 +397,7 @@ impl<A: M68kArch> CpuM68k<A> {
                 3 => {
                     let base = self.pc.wrapping_add(2);
                     let ext = self.fetch_ext_word(bus)?;
-                    self.resolve_indexed_ea(bus, base, ext)
+                    self.resolve_indexed_ea(bus, base, ext, true)
                 }
                 _ => Ok(0),
             },
@@ -406,13 +420,14 @@ impl<A: M68kArch> CpuM68k<A> {
     ) -> Result<(u32, u32), CpuFault> {
         let r = (reg & 7) as usize;
         if A::IS_68030 && (mode == 6 || (mode == 7 && r == 3)) && (self.irc & 0x0100) != 0 {
-            let base = if mode == 6 {
-                self.a[r]
-            } else {
+            let is_pc_rel = mode == 7;
+            let base = if is_pc_rel {
                 self.pc.wrapping_add(2)
+            } else {
+                self.a[r]
             };
             let ext = self.fetch_ext_word(bus)?;
-            let target = self.resolve_indexed_ea(bus, base, ext)?;
+            let target = self.resolve_indexed_ea(bus, base, ext, is_pc_rel)?;
             return Ok((target, self.pc.wrapping_add(2)));
         }
         match mode & 7 {

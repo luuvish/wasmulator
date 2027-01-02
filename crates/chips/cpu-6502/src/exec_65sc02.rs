@@ -15,12 +15,13 @@
 //!   - `ASL`/`LSR`/`ROL`/`ROR` `abs,X` take 6 cycles without page cross, 7 cycles with page cross
 //!     (while `INC`/`DEC` `abs,X` remain 7 cycles unconditionally).
 
+use crate::exec::StepCtx;
 use crate::{flags, vectors, Bus6502, Cpu6502};
 
 impl Cpu6502 {
     /// Zero-page indirect `(zp)` addressing (5 cycles total with read/write).
     #[inline]
-    fn addr_zp_ind<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
+    fn addr_zp_ind<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
         let zp = self.fetch_pc(bus, cyc);
         let lo = self.bus_read(bus, u16::from(zp), cyc);
         let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
@@ -29,7 +30,7 @@ impl Cpu6502 {
 
     /// CMOS Read-Modify-Write cycle sequence: read -> dummy read -> write new value.
     #[inline]
-    fn op_rmw_cmos<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut u32, f: F)
+    fn op_rmw_cmos<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut StepCtx, f: F)
     where
         F: FnOnce(&mut Self, u8) -> u8,
     {
@@ -41,7 +42,7 @@ impl Cpu6502 {
 
     /// WDC 65SC02 CMOS `ADC` (adds +1 cycle and computes valid `N`/`Z`/`V`/`C` in decimal mode).
     #[inline]
-    fn op_adc_cmos<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut u32) {
+    fn op_adc_cmos<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut StepCtx) {
         let carry_in = u16::from(self.get_flag(flags::C));
         if self.decimal_mode && self.get_flag(flags::D) {
             let mut lo = u16::from(self.a & 0x0F) + u16::from(val & 0x0F) + carry_in;
@@ -73,7 +74,7 @@ impl Cpu6502 {
 
     /// WDC 65SC02 CMOS `SBC` (adds +1 cycle and computes valid `N`/`Z`/`V`/`C` in decimal mode).
     #[inline]
-    fn op_sbc_cmos<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut u32) {
+    fn op_sbc_cmos<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut StepCtx) {
         let carry_in = i16::from(self.get_flag(flags::C));
         let bin_diff = i16::from(self.a) - i16::from(val) - (1 - carry_in);
         let bin_res = (bin_diff & 0xFF) as u8;
@@ -108,34 +109,71 @@ impl Cpu6502 {
             return 1;
         }
 
-        let effective_i = self.delayed_irq_i.take().unwrap_or(self.get_flag(flags::I));
+        let poll_nmi_active = bus.poll_nmi_line().is_some();
+        let poll_irq_active = bus.poll_irq_line().is_some();
 
         if self.waiting {
-            if self.interrupts_enabled && self.nmi_pending {
-                self.waiting = false;
-                return self.service_hardware_interrupt(bus, true);
-            }
-            if self.interrupts_enabled && self.irq_line {
-                self.waiting = false;
-                if !effective_i {
-                    return self.service_hardware_interrupt(bus, false);
+            if self.interrupts_enabled {
+                let mut wait_ctx = StepCtx::default();
+                self.sample_bus_interrupts(bus, &mut wait_ctx, false);
+                let nmi_ready = if poll_nmi_active {
+                    self.nmi_pending_next || self.nmi_pending
+                } else {
+                    self.nmi_pending
+                };
+                if nmi_ready {
+                    self.waiting = false;
+                    return self.service_hardware_interrupt(bus, true);
                 }
-                // WDC 65C02: IRQ wakes WAI even when I=1, resuming at the next instruction.
+                if self.irq_line {
+                    self.waiting = false;
+                    let effective_i = if poll_irq_active {
+                        self.delayed_irq_i = None;
+                        self.get_flag(flags::I)
+                    } else {
+                        self.delayed_irq_i.take().unwrap_or(self.get_flag(flags::I))
+                    };
+                    if !effective_i {
+                        return self.service_hardware_interrupt(bus, false);
+                    }
+                    // WDC 65C02: IRQ wakes WAI even when I=1, resuming at the next instruction.
+                } else {
+                    bus.on_cycle();
+                    self.cycles = self.cycles.wrapping_add(1);
+                    return 1;
+                }
             } else {
                 bus.on_cycle();
                 self.cycles = self.cycles.wrapping_add(1);
                 return 1;
             }
         } else if self.interrupts_enabled {
-            if self.nmi_pending {
+            let take_nmi = if poll_nmi_active {
+                self.nmi_pending_next
+            } else {
+                self.nmi_pending
+            };
+            if take_nmi {
                 return self.service_hardware_interrupt(bus, true);
             }
-            if self.irq_line && !effective_i {
+            let take_irq = if poll_irq_active {
+                self.delayed_irq_i = None;
+                self.irq_pending_next
+            } else {
+                let effective_i = self.delayed_irq_i.take().unwrap_or(self.get_flag(flags::I));
+                self.irq_line && !effective_i
+            };
+            if take_irq {
                 return self.service_hardware_interrupt(bus, false);
             }
+        } else {
+            self.delayed_irq_i = None;
+            self.irq_pending_next = false;
+            self.nmi_pending_next = false;
         }
 
-        let mut cyc = 0u32;
+        let mut cyc = StepCtx::default();
+        let mut suppress_interrupt_poll = false;
         let opcode = self.fetch_pc(bus, &mut cyc);
 
         match opcode {
@@ -152,6 +190,7 @@ impl Cpu6502 {
                 let lo = self.bus_read(bus, vectors::IRQ, &mut cyc);
                 let hi = self.bus_read(bus, vectors::IRQ.wrapping_add(1), &mut cyc);
                 self.pc = u16::from_le_bytes([lo, hi]);
+                suppress_interrupt_poll = true;
             }
 
             // ---- ORA (including CMOS (zp) $12) ----
@@ -763,7 +802,9 @@ impl Cpu6502 {
                 let _ = self.bus_read(bus, 0x0100 | u16::from(self.sp), &mut cyc);
                 let val = self.pull(bus, &mut cyc);
                 self.set_p(val);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
             0xFA => {
                 // PLX
@@ -1034,13 +1075,17 @@ impl Cpu6502 {
                 let old_i = self.get_flag(flags::I);
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
                 self.set_flag(flags::I, false);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
             0x78 => {
                 let old_i = self.get_flag(flags::I);
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
                 self.set_flag(flags::I, true);
-                self.delayed_irq_i = Some(old_i);
+                if !cyc.saw_irq_poll {
+                    self.delayed_irq_i = Some(old_i);
+                }
             }
             0xB8 => {
                 let _ = self.bus_read(bus, self.pc, &mut cyc);
@@ -1145,7 +1190,29 @@ impl Cpu6502 {
             }
         }
 
-        self.cycles = self.cycles.wrapping_add(u64::from(cyc));
-        cyc
+        if suppress_interrupt_poll {
+            self.irq_pending_next = false;
+            self.nmi_pending_next = false;
+            self.delayed_irq_i = None;
+        } else {
+            if cyc.saw_irq_poll {
+                self.irq_pending_next = if cyc.cycles <= 1 {
+                    cyc.curr_irq_take
+                } else {
+                    cyc.prev_irq_take
+                };
+                self.delayed_irq_i = None;
+            }
+            if cyc.saw_nmi_poll {
+                self.nmi_pending_next = if cyc.cycles <= 1 {
+                    cyc.curr_nmi_take
+                } else {
+                    cyc.prev_nmi_take
+                };
+            }
+        }
+
+        self.cycles = self.cycles.wrapping_add(u64::from(cyc.cycles));
+        cyc.cycles
     }
 }

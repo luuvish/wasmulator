@@ -1191,3 +1191,486 @@ fn mos_6510_on_cycle_and_rdy_badline_stall_reads_not_writes() {
     assert!(!cpu.nmi_line());
     assert!(cpu.nmi_pending());
 }
+
+// ============================================================================
+// Phase 20 QA Regression Tests (CH-01, CH-12, CH-13, CH-18)
+// ============================================================================
+
+/// Cycle-polled MOS 6510 bus modeling per-cycle `/IRQ` and `/NMI` line schedules,
+/// `$DC0D` read-to-clear CIA ICR, `$D019` write-to-clear VIC-II IRR, and `BA`/`AEC` stun cycles.
+struct CyclePolledBus {
+    ram: [u8; 65536],
+    cycle: u64,
+    irq: bool,
+    nmi: bool,
+    /// Optional cycle number at which `irq` transitions to `true` inside `on_cycle()`.
+    irq_assert_at: Option<u64>,
+    /// Optional cycle number at which `nmi` transitions to `true` inside `on_cycle()`.
+    nmi_assert_at: Option<u64>,
+    /// Optional inclusive `[start..=end]` window where `BA=0` (`rdy_low() == true`).
+    ba_window: Option<(u64, u64)>,
+    /// Optional inclusive `[start..=end]` window where `AEC=0` (`aec_low() == true`).
+    aec_window: Option<(u64, u64)>,
+    /// Log of `(cycle, is_write, addr)` accesses observed on the bus.
+    access_log: Vec<(u64, bool, u16)>,
+    /// Cycle on which `$DC0D` was first read while `irq == true` (CIA ICR ack).
+    cia_ack_cycle: Option<u64>,
+}
+
+impl CyclePolledBus {
+    fn new() -> Self {
+        Self {
+            ram: [0u8; 65536],
+            cycle: 0,
+            irq: false,
+            nmi: false,
+            irq_assert_at: None,
+            nmi_assert_at: None,
+            ba_window: None,
+            aec_window: None,
+            access_log: Vec::new(),
+            cia_ack_cycle: None,
+        }
+    }
+
+    fn load(&mut self, addr: u16, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            self.ram[addr.wrapping_add(i as u16) as usize] = b;
+        }
+    }
+
+    fn set_vector(&mut self, vec_addr: u16, target: u16) {
+        let [lo, hi] = target.to_le_bytes();
+        self.ram[vec_addr as usize] = lo;
+        self.ram[vec_addr.wrapping_add(1) as usize] = hi;
+    }
+}
+
+impl Bus6502 for CyclePolledBus {
+    fn on_cycle(&mut self) {
+        self.cycle += 1;
+        if self.irq_assert_at == Some(self.cycle) {
+            self.irq = true;
+        }
+        if self.nmi_assert_at == Some(self.cycle) {
+            self.nmi = true;
+        }
+    }
+
+    fn rdy_low(&self) -> bool {
+        self.ba_window
+            .is_some_and(|(s, e)| self.cycle >= s && self.cycle <= e)
+    }
+
+    fn aec_low(&self) -> bool {
+        self.aec_window
+            .is_some_and(|(s, e)| self.cycle >= s && self.cycle <= e)
+    }
+
+    fn poll_irq_line(&self) -> Option<bool> {
+        Some(self.irq)
+    }
+
+    fn poll_nmi_line(&self) -> Option<bool> {
+        Some(self.nmi)
+    }
+
+    fn read(&mut self, addr: u16) -> u8 {
+        self.access_log.push((self.cycle, false, addr));
+        if addr == 0xDC0D {
+            let was_irq = self.irq;
+            if was_irq && self.cia_ack_cycle.is_none() {
+                self.cia_ack_cycle = Some(self.cycle);
+            }
+            self.irq = false;
+            return if was_irq { 0x81 } else { 0x00 };
+        }
+        self.ram[addr as usize]
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        self.access_log.push((self.cycle, true, addr));
+        if addr == 0xD019 && (val & 0x01) != 0 {
+            self.irq = false;
+        }
+        self.ram[addr as usize] = val;
+    }
+
+    fn peek(&self, addr: u16) -> u8 {
+        self.ram[addr as usize]
+    }
+}
+
+#[test]
+fn ch01_penultimate_cycle_irq_sei_plp_ack_and_branch_delays() {
+    // 1. SEI with IRQ asserted on final cycle (cycle 2) must NOT spuriously fire IRQ after I=1!
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::IRQ, 0xA000);
+    bus.set_vector(vectors::NMI, 0x9000);
+    bus.load(0x1000, &[0x78, 0xEA]); // SEI; NOP
+    bus.load(0xA000, &[0x40]); // RTI
+
+    let mut cpu = Cpu6502::new_6510();
+    cpu.pc = 0x1000;
+    cpu.set_flag(flags::I, false);
+    bus.irq_assert_at = Some(2); // final cycle of SEI (cycle 2)
+    assert_eq!(cpu.step(&mut bus), 2); // SEI sets I=1
+    assert!(cpu.get_flag(flags::I));
+    assert!(bus.irq);
+    assert_eq!(cpu.step(&mut bus), 2); // NOP runs (NO spurious IRQ!)
+    assert_eq!(cpu.pc, 0x1002);
+
+    // 2. SEI with IRQ asserted on penultimate cycle (cycle 1) while I=0 DOES fire after SEI!
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::IRQ, 0xA000);
+    bus.load(0x1000, &[0x78, 0xEA]); // SEI; NOP
+    let mut cpu = Cpu6502::new_6510();
+    cpu.pc = 0x1000;
+    cpu.set_flag(flags::I, false);
+    bus.irq_assert_at = Some(1); // penultimate cycle of SEI (cycle 1)
+    assert_eq!(cpu.step(&mut bus), 2); // SEI
+    assert!(cpu.get_flag(flags::I));
+    assert_eq!(cpu.step(&mut bus), 7); // IRQ fires immediately after SEI!
+    assert_eq!(cpu.pc, 0xA000);
+
+    // 3. PLP setting I=1: IRQ on cycle 4 (final) must NOT fire; IRQ on cycle 3 (penultimate) MUST fire!
+    for (assert_cycle, expect_irq) in [(4u64, false), (3u64, true)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::IRQ, 0xA000);
+        bus.load(0x1000, &[0x28, 0xEA]); // PLP; NOP
+        bus.ram[0x01FE] = flags::I | flags::U; // pulled P sets I=1
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x1000;
+        cpu.sp = 0xFD;
+        cpu.set_flag(flags::I, false);
+        bus.irq_assert_at = Some(assert_cycle);
+        assert_eq!(cpu.step(&mut bus), 4); // PLP
+        assert!(cpu.get_flag(flags::I));
+        let next_cyc = cpu.step(&mut bus);
+        if expect_irq {
+            assert_eq!(next_cyc, 7);
+            assert_eq!(cpu.pc, 0xA000);
+        } else {
+            assert_eq!(next_cyc, 2);
+            assert_eq!(cpu.pc, 0x1002);
+        }
+    }
+
+    // 4. LDA $DC0D clearing CIA IRQ on cycle 4 (final): IRQ already active on cycle 3 STILL fires!
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::IRQ, 0xA000);
+    bus.load(0x1000, &[0xAD, 0x0D, 0xDC, 0xEA]); // LDA $DC0D; NOP
+    let mut cpu = Cpu6502::new_6510();
+    cpu.pc = 0x1000;
+    cpu.set_flag(flags::I, false);
+    bus.irq = true;
+    assert_eq!(cpu.step(&mut bus), 4); // LDA $DC0D clears bus.irq on cycle 4
+    assert_eq!(cpu.a, 0x81);
+    assert!(!bus.irq);
+    assert_eq!(cpu.step(&mut bus), 7); // IRQ still fires because cycle 3 polled IRQ=1!
+    assert_eq!(cpu.pc, 0xA000);
+
+    // 5. ASL $D019 clearing VIC-II IRQ on cycle 5 (penultimate RMW dummy write): NO double IRQ!
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::IRQ, 0xA000);
+    bus.ram[0xD019] = 0x81; // raster IRQ bit set
+    bus.load(0x1000, &[0x0E, 0x19, 0xD0, 0xEA]); // ASL $D019; NOP
+    let mut cpu = Cpu6502::new_6510();
+    cpu.pc = 0x1000;
+    cpu.set_flag(flags::I, false);
+    bus.irq = true;
+    assert_eq!(cpu.step(&mut bus), 6); // ASL $D019 dummy-writes $81 on cycle 5 -> clears IRQ!
+    assert!(!bus.irq);
+    assert_eq!(cpu.step(&mut bus), 2); // NOP runs cleanly without double IRQ!
+    assert_eq!(cpu.pc, 0x1004);
+
+    // 6. Same-page taken BNE (3 cycles) skips cycle 3 poll (sees cycle 1 only, NOT cycle 2 or 3)!
+    for (assert_cycle, expect_immediate_irq) in [(1u64, true), (2u64, false), (3u64, false)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::IRQ, 0xA000);
+        bus.load(0x1000, &[0xD0, 0x02, 0xEA, 0xEA, 0xEA]); // BNE +2 -> $1004 (same page)
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x1000;
+        cpu.set_flag(flags::Z, false);
+        cpu.set_flag(flags::I, false);
+        bus.irq_assert_at = Some(assert_cycle);
+        assert_eq!(cpu.step(&mut bus), 3);
+        assert_eq!(cpu.pc, 0x1004);
+        let next_cyc = cpu.step(&mut bus);
+        if expect_immediate_irq {
+            assert_eq!(next_cyc, 7, "cycle {assert_cycle} should fire after BNE");
+            assert_eq!(cpu.pc, 0xA000);
+        } else {
+            assert_eq!(next_cyc, 2, "cycle {assert_cycle} must delay past next NOP");
+            assert_eq!(cpu.pc, 0x1005);
+            assert_eq!(cpu.step(&mut bus), 7); // fires after next instruction
+            assert_eq!(cpu.pc, 0xA000);
+        }
+    }
+
+    // 7. Page-crossing taken BNE (4 cycles) polls on cycle 3 (fires on C3, delays on C4)!
+    for (assert_cycle, expect_immediate_irq) in [(3u64, true), (4u64, false)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::IRQ, 0xA000);
+        // BNE at $10FD -> next PC $10FF, +2 -> $1101 (page cross = 4 cycles)
+        bus.load(0x10FD, &[0xD0, 0x02]);
+        bus.load(0x1101, &[0xEA]); // NOP
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x10FD;
+        cpu.set_flag(flags::Z, false);
+        cpu.set_flag(flags::I, false);
+        bus.irq_assert_at = Some(assert_cycle);
+        assert_eq!(cpu.step(&mut bus), 4);
+        assert_eq!(cpu.pc, 0x1101);
+        let next_cyc = cpu.step(&mut bus);
+        if expect_immediate_irq {
+            assert_eq!(next_cyc, 7);
+            assert_eq!(cpu.pc, 0xA000);
+        } else {
+            assert_eq!(next_cyc, 2);
+            assert_eq!(cpu.pc, 0x1102);
+        }
+    }
+
+    // 8. Same-page taken BNE skips cycle 3 NMI poll as well (NMI on C2/C3 delays past next NOP).
+    for (nmi_cycle, expect_immediate_nmi) in [(1u64, true), (2u64, false), (3u64, false)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::NMI, 0x9000);
+        bus.load(0x1000, &[0xD0, 0x02, 0xEA, 0xEA, 0xEA]); // BNE +2 -> $1004 (same page)
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x1000;
+        cpu.set_flag(flags::Z, false);
+        bus.nmi_assert_at = Some(nmi_cycle);
+        assert_eq!(cpu.step(&mut bus), 3);
+        assert_eq!(cpu.pc, 0x1004);
+        // Also verify SaveState to_bytes/from_bytes preserves pending-next interrupt latch!
+        let snap = cpu.to_bytes();
+        let mut cpu = Cpu6502::from_bytes(&snap);
+        let next_cyc = cpu.step(&mut bus);
+        if expect_immediate_nmi {
+            assert_eq!(
+                next_cyc, 7,
+                "NMI on cycle {nmi_cycle} should fire after BNE"
+            );
+            assert_eq!(cpu.pc, 0x9000);
+        } else {
+            assert_eq!(
+                next_cyc, 2,
+                "NMI on cycle {nmi_cycle} must delay past next NOP"
+            );
+            assert_eq!(cpu.pc, 0x1005);
+            assert_eq!(cpu.step(&mut bus), 7);
+            assert_eq!(cpu.pc, 0x9000);
+        }
+    }
+
+    // 9. RTI clearing I=0 fires immediately on next step if IRQ was active on cycle 5 (no delay).
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::IRQ, 0xA000);
+    bus.load(0x2000, &[0x40]); // RTI
+    bus.load(0x1000, &[0xEA]); // return target NOP
+    bus.ram[0x01FE] = flags::U; // pulled P has I=0
+    bus.ram[0x01FF] = 0x00; // PCL
+    bus.ram[0x0100] = 0x10; // PCH -> $1000
+    let mut cpu = Cpu6502::new_6510();
+    cpu.pc = 0x2000;
+    cpu.sp = 0xFD;
+    cpu.set_flag(flags::I, true);
+    bus.irq = true;
+    assert_eq!(cpu.step(&mut bus), 6); // RTI restores I=0 on cycle 4, polls IRQ on cycle 5
+    assert_eq!(cpu.pc, 0x1000);
+    assert!(!cpu.get_flag(flags::I));
+    assert_eq!(cpu.step(&mut bus), 7); // IRQ fires immediately after RTI!
+    assert_eq!(cpu.pc, 0xA000);
+}
+
+#[test]
+fn ch12_brk_and_irq_nmi_hijack_window_ends_at_t3_not_t4() {
+    // Verify BRK: NMI rising edge on cycle 4 (T3 = push PCL) hijacks to $FFFA, while
+    // NMI rising edge on cycle 5 (T4 = push P) does NOT hijack and fires after handler's 1st opcode.
+    for (nmi_cycle, expect_hijack) in [(4u64, true), (5u64, false)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::NMI, 0x9000);
+        bus.set_vector(vectors::IRQ, 0xA000);
+        bus.load(0x1000, &[0x00, 0x00]); // BRK
+        bus.load(0xA000, &[0xEA, 0xEA]); // IRQ handler: NOP; NOP
+        bus.load(0x9000, &[0xEA]); // NMI handler: NOP
+
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x1000;
+        cpu.sp = 0xFD;
+        bus.nmi_assert_at = Some(nmi_cycle);
+
+        assert_eq!(cpu.step(&mut bus), 7);
+        if expect_hijack {
+            assert_eq!(cpu.pc, 0x9000, "T3 NMI edge must hijack BRK to $FFFA");
+            // Handler's first instruction executes without a second spurious NMI.
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!(cpu.pc, 0x9001);
+        } else {
+            assert_eq!(cpu.pc, 0xA000, "T4 NMI edge is too late to hijack BRK");
+            // Handler's FIRST instruction executes before the pending NMI fires!
+            assert_eq!(cpu.step(&mut bus), 2);
+            assert_eq!(cpu.pc, 0xA001);
+            // NMI fires immediately after the handler's first instruction!
+            assert_eq!(cpu.step(&mut bus), 7);
+            assert_eq!(cpu.pc, 0x9000);
+        }
+    }
+
+    // Same T3 vs T4 cutoff check for hardware IRQ sequence.
+    for (nmi_cycle, expect_hijack) in [(4u64, true), (5u64, false)] {
+        let mut bus = CyclePolledBus::new();
+        bus.set_vector(vectors::NMI, 0x9000);
+        bus.set_vector(vectors::IRQ, 0xA000);
+        bus.load(0x1000, &[0xEA, 0xEA]); // NOP (polls IRQ on cycle 1)
+        bus.load(0xA000, &[0xEA, 0xEA]);
+        bus.load(0x9000, &[0xEA]);
+
+        let mut cpu = Cpu6502::new_6510();
+        cpu.pc = 0x1000;
+        cpu.sp = 0xFD;
+        cpu.set_flag(flags::I, false);
+        bus.irq = true;
+        assert_eq!(cpu.step(&mut bus), 2); // NOP polls IRQ=1 on cycle 1 (bus.cycle now = 2)
+        bus.irq = false;
+        // IRQ sequence runs on cycles 3..=9: T0=3, T1=4, T2=5, T3=6, T4=7, T5=8, T6=9.
+        bus.nmi_assert_at = Some(2 + nmi_cycle);
+        assert_eq!(cpu.step(&mut bus), 7);
+        if expect_hijack {
+            assert_eq!(cpu.pc, 0x9000, "T3 NMI edge must hijack IRQ to $FFFA");
+        } else {
+            assert_eq!(cpu.pc, 0xA000, "T4 NMI edge must not hijack IRQ");
+            assert_eq!(cpu.step(&mut bus), 2); // 1st instruction of IRQ handler
+            assert_eq!(cpu.pc, 0xA001);
+            assert_eq!(cpu.step(&mut bus), 7); // NMI fires after 1st handler instruction
+            assert_eq!(cpu.pc, 0x9000);
+        }
+    }
+}
+
+#[test]
+fn ch13_rdy_ba_aec_stun_reads_and_reset_through_bus_read() {
+    let mut bus = CyclePolledBus::new();
+    bus.set_vector(vectors::RESET, 0x1000);
+    // Program: LDA $DC0D (4 cycles: op=1, lo=2, hi=3, read $DC0D=4)
+    bus.load(0x1000, &[0xAD, 0x0D, 0xDC]);
+
+    let mut cpu = Cpu6502::new_6510();
+    // Hold BA low for 2 stun cycles (cycles 3..=4, AEC high) + 2 DMA cycles (cycles 5..=6, AEC low)
+    // right in the middle of RESET to confirm reset() routes through bus_read()!
+    bus.ba_window = Some((3, 6));
+    bus.aec_window = Some((5, 6));
+    cpu.power_on(&mut bus);
+    assert_eq!(cpu.pc, 0x1000);
+    assert_eq!(cpu.cycles, 11); // 7 reset reads + 4 BA stall cycles
+    assert_eq!(bus.cycle, 11);
+
+    // Now test LDA $DC0D with BA going low right on cycle 4 of LDA $DC0D (total cycle 15):
+    // - Cycles 15..=17: BA=0, AEC=1 (3 VIC-II stun cycles -> live reads of $DC0D!)
+    // - Cycles 18..=22: BA=0, AEC=0 (5 VIC-II DMA cycles -> tri-stated, NO reads!)
+    // - Cycle 23:       BA=1, AEC=1 (read completes!)
+    bus.irq = true;
+    bus.cia_ack_cycle = None;
+    bus.access_log.clear();
+    bus.ba_window = Some((15, 22));
+    bus.aec_window = Some((18, 22));
+
+    let cyc = cpu.step_exact(&mut bus);
+    assert_eq!(cyc, 12); // 3 fetch cycles (12,13,14) + 8 BA stall cycles (15..=22) + 1 final read (23)
+    assert_eq!(
+        bus.cia_ack_cycle,
+        Some(15),
+        "CIA $DC0D ICR must be cleared on the FIRST BA=0, AEC=1 stun cycle (15), not after DMA (23)"
+    );
+    // Live reads occurred on stun cycles 15, 16, 17 and final cycle 23, with ZERO reads on DMA 18..=22!
+    let dc0d_read_cycles: Vec<u64> = bus
+        .access_log
+        .iter()
+        .filter(|&&(_, is_write, addr)| !is_write && addr == 0xDC0D)
+        .map(|&(c, _, _)| c)
+        .collect();
+    assert_eq!(dc0d_read_cycles, vec![15, 16, 17, 23]);
+    // Because the first stun read already cleared $DC0D, the final read at cycle 23 sees 0x00!
+    assert_eq!(cpu.a, 0x00);
+}
+
+#[test]
+fn ch18_from_bytes_normalizes_p_and_unstable_rmw_opcode_coverage() {
+    // 1. Verify from_bytes enforces B=0 and U=1 on raw P byte regardless of corrupted snapshot.
+    let mut cpu = Cpu6502::new_6510();
+    cpu.a = 0x12;
+    cpu.x = 0x34;
+    cpu.y = 0x56;
+    cpu.pc = 0xC123;
+    let mut bytes = cpu.to_bytes();
+    bytes[6] = flags::B; // B=1, U=0 (invalid architectural P)
+    let restored = Cpu6502::from_bytes(&bytes);
+    assert_eq!(restored.p, flags::U);
+
+    bytes[6] = 0x00; // U=0
+    assert_eq!(Cpu6502::from_bytes(&bytes).p, flags::U);
+
+    bytes[6] = 0xFF; // B=1, U=1
+    assert_eq!(Cpu6502::from_bytes(&bytes).p, !flags::B);
+
+    // 2. Verify undocumented 8B (ANE), BB (LAS), 93 (SHA ind,Y), 9B (TAS), 9E (SHX), 9F (SHA abs,Y)
+    // and multi-mode RMW combos (SLO/RLA/SRE/RRA/DCP/ISB abs,X & ind,Y).
+    let mut bus = TestBus::new();
+    bus.ram[0x0020] = 0x00;
+    bus.ram[0x0021] = 0x20; // ($20) -> $2000
+    bus.ram[0x2005] = 0xA5;
+    bus.ram[0x2105] = 0x10;
+    bus.load(
+        0x0800,
+        &[
+            0xA9, 0x00, // LDA #$00
+            0xA2, 0xFF, // LDX #$FF
+            0x8B, 0xFF, // ANE #$FF -> (0 | 0xEE) & 0xFF & 0xFF = 0xEE on 6502
+            0xA0, 0x05, // LDY #$05
+            0xBB, 0x00, 0x20, // LAS $2000,Y -> mem[$2005] & SP -> A=X=SP
+            0x93, 0x20, // SHA ($20),Y -> writes (A & X & ($20+1)) to $2005
+            0x9F, 0x00, 0x21, // SHA $2100,Y -> writes (A & X & $22) to $2105
+            0x9E, 0x01, 0x21, // SHX $2101,Y -> writes (X & $22) to $2106
+            0x9B, 0x02, 0x21, // TAS $2102,Y -> SP = A & X, writes (SP & $22) to $2107
+            0x13, 0x20, // SLO ($20),Y (8 cycles)
+            0x33, 0x20, // RLA ($20),Y (8 cycles)
+            0x53, 0x20, // SRE ($20),Y (8 cycles)
+            0x73, 0x20, // RRA ($20),Y (8 cycles)
+            0xD3, 0x20, // DCP ($20),Y (8 cycles)
+            0xF3, 0x20, // ISB ($20),Y (8 cycles)
+        ],
+    );
+
+    let mut c6502 = Cpu6502::new_6502();
+    c6502.pc = 0x0800;
+    c6502.sp = 0xF0;
+    c6502.step(&mut bus); // LDA #$00
+    c6502.step(&mut bus); // LDX #$FF
+    assert_eq!(c6502.step(&mut bus), 2); // ANE #$FF
+    assert_eq!(c6502.a, 0xEE);
+
+    c6502.step(&mut bus); // LDY #$05
+    assert_eq!(c6502.step(&mut bus), 4); // LAS $2000,Y -> 0xA5 & 0xF0 = 0xA0
+    assert_eq!(c6502.a, 0xA0);
+    assert_eq!(c6502.x, 0xA0);
+    assert_eq!(c6502.sp, 0xA0);
+
+    assert_eq!(c6502.step(&mut bus), 6); // SHA ($20),Y -> 0xA0 & 0x21 = 0x20
+    assert_eq!(bus.ram[0x2005], 0x20);
+
+    assert_eq!(c6502.step(&mut bus), 5); // SHA $2100,Y -> 0xA0 & 0x22 = 0x20
+    assert_eq!(bus.ram[0x2105], 0x20);
+
+    assert_eq!(c6502.step(&mut bus), 5); // SHX $2101,Y -> 0xA0 & 0x22 = 0x20
+    assert_eq!(bus.ram[0x2106], 0x20);
+
+    assert_eq!(c6502.step(&mut bus), 5); // TAS $2102,Y -> SP = 0xA0, mem[$2107] = 0x20
+    assert_eq!(c6502.sp, 0xA0);
+    assert_eq!(bus.ram[0x2107], 0x20);
+
+    // All 6 RMW ind,Y undocumented combos execute in 8 cycles cleanly.
+    for _ in 0..6 {
+        assert_eq!(c6502.step(&mut bus), 8);
+    }
+}

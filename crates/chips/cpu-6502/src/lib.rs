@@ -128,8 +128,13 @@ pub trait Bus6502 {
     fn peek(&self, addr: u16) -> u8;
 
     /// Poll and consume a pending NMI edge that asserted mid-instruction during
-    /// `BRK` or `IRQ` (cycles T0..T4) before the T5 vector fetch, allowing NMI to
-    /// hijack the vector to `$FFFA`.
+    /// `BRK` or `IRQ` before the T5 vector fetch, allowing NMI to hijack the vector
+    /// to `$FFFA`.
+    ///
+    /// Legacy hook used by buses that do not override [`Bus6502::poll_nmi_line`]
+    /// (such as `sys-nes`, which maintains its own 1-cycle-delayed `prev_nmi_pending`
+    /// pipeline). Buses that override [`Bus6502::poll_nmi_line`] get native cycle-exact
+    /// T0..T3 NMI hijack handling automatically inside [`Cpu6502`].
     #[inline]
     fn take_nmi_hijack(&mut self) -> bool {
         false
@@ -182,6 +187,50 @@ pub trait Bus6502 {
     /// remaining DMA cycle budget only once the CPU has truly released the bus.
     #[inline]
     fn on_halt_cycle(&mut self) {}
+
+    /// Optional MOS 6510 `AEC` (Address Enable Control) tri-state input (`true` = external
+    /// DMA owns the bus and the CPU address/data bus is tri-stated; `false` = CPU still
+    /// drives the address bus and performs live read accesses during `RDY`-stalled stun cycles).
+    ///
+    /// On a real C64 MOS 6510, VIC-II pulls `BA` (`rdy_low`) low 3 cycles before pulling `AEC`
+    /// low; during those 3 stun cycles (`rdy_low() == true && !aec_low()`), the CPU performs
+    /// live reads of `addr` (e.g., clearing CIA ICR on `$DC0D`/`$DD0D` on the first stun cycle).
+    ///
+    /// Default returns `self.rdy_low()`, preserving backwards compatibility for buses that only
+    /// implement `rdy_low()`.
+    #[inline]
+    fn aec_low(&self) -> bool {
+        self.rdy_low()
+    }
+
+    /// Optional per-cycle live `/IRQ` line probe (`Some(true)` = asserted, `Some(false)` = idle).
+    ///
+    /// When overridden to return `Some`, [`Cpu6502`] samples `/IRQ` on every Φ2 cycle and
+    /// latches IRQ acceptance on the penultimate cycle of each instruction (skipping cycle 3
+    /// of a same-page taken branch), matching real MOS 6502 / MOS 6510 hardware for
+    /// `CLI`/`SEI`/`PLP`/`RTI`, final-cycle acknowledges (`LDA $DC0D`), and RMW clears
+    /// (`ASL $D019`).
+    ///
+    /// Default `None`: preserves 100% backwards compatibility for callers driving interrupts via
+    /// [`Cpu6502::set_irq_line`].
+    #[inline]
+    fn poll_irq_line(&self) -> Option<bool> {
+        None
+    }
+
+    /// Optional per-cycle live `/NMI` line probe (`Some(true)` = asserted, `Some(false)` = idle).
+    ///
+    /// When overridden to return `Some`, [`Cpu6502`] performs per-cycle rising-edge detection,
+    /// latches NMI acceptance on the penultimate cycle of each instruction (skipping cycle 3
+    /// of a same-page taken branch), and enforces the real NMOS 6502 T0..T3 `BRK`/`IRQ` NMI
+    /// hijack window (edges arriving on T4..T6 fire after the handler's first instruction).
+    ///
+    /// Default `None`: preserves 100% backwards compatibility for callers driving interrupts via
+    /// [`Cpu6502::set_nmi_line`] / [`Cpu6502::trigger_nmi`] and [`Bus6502::take_nmi_hijack`].
+    #[inline]
+    fn poll_nmi_line(&self) -> Option<bool> {
+        None
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -344,8 +393,16 @@ pub struct Cpu6502 {
     /// Current state of the level-sensitive IRQ line.
     irq_line: bool,
     /// Previous `I` flag sampled before `CLI`/`SEI`/`PLP` to model 6502
-    /// penultimate-cycle IRQ polling latency.
+    /// penultimate-cycle IRQ polling latency in legacy `set_irq_line` mode.
     delayed_irq_i: Option<bool>,
+    /// Penultimate-cycle latched IRQ acceptance for the next instruction boundary
+    /// (used when `Bus6502::poll_irq_line` returns `Some`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    irq_pending_next: bool,
+    /// Penultimate-cycle latched NMI acceptance for the next instruction boundary
+    /// (used when `Bus6502::poll_nmi_line` returns `Some`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    nmi_pending_next: bool,
     /// True after executing an NMOS `JAM`/`KIL` undocumented halt opcode until reset.
     jammed: bool,
     /// True while halted inside CMOS `WAI` (`$CB`) awaiting `IRQ`, `NMI`, or `RESET`.
@@ -381,6 +438,8 @@ impl Cpu6502 {
             nmi_pending: false,
             irq_line: false,
             delayed_irq_i: None,
+            irq_pending_next: false,
+            nmi_pending_next: false,
             jammed: false,
             waiting: false,
             stopped: false,
@@ -450,6 +509,8 @@ impl Cpu6502 {
         self.nmi_pending = false;
         self.irq_line = false;
         self.delayed_irq_i = None;
+        self.irq_pending_next = false;
+        self.nmi_pending_next = false;
         self.jammed = false;
         self.waiting = false;
         self.stopped = false;
@@ -458,31 +519,29 @@ impl Cpu6502 {
 
     /// Execute the 7-cycle hardware RESET sequence.
     ///
-    /// Matches MOS 6502 / 2A03 / 6507 / SALLY / 65SC02 reset behavior: preserves `A`, `X`, `Y`,
-    /// decrements `SP` by 3 via suppressed stack writes (dummy reads), sets `I = 1`, clears `D`
-    /// on CMOS `Wdc65SC02`, clears `jammed`/`waiting`/`stopped` and any pending NMI edge, loads
-    /// `PC` from `$FFFC..=$FFFD` (masked by `address_mask`), and adds 7 cycles.
+    /// Matches MOS 6502 / 2A03 / 6510 / 6507 / SALLY / 65SC02 reset behavior: preserves `A`, `X`,
+    /// `Y`, decrements `SP` by 3 via suppressed stack writes (dummy reads), sets `I = 1`, clears
+    /// `D` on CMOS `Wdc65SC02`, clears `jammed`/`waiting`/`stopped` and any pending interrupt
+    /// latches, routes all reads through `bus_read` (honoring `address_mask`, `HALT`, `RDY`, and
+    /// `AEC`), loads `PC` from `$FFFC..=$FFFD`, and adds the elapsed cycles (7 when unstalled).
     pub fn reset<B: Bus6502>(&mut self, bus: &mut B) {
         self.jammed = false;
         self.waiting = false;
         self.stopped = false;
         self.nmi_pending = false;
+        self.irq_pending_next = false;
+        self.nmi_pending_next = false;
         self.delayed_irq_i = None;
-        let mask = self.address_mask;
+        let mut cyc = exec::StepCtx::default();
         // T0, T1: dummy reads at PC
-        bus.on_cycle();
-        let _ = bus.read(self.pc & mask);
-        bus.on_cycle();
-        let _ = bus.read(self.pc & mask);
+        let _ = self.bus_read(bus, self.pc, &mut cyc);
+        let _ = self.bus_read(bus, self.pc, &mut cyc);
         // T2, T3, T4: 3 suppressed stack pushes (reads) decrementing SP
-        bus.on_cycle();
-        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
+        let _ = self.bus_read(bus, 0x0100 | u16::from(self.sp), &mut cyc);
         self.sp = self.sp.wrapping_sub(1);
-        bus.on_cycle();
-        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
+        let _ = self.bus_read(bus, 0x0100 | u16::from(self.sp), &mut cyc);
         self.sp = self.sp.wrapping_sub(1);
-        bus.on_cycle();
-        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
+        let _ = self.bus_read(bus, 0x0100 | u16::from(self.sp), &mut cyc);
         self.sp = self.sp.wrapping_sub(1);
         self.set_flag(flags::I, true);
         if self.variant.is_cmos() {
@@ -490,12 +549,14 @@ impl Cpu6502 {
         }
         self.p |= flags::U;
         // T5, T6: fetch reset vector
-        bus.on_cycle();
-        let lo = bus.read(vectors::RESET & mask);
-        bus.on_cycle();
-        let hi = bus.read(vectors::RESET.wrapping_add(1) & mask);
+        let lo = self.bus_read(bus, vectors::RESET, &mut cyc);
+        let hi = self.bus_read(bus, vectors::RESET.wrapping_add(1), &mut cyc);
         self.pc = u16::from_le_bytes([lo, hi]);
-        self.cycles = self.cycles.wrapping_add(7);
+        // Reset suppresses any pending interrupt edges accrued during the reset sequence.
+        self.nmi_pending = false;
+        self.irq_pending_next = false;
+        self.nmi_pending_next = false;
+        self.cycles = self.cycles.wrapping_add(u64::from(cyc.cycles));
     }
 
     /// Drive the edge-triggered NMI input line (`true` = asserted / active).
@@ -707,11 +768,18 @@ impl Cpu6502 {
             bits |= 1 << 7;
         }
         out[15] = bits;
-        out[16] = match self.delayed_irq_i {
-            None => 0,
+        let mut ext_flags = match self.delayed_irq_i {
+            None => 0u8,
             Some(false) => 1,
             Some(true) => 2,
         };
+        if self.irq_pending_next {
+            ext_flags |= 1 << 2;
+        }
+        if self.nmi_pending_next {
+            ext_flags |= 1 << 3;
+        }
+        out[16] = ext_flags;
         out[17] = self.variant as u8;
         let inv_mask = (self.address_mask ^ 0xFFFF).to_le_bytes();
         out[18] = inv_mask[0];
@@ -720,9 +788,12 @@ impl Cpu6502 {
     }
 
     /// Restore CPU state from a 20-byte snapshot produced by [`Cpu6502::to_bytes`].
+    ///
+    /// Enforces architectural processor status invariants (`B = 0`, `U = 1`).
     pub fn from_bytes(bytes: &[u8; 20]) -> Self {
         let bits = bytes[15];
-        let delayed_irq_i = match bytes[16] {
+        let ext_flags = bytes[16];
+        let delayed_irq_i = match ext_flags & 0x03 {
             1 => Some(false),
             2 => Some(true),
             _ => None,
@@ -737,7 +808,7 @@ impl Cpu6502 {
             y: bytes[2],
             sp: bytes[3],
             pc: u16::from_le_bytes([bytes[4], bytes[5]]),
-            p: bytes[6],
+            p: (bytes[6] & !flags::B) | flags::U,
             cycles: u64::from_le_bytes(cyc),
             decimal_mode: (bits & (1 << 0)) != 0,
             variant,
@@ -749,6 +820,8 @@ impl Cpu6502 {
             jammed: (bits & (1 << 4)) != 0,
             waiting: (bits & (1 << 5)) != 0,
             stopped: (bits & (1 << 6)) != 0,
+            irq_pending_next: (ext_flags & (1 << 2)) != 0,
+            nmi_pending_next: (ext_flags & (1 << 3)) != 0,
             delayed_irq_i,
         }
     }
