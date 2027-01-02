@@ -41,8 +41,8 @@ use wasmulator_sound_rf5c68::Rf5c68Snapshot;
 
 use crate::asic::McdAsic;
 use crate::bios_hle::{
-    build_hle_main_boot_rom, dispatch_sub_hle_trap, install_hle_sub_bios, load_disc_ip_sp_hle,
-    McdDiscHeader,
+    build_hle_main_boot_rom, dispatch_sub_hle_trap, install_hle_sub_bios_module,
+    load_disc_ip_sp_hle, McdDiscHeader, MCD_MAIN_RAM_HINT_VEC,
 };
 use crate::bram::McdBramSaveState;
 use crate::bus::{dirty_page_base, McdExpansion, McdM68kBus, McdSubBus, MCD_MAIN_RAM_TOTAL_BYTES};
@@ -73,9 +73,10 @@ struct McdHwSaveState {
     frame_number: u64,
     config: McdConfig,
     effective_region: McdEffectiveRegion,
-    main_m68k_master_accum: u32,
+    main_m68k_master_accum: i32,
     sub_m68k_master_accum: u64,
-    z80_master_accum: u32,
+    sub_m68k_cycle_accum: i32,
+    z80_master_accum: i32,
     z80_busreq: bool,
     z80_reset: bool,
     z80_bank: u16,
@@ -113,9 +114,10 @@ pub struct McdMachine {
     pub(crate) exp: McdExpansion,
 
     pub(crate) frame_number: u64,
-    main_m68k_master_accum: u32,
+    main_m68k_master_accum: i32,
     sub_m68k_master_accum: u64,
-    z80_master_accum: u32,
+    sub_m68k_cycle_accum: i32,
+    z80_master_accum: i32,
     z80_int_lines: u8,
     current_scanline: u16,
 
@@ -171,6 +173,7 @@ impl McdMachine {
             frame_number: 0,
             main_m68k_master_accum: 0,
             sub_m68k_master_accum: 0,
+            sub_m68k_cycle_accum: 0,
             z80_master_accum: 0,
             z80_int_lines: 0,
             current_scanline: 0,
@@ -380,6 +383,20 @@ impl McdMachine {
     /// Parses a `.cue` manifest using previously staged track files from [`Self::mount_cue_track`]
     /// and boots the resulting Mega-CD optical disc.
     pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        self.load_cue_manifest_internal(cue_text, false)
+    }
+
+    /// Parses a `.cue` manifest using previously staged track files from [`Self::mount_cue_track`]
+    /// and hot-swaps the disc (`hot_swap = true`) without resetting Main WRAM / Sub PRG-RAM.
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        self.load_cue_manifest_internal(cue_text, true)
+    }
+
+    fn load_cue_manifest_internal(
+        &mut self,
+        cue_text: &str,
+        hot_swap: bool,
+    ) -> Result<(), CoreError> {
         let sheet = parse_cue(cue_text)
             .map_err(|e| CoreError::InvalidMedia(format!("failed to parse Mega-CD CUE: {e}")))?;
 
@@ -420,10 +437,14 @@ impl McdMachine {
             }
         }
         self.staged_cue_tracks.clear();
-        self.mount_cue_files(cue_text, files)
+        if hot_swap {
+            self.swap_cue_files(cue_text, files)
+        } else {
+            self.mount_cue_files(cue_text, files)
+        }
     }
 
-    /// Mounts a `.cue` manifest with explicit [`BlockStorage`] backing files.
+    /// Mounts a `.cue` manifest with explicit [`BlockStorage`] backing files and boots the disc.
     pub fn mount_cue_files(
         &mut self,
         cue_text: &str,
@@ -432,6 +453,18 @@ impl McdMachine {
         let disc = CueCdImage::open_cue_str(cue_text, files)
             .map_err(|e| CoreError::InvalidMedia(format!("failed to open Mega-CD CUE: {e}")))?;
         self.mount_disc_image(Box::new(disc), false);
+        Ok(())
+    }
+
+    /// Hot-swaps a `.cue` manifest with explicit [`BlockStorage`] backing files without reset.
+    pub fn swap_cue_files(
+        &mut self,
+        cue_text: &str,
+        files: Vec<Box<dyn BlockStorage>>,
+    ) -> Result<(), CoreError> {
+        let disc = CueCdImage::open_cue_str(cue_text, files)
+            .map_err(|e| CoreError::InvalidMedia(format!("failed to open Mega-CD CUE: {e}")))?;
+        self.mount_disc_image(Box::new(disc), true);
         Ok(())
     }
 
@@ -531,8 +564,9 @@ impl McdMachine {
 
         while remaining > 0 {
             let chunk = remaining.min(MCD_SLICE_QUANTUM_MASTER);
-            remaining -= chunk;
-            let (c, i) = self.run_quantum(chunk);
+            let (c, i, advanced) = self.run_quantum(chunk);
+            let step = advanced.clamp(1, remaining);
+            remaining -= step;
             total_main_cyc += c;
             total_main_ins += i;
         }
@@ -540,22 +574,41 @@ impl McdMachine {
         (total_main_cyc, total_main_ins)
     }
 
-    fn run_quantum(&mut self, master_cycles: u32) -> (u64, u64) {
+    fn service_reset_strobes(&mut self) {
+        if self.md.z80_reset_strobe {
+            self.md.z80_reset_strobe = false;
+            self.z80.reset();
+            self.z80.set_int_line(false);
+            self.z80_int_lines = 0;
+        }
+
+        // Real Sub 68k cannot fetch SSP/PC vectors until BOTH `SRES = 1` and `SBRQ = 0`.
+        if self.exp.gate.sub_reset_strobe && self.exp.gate.sub_can_run() {
+            self.exp.gate.sub_reset_strobe = false;
+            self.reset_sub_cpu();
+        }
+    }
+
+    fn run_quantum(&mut self, max_master_cycles: u32) -> (u64, u64, u32) {
         let mut main_cyc = 0u64;
         let mut main_ins = 0u64;
 
-        // 1. Main Motorola 68000 (`master / 7`, via zero-overhead `MdExpandedBus`)
-        let mut rem_main = self.main_m68k_master_accum.saturating_add(master_cycles);
-        while rem_main >= MCD_MAIN_M68K_CLOCK_DIV {
+        // 1. Main Motorola 68000 (`master / 7`, via zero-overhead `MdExpandedBus`) with signed
+        //    overshoot debt and proportional early yield on Main COMM writes.
+        let budget_master = i32::try_from(max_master_cycles).unwrap_or(i32::MAX);
+        let mut rem_main = self.main_m68k_master_accum + budget_master;
+        let mut yielded = false;
+        while rem_main >= MCD_MAIN_M68K_CLOCK_DIV as i32 {
             if self.md.dma_stall_master_cycles > 0 {
-                let consumed = rem_main.min(self.md.dma_stall_master_cycles);
+                let avail = rem_main as u32;
+                let consumed = avail.min(self.md.dma_stall_master_cycles);
                 self.md.dma_stall_master_cycles -= consumed;
-                rem_main -= consumed;
+                rem_main -= consumed as i32;
                 self.md.line_master_offset = self.md.line_master_offset.saturating_add(consumed);
                 self.md.vdp.line_master_pos = self.md.line_master_offset.min(3419) as u16;
                 continue;
             }
-            let budget_68k = rem_main / MCD_MAIN_M68K_CLOCK_DIV;
+            let budget_68k = (rem_main as u32) / MCD_MAIN_M68K_CLOCK_DIV;
             let mut ran = 0u32;
             self.exp.gate.comm_yield_hint = false;
             {
@@ -570,56 +623,58 @@ impl McdMachine {
                 }
             }
             main_cyc += u64::from(ran);
-            let used_master = ran.saturating_mul(MCD_MAIN_M68K_CLOCK_DIV);
-            rem_main = rem_main.saturating_sub(used_master);
+            let used_master = (ran.saturating_mul(MCD_MAIN_M68K_CLOCK_DIV)) as i32;
+            rem_main -= used_master;
 
-            // If Main yielded on a Gate Array COMM write, allow Sub 68k to respond cleanly before
-            // finishing the remainder of this quantum on the next pass.
             if self.exp.gate.comm_yield_hint {
                 self.exp.gate.comm_yield_hint = false;
+                yielded = true;
                 break;
             }
             if ran == 0 {
                 break;
             }
         }
-        self.main_m68k_master_accum = rem_main;
 
-        // Handle Z80 reset strobe
-        if self.md.z80_reset_strobe {
-            self.md.z80_reset_strobe = false;
-            self.z80.reset();
-            self.z80.set_int_line(false);
-            self.z80_int_lines = 0;
-        }
+        // On early yield, advance Sub/Z80/Audio only by the master cycles Main actually elapsed
+        // so `main_m68k_master_accum` never accumulates lag across quanta!
+        let advanced_master = if yielded && rem_main > 0 {
+            let adv = (budget_master - rem_main).clamp(1, budget_master);
+            self.main_m68k_master_accum = rem_main - (budget_master - adv);
+            adv as u32
+        } else {
+            self.main_m68k_master_accum = rem_main;
+            max_master_cycles
+        };
 
-        // Handle Sub 68k reset edge (`$A12000` `SRES` 0 -> 1)
-        if self.exp.gate.sub_reset_strobe {
-            self.exp.gate.sub_reset_strobe = false;
-            self.reset_sub_cpu();
-        }
+        self.service_reset_strobes();
 
-        // 2. Zilog Z80 Sound Sub-CPU (`master / 15`)
-        let total_z80 = self.z80_master_accum.saturating_add(master_cycles);
-        let z80_budget = total_z80 / MCD_Z80_CLOCK_DIV;
-        self.z80_master_accum = total_z80 % MCD_Z80_CLOCK_DIV;
-        if z80_budget > 0 && self.md.z80_can_run() {
-            let mut zbus = MdExpandedZ80BusView {
-                md: &mut self.md,
-                exp: &mut self.exp,
-            };
-            let ran = self.z80.run_cycles(&mut zbus, z80_budget);
-            if ran > z80_budget {
-                let over = (ran - z80_budget).saturating_mul(MCD_Z80_CLOCK_DIV);
-                self.z80_master_accum = self.z80_master_accum.saturating_sub(over);
+        // 2. Zilog Z80 Sound Sub-CPU (`master / 15`) with signed overshoot debt
+        self.z80_master_accum += advanced_master as i32;
+        if self.z80_master_accum >= MCD_Z80_CLOCK_DIV as i32 {
+            let z80_budget = (self.z80_master_accum as u32) / MCD_Z80_CLOCK_DIV;
+            if self.md.z80_can_run() {
+                let mut zbus = MdExpandedZ80BusView {
+                    md: &mut self.md,
+                    exp: &mut self.exp,
+                };
+                let ran = self.z80.run_cycles(&mut zbus, z80_budget);
+                if ran > 0 {
+                    self.z80_master_accum -= (ran.saturating_mul(MCD_Z80_CLOCK_DIV)) as i32;
+                } else {
+                    self.z80_master_accum %= MCD_Z80_CLOCK_DIV as i32;
+                }
+            } else {
+                self.z80_master_accum %= MCD_Z80_CLOCK_DIV as i32;
             }
         }
 
-        // 3. Sub Motorola 68000 (`12.5 MHz` exact rational ratio against NTSC/PAL master crystal)
-        let master_hz = u64::from(self.md.effective_region.master_clock_hz());
+        // 3. Sub Motorola 68000 (`12.5 MHz` exact rational crystal divider against NTSC/PAL master)
+        let master_hz_u32 = self.md.effective_region.master_clock_hz();
+        let master_hz = u64::from(master_hz_u32);
         let total_sub_num = self
             .sub_m68k_master_accum
-            .saturating_add(u64::from(master_cycles) * u64::from(MCD_SUB_M68K_CLOCK_HZ));
+            .saturating_add(u64::from(advanced_master) * u64::from(MCD_SUB_M68K_CLOCK_HZ));
         let sub_budget = (total_sub_num / master_hz) as u32;
         self.sub_m68k_master_accum = total_sub_num % master_hz;
 
@@ -631,28 +686,28 @@ impl McdMachine {
         self.md.pending_audio_master_cycles = self
             .md
             .pending_audio_master_cycles
-            .saturating_add(master_cycles);
-        let fm_rate_hz = self.md.audio.native_sample_rate_hz().round() as u32;
+            .saturating_add(advanced_master);
         let exp = &mut self.exp;
         self.md
-            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(fm_rate_hz));
+            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(master_hz_u32));
 
-        (main_cyc, main_ins)
+        (main_cyc, main_ins, advanced_master)
     }
 
     fn reset_sub_cpu(&mut self) {
         self.sub_m68k = CpuM68k::new();
+        self.sub_m68k_cycle_accum = 0;
         let mut sub_bus = McdM68kBus::Sub(McdSubBus { exp: &mut self.exp });
         self.sub_m68k.reset(&mut sub_bus);
     }
 
-    /// Advances Sub 68k CPU, Gate Array Stopwatch/Timer (`INT3`), ASIC (`INT1`), and CDD/CDC
-    /// (`INT4`/`INT5`/`INT6`) by `sub_cycles` (`12.5 MHz`).
+    /// Advances Sub 68k CPU (carrying signed overshoot debt), Gate Array Stopwatch/Timer (`INT3`),
+    /// ASIC (`INT1`), and CDD/CDC (`INT4`/`INT5`/`INT6`) by exact crystal `sub_cycles` (`12.5 MHz`).
     fn step_sub_domain(&mut self, sub_cycles: u32) {
         // 1. Sub 68000 execution (when `SRES = 1` and `SBRQ = 0`)
         if self.exp.gate.sub_can_run() {
-            let mut ran = 0u32;
-            while ran < sub_cycles {
+            self.sub_m68k_cycle_accum += sub_cycles as i32;
+            while self.sub_m68k_cycle_accum > 0 {
                 let cyc = {
                     let mut sbus = McdM68kBus::Sub(McdSubBus { exp: &mut self.exp });
                     self.sub_m68k.step(&mut sbus)
@@ -660,11 +715,13 @@ impl McdMachine {
                 if let Some(trap_id) = self.exp.hle_trap_pending.take() {
                     dispatch_sub_hle_trap(trap_id, &mut self.sub_m68k, &mut self.exp);
                 }
-                ran = ran.saturating_add(cyc);
                 if cyc == 0 {
                     break;
                 }
+                self.sub_m68k_cycle_accum -= cyc as i32;
             }
+        } else {
+            self.sub_m68k_cycle_accum = 0;
         }
 
         // 2. Gate Array 12-bit Stopwatch & Programmable Timer (`INT3`)
@@ -822,6 +879,7 @@ impl Machine for McdMachine {
 
         self.main_m68k_master_accum = 0;
         self.sub_m68k_master_accum = 0;
+        self.sub_m68k_cycle_accum = 0;
         self.z80_master_accum = 0;
         self.z80_int_lines = 0;
         self.current_scanline = 0;
@@ -847,9 +905,12 @@ impl Machine for McdMachine {
             self.exp.using_byo_bios = true;
             self.hle_ip_entry_pc = 0;
             self.hle_sp_entry_pc = 0;
-            // Real hardware: Sub 68k starts held in reset until BYO BIOS uploads Sub BIOS.
+            // Real hardware: Sub 68k starts held in reset with reset strobe latched, and
+            // `hint_vector` resets to `0xFFFF` until BYO BIOS writes `$A12006`.
+            self.exp.gate.hint_vector = 0xFFFF;
             self.exp.gate.sub_reset_released = false;
             self.exp.gate.sub_bus_req = true;
+            self.exp.gate.sub_reset_strobe = true;
         } else {
             self.exp.using_byo_bios = false;
             let loaded = load_disc_ip_sp_hle(&mut self.exp, self.md.wram.as_mut_slice());
@@ -860,7 +921,13 @@ impl Machine for McdMachine {
             self.hle_ip_entry_pc = loaded.ip_entry_pc;
             self.hle_sp_entry_pc = loaded.sp_entry_pc;
             self.exp.active_bios = build_hle_main_boot_rom(self.hle_ip_entry_pc);
-            install_hle_sub_bios(&mut self.exp.prg_ram, self.hle_sp_entry_pc);
+            self.exp.gate.hint_vector = (MCD_MAIN_RAM_HINT_VEC & 0xFFFF) as u16;
+            install_hle_sub_bios_module(
+                &mut self.exp.prg_ram,
+                loaded.sp_init_pc,
+                loaded.sp_main_pc,
+                loaded.sp_int2_pc,
+            );
             // Release Sub 68k cleanly to execute SP from `$006000` (just as BIOS boot does!).
             self.exp.gate.sub_reset_released = true;
             self.exp.gate.sub_bus_req = false;
@@ -981,17 +1048,27 @@ impl Machine for McdMachine {
             cycles = cycles.saturating_add(c);
             instrs = instrs.saturating_add(1);
 
+            self.service_reset_strobes();
+
             let master = c.saturating_mul(MCD_MAIN_M68K_CLOCK_DIV);
             // Step Z80 and Sub 68k proportionally
-            let total_z80 = self.z80_master_accum.saturating_add(master);
-            let z80_budget = total_z80 / MCD_Z80_CLOCK_DIV;
-            self.z80_master_accum = total_z80 % MCD_Z80_CLOCK_DIV;
-            if z80_budget > 0 && self.md.z80_can_run() {
-                let mut zbus = MdExpandedZ80BusView {
-                    md: &mut self.md,
-                    exp: &mut self.exp,
-                };
-                let _ = self.z80.run_cycles(&mut zbus, z80_budget);
+            self.z80_master_accum += master as i32;
+            if self.z80_master_accum >= MCD_Z80_CLOCK_DIV as i32 {
+                let z80_budget = (self.z80_master_accum as u32) / MCD_Z80_CLOCK_DIV;
+                if self.md.z80_can_run() {
+                    let mut zbus = MdExpandedZ80BusView {
+                        md: &mut self.md,
+                        exp: &mut self.exp,
+                    };
+                    let ran = self.z80.run_cycles(&mut zbus, z80_budget);
+                    if ran > 0 {
+                        self.z80_master_accum -= (ran.saturating_mul(MCD_Z80_CLOCK_DIV)) as i32;
+                    } else {
+                        self.z80_master_accum %= MCD_Z80_CLOCK_DIV as i32;
+                    }
+                } else {
+                    self.z80_master_accum %= MCD_Z80_CLOCK_DIV as i32;
+                }
             }
 
             let master_hz = u64::from(self.md.effective_region.master_clock_hz());
@@ -1036,10 +1113,10 @@ impl Machine for McdMachine {
 
         self.md.track_mem_access = false;
         self.exp.track_sub_mem_access = false;
-        let fm_rate_hz = self.md.audio.native_sample_rate_hz().round() as u32;
+        let master_hz = self.md.effective_region.master_clock_hz();
         let exp = &mut self.exp;
         self.md
-            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(fm_rate_hz));
+            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(master_hz));
         let _ = self.md.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 
         Ok(StepStats {
@@ -1088,8 +1165,11 @@ impl Machine for McdMachine {
             self.main_m68k.step(&mut bus)
         };
 
+        self.service_reset_strobes();
+
         let master = cycles.saturating_mul(MCD_MAIN_M68K_CLOCK_DIV);
-        let master_hz = u64::from(self.md.effective_region.master_clock_hz());
+        let master_hz_u32 = self.md.effective_region.master_clock_hz();
+        let master_hz = u64::from(master_hz_u32);
         let total_sub_num = self
             .sub_m68k_master_accum
             .saturating_add(u64::from(master) * u64::from(MCD_SUB_M68K_CLOCK_HZ));
@@ -1114,10 +1194,9 @@ impl Machine for McdMachine {
 
         self.md.pending_audio_master_cycles =
             self.md.pending_audio_master_cycles.saturating_add(master);
-        let fm_rate_hz = self.md.audio.native_sample_rate_hz().round() as u32;
         let exp = &mut self.exp;
         self.md
-            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(fm_rate_hz));
+            .catch_up_audio_with_mixer(|| exp.step_external_audio_for_fm_sample(master_hz_u32));
         let _ = self.md.audio.flush_audio(ctx.audio, ctx.drc_fill_ratio);
 
         let hit_bp =
@@ -1201,6 +1280,7 @@ impl Machine for McdMachine {
             effective_region: self.md.effective_region,
             main_m68k_master_accum: self.main_m68k_master_accum,
             sub_m68k_master_accum: self.sub_m68k_master_accum,
+            sub_m68k_cycle_accum: self.sub_m68k_cycle_accum,
             z80_master_accum: self.z80_master_accum,
             z80_busreq: self.md.z80_busreq,
             z80_reset: self.md.z80_reset,
@@ -1279,6 +1359,7 @@ impl Machine for McdMachine {
         self.md.set_expansion_attached(true);
         self.main_m68k_master_accum = hw.main_m68k_master_accum;
         self.sub_m68k_master_accum = hw.sub_m68k_master_accum;
+        self.sub_m68k_cycle_accum = hw.sub_m68k_cycle_accum;
         self.z80_master_accum = hw.z80_master_accum;
         self.md.z80_busreq = hw.z80_busreq;
         self.md.z80_reset = hw.z80_reset;

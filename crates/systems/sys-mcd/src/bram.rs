@@ -16,11 +16,14 @@ use crate::profile::{MCD_BRAM_CART_BYTES, MCD_BRAM_INTERNAL_BYTES};
 /// Standard Sega Mega-CD BRAM block size (`64` bytes).
 pub const BRAM_BLOCK_SIZE: usize = 64;
 
+/// Standard sequential Sega Mega-CD `_BURAM` file record header size (`32` bytes).
+pub const BRAM_RECORD_HEADER_SIZE: usize = 32;
+
 /// Size ID byte returned at Main 68k `$400001` for a `128 KiB` Backup RAM Cartridge (`8 KiB << 4`).
 pub const BRAM_CART_SIZE_ID_128K: u8 = 0x04;
 
-/// Standard Sega Mega-CD formatted BRAM signature string at `len - 0x20`.
-pub const BRAM_FORMAT_MAGIC_A: &[u8; 16] = b"SEGA_CD_ROM\x00\x00\x01\x00\x00";
+/// Standard Sega Mega-CD formatted BRAM signature string at `len - 0x20` (official `01 00` version).
+pub const BRAM_FORMAT_MAGIC_A: &[u8; 16] = b"SEGA_CD_ROM\x00\x01\x00\x00\x00";
 /// Standard Sega Mega-CD formatted BRAM signature string at `len - 0x10`.
 pub const BRAM_FORMAT_MAGIC_B: &[u8; 16] = b"RAM_CARTRIDGE___";
 
@@ -33,23 +36,23 @@ pub struct BramFileEntry {
     pub name: [u8; BRAM_FILENAME_LEN],
     /// Storage mode (`0x00` = uncompressed 64-byte blocks, `0xFF` = protected/raw).
     pub mode: u8,
-    /// Starting 64-byte block index inside the BRAM volume.
+    /// Starting 32-byte record index inside the BRAM volume.
     pub start_block: u16,
-    /// File size in 64-byte blocks.
+    /// File payload size in 64-byte blocks.
     pub block_count: u16,
 }
 
-/// Formats a Sega Mega-CD BRAM buffer (`8 KiB` internal or `128 KiB` cart) with the standard
-/// documented 64-byte header/footer block so both HLE `_BURAM` and optional BYO BIOS recognize
-/// it as a valid empty volume.
+/// Formats a Sega Mega-CD BRAM buffer (`8 KiB` internal or `128 KiB` cart) with the official
+/// 64-byte volume footer block so both HLE `_BURAM` and BYO BIOS recognize it as a valid empty
+/// volume (`free_blocks = (len / 64) - 1`: `0x007F` for 8 KiB, `0x07FF` for 128 KiB).
 pub fn format_bram(buf: &mut [u8]) {
     buf.fill(0);
     if buf.len() < BRAM_BLOCK_SIZE * 2 {
         return;
     }
     let total_blocks = (buf.len() / BRAM_BLOCK_SIZE) as u16;
-    // Reserve final 64-byte volume footer + 2 directory blocks matching Sega CD BIOS convention.
-    let free_blocks = total_blocks.saturating_sub(3);
+    // Reserve only the final 64-byte volume footer block matching official Sega CD BIOS format.
+    let free_blocks = total_blocks.saturating_sub(1);
     let footer = buf.len() - BRAM_BLOCK_SIZE;
 
     // +0x00..+0x0F: 11 underscores + NUL + block size marker (`0x0000_0040`)
@@ -57,55 +60,121 @@ pub fn format_bram(buf: &mut [u8]) {
     buf[footer + 11] = 0x00;
     buf[footer + 12..footer + 16].copy_from_slice(&[0x00, 0x00, 0x00, 0x40]);
 
-    // +0x10..+0x17: four copies of `free_blocks` (big-endian u16)
+    // +0x10..+0x17: four redundant copies of `free_blocks` (big-endian u16)
     let fb = free_blocks.to_be_bytes();
     for slot in 0..4 {
         let off = footer + 0x10 + slot * 2;
         buf[off] = fb[0];
         buf[off + 1] = fb[1];
     }
-    // +0x18..+0x1F: zeroed file-count / reserved words
+    // +0x18..+0x1F: four redundant copies of `file_count` (`0x0000`)
     buf[footer + 0x18..footer + 0x20].fill(0);
 
-    // +0x20..+0x3F: standard Sega Mega-CD BRAM identification strings
+    // +0x20..+0x3F: official Sega Mega-CD BRAM identification strings (`SEGA_CD_ROM\0\x01\0\0\0`)
     buf[footer + 0x20..footer + 0x30].copy_from_slice(BRAM_FORMAT_MAGIC_A);
     buf[footer + 0x30..footer + 0x40].copy_from_slice(BRAM_FORMAT_MAGIC_B);
 }
 
-/// Returns `true` when `buf` carries the standard Sega Mega-CD formatted BRAM signature.
+/// Returns `true` when `buf` carries the official Sega Mega-CD formatted BRAM footer signature.
 pub fn is_bram_formatted(buf: &[u8]) -> bool {
     if buf.len() < BRAM_BLOCK_SIZE * 2 {
         return false;
     }
     let footer = buf.len() - BRAM_BLOCK_SIZE;
-    buf[footer + 0x20..footer + 0x2C] == BRAM_FORMAT_MAGIC_A[..12]
+    &buf[footer + 0x20..footer + 0x30] == BRAM_FORMAT_MAGIC_A
         && &buf[footer + 0x30..footer + 0x40] == BRAM_FORMAT_MAGIC_B
 }
 
-/// Returns the number of usable data blocks in `buf` (excluding the 2 directory blocks + footer).
+/// Exclusive byte end of the sequential file record region (immediately before the 64-byte footer).
 #[inline]
-fn max_data_blocks(buf: &[u8]) -> usize {
-    (buf.len() / BRAM_BLOCK_SIZE).saturating_sub(3)
+fn data_area_end(buf: &[u8]) -> usize {
+    buf.len().saturating_sub(BRAM_BLOCK_SIZE)
 }
 
-/// Byte offset of the clean-room directory table inside a BRAM volume (just before the footer).
-#[inline]
-fn dir_table_offset(buf: &[u8]) -> usize {
-    buf.len().saturating_sub(BRAM_BLOCK_SIZE * 3)
+struct ScannedRecord {
+    entry: BramFileEntry,
+    record_start: usize,
+    payload_start: usize,
+    payload_len: usize,
+    record_end: usize,
 }
 
-/// Maximum directory entries stored in the 2 reserved directory blocks (`128 / 16 = 8` entries).
-const MAX_DIR_ENTRIES: usize = (BRAM_BLOCK_SIZE * 2) / 16;
+/// Walks sequential 32-byte-header `_BURAM` file records starting from byte offset `0`.
+/// Returns `(records, used_bytes)`.
+fn scan_records(buf: &[u8]) -> (Vec<ScannedRecord>, usize) {
+    if !is_bram_formatted(buf) {
+        return (Vec::new(), 0);
+    }
+    let limit = data_area_end(buf);
+    let mut cursor = 0usize;
+    let mut records = Vec::new();
+    while cursor + BRAM_RECORD_HEADER_SIZE <= limit {
+        if buf[cursor] == 0 {
+            break;
+        }
+        let mut name = [0u8; BRAM_FILENAME_LEN];
+        name.copy_from_slice(&buf[cursor..cursor + BRAM_FILENAME_LEN]);
+        let mode = buf[cursor + 11];
+        let block_count = u16::from_be_bytes([buf[cursor + 14], buf[cursor + 15]]);
+        if block_count == 0 {
+            break;
+        }
+        let payload_start = cursor + BRAM_RECORD_HEADER_SIZE;
+        let payload_len = usize::from(block_count) * BRAM_BLOCK_SIZE;
+        let Some(record_end) = payload_start.checked_add(payload_len) else {
+            break;
+        };
+        if record_end > limit {
+            break;
+        }
+        records.push(ScannedRecord {
+            entry: BramFileEntry {
+                name,
+                mode,
+                start_block: (cursor / BRAM_RECORD_HEADER_SIZE) as u16,
+                block_count,
+            },
+            record_start: cursor,
+            payload_start,
+            payload_len,
+            record_end,
+        });
+        cursor = record_end;
+    }
+    (records, cursor)
+}
+
+fn write_record_header(
+    buf: &mut [u8],
+    off: usize,
+    name: &[u8; BRAM_FILENAME_LEN],
+    mode: u8,
+    block_count: u16,
+) {
+    buf[off..off + BRAM_RECORD_HEADER_SIZE].fill(0);
+    buf[off..off + BRAM_FILENAME_LEN].copy_from_slice(name);
+    buf[off + 11] = mode;
+    let start_unit = (off / BRAM_RECORD_HEADER_SIZE) as u16;
+    buf[off + 12..off + 14].copy_from_slice(&start_unit.to_be_bytes());
+    let bc = block_count.to_be_bytes();
+    buf[off + 14..off + 16].copy_from_slice(&bc);
+    // Redundant 4× BE block-count copies in +0x10..+0x17 matching official Sega BRAM style.
+    for slot in 0..4 {
+        let p = off + 0x10 + slot * 2;
+        buf[p] = bc[0];
+        buf[p + 1] = bc[1];
+    }
+}
 
 fn update_footer_counts(buf: &mut [u8]) {
     if !is_bram_formatted(buf) {
         return;
     }
-    let entries = bram_list_files(buf);
-    let used_blocks: usize = entries.iter().map(|e| usize::from(e.block_count)).sum();
-    let free_blocks = max_data_blocks(buf).saturating_sub(used_blocks) as u16;
-    let file_count = entries.len() as u16;
+    let (records, used_bytes) = scan_records(buf);
+    let free_blocks = (data_area_end(buf).saturating_sub(used_bytes) / BRAM_BLOCK_SIZE) as u16;
+    let file_count = records.len() as u16;
     let footer = buf.len() - BRAM_BLOCK_SIZE;
+
     let fb = free_blocks.to_be_bytes();
     for slot in 0..4 {
         let off = footer + 0x10 + slot * 2;
@@ -113,37 +182,16 @@ fn update_footer_counts(buf: &mut [u8]) {
         buf[off + 1] = fb[1];
     }
     let fc = file_count.to_be_bytes();
-    buf[footer + 0x18] = fc[0];
-    buf[footer + 0x19] = fc[1];
+    for slot in 0..4 {
+        let off = footer + 0x18 + slot * 2;
+        buf[off] = fc[0];
+        buf[off + 1] = fc[1];
+    }
 }
 
 /// Lists all active files in a formatted Sega Mega-CD BRAM volume.
 pub fn bram_list_files(buf: &[u8]) -> Vec<BramFileEntry> {
-    if !is_bram_formatted(buf) {
-        return Vec::new();
-    }
-    let dir_base = dir_table_offset(buf);
-    let mut out = Vec::new();
-    for i in 0..MAX_DIR_ENTRIES {
-        let off = dir_base + i * 16;
-        if buf[off] == 0 {
-            continue;
-        }
-        let mut name = [0u8; BRAM_FILENAME_LEN];
-        name.copy_from_slice(&buf[off..off + BRAM_FILENAME_LEN]);
-        let mode = buf[off + 11];
-        let start_block = u16::from_be_bytes([buf[off + 12], buf[off + 13]]);
-        let block_count = u16::from_be_bytes([buf[off + 14], buf[off + 15]]);
-        if block_count > 0 {
-            out.push(BramFileEntry {
-                name,
-                mode,
-                start_block,
-                block_count,
-            });
-        }
-    }
-    out
+    scan_records(buf).0.into_iter().map(|r| r.entry).collect()
 }
 
 /// Returns `(free_blocks, file_count)` for a formatted BRAM volume.
@@ -151,10 +199,9 @@ pub fn bram_stats(buf: &[u8]) -> (u16, u16) {
     if !is_bram_formatted(buf) {
         return (0, 0);
     }
-    let entries = bram_list_files(buf);
-    let used: usize = entries.iter().map(|e| usize::from(e.block_count)).sum();
-    let free = max_data_blocks(buf).saturating_sub(used) as u16;
-    (free, entries.len() as u16)
+    let (records, used_bytes) = scan_records(buf);
+    let free = (data_area_end(buf).saturating_sub(used_bytes) / BRAM_BLOCK_SIZE) as u16;
+    (free, records.len() as u16)
 }
 
 /// Searches a formatted BRAM volume for a file with exact 11-byte `name`.
@@ -164,34 +211,48 @@ pub fn bram_find_file(buf: &[u8], name: &[u8; BRAM_FILENAME_LEN]) -> Option<Bram
 
 /// Reads the raw block payload of `name` from a formatted BRAM volume.
 pub fn bram_read_file(buf: &[u8], name: &[u8; BRAM_FILENAME_LEN]) -> Option<(u8, Vec<u8>)> {
-    let entry = bram_find_file(buf, name)?;
-    let start = usize::from(entry.start_block) * BRAM_BLOCK_SIZE;
-    let len = usize::from(entry.block_count) * BRAM_BLOCK_SIZE;
-    if start.saturating_add(len) > dir_table_offset(buf) {
-        return None;
-    }
-    Some((entry.mode, buf[start..start + len].to_vec()))
+    let (records, _) = scan_records(buf);
+    let rec = records.into_iter().find(|r| &r.entry.name == name)?;
+    Some((
+        rec.entry.mode,
+        buf[rec.payload_start..rec.payload_start + rec.payload_len].to_vec(),
+    ))
 }
 
-/// Deletes `name` from a formatted BRAM volume, returning `true` if a file was removed.
+/// Deletes `name` from a formatted BRAM volume, compacting subsequent sequential records and
+/// updating all four redundant `free_blocks` and `file_count` footer copies.
 pub fn bram_delete_file(buf: &mut [u8], name: &[u8; BRAM_FILENAME_LEN]) -> bool {
     if !is_bram_formatted(buf) {
         return false;
     }
-    let dir_base = dir_table_offset(buf);
-    for i in 0..MAX_DIR_ENTRIES {
-        let off = dir_base + i * 16;
-        if &buf[off..off + BRAM_FILENAME_LEN] == name {
-            buf[off..off + 16].fill(0);
-            update_footer_counts(buf);
-            return true;
-        }
+    let (records, used_bytes) = scan_records(buf);
+    let Some(pos) = records.iter().position(|r| &r.entry.name == name) else {
+        return false;
+    };
+    let rec_start = records[pos].record_start;
+    let rec_end = records[pos].record_end;
+    let removed_len = rec_end - rec_start;
+    let new_used = used_bytes - removed_len;
+
+    if rec_end < used_bytes {
+        buf.copy_within(rec_end..used_bytes, rec_start);
     }
-    false
+    buf[new_used..used_bytes].fill(0);
+
+    // Refresh `start_block` header metadata on shifted records.
+    for rec in records.iter().skip(pos + 1) {
+        let shifted_start = rec.record_start - removed_len;
+        let start_unit = (shifted_start / BRAM_RECORD_HEADER_SIZE) as u16;
+        buf[shifted_start + 12..shifted_start + 14].copy_from_slice(&start_unit.to_be_bytes());
+    }
+
+    update_footer_counts(buf);
+    true
 }
 
-/// Writes (or replaces) a file in a formatted BRAM volume, padding payload to a 64-byte block
-/// boundary. Returns `Some(blocks_written)` or `None` if out of space or unformatted.
+/// Writes (or replaces) a sequential 32-byte-header file record in a formatted BRAM volume,
+/// padding payload to a 64-byte block boundary. Returns `Some(blocks_written)` or `None` if out
+/// of space or unformatted.
 pub fn bram_write_file(
     buf: &mut [u8],
     name: &[u8; BRAM_FILENAME_LEN],
@@ -201,69 +262,37 @@ pub fn bram_write_file(
     if !is_bram_formatted(buf) || name[0] == 0 {
         return None;
     }
-    let _ = bram_delete_file(buf, name);
 
     let blocks_needed = data.len().div_ceil(BRAM_BLOCK_SIZE).max(1);
-    let max_blocks = max_data_blocks(buf);
-    if blocks_needed > max_blocks {
+    let payload_len = blocks_needed.checked_mul(BRAM_BLOCK_SIZE)?;
+    let record_len = BRAM_RECORD_HEADER_SIZE.checked_add(payload_len)?;
+    let limit = data_area_end(buf);
+
+    let (records, used_bytes) = scan_records(buf);
+    let existing_len = records
+        .iter()
+        .find(|r| &r.entry.name == name)
+        .map_or(0, |r| r.record_end - r.record_start);
+    let projected_used = used_bytes.saturating_sub(existing_len);
+    if projected_used.checked_add(record_len)? > limit {
         return None;
     }
 
-    // Build occupancy bitmap over data blocks and find a free contiguous run.
-    let existing = bram_list_files(buf);
-    let mut occupied = vec![false; max_blocks];
-    for e in &existing {
-        let s = usize::from(e.start_block);
-        let end = s.saturating_add(usize::from(e.block_count)).min(max_blocks);
-        for slot in &mut occupied[s..end] {
-            *slot = true;
-        }
+    if existing_len > 0 {
+        let _ = bram_delete_file(buf, name);
     }
 
-    let mut run_start = None;
-    let mut run_len = 0usize;
-    for (idx, &used) in occupied.iter().enumerate() {
-        if !used {
-            if run_len == 0 {
-                run_start = Some(idx);
-            }
-            run_len += 1;
-            if run_len >= blocks_needed {
-                break;
-            }
-        } else {
-            run_start = None;
-            run_len = 0;
-        }
+    let (_, append_off) = scan_records(buf);
+    if append_off.checked_add(record_len)? > limit {
+        return None;
     }
-    let start_block = match run_start {
-        Some(s) if run_len >= blocks_needed => s,
-        _ => return None,
-    };
 
-    // Find an empty directory slot.
-    let dir_base = dir_table_offset(buf);
-    let mut dir_slot = None;
-    for i in 0..MAX_DIR_ENTRIES {
-        if buf[dir_base + i * 16] == 0 {
-            dir_slot = Some(dir_base + i * 16);
-            break;
-        }
-    }
-    let dir_off = dir_slot?;
+    write_record_header(buf, append_off, name, mode, blocks_needed as u16);
+    let payload_start = append_off + BRAM_RECORD_HEADER_SIZE;
+    buf[payload_start..payload_start + payload_len].fill(0);
+    let copy_len = data.len().min(payload_len);
+    buf[payload_start..payload_start + copy_len].copy_from_slice(&data[..copy_len]);
 
-    // Write file payload (zero-padded to exact 64-byte block multiple).
-    let byte_start = start_block * BRAM_BLOCK_SIZE;
-    let byte_len = blocks_needed * BRAM_BLOCK_SIZE;
-    buf[byte_start..byte_start + byte_len].fill(0);
-    let copy_len = data.len().min(byte_len);
-    buf[byte_start..byte_start + copy_len].copy_from_slice(&data[..copy_len]);
-
-    // Commit directory entry.
-    buf[dir_off..dir_off + BRAM_FILENAME_LEN].copy_from_slice(name);
-    buf[dir_off + 11] = mode;
-    buf[dir_off + 12..dir_off + 14].copy_from_slice(&(start_block as u16).to_be_bytes());
-    buf[dir_off + 14..dir_off + 16].copy_from_slice(&(blocks_needed as u16).to_be_bytes());
     update_footer_counts(buf);
     Some(blocks_needed as u16)
 }

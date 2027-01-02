@@ -13,12 +13,12 @@
 use wasmulator_cpu_m68k::BusM68k;
 use wasmulator_md::{
     MdAudio, MdBus, MdExpandedBus, MdExpandedPeekBus, MdExpansionBus, MCD_GATE_ARRAY_END,
-    MCD_GATE_ARRAY_START, MD_WRAM_BYTES, MD_Z80_RAM_BYTES,
+    MCD_GATE_ARRAY_START, MD_MASTER_CYCLES_PER_FM_SAMPLE, MD_WRAM_BYTES, MD_Z80_RAM_BYTES,
 };
 use wasmulator_runtime::DirtyPageBitset;
 use wasmulator_sound_rf5c68::{Rf5c68, RF5C68_BUS_WAVE_OFFSET};
 
-use crate::asic::{swizzle_1m_cell_to_linear, write_pixel_nibble, McdAsic};
+use crate::asic::{swizzle_1m_cell_to_linear, write_pixel_nibble, McdAsic, PriorityMode};
 use crate::bios_hle::{build_hle_main_boot_rom, McdBiosSet, MCD_HLE_TRAP_ADDR};
 use crate::bram::McdBram;
 use crate::cdc::McdCdc;
@@ -148,22 +148,40 @@ impl McdExpansion {
         self.sub_step_mem_accesses.clear();
     }
 
-    /// Steps RF5C164 (`12.5 MHz` via `step_host_sample_f32`) and Red Book CD-DA (`44,100 Hz` via
-    /// exact integer Bresenham) by one native MD FM audio sample (`fm_rate_hz ≈ 53_267 Hz` NTSC /
-    /// `52_781 Hz` PAL) and returns the summed `(left, right)` external stereo mix.
+    /// Synchronizes Gate Array `sub_irq::CDC` (`INT5`) with the live LC89510 `cdc.irq_pending()`
+    /// output across all CDC register reads/writes (`IFCTRL`, `STAT3`, `DTACK`, `RESET`, host port).
     #[inline]
-    pub fn step_external_audio_for_fm_sample(&mut self, fm_rate_hz: u32) -> (f32, f32) {
-        let rate = fm_rate_hz.max(1);
-        let (pcm_l, pcm_r) = self.rf5c68.step_host_sample_f32(rate);
+    pub fn sync_cdc_irq(&mut self) {
+        if self.cdc.irq_pending() {
+            self.gate.raise_sub_irq(sub_irq::CDC);
+        } else {
+            self.gate.clear_sub_irq(sub_irq::CDC);
+        }
+    }
 
-        // Advance Red Book CD-DA (`44,100 Hz`) relative to `fm_rate_hz`.
-        self.cdda_bresenham_accum = self
-            .cdda_bresenham_accum
-            .saturating_add(u64::from(MCD_CDDA_SAMPLE_RATE_HZ));
-        let denom = u64::from(rate);
+    /// Steps RF5C164 (`12.5 MHz` via `step_external_cycles_hold(1008, master_clock_hz)`) and
+    /// Red Book CD-DA (`44,100 Hz` via exact rational `(44_100 * 1008) / master_clock_hz`) by one
+    /// native MD FM audio sample (`1008` master cycles) with zero PAL/NTSC clock drift.
+    #[inline]
+    pub fn step_external_audio_for_fm_sample(&mut self, master_clock_hz: u32) -> (f32, f32) {
+        let master_hz = master_clock_hz.max(1);
+        let _ = self
+            .rf5c68
+            .step_external_cycles_hold(MD_MASTER_CYCLES_PER_FM_SAMPLE, master_hz);
+        let (pcm_l, pcm_r) = self.rf5c68.current_sample_f32();
+
+        // Advance Red Book CD-DA (`44,100 Hz`) by exact rational `(44_100 * 1008) / master_hz`.
+        let step_num =
+            u64::from(MCD_CDDA_SAMPLE_RATE_HZ) * u64::from(MD_MASTER_CYCLES_PER_FM_SAMPLE);
+        let denom = u64::from(master_hz);
+        self.cdda_bresenham_accum = self.cdda_bresenham_accum.saturating_add(step_num);
         let (cd_l, cd_r) = if self.cdda_bresenham_accum >= denom {
-            self.cdda_bresenham_accum -= denom;
-            self.cdd.step_cdda_sample_f32()
+            let mut out_cd = self.cdd.current_cdda_f32();
+            while self.cdda_bresenham_accum >= denom {
+                self.cdda_bresenham_accum -= denom;
+                out_cd = self.cdd.step_cdda_sample_f32();
+            }
+            out_cd
         } else {
             self.cdd.current_cdda_f32()
         };
@@ -181,11 +199,11 @@ impl McdExpansion {
     #[inline]
     fn read_bios8(&self, offset: usize) -> u8 {
         let off = offset & (MCD_BIOS_BYTES - 1);
-        // Authentic Mega-CD hardware override: `$000072..=$000073` returns Gate Array `hint_vector`
-        // (when non-zero, or always on BYO BIOS after writing `$A12006`).
-        if off == 0x0072 && self.gate.hint_vector != 0 {
+        // Authentic Mega-CD hardware override: `$000072..=$000073` ALWAYS returns Gate Array
+        // `hint_vector` (`$A12006`), even when written to `0x0000` (`$00FF0000`).
+        if off == 0x0072 {
             (self.gate.hint_vector >> 8) as u8
-        } else if off == 0x0073 && self.gate.hint_vector != 0 {
+        } else if off == 0x0073 {
             (self.gate.hint_vector & 0xFF) as u8
         } else {
             self.active_bios[off]
@@ -194,7 +212,7 @@ impl McdExpansion {
 
     #[inline]
     fn read_main_word_ram8(&self, addr: u32) -> u8 {
-        let rel = (addr - 0x20_0000) as usize;
+        let rel = (addr & 0x03_FFFF) as usize;
         if !self.gate.word_ram_1m {
             // 2M Mode: Main accesses all 256 KiB when `RET == 1`.
             if self.gate.ret {
@@ -216,7 +234,7 @@ impl McdExpansion {
 
     #[inline]
     fn write_main_word_ram8(&mut self, addr: u32, val: u8) {
-        let rel = (addr - 0x20_0000) as usize;
+        let rel = (addr & 0x03_FFFF) as usize;
         if !self.gate.word_ram_1m {
             if self.gate.ret {
                 let off = rel & (MCD_WORD_RAM_BYTES - 1);
@@ -243,10 +261,8 @@ impl McdExpansion {
             0x04 => self.cdc.read_mode16() & 0xFF00,
             0x06 => self.gate.hint_vector,
             0x08 => {
-                let (word, irq_cdc) = self.cdc.read_host_data16(true);
-                if irq_cdc {
-                    self.gate.raise_sub_irq(sub_irq::CDC);
-                }
+                let (word, _) = self.cdc.read_host_data16(true);
+                self.sync_cdc_irq();
                 word
             }
             0x0C => self.gate.stopwatch & 0x0FFF,
@@ -286,13 +302,11 @@ impl McdExpansion {
             0x07 => {
                 self.gate.hint_vector = (self.gate.hint_vector & 0xFF00) | u16::from(val);
             }
-            0x0E => {
+            0x0E | 0x0F => {
+                // Real 68k `MOVE.B` duplicates the byte onto both halves of the data bus and Gate
+                // Array ignores /UDS & /LDS on COMFLAGS: both `$A1200E` and `$A1200F` write Main's flag!
                 self.gate.com_flag_main = val;
                 self.gate.comm_yield_hint = true;
-            }
-            0x0F => {
-                // Main odd-byte write to `$A1200F` is ignored on hardware (Sub owns `$A1200F`);
-                // some software writes `$A1200E` as 16-bit (handled in `write_main_gate16`).
             }
             0x10..=0x1F => {
                 let idx = ((off - 0x10) >> 1) as usize;
@@ -352,25 +366,38 @@ impl MdExpansionBus for McdExpansion {
     fn read_expansion8(&mut self, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
         match a {
-            0x00_0000..=0x01_FFFF => self.read_bios8(a as usize),
-            0x02_0000..=0x03_FFFF => {
-                if self.gate.main_owns_prg_window() {
+            // `$000000..=$1FFFFF` mirrors 256 KiB BIOS (`bit 17 == 0`) / PRG-RAM (`bit 17 == 1`).
+            0x00_0000..=0x1F_FFFF => {
+                if (a & 0x02_0000) == 0 {
+                    self.read_bios8((a & 0x01_FFFF) as usize)
+                } else if self.gate.main_owns_prg_window() {
                     let bank_base = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES;
-                    self.prg_ram[bank_base + ((a - 0x02_0000) as usize)]
+                    self.prg_ram[bank_base + ((a & 0x01_FFFF) as usize)]
                 } else {
                     0xFF
                 }
             }
-            0x20_0000..=0x23_FFFF => self.read_main_word_ram8(a),
+            // `$200000..=$3FFFFF` mirrors 256 KiB Shared Word RAM.
+            0x20_0000..=0x3F_FFFF => self.read_main_word_ram8(a),
             0x40_0000..=0x7F_FFFF => self.bram.read_cart8(a),
-            MCD_GATE_ARRAY_START..=MCD_GATE_ARRAY_END => {
-                let w = self.read_main_gate16(a & !1);
-                if (a & 1) == 0 {
-                    (w >> 8) as u8
-                } else {
-                    w as u8
+            MCD_GATE_ARRAY_START..=MCD_GATE_ARRAY_END => match a & 0x3F {
+                // Even-byte read of `$A12008` returns high byte without popping the host FIFO.
+                0x08 => (self.cdc.host_fifo_word >> 8) as u8,
+                // Odd-byte read of `$A12009` pops the host FIFO once and returns the low byte.
+                0x09 => {
+                    let (word, _) = self.cdc.read_host_data16(true);
+                    self.sync_cdc_irq();
+                    word as u8
                 }
-            }
+                _ => {
+                    let w = self.read_main_gate16(a & !1);
+                    if (a & 1) == 0 {
+                        (w >> 8) as u8
+                    } else {
+                        w as u8
+                    }
+                }
+            },
             _ => 0xFF,
         }
     }
@@ -390,15 +417,15 @@ impl MdExpansionBus for McdExpansion {
     fn write_expansion8(&mut self, addr: u32, val: u8) {
         let a = addr & 0x00FF_FFFF;
         match a {
-            0x02_0000..=0x03_FFFF => {
-                if self.gate.main_owns_prg_window() {
+            0x00_0000..=0x1F_FFFF => {
+                if (a & 0x02_0000) != 0 && self.gate.main_owns_prg_window() {
                     let off = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES
-                        + ((a - 0x02_0000) as usize);
+                        + ((a & 0x01_FFFF) as usize);
                     self.prg_ram[off] = val;
                     self.prg_dirty.mark_addr_dirty(off as u32);
                 }
             }
-            0x20_0000..=0x23_FFFF => self.write_main_word_ram8(a, val),
+            0x20_0000..=0x3F_FFFF => self.write_main_word_ram8(a, val),
             0x40_0000..=0x7F_FFFF => self.bram.write_cart8(a, val),
             MCD_GATE_ARRAY_START..=MCD_GATE_ARRAY_END => self.write_main_gate8(a, val),
             _ => {}
@@ -420,12 +447,15 @@ impl MdExpansionBus for McdExpansion {
     fn peek_expansion8(&self, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
         match a {
-            0x00_0000..=0x01_FFFF => self.read_bios8(a as usize),
-            0x02_0000..=0x03_FFFF => {
-                let bank_base = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES;
-                self.prg_ram[bank_base + ((a - 0x02_0000) as usize)]
+            0x00_0000..=0x1F_FFFF => {
+                if (a & 0x02_0000) == 0 {
+                    self.read_bios8((a & 0x01_FFFF) as usize)
+                } else {
+                    let bank_base = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES;
+                    self.prg_ram[bank_base + ((a & 0x01_FFFF) as usize)]
+                }
             }
-            0x20_0000..=0x23_FFFF => self.read_main_word_ram8(a),
+            0x20_0000..=0x3F_FFFF => self.read_main_word_ram8(a),
             0x40_0000..=0x7F_FFFF => self.bram.read_cart8(a),
             MCD_GATE_ARRAY_START..=MCD_GATE_ARRAY_END => {
                 let w = self.peek_main_gate16(a & !1);
@@ -443,20 +473,22 @@ impl MdExpansionBus for McdExpansion {
     fn read_vdp_dma16(&self, addr: u32) -> Option<u16> {
         let a = addr & 0x00FF_FFFE;
         match a {
-            0x00_0000..=0x01_FFFF => {
-                let hi = self.read_bios8(a as usize);
-                let lo = self.read_bios8((a + 1) as usize);
-                Some(u16::from_be_bytes([hi, lo]))
+            0x00_0000..=0x1F_FFFF => {
+                if (a & 0x02_0000) == 0 {
+                    let base = (a & 0x01_FFFF) as usize;
+                    let hi = self.read_bios8(base);
+                    let lo = self.read_bios8(base + 1);
+                    Some(u16::from_be_bytes([hi, lo]))
+                } else {
+                    let bank_base = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES;
+                    let off = bank_base + ((a & 0x01_FFFF) as usize);
+                    Some(u16::from_be_bytes([
+                        self.prg_ram[off],
+                        self.prg_ram[off + 1],
+                    ]))
+                }
             }
-            0x02_0000..=0x03_FFFF => {
-                let bank_base = usize::from(self.gate.prg_bank & 0x03) * MCD_PRG_RAM_BANK_BYTES;
-                let off = bank_base + ((a - 0x02_0000) as usize);
-                Some(u16::from_be_bytes([
-                    self.prg_ram[off],
-                    self.prg_ram[off + 1],
-                ]))
-            }
-            0x20_0000..=0x23_FFFF => {
+            0x20_0000..=0x3F_FFFF => {
                 let hi = self.read_main_word_ram8(a);
                 let lo = self.read_main_word_ram8(a + 1);
                 Some(u16::from_be_bytes([hi, lo]))
@@ -466,10 +498,10 @@ impl MdExpansionBus for McdExpansion {
     }
 
     /// Authentic Sega Mega-CD hardware quirk: 68k → VDP DMA sourced from Word RAM
-    /// (`$200000..=$23FFFF`) incurs a 1-word bus latch delay.
+    /// (`$200000..=$3FFFFF`) incurs a 1-word bus latch delay.
     #[inline]
     fn vdp_dma_one_word_delay(&self, src_addr: u32) -> bool {
-        (0x20_0000..=0x23_FFFF).contains(&(src_addr & 0x00FF_FFFF))
+        (0x20_0000..=0x3F_FFFF).contains(&(src_addr & 0x00FF_FFFF))
     }
 
     #[inline]
@@ -555,8 +587,29 @@ impl McdSubBus<'_> {
                 }
                 0x0C_0000..=0x0D_FFFF => {
                     let off = bank_base + ((a - 0x0C_0000) as usize);
-                    self.exp.word_ram[off] = val;
-                    self.exp.word_dirty.mark_addr_dirty(off as u32);
+                    let prio = self.exp.gate.priority_mode;
+                    if matches!(prio, PriorityMode::Off | PriorityMode::Invalid) {
+                        self.exp.word_ram[off] = val;
+                        self.exp.word_dirty.mark_addr_dirty(off as u32);
+                    } else {
+                        let hi_wrote = write_pixel_nibble(
+                            self.exp.word_ram.as_mut_slice(),
+                            off,
+                            true,
+                            val >> 4,
+                            prio,
+                        );
+                        let lo_wrote = write_pixel_nibble(
+                            self.exp.word_ram.as_mut_slice(),
+                            off,
+                            false,
+                            val & 0x0F,
+                            prio,
+                        );
+                        if hi_wrote || lo_wrote {
+                            self.exp.word_dirty.mark_addr_dirty(off as u32);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -564,7 +617,7 @@ impl McdSubBus<'_> {
     }
 
     fn read_sub_gate16(&mut self, reg: u32) -> u16 {
-        if (0xFF_8100..=0xFF_817F).contains(&reg) {
+        if (0xFF_8100..=0xFF_81FF).contains(&reg) {
             return self
                 .exp
                 .cdd
@@ -575,12 +628,14 @@ impl McdSubBus<'_> {
             0x00 => self.exp.gate.read_sub_ctrl16(),
             0x02 => self.exp.gate.read_sub_mem_mode16(),
             0x04 => self.exp.cdc.read_mode16(),
-            0x06 => u16::from(self.exp.cdc.read_reg_data()),
+            0x06 => {
+                let v = u16::from(self.exp.cdc.read_reg_data());
+                self.exp.sync_cdc_irq();
+                v
+            }
             0x08 => {
-                let (word, irq_cdc) = self.exp.cdc.read_host_data16(false);
-                if irq_cdc {
-                    self.exp.gate.raise_sub_irq(sub_irq::CDC);
-                }
+                let (word, _) = self.exp.cdc.read_host_data16(false);
+                self.exp.sync_cdc_irq();
                 word
             }
             0x0A => self.exp.cdc.dma_addr,
@@ -624,11 +679,18 @@ impl McdSubBus<'_> {
             0x01 => {
                 if (val & 0x01) == 0 {
                     self.exp.cdc.soft_reset();
+                    self.exp.sync_cdc_irq();
                 }
             }
             0x03 => self.exp.gate.write_sub_mem_mode_lo(val),
-            0x04 => self.exp.cdc.write_mode_hi(val),
-            0x05 => self.exp.cdc.write_mode_lo(val),
+            0x04 => {
+                self.exp.cdc.write_mode_hi(val);
+                self.exp.sync_cdc_irq();
+            }
+            0x05 => {
+                self.exp.cdc.write_mode_lo(val);
+                self.exp.sync_cdc_irq();
+            }
             0x07 => self.trigger_cdc_reg_write(val),
             0x0A => {
                 self.exp.cdc.dma_addr = (self.exp.cdc.dma_addr & 0x00FF) | (u16::from(val) << 8);
@@ -640,10 +702,9 @@ impl McdSubBus<'_> {
                 self.exp.gate.stopwatch = 0;
             }
             0x0E | 0x0F => {
-                // On Sub 68k, odd byte `$FF800F` (and hardware 8-bit alias `$FF800F`) writes Sub COMFLAGS!
-                if off == 0x0F {
-                    self.exp.gate.com_flag_sub = val;
-                }
+                // Real 68k `MOVE.B` duplicates the byte onto both halves of the data bus and Gate
+                // Array ignores /UDS & /LDS on COMFLAGS: both `$FF800E` and `$FF800F` write Sub's flag!
+                self.exp.gate.com_flag_sub = val;
             }
             0x20..=0x2F => {
                 let idx = ((off - 0x20) >> 1) as usize;
@@ -676,9 +737,50 @@ impl McdSubBus<'_> {
                 self.exp.asic.font_bits = (self.exp.asic.font_bits & 0xFF00) | u16::from(val);
             }
             0x59 => self.exp.asic.stamp_size = u16::from(val & 0x07),
+            0x5A => {
+                self.exp.asic.stamp_map_addr =
+                    (self.exp.asic.stamp_map_addr & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x5B => {
+                self.exp.asic.stamp_map_addr =
+                    (self.exp.asic.stamp_map_addr & 0xFF00) | u16::from(val);
+            }
             0x5D => self.exp.asic.img_vcell_size = u16::from(val & 0x1F),
+            0x5E => {
+                self.exp.asic.img_start_addr =
+                    (self.exp.asic.img_start_addr & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x5F => {
+                self.exp.asic.img_start_addr =
+                    (self.exp.asic.img_start_addr & 0xFF00) | u16::from(val);
+            }
             0x61 => self.exp.asic.img_offset = u16::from(val & 0x3F),
+            0x62 => {
+                self.exp.asic.img_hdots =
+                    ((self.exp.asic.img_hdots & 0x00FF) | (u16::from(val) << 8)) & 0x01FF;
+            }
+            0x63 => {
+                self.exp.asic.img_hdots = (self.exp.asic.img_hdots & 0x0100) | u16::from(val);
+            }
             0x65 => self.exp.asic.img_vdots = u16::from(val),
+            0x66 => {
+                self.exp.asic.trace_vector_addr =
+                    (self.exp.asic.trace_vector_addr & 0x00FF) | (u16::from(val) << 8);
+            }
+            0x67 => {
+                let tv = (self.exp.asic.trace_vector_addr & 0xFF00) | u16::from(val);
+                let in_2m = !self.exp.gate.word_ram_1m;
+                let sub_owns = !self.exp.gate.ret;
+                let prio = self.exp.gate.priority_mode;
+                self.exp.asic.start_render(
+                    tv,
+                    &mut self.exp.word_ram,
+                    &mut self.exp.word_dirty,
+                    prio,
+                    in_2m,
+                    sub_owns,
+                );
+            }
             0x6B => self.exp.cdd.write_subcode_ctrl16(u16::from(val)),
             _ => {}
         }
@@ -696,12 +798,14 @@ impl McdSubBus<'_> {
                 self.exp.gate.led_ctrl = hi & 0x03;
                 if (lo & 0x01) == 0 {
                     self.exp.cdc.soft_reset();
+                    self.exp.sync_cdc_irq();
                 }
             }
             0x02 => self.exp.gate.write_sub_mem_mode_lo(lo),
             0x04 => {
                 self.exp.cdc.write_mode_hi(hi);
                 self.exp.cdc.write_mode_lo(lo);
+                self.exp.sync_cdc_irq();
             }
             0x06 => self.trigger_cdc_reg_write(lo),
             0x0A => self.exp.cdc.dma_addr = val,
@@ -754,21 +858,21 @@ impl McdSubBus<'_> {
     fn trigger_cdc_reg_write(&mut self, val: u8) {
         if self.exp.cdc.write_reg_data(val) {
             let in_1m = self.exp.gate.word_ram_1m;
+            let sub_owns_2m = !self.exp.gate.ret;
             let sub_bank = self.exp.gate.sub_1m_bank_offset();
-            let irq_cdc = self.exp.cdc.execute_dma(
+            let _ = self.exp.cdc.execute_dma(
                 &mut self.exp.prg_ram,
                 &mut self.exp.prg_dirty,
                 &mut self.exp.word_ram,
                 &mut self.exp.word_dirty,
                 in_1m,
+                sub_owns_2m,
                 sub_bank,
                 &mut self.exp.rf5c68,
                 &mut self.exp.pcm_dirty,
             );
-            if irq_cdc {
-                self.exp.gate.raise_sub_irq(sub_irq::CDC);
-            }
         }
+        self.exp.sync_cdc_irq();
     }
 }
 
@@ -779,7 +883,7 @@ impl BusM68k for McdSubBus<'_> {
         let val = match a {
             0x00_0000..=0x07_FFFF => self.exp.prg_ram[a as usize],
             0x08_0000..=0x0D_FFFF => self.read_sub_word_ram8(a),
-            0xFE_0000..=0xFE_3FFF => self.exp.bram.read_internal8(a),
+            0xFE_0000..=0xFE_FFFF => self.exp.bram.read_internal8(a),
             0xFF_0000..=0xFF_3FFF => {
                 if (a & 1) == 1 {
                     self.exp.rf5c68.read_bus(((a & 0x3FFF) >> 1) as u16)
@@ -787,14 +891,31 @@ impl BusM68k for McdSubBus<'_> {
                     0x00
                 }
             }
-            0xFF_8000..=0xFF_81FF => {
-                let w = self.read_sub_gate16(a & !1);
-                if (a & 1) == 0 {
-                    (w >> 8) as u8
-                } else {
-                    w as u8
+            0xFF_8000..=0xFF_81FF => match a {
+                // Even-byte `$FF8006` read has no CDC side effect (does not advance AR / ack STAT3).
+                0xFF_8006 => 0x00,
+                0xFF_8007 => {
+                    let v = self.exp.cdc.read_reg_data();
+                    self.exp.sync_cdc_irq();
+                    v
                 }
-            }
+                // Even-byte `$FF8008` returns high byte without popping the host FIFO.
+                0xFF_8008 => (self.exp.cdc.host_fifo_word >> 8) as u8,
+                // Odd-byte `$FF8009` pops the host FIFO once and returns the low byte.
+                0xFF_8009 => {
+                    let (word, _) = self.exp.cdc.read_host_data16(false);
+                    self.exp.sync_cdc_irq();
+                    word as u8
+                }
+                _ => {
+                    let w = self.read_sub_gate16(a & !1);
+                    if (a & 1) == 0 {
+                        (w >> 8) as u8
+                    } else {
+                        w as u8
+                    }
+                }
+            },
             _ => 0xFF,
         };
         if self.exp.track_sub_mem_access {
@@ -818,7 +939,7 @@ impl BusM68k for McdSubBus<'_> {
                 let lo = self.read_sub_word_ram8(a + 1);
                 u16::from_be_bytes([hi, lo])
             }
-            0xFE_0000..=0xFE_3FFE => u16::from(self.exp.bram.read_internal8(a + 1)),
+            0xFE_0000..=0xFE_FFFE => u16::from(self.exp.bram.read_internal8(a + 1)),
             0xFF_0000..=0xFF_3FFE => {
                 u16::from(self.exp.rf5c68.read_bus((((a + 1) & 0x3FFF) >> 1) as u16))
             }
@@ -850,7 +971,7 @@ impl BusM68k for McdSubBus<'_> {
                 }
             }
             0x08_0000..=0x0D_FFFF => self.write_sub_word_ram8(a, val),
-            0xFE_0000..=0xFE_3FFF => self.exp.bram.write_internal8(a, val),
+            0xFE_0000..=0xFE_FFFF => self.exp.bram.write_internal8(a, val),
             0xFF_0000..=0xFF_3FFF => {
                 if (a & 1) == 1 {
                     let chip_addr = ((a & 0x3FFF) >> 1) as u16;
@@ -893,7 +1014,7 @@ impl BusM68k for McdSubBus<'_> {
                 self.write_sub_word_ram8(a, hi);
                 self.write_sub_word_ram8(a + 1, lo);
             }
-            0xFE_0000..=0xFE_3FFE => self.exp.bram.write_internal8(a + 1, val as u8),
+            0xFE_0000..=0xFE_FFFE => self.exp.bram.write_internal8(a + 1, val as u8),
             0xFF_0000..=0xFF_3FFE => {
                 let chip_addr = (((a + 1) & 0x3FFF) >> 1) as u16;
                 if (chip_addr & RF5C68_BUS_WAVE_OFFSET) != 0 {
@@ -1102,7 +1223,7 @@ pub fn peek_sub8(exp: &McdExpansion, addr: u32) -> u8 {
             let bank_base = exp.gate.sub_1m_bank_offset();
             exp.word_ram[bank_base + ((a - 0x0C_0000) as usize)]
         }
-        0xFE_0000..=0xFE_3FFF => exp.bram.read_internal8(a),
+        0xFE_0000..=0xFE_FFFF => exp.bram.read_internal8(a),
         0xFF_0000..=0xFF_3FFF => {
             if (a & 1) == 1 {
                 exp.rf5c68.read_bus(((a & 0x3FFF) >> 1) as u16)
@@ -1110,7 +1231,7 @@ pub fn peek_sub8(exp: &McdExpansion, addr: u32) -> u8 {
                 0x00
             }
         }
-        0xFF_8100..=0xFF_817F => {
+        0xFF_8100..=0xFF_81FF => {
             let w = exp.cdd.read_subcode_word(((a - 0xFF_8100) >> 1) as usize);
             if (a & 1) == 0 {
                 (w >> 8) as u8

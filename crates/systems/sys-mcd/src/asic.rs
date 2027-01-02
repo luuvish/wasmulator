@@ -261,12 +261,14 @@ impl McdAsic {
         // Sega Mega-CD Stamp Map address alignment mask per map size.
         let map_addr_mask: usize = if sms_large {
             if sts_32 {
-                0x38000 // 32 KiB aligned
+                0x38000 // 32 KiB aligned (128×128 × 2 B)
             } else {
-                0x20000 // 128 KiB aligned
+                0x20000 // 128 KiB aligned (256×256 × 2 B)
             }
+        } else if sts_32 {
+            0x3FF80 // 128 B aligned (8×8 × 2 B)
         } else {
-            0x3FFE0
+            0x3FE00 // 512 B aligned (16×16 × 2 B)
         };
         let stamp_map_base =
             ((usize::from(self.stamp_map_addr) << 2) & map_addr_mask) & (MCD_WORD_RAM_BYTES - 1);

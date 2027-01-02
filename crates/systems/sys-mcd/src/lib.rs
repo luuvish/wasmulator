@@ -41,14 +41,15 @@ pub mod smoke_rom;
 pub use asic::{swizzle_1m_cell_to_linear, write_pixel_nibble, McdAsic, PriorityMode};
 pub use bios_hle::{
     build_hle_main_boot_rom, buram_fn, cdbios_fn, dispatch_sub_hle_trap, hle_trap,
-    install_hle_sub_bios, load_disc_ip_sp_hle, read_disc_bytes, sub_bios_entry, HleBootLoadResult,
-    McdBiosSet, McdDiscHeader, MCD_HLE_TRAP_ADDR, MCD_IP_LOAD_ADDR, MCD_MAIN_RAM_HINT_VEC,
-    MCD_MAIN_RAM_VINT_VEC, MCD_SP_LOAD_ADDR,
+    install_hle_sub_bios, install_hle_sub_bios_module, load_disc_ip_sp_hle, read_disc_bytes,
+    sub_bios_entry, HleBootLoadResult, McdBiosSet, McdDiscHeader, MCD_HLE_TRAP_ADDR,
+    MCD_IP_LOAD_ADDR, MCD_MAIN_RAM_HINT_VEC, MCD_MAIN_RAM_VINT_VEC, MCD_SP_LOAD_ADDR,
 };
 pub use bram::{
     bram_delete_file, bram_find_file, bram_list_files, bram_read_file, bram_stats, bram_write_file,
     format_bram, is_bram_formatted, BramFileEntry, McdBram, McdBramSaveState, BRAM_BLOCK_SIZE,
     BRAM_CART_SIZE_ID_128K, BRAM_FILENAME_LEN, BRAM_FORMAT_MAGIC_A, BRAM_FORMAT_MAGIC_B,
+    BRAM_RECORD_HEADER_SIZE,
 };
 pub use bus::{
     dirty_page_base, peek_sub8, McdExpansion, McdM68kBus, McdM68kPeekBus, McdSubBus, McdSubPeekBus,
@@ -56,8 +57,8 @@ pub use bus::{
 };
 pub use cdc::{ctrl0, dma_dest, ifctrl, ifstat, McdCdc, McdCdcSaveState};
 pub use cdd::{
-    cdd_cmd, cdd_req, cdd_status, CddTickEvents, McdCdd, McdCddSaveState, CDD_FADER_MAX_VOLUME,
-    MCD_SUBCODE_WORDS,
+    cdd_cmd, cdd_req, cdd_status, CddTickEvents, McdCdd, McdCddSaveState, CDDA_RING_FRAMES,
+    CDD_FADER_MAX_VOLUME, MCD_SUBCODE_WORDS,
 };
 pub use debug::MCD_MEMORY_REGIONS;
 pub use gate_array::{sub_irq, McdGateArray};
@@ -190,6 +191,17 @@ impl WasmulatorMcd {
             .load_cue_manifest(cue_text)
             .map_err(|e| e.to_string())?;
         self.bridge_mut().clear_rewind();
+        Ok(())
+    }
+
+    /// Parses a `.cue` manifest using previously staged track files and hot-swaps the disc
+    /// without resetting CPU/RAM (`WH-05`).
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), String> {
+        self.bridge_mut()
+            .machine_mut()
+            .swap_cue_manifest(cue_text)
+            .map_err(|e| e.to_string())?;
+        let _ = self.bridge_mut().memory_epoch();
         Ok(())
     }
 

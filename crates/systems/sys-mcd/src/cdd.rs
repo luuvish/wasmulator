@@ -57,6 +57,10 @@ pub const CDD_FADER_MAX_VOLUME: u16 = 0x0400;
 /// Subcode buffer size (`64` × 16-bit words = `128` bytes at `$FF8100..=$FF817F`).
 pub const MCD_SUBCODE_WORDS: usize = 64;
 
+/// Stereo FIFO ring buffer capacity for Red Book CD-DA (`2048` stereo frames, power of two).
+pub const CDDA_RING_FRAMES: usize = 2048;
+const CDDA_RING_MASK: usize = CDDA_RING_FRAMES - 1;
+
 /// Result of advancing the CDD by `sub_cycles` (`12.5 MHz`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CddTickEvents {
@@ -131,10 +135,14 @@ pub struct McdCdd {
     /// Exact rational `75 Hz` accumulator (`accum += sub_cycles * 75`, step on `>= 12_500_000`).
     pub sector_cycle_accum: u64,
 
-    /// Decoded stereo `i16` Red Book CD-DA samples for the current `1/75` s sector (`588 × 2`).
-    pub cdda_samples: Vec<i16>,
-    /// Current frame index (`0..588`) inside `cdda_samples`.
-    pub cdda_pos: usize,
+    /// Stereo FIFO ring buffer of decoded Red Book CD-DA `i16` frames (`2048 × 2`).
+    pub cdda_ring: Vec<i16>,
+    /// Next stereo frame index to read from `cdda_ring` (`0..CDDA_RING_FRAMES`).
+    pub cdda_ring_read: usize,
+    /// Next stereo frame index to write into `cdda_ring` (`0..CDDA_RING_FRAMES`).
+    pub cdda_ring_write: usize,
+    /// Number of unread stereo frames currently buffered in `cdda_ring` (`0..=CDDA_RING_FRAMES`).
+    pub cdda_ring_len: usize,
     /// Most recently latched post-fader CD-DA stereo sample `(L, R)`.
     pub cdda_current: (i16, i16),
 
@@ -173,8 +181,10 @@ impl McdCdd {
             fader_target: CDD_FADER_MAX_VOLUME,
             fader_step: 64,
             sector_cycle_accum: 0,
-            cdda_samples: vec![0i16; CDDA_STEREO_SAMPLES_PER_SECTOR * 2],
-            cdda_pos: CDDA_STEREO_SAMPLES_PER_SECTOR,
+            cdda_ring: vec![0i16; CDDA_RING_FRAMES * 2],
+            cdda_ring_read: 0,
+            cdda_ring_write: 0,
+            cdda_ring_len: 0,
             cdda_current: (0, 0),
             subcode_buf: [0; MCD_SUBCODE_WORDS],
             subcode_addr: 0,
@@ -207,9 +217,7 @@ impl McdCdd {
         self.fader_target = CDD_FADER_MAX_VOLUME;
         self.fader_step = 64;
         self.sector_cycle_accum = 0;
-        self.cdda_samples.fill(0);
-        self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
-        self.cdda_current = (0, 0);
+        self.clear_cdda_ring();
         self.subcode_buf.fill(0);
         self.subcode_addr = 0;
         self.subcode_irq_enabled = false;
@@ -226,15 +234,43 @@ impl McdCdd {
         self.refresh_status_nibbles();
     }
 
+    /// Clears the CD-DA stereo FIFO ring and resets the latched output to silence.
+    #[inline]
+    pub fn clear_cdda_ring(&mut self) {
+        if self.cdda_ring.len() != CDDA_RING_FRAMES * 2 {
+            self.cdda_ring.resize(CDDA_RING_FRAMES * 2, 0);
+        }
+        self.cdda_ring.fill(0);
+        self.cdda_ring_read = 0;
+        self.cdda_ring_write = 0;
+        self.cdda_ring_len = 0;
+        self.cdda_current = (0, 0);
+    }
+
+    fn push_cdda_sector(&mut self, stereo: &[(i16, i16); CDDA_STEREO_SAMPLES_PER_SECTOR]) {
+        if self.cdda_ring.len() != CDDA_RING_FRAMES * 2 {
+            self.cdda_ring.resize(CDDA_RING_FRAMES * 2, 0);
+        }
+        for &(l, r) in stereo {
+            if self.cdda_ring_len == CDDA_RING_FRAMES {
+                self.cdda_ring_read = (self.cdda_ring_read + 1) & CDDA_RING_MASK;
+            } else {
+                self.cdda_ring_len += 1;
+            }
+            let w = self.cdda_ring_write * 2;
+            self.cdda_ring[w] = l;
+            self.cdda_ring[w + 1] = r;
+            self.cdda_ring_write = (self.cdda_ring_write + 1) & CDDA_RING_MASK;
+        }
+    }
+
     /// Hot-swaps a new disc without resetting CPU/RAM.
     pub fn hot_swap_disc(&mut self, disc: Box<dyn CdImage>) {
         let _ = self.tray.mount_hot_swap(disc);
         self.status = cdd_status::STOPPED;
         self.current_lba = 0;
         self.end_lba = None;
-        self.cdda_samples.fill(0);
-        self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
-        self.cdda_current = (0, 0);
+        self.clear_cdda_ring();
         self.refresh_status_nibbles();
     }
 
@@ -242,40 +278,32 @@ impl McdCdd {
     pub fn eject(&mut self) {
         self.tray.eject();
         self.status = cdd_status::NO_DISC;
-        self.cdda_samples.fill(0);
-        self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
-        self.cdda_current = (0, 0);
+        self.clear_cdda_ring();
         self.refresh_status_nibbles();
     }
 
     // ---- Register Access (`$FF8034..=$FF804B`, `$FF8068..=$FF806A`) ----
 
-    /// Reads `$FF8034` (`CDD_FADER`), setting bit 15 (`EFDT`) while fading toward `fader_target`.
+    /// Reads `$FF8034` (`CDD_FADER`). `EFDT` (bit 15) is `0` once the brief serial DAC transfer
+    /// completes (never held `1` across multi-tick HLE ramps or after direct register writes).
     #[inline]
     pub const fn read_fader16(&self) -> u16 {
-        let busy = if self.fader_volume != self.fader_target {
-            0x8000
-        } else {
-            0
-        };
         let clamped = if self.fader_volume > CDD_FADER_MAX_VOLUME {
             CDD_FADER_MAX_VOLUME
         } else {
             self.fader_volume
         };
-        busy | (clamped << 4)
+        clamped << 4
     }
 
-    /// Writes `$FF8034` (`CDD_FADER`): bits `14..4` set target volume `0..=1024`.
+    /// Writes `$FF8034` (`CDD_FADER`): bits `14..4` set volume `0..=1024`, snapping immediately
+    /// and leaving `EFDT = 0` so BYO BIOS polling loops complete immediately.
     #[inline]
     pub fn write_fader16(&mut self, val: u16) {
         self.fader_reg = val;
-        self.fader_target = ((val >> 4) & 0x07FF).min(CDD_FADER_MAX_VOLUME);
-        // On Mega-CD hardware, direct register writes ramp smoothly at ~64 steps per 75 Hz tick
-        // (~16 ticks = 213 ms full fade) unless overridden by `_CDBIOS` `FDRSET`/`FDRCHG`.
-        if self.fader_step == 0 {
-            self.fader_step = 64;
-        }
+        let clamped = ((val >> 4) & 0x07FF).min(CDD_FADER_MAX_VOLUME);
+        self.fader_target = clamped;
+        self.fader_volume = clamped;
     }
 
     /// Immediately snaps fader volume (`_CDBIOS` `FDRSET`) or sets fade target + step (`FDRCHG`).
@@ -295,10 +323,26 @@ impl McdCdd {
         self.fader_reg = clamped << 4;
     }
 
-    /// Reads `$FF8036` (`CDD_CONTROL`): bit 2 = `HOCK`, bit 1 = `DRS`, bit 0 = `DTS`.
+    /// Returns `true` when the optical head is positioned on a CD-ROM data track (`D/M = 1`)
+    /// rather than a Red Book CD-DA audio track (`D/M = 0`).
     #[inline]
-    pub const fn read_control16(&self) -> u16 {
-        (if self.hock { 0x0004 } else { 0 })
+    pub fn is_data_mode(&self) -> bool {
+        if self.tray.lid_state() == LidState::Open || !self.tray.has_disc() {
+            return false;
+        }
+        self.tray
+            .active_disc()
+            .ok()
+            .and_then(|d| d.track_at_lba(self.current_lba))
+            .is_some_and(|t| !matches!(t.mode, TrackMode::Audio))
+    }
+
+    /// Reads `$FF8036` (`CDD_CONTROL`): bit 8 = `D/M` (1=Data, 0=Audio), bit 2 = `HOCK`,
+    /// bit 1 = `DRS`, bit 0 = `DTS`.
+    #[inline]
+    pub fn read_control16(&self) -> u16 {
+        (if self.is_data_mode() { 0x0100 } else { 0 })
+            | (if self.hock { 0x0004 } else { 0 })
             | (if self.drs { 0x0002 } else { 0 })
             | (if self.dts { 0x0001 } else { 0 })
     }
@@ -371,7 +415,7 @@ impl McdCdd {
         true
     }
 
-    /// Starts playing Red Book CD-DA track `track_num` (1-based).
+    /// Starts playing Red Book CD-DA track `track_num` (1-based) from its `INDEX 01` LBA.
     pub fn hle_play_audio_track(&mut self, track_num: u8, repeat: bool) -> bool {
         let Ok(disc) = self.tray.active_disc() else {
             return false;
@@ -379,12 +423,12 @@ impl McdCdd {
         let Some(track) = disc.toc().track(track_num) else {
             return false;
         };
-        self.current_lba = track.start_lba;
+        self.current_lba = track.index1_lba;
         self.end_lba = Some(track.end_lba);
         self.repeat_track = repeat;
         self.status = cdd_status::PLAYING;
         self.report_mode = cdd_req::ABS_TIME;
-        self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
+        self.clear_cdda_ring();
         self.refresh_status_nibbles();
         true
     }
@@ -410,9 +454,7 @@ impl McdCdd {
         };
         self.end_lba = None;
         self.repeat_track = false;
-        self.cdda_samples.fill(0);
-        self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
-        self.cdda_current = (0, 0);
+        self.clear_cdda_ring();
         self.refresh_status_nibbles();
     }
 
@@ -460,7 +502,7 @@ impl McdCdd {
                         if self.repeat_track {
                             if let Ok(disc) = self.tray.active_disc() {
                                 if let Some(tr) = disc.track_at_lba(lba.saturating_sub(1)) {
-                                    self.current_lba = tr.start_lba;
+                                    self.current_lba = tr.index1_lba;
                                 } else {
                                     self.status = cdd_status::PAUSED;
                                 }
@@ -486,26 +528,17 @@ impl McdCdd {
                         if is_audio {
                             let mut stereo = [(0i16, 0i16); CDDA_STEREO_SAMPLES_PER_SECTOR];
                             decode_cdda_sector_stereo(&raw, &mut stereo);
-                            if self.cdda_samples.len() != CDDA_STEREO_SAMPLES_PER_SECTOR * 2 {
-                                self.cdda_samples
-                                    .resize(CDDA_STEREO_SAMPLES_PER_SECTOR * 2, 0);
-                            }
-                            for (i, &(l, r)) in stereo.iter().enumerate() {
-                                self.cdda_samples[i * 2] = l;
-                                self.cdda_samples[i * 2 + 1] = r;
-                            }
-                            self.cdda_pos = 0;
+                            self.push_cdda_sector(&stereo);
                         } else {
                             // Data sector: clear CD-DA audio and feed into Sanyo LC89510 CDC!
-                            self.cdda_samples.fill(0);
-                            self.cdda_pos = CDDA_STEREO_SAMPLES_PER_SECTOR;
-                            self.cdda_current = (0, 0);
+                            self.clear_cdda_ring();
                             if cdc.receive_data_sector(&raw) {
                                 events.irq_cdc = true;
                             }
                         }
 
-                        // Populate P-W subcode ring buffer (`96` bytes -> `48` words)
+                        // Populate P-W subcode ring buffer (`96` bytes -> `48` words) and always
+                        // signal `INT6` (enabled solely by `$FF8033` `IEN6` bit 6 on real HW).
                         let mut sub = [0u8; SUBCHANNEL_SIZE];
                         if self.tray.read_sector_subchannel(read_lba, &mut sub).is_ok() {
                             for w in 0..(SUBCHANNEL_SIZE / 2) {
@@ -516,9 +549,7 @@ impl McdCdd {
                             }
                             self.subcode_addr =
                                 ((usize::from(self.subcode_addr) + SUBCHANNEL_SIZE) & 0x7E) as u16;
-                            if self.subcode_irq_enabled {
-                                events.irq_subcode = true;
-                            }
+                            events.irq_subcode = true;
                         }
                     }
 
@@ -531,9 +562,10 @@ impl McdCdd {
                 self.cdda_current = (0, 0);
             }
 
-            // 4. Refresh 10-nibble status response `RS0..RS9` and assert `INT4` (`CDD`) if `HOCK`.
+            // 4. Refresh 10-nibble status response `RS0..RS9`, clear `DRS` (`0` = status ready),
+            //    and assert `INT4` (`CDD`) if `HOCK`.
             self.refresh_status_nibbles();
-            self.drs = true;
+            self.drs = false;
             if self.hock {
                 events.irq_cdd = true;
             }
@@ -542,18 +574,23 @@ impl McdCdd {
         events
     }
 
-    /// Consumes one `44,100 Hz` Red Book CD-DA stereo sample scaled by the hardware fader volume,
-    /// returning normalized `(-1.0..=1.0)` `(left, right)`.
+    /// Consumes one `44,100 Hz` Red Book CD-DA stereo sample from the FIFO ring scaled by the
+    /// hardware fader volume, returning normalized `(-1.0..=1.0)` `(left, right)`.
     #[inline]
     pub fn step_cdda_sample_f32(&mut self) -> (f32, f32) {
-        if self.status != cdd_status::PLAYING || self.cdda_pos >= CDDA_STEREO_SAMPLES_PER_SECTOR {
+        if self.status != cdd_status::PLAYING {
             self.cdda_current = (0, 0);
             return (0.0, 0.0);
         }
-        let idx = self.cdda_pos * 2;
-        self.cdda_pos += 1;
-        let raw_l = i32::from(self.cdda_samples[idx]);
-        let raw_r = i32::from(self.cdda_samples[idx + 1]);
+        if self.cdda_ring_len == 0 {
+            // Hold last sample across momentary 1-sample phase alignment (zero pop).
+            return self.current_cdda_f32();
+        }
+        let idx = self.cdda_ring_read * 2;
+        self.cdda_ring_read = (self.cdda_ring_read + 1) & CDDA_RING_MASK;
+        self.cdda_ring_len -= 1;
+        let raw_l = i32::from(self.cdda_ring[idx]);
+        let raw_r = i32::from(self.cdda_ring[idx + 1]);
         let vol = i32::from(self.fader_volume.min(CDD_FADER_MAX_VOLUME));
         let att_l = ((raw_l * vol) >> 10) as i16;
         let att_r = ((raw_r * vol) >> 10) as i16;
@@ -653,7 +690,7 @@ impl McdCdd {
                             .min(disc.toc().last_track())
                     };
                     if let Some(tr) = disc.toc().track(next_track) {
-                        self.current_lba = tr.start_lba;
+                        self.current_lba = tr.index1_lba;
                     }
                 }
             }
@@ -697,7 +734,8 @@ impl McdCdd {
                     write_rs_msf(&mut self.rs, msf);
                 }
                 cdd_req::REL_TIME => {
-                    let rel = cur_track.map_or(0, |t| self.current_lba.saturating_sub(t.start_lba));
+                    let rel =
+                        cur_track.map_or(0, |t| self.current_lba.saturating_sub(t.index1_lba));
                     let msf = Msf::from_relative_lba(rel);
                     write_rs_msf(&mut self.rs, msf);
                 }
@@ -723,13 +761,14 @@ impl McdCdd {
                 }
                 cdd_req::TRACK_START => {
                     if let Some(tr) = toc.track(self.requested_track) {
-                        let msf = Msf::from_lba(tr.start_lba);
+                        let msf = Msf::from_lba(tr.index1_lba);
                         write_rs_msf(&mut self.rs, msf);
                         // Mega-CD quirk: bit 3 of `RS6` indicates a data track in TOC query!
                         if !matches!(tr.mode, TrackMode::Audio) {
                             self.rs[6] |= 0x08;
                         }
-                        self.rs[8] = self.requested_track & 0x0F;
+                        // RS8 carries the lower BCD digit of the requested track number (`0..=9`).
+                        self.rs[8] = u8_to_bcd(self.requested_track.min(99)).unwrap_or(0) & 0x0F;
                     }
                 }
                 _ => {}
@@ -744,6 +783,13 @@ impl McdCdd {
     // ---- SaveState ----
 
     pub fn save_state(&self) -> McdCddSaveState {
+        // Linearize only the `cdda_ring_len` unread stereo frames for compact bit-exact snapshots.
+        let mut linear = Vec::with_capacity(self.cdda_ring_len * 2);
+        for i in 0..self.cdda_ring_len {
+            let idx = ((self.cdda_ring_read + i) & CDDA_RING_MASK) * 2;
+            linear.push(self.cdda_ring[idx]);
+            linear.push(self.cdda_ring[idx + 1]);
+        }
         McdCddSaveState {
             tray: self.tray.save_snapshot(),
             status: self.status,
@@ -762,8 +808,8 @@ impl McdCdd {
             fader_target: self.fader_target,
             fader_step: self.fader_step,
             sector_cycle_accum: self.sector_cycle_accum,
-            cdda_samples: self.cdda_samples.clone(),
-            cdda_pos: self.cdda_pos,
+            cdda_samples: linear,
+            cdda_pos: 0,
             cdda_current: self.cdda_current,
             subcode_buf: self.subcode_buf.to_vec(),
             subcode_addr: self.subcode_addr,
@@ -790,11 +836,13 @@ impl McdCdd {
         self.fader_target = st.fader_target.min(CDD_FADER_MAX_VOLUME);
         self.fader_step = st.fader_step.max(1);
         self.sector_cycle_accum = st.sector_cycle_accum;
-        self.cdda_samples
-            .resize(CDDA_STEREO_SAMPLES_PER_SECTOR * 2, 0);
-        let n = st.cdda_samples.len().min(self.cdda_samples.len());
-        self.cdda_samples[..n].copy_from_slice(&st.cdda_samples[..n]);
-        self.cdda_pos = st.cdda_pos.min(CDDA_STEREO_SAMPLES_PER_SECTOR);
+        self.clear_cdda_ring();
+        let n_frames = (st.cdda_samples.len() / 2).min(CDDA_RING_FRAMES);
+        let n_i16 = n_frames * 2;
+        self.cdda_ring[..n_i16].copy_from_slice(&st.cdda_samples[..n_i16]);
+        self.cdda_ring_read = 0;
+        self.cdda_ring_write = n_frames & CDDA_RING_MASK;
+        self.cdda_ring_len = n_frames;
         self.cdda_current = st.cdda_current;
         self.subcode_buf.fill(0);
         let ns = st.subcode_buf.len().min(MCD_SUBCODE_WORDS);

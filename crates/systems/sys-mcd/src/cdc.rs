@@ -223,8 +223,8 @@ impl McdCdc {
             1 => self.ifstat,
             2 => (self.dbc & 0xFF) as u8,
             3 => {
-                // DBCH: bits 3..0 = DBC[11:8], bits 7..4 = active-low status mirrors
-                (((self.dbc >> 8) & 0x0F) as u8) | (self.ifstat & 0xF0)
+                // DBCH: bits 3..0 = DBC[11:8]; bits 7..4 = 0xF only on DBC underflow (`edt`), else 0.
+                (((self.dbc >> 8) & 0x0F) as u8) | if self.edt { 0xF0 } else { 0x00 }
             }
             4 => self.head[0],
             5 => self.head[1],
@@ -309,7 +309,6 @@ impl McdCdc {
             14 => {} // PCTRL
             15 => {
                 self.soft_reset();
-                return false;
             }
             _ => {}
         }
@@ -329,7 +328,7 @@ impl McdCdc {
         // Capture 4-byte BCD header (`M`, `S`, `F`, `Mode`) from raw sector bytes `12..16`.
         self.head.copy_from_slice(&raw_sector[12..16]);
 
-        if (self.ctrl0 & ctrl0::WRRQ) != 0 {
+        if (self.ctrl0 & (ctrl0::WRRQ | ctrl0::AUTORQ)) != 0 {
             // Advance ring pointers: `PT` marks the start of this sector's header inside the 16 KiB
             // buffer so `(PT + 4) & 0x3FFF` addresses the 2048-byte Mode 1 user payload directly.
             self.pt = self.wa & 0x3FFF;
@@ -368,6 +367,7 @@ impl McdCdc {
         word_ram: &mut [u8; MCD_WORD_RAM_BYTES],
         word_dirty: &mut DirtyPageBitset,
         in_1m_mode: bool,
+        sub_owns_word_ram_2m: bool,
         sub_word_bank_offset: usize,
         rf5c68: &mut Rf5c68,
         pcm_dirty: &mut DirtyPageBitset,
@@ -415,6 +415,10 @@ impl McdCdc {
                 self.finish_dma_transfer(count)
             }
             dma_dest::WORD_RAM => {
+                if !in_1m_mode && !sub_owns_word_ram_2m {
+                    // Sub does not own 2M Word RAM (`RET == 1`): do not corrupt Main's Word RAM.
+                    return self.finish_dma_transfer(0);
+                }
                 let (base, region_mask) = if in_1m_mode {
                     (sub_word_bank_offset, MCD_WORD_RAM_BANK_BYTES - 1)
                 } else {

@@ -343,6 +343,18 @@ pub fn build_hle_main_boot_rom(ip_entry_pc: u32) -> Box<[u8; MCD_BIOS_BYTES]> {
 /// including exception vectors, documented jump table (`_WAITVSYNC`, `_SETJMPTBL`, `_BURAM`,
 /// `_CDBIOS`, `_CDBOOT`), and Sub boot trampoline entering `sp_entry_pc`.
 pub fn install_hle_sub_bios(prg_ram: &mut [u8; MCD_PRG_RAM_BYTES], sp_entry_pc: u32) {
+    install_hle_sub_bios_module(prg_ram, 0, sp_entry_pc, 0);
+}
+
+/// Installs the clean-room Sub-CPU BIOS resident area (`$000000..=$005FFF`) with full Sega
+/// Sub-CPU Module Header support: installs `SP_INT2` at `IRQ2_VEC` (`$005F86`), runs
+/// `JSR SP_INIT`, and then enters `JMP SP_MAIN`.
+pub fn install_hle_sub_bios_module(
+    prg_ram: &mut [u8; MCD_PRG_RAM_BYTES],
+    sp_init_pc: u32,
+    sp_main_pc: u32,
+    sp_int2_pc: u32,
+) {
     // Clear BIOS resident space `$000000..=$005FFF` (never touches SP at `$006000+`).
     prg_ram[..0x6000].fill(0);
 
@@ -379,17 +391,39 @@ pub fn install_hle_sub_bios(prg_ram: &mut [u8; MCD_PRG_RAM_BYTES], sp_entry_pc: 
         put_u16(prg_ram, slot as usize, 0x4E73); // RTE
     }
 
+    // Install module-declared `SP_INT2` handler into `IRQ2_VEC` (`$005F86`) if provided!
+    if sp_int2_pc != 0 {
+        let off = sub_bios_entry::IRQ2_VEC as usize;
+        put_u16(prg_ram, off, 0x4EF9); // JMP abs.L
+        put_u32(prg_ram, off + 2, sp_int2_pc);
+    }
+
     // HLE Sub Boot Trampoline at `$005E00`:
-    // Enables interrupts (`SR = $2000`) and jumps to `sp_entry_pc` (or idles safely).
+    // Enables interrupts (`SR = $2000`), calls `JSR SP_INIT` (when present), then enters
+    // `JMP SP_MAIN` (or idles safely when neither is present).
     let mut pc = 0x5E00usize;
-    if sp_entry_pc != 0 {
+    if sp_init_pc != 0 || sp_main_pc != 0 {
         put_u16(prg_ram, pc, 0x46FC); // MOVE #$2000, SR
         pc += 2;
         put_u16(prg_ram, pc, 0x2000);
         pc += 2;
-        put_u16(prg_ram, pc, 0x4EF9); // JMP abs.L
-        pc += 2;
-        put_u32(prg_ram, pc, sp_entry_pc);
+        if sp_init_pc != 0 {
+            put_u16(prg_ram, pc, 0x4EB9); // JSR abs.L (SP_INIT)
+            pc += 2;
+            put_u32(prg_ram, pc, sp_init_pc);
+            pc += 4;
+        }
+        if sp_main_pc != 0 {
+            put_u16(prg_ram, pc, 0x4EF9); // JMP abs.L (SP_MAIN)
+            pc += 2;
+            put_u32(prg_ram, pc, sp_main_pc);
+        } else {
+            put_u16(prg_ram, pc, 0x4E72); // STOP #$2000
+            pc += 2;
+            put_u16(prg_ram, pc, 0x2000);
+            pc += 2;
+            put_u16(prg_ram, pc, 0x60FA); // BRA.S -6
+        }
     } else {
         put_u16(prg_ram, pc, 0x4E72); // STOP #$2000
         pc += 2;
@@ -451,6 +485,9 @@ pub struct HleBootLoadResult {
     pub header: Option<McdDiscHeader>,
     pub ip_entry_pc: u32,
     pub sp_entry_pc: u32,
+    pub sp_init_pc: u32,
+    pub sp_main_pc: u32,
+    pub sp_int2_pc: u32,
 }
 
 /// Loads IP into `main_wram` (`$FF0000`) and SP into `prg_ram` (`$006000`) from the active disc
@@ -486,7 +523,7 @@ pub fn load_disc_ip_sp_hle(exp: &mut McdExpansion, main_wram: &mut [u8]) -> HleB
     // 2. Load SP into Sub 68k PRG-RAM (`$006000`).
     let sp_max = MCD_PRG_RAM_BYTES - (MCD_SP_LOAD_ADDR as usize);
     let sp_len = (header.sp_size as usize).min(sp_max);
-    let sp_entry_pc = if sp_len > 0 {
+    let (sp_init_pc, sp_main_pc, sp_int2_pc) = if sp_len > 0 {
         let sp_bytes = if let Ok(disc) = exp.cdd.tray.active_disc_mut() {
             read_disc_bytes(disc, header.sp_disc_offset, sp_len)
         } else {
@@ -501,25 +538,36 @@ pub fn load_disc_ip_sp_hle(exp: &mut McdExpansion, main_wram: &mut [u8]) -> HleB
 
         // Check if SP starts with a documented Sega Sub-CPU Module Header ("MAIN       " etc.)
         // or direct 68k executable instructions.
-        resolve_sp_entry_pc(&exp.prg_ram, &header, n)
+        resolve_sp_entry_points(&exp.prg_ram, &header, n)
     } else {
-        0
+        (0, 0, 0)
+    };
+    let sp_entry_pc = if sp_init_pc != 0 {
+        sp_init_pc
+    } else {
+        sp_main_pc
     };
 
     HleBootLoadResult {
         header: Some(header),
         ip_entry_pc,
         sp_entry_pc,
+        sp_init_pc,
+        sp_main_pc,
+        sp_int2_pc,
     }
 }
 
-fn resolve_sp_entry_pc(
+/// Resolves `(SP_INIT, SP_MAIN, SP_INT2)` for a loaded SP binary at `$006000`.
+/// For standard Sega Sub-CPU Module Headers, jump-table entries at `$6000 + tbl_off` are 16-bit
+/// offsets relative to `$6000 + tbl_off` (NOT `$6000`).
+fn resolve_sp_entry_points(
     prg_ram: &[u8; MCD_PRG_RAM_BYTES],
     header: &McdDiscHeader,
     sp_len: usize,
-) -> u32 {
+) -> (u32, u32, u32) {
     if header.sp_entry_offset != 0 && (header.sp_entry_offset as usize) < sp_len {
-        return MCD_SP_LOAD_ADDR.wrapping_add(header.sp_entry_offset);
+        return (0, MCD_SP_LOAD_ADDR.wrapping_add(header.sp_entry_offset), 0);
     }
     let base = MCD_SP_LOAD_ADDR as usize;
     if sp_len >= 0x24 {
@@ -538,14 +586,27 @@ fn resolve_sp_entry_pc(
             && (0x1C..0x100).contains(&tbl_off)
             && tbl_off + 6 <= sp_len
         {
-            let init_off =
-                u16::from_be_bytes([prg_ram[base + tbl_off], prg_ram[base + tbl_off + 1]]) as u32;
-            if init_off != 0 && (init_off as usize) < sp_len {
-                return MCD_SP_LOAD_ADDR.wrapping_add(init_off);
+            let tbl_addr = MCD_SP_LOAD_ADDR.wrapping_add(tbl_off as u32);
+            let resolve_rel = |slot_byte_off: usize| -> u32 {
+                let rel = u16::from_be_bytes([
+                    prg_ram[base + tbl_off + slot_byte_off],
+                    prg_ram[base + tbl_off + slot_byte_off + 1],
+                ]) as usize;
+                if rel != 0 && tbl_off.saturating_add(rel) < sp_len {
+                    tbl_addr.wrapping_add(rel as u32)
+                } else {
+                    0
+                }
+            };
+            let init_pc = resolve_rel(0);
+            let main_pc = resolve_rel(2);
+            let int2_pc = resolve_rel(4);
+            if init_pc != 0 || main_pc != 0 {
+                return (init_pc, main_pc, int2_pc);
             }
         }
     }
-    MCD_SP_LOAD_ADDR
+    (0, MCD_SP_LOAD_ADDR, 0)
 }
 
 // ============================================================================
@@ -696,7 +757,7 @@ fn dispatch_cdbios(cpu: &mut CpuM68k, exp: &mut McdExpansion) {
                 .active_disc()
                 .ok()
                 .and_then(|d| d.toc().track(track))
-                .map(|t| t.start_lba);
+                .map(|t| t.index1_lba);
             if let Some(target) = lba {
                 let ok = exp.cdd.hle_seek_lba(target);
                 set_carry(cpu, !ok);
@@ -775,7 +836,7 @@ fn dispatch_cdbios(cpu: &mut CpuM68k, exp: &mut McdExpansion) {
             let track_num = (cpu.d[1] & 0xFF) as u8;
             if let Ok(disc) = exp.cdd.tray.active_disc() {
                 if let Some(tr) = disc.toc().track(track_num.max(1)) {
-                    let msf = Msf::from_lba(tr.start_lba);
+                    let msf = Msf::from_lba(tr.index1_lba);
                     let m = u8_to_bcd(msf.minute.min(99)).unwrap_or(0);
                     let s = u8_to_bcd(msf.second.min(59)).unwrap_or(0);
                     let f = u8_to_bcd(msf.frame.min(74)).unwrap_or(0);
@@ -793,12 +854,14 @@ fn dispatch_cdbios(cpu: &mut CpuM68k, exp: &mut McdExpansion) {
             set_carry(cpu, true);
         }
         cdbios_fn::FDRSET => {
-            let vol = ((cpu.d[1] >> 4) & 0x07FF) as u16;
+            // Sega BIOS Manual: `D1.W` bits 10..0 specify target volume `0x0000..=0x0400` directly.
+            let vol = (cpu.d[1] & 0x07FF) as u16;
             exp.cdd.set_fader_immediate(vol);
             set_carry(cpu, false);
         }
         cdbios_fn::FDRCHG => {
-            let target = (((cpu.d[1] >> 16) >> 4) & 0x07FF) as u16;
+            // Sega BIOS Manual: `D1[31:16]` = target volume (`0..=0x0400`), `D1[15:0]` = step.
+            let target = ((cpu.d[1] >> 16) & 0x07FF) as u16;
             let step = (cpu.d[1] & 0xFFFF) as u16;
             exp.cdd.start_fade(target, step.max(1));
             set_carry(cpu, false);
@@ -818,7 +881,9 @@ fn dispatch_cdbios(cpu: &mut CpuM68k, exp: &mut McdExpansion) {
         cdbios_fn::CDCREAD => {
             let ready = (exp.cdc.ifstat & crate::cdc::ifstat::DECI_N) == 0;
             if ready {
-                cpu.d[0] = u32::from_be_bytes(exp.cdc.head);
+                // Sega BIOS Manual: `D0.L` returns BCD `00MMSSFF` (Minute, Second, Frame).
+                let [m, s, f, _mode] = exp.cdc.head;
+                cpu.d[0] = u32::from_be_bytes([0x00, m, s, f]);
                 set_carry(cpu, false);
             } else {
                 set_carry(cpu, true);
@@ -826,24 +891,28 @@ fn dispatch_cdbios(cpu: &mut CpuM68k, exp: &mut McdExpansion) {
         }
         cdbios_fn::CDCTRN => {
             // Transfer 2048 user data bytes from CDC ring `(PT + 4)` into `(A0)` and 4-byte
-            // header into `(A1)`.
+            // header into `(A1)`, advancing `A0 += 0x800` and `A1 += 4` per Sega BIOS Manual!
             let mut buf = [0u8; USER_DATA_SIZE];
             let data_off = usize::from(exp.cdc.pt).wrapping_add(4);
             exp.cdc.read_ring_slice(data_off, &mut buf);
             for (i, &b) in buf.iter().enumerate() {
                 sub_write_u8(exp, a0.wrapping_add(i as u32), b);
             }
+            cpu.a[0] = a0.wrapping_add(USER_DATA_SIZE as u32);
             if a1 != 0 {
                 let head = exp.cdc.head;
                 for (i, &b) in head.iter().enumerate() {
                     sub_write_u8(exp, a1.wrapping_add(i as u32), b);
                 }
             }
+            cpu.a[1] = a1.wrapping_add(4);
             exp.cdc.ifstat |= crate::cdc::ifstat::DECI_N;
+            exp.sync_cdc_irq();
             set_carry(cpu, false);
         }
         cdbios_fn::CDCACK => {
             exp.cdc.ifstat |= crate::cdc::ifstat::DECI_N;
+            exp.sync_cdc_irq();
             set_carry(cpu, false);
         }
         _ => {

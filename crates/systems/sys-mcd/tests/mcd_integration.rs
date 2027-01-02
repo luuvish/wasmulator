@@ -18,12 +18,15 @@
 //! - ALL 5 required `tests/suites/mcd.toml` smoke cases + `tests/movies/mcd-smoke.wmov.jsonl`
 //! - Bit-exact `WMLT` SaveState split-run & Dirty-Page XOR+`lz4` Rewind round-trip determinism!
 
-use wasmulator_cdrom_drive::{build_mode1_sector, RAW_SECTOR_SIZE};
+use wasmulator_cdrom_drive::{
+    build_mode1_sector, CdError, CdImage, DiscToc, Msf, TrackDescriptor, TrackMode,
+    CDDA_STEREO_SAMPLES_PER_SECTOR, RAW_SECTOR_SIZE, USER_DATA_SIZE,
+};
 use wasmulator_core_api::{
     BreakpointKind, CheatTable, FrameContext, InputFrame, InterlaceField, Machine,
     MemoryBlockStorage, PixelFormat, ResetKind, SystemId, VecAudioSink, VideoSink, VideoSurface,
 };
-use wasmulator_cpu_m68k::BusM68k;
+use wasmulator_cpu_m68k::{BusM68k, CpuM68k};
 use wasmulator_md::{MdEffectiveRegion, MdExpandedBus, MdExpansionBus};
 use wasmulator_runtime::{
     import_jsonl, load_machine_state, save_machine_state, xxhash64, CheatEngine, RewindBuffer,
@@ -31,12 +34,15 @@ use wasmulator_runtime::{
 };
 
 use wasmulator_mcd::{
-    bram_delete_file, bram_read_file, bram_stats, bram_write_file, cdd_cmd, cdd_req, ctrl0,
-    dma_dest, firmware_ids, format_bram, ifctrl, is_bram_formatted, media_slots, smoke_addrs,
-    sub_irq, swizzle_1m_cell_to_linear, McdAsic, McdConfig, McdExpansion, McdMachine, McdRegion,
+    bram_delete_file, bram_list_files, bram_read_file, bram_stats, bram_write_file, cdbios_fn,
+    cdd_cmd, cdd_req, ctrl0, dispatch_sub_hle_trap, dma_dest, firmware_ids, format_bram, hle_trap,
+    ifctrl, ifstat, is_bram_formatted, media_slots, peek_sub8, smoke_addrs, sub_irq,
+    swizzle_1m_cell_to_linear, McdAsic, McdConfig, McdExpansion, McdMachine, McdRegion,
     McdSmokeCase, McdSubBus, PriorityMode, SyntheticMcdDisc, BRAM_CART_SIZE_ID_128K,
-    MCD_BIOS_BYTES, MCD_BRAM_CART_BYTES, MCD_BRAM_INTERNAL_BYTES, MCD_SCHEMA_VERSION,
-    MCD_SUB_M68K_CLOCK_HZ, MCD_TIMER_PRESCALER_CYCLES, MCD_WORD_RAM_BANK_BYTES, MCD_WORD_RAM_BYTES,
+    BRAM_FORMAT_MAGIC_A, BRAM_FORMAT_MAGIC_B, CDDA_RING_FRAMES, MCD_BIOS_BYTES,
+    MCD_BRAM_CART_BYTES, MCD_BRAM_INTERNAL_BYTES, MCD_NTSC_MASTER_CLOCK_HZ,
+    MCD_PAL_MASTER_CLOCK_HZ, MCD_SCHEMA_VERSION, MCD_SUB_M68K_CLOCK_HZ, MCD_TIMER_PRESCALER_CYCLES,
+    MCD_WORD_RAM_BANK_BYTES, MCD_WORD_RAM_BYTES,
 };
 
 // ============================================================================
@@ -366,15 +372,22 @@ fn prg_ram_banking_wp_stopwatch_timer_and_sub_irq_priorities() {
         assert_eq!(sbus.read16(0x0000_0400), 0xBEEF);
     }
 
-    // Stopwatch & Programmable Sub Timer (`INT3`):
+    // Stopwatch & Programmable Sub Timer (`INT3`): fires on `0 -> reload` underflow (`(N+1) * 384`).
     exp.gate.write_irq_mask(sub_irq::ALL_MASK);
     exp.gate.write_timer_reload(5);
     exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES * 5);
     assert_eq!(exp.gate.stopwatch, 5);
     assert_eq!(
         exp.gate.sub_irq_level(),
+        0,
+        "INT3 TIMER must not fire early after only N prescaler ticks"
+    );
+    exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES);
+    assert_eq!(exp.gate.stopwatch, 6);
+    assert_eq!(
+        exp.gate.sub_irq_level(),
         3,
-        "INT3 TIMER must fire after 5 prescaler ticks"
+        "INT3 TIMER must fire on underflow after N+1 prescaler ticks"
     );
 
     // Priority arbitration: raise INT1 + INT2 + INT5 + INT6 -> highest (6) wins first, then 5, 3, 2, 1!
@@ -463,6 +476,7 @@ fn cdd_serial_fader_and_lc89510_cdc_dma_all_destinations() {
         &mut exp.word_ram,
         &mut exp.word_dirty,
         false,
+        true,
         0,
         &mut exp.rf5c68,
         &mut exp.pcm_dirty,
@@ -480,6 +494,7 @@ fn cdd_serial_fader_and_lc89510_cdc_dma_all_destinations() {
         &mut exp.word_ram,
         &mut exp.word_dirty,
         false,
+        true,
         0,
         &mut exp.rf5c68,
         &mut exp.pcm_dirty,
@@ -498,6 +513,7 @@ fn cdd_serial_fader_and_lc89510_cdc_dma_all_destinations() {
         &mut exp.word_ram,
         &mut exp.word_dirty,
         false,
+        true,
         0,
         &mut exp.rf5c68,
         &mut exp.pcm_dirty,
@@ -517,6 +533,7 @@ fn cdd_serial_fader_and_lc89510_cdc_dma_all_destinations() {
         &mut exp.word_ram,
         &mut exp.word_dirty,
         false,
+        true,
         0,
         &mut exp.rf5c68,
         &mut exp.pcm_dirty,
@@ -575,12 +592,12 @@ fn bram_internal_and_cart_persistence_roundtrip() {
     assert!(free0 >= 120);
 
     let name = *b"TEST_FILE  ";
-    let data = vec![0xABu8; 100]; // 2 blocks (128 bytes)
+    let data = vec![0xABu8; 100]; // 2 blocks (128 bytes) + 32-byte record header = 160 bytes
     let blocks = bram_write_file(&mut buf, &name, 0, &data).expect("write succeeded");
     assert_eq!(blocks, 2);
     let (free1, count1) = bram_stats(&buf);
     assert_eq!(count1, 1);
-    assert_eq!(free1, free0 - 2);
+    assert_eq!(free1, free0 - 3);
     let (mode, read_back) = bram_read_file(&buf, &name).expect("readback found");
     assert_eq!(mode, 0);
     assert_eq!(&read_back[..100], &data[..]);
@@ -1119,7 +1136,1268 @@ fn wasm_abi_contract_methods_match_locked_spec() {
     core.mount_cue_track("wasm_test.bin", &bin_bytes);
     core.load_cue_manifest(&cue_text).unwrap();
     core.swap_disc(&bin_bytes, Some(false)).unwrap();
+    // WH-05: verify WasmulatorMcd::swap_cue_manifest hot-swaps without resetting RAM!
+    core.mount_cue_track("wasm_test.bin", &bin_bytes);
+    core.swap_cue_manifest(&cue_text).unwrap();
     core.run_frame(0.5, true).unwrap();
     assert_eq!(core.frame_number(), 1);
     core.clear_firmware(firmware_ids::BIOS_US).unwrap();
+}
+
+// ============================================================================
+// 9. Phase 19 Real-Hardware QA Regression Tests (MCD-01 .. MCD-18 + WH-05)
+// ============================================================================
+
+#[test]
+fn mcd_01_cdd_control_drs_cleared_and_dm_bit8() {
+    let mut exp = McdExpansion::new(false);
+    let disc = SyntheticMcdDisc::for_case(McdSmokeCase::UsNtscAsic2m6Button);
+    exp.cdd.mount_disc(Box::new(disc));
+    exp.cdd.hock = true;
+    exp.cdd.drs = true; // Simulate in-flight shift before 75 Hz completion
+
+    let one_sector = (MCD_SUB_M68K_CLOCK_HZ / 75) + 1;
+    // Track 1 (Data): DRS must clear to 0 before INT4 and D/M bit 8 must be 1!
+    let ev = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert!(ev.irq_cdd, "INT4 must fire on 75 Hz tick when HOCK=1");
+    let ctrl_data = exp.cdd.read_control16();
+    assert_eq!(
+        ctrl_data & 0x0002,
+        0,
+        "DRS bit 1 must be 0 once RS0..RS9 is ready before INT4"
+    );
+    assert_eq!(
+        ctrl_data & 0x0100,
+        0x0100,
+        "D/M bit 8 must be 1 on Data Track 1"
+    );
+
+    // Track 2 (Audio): DRS must remain 0 and D/M bit 8 must be 0!
+    assert!(exp.cdd.hle_play_audio_track(2, false));
+    exp.cdd.drs = true;
+    let ev2 = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert!(ev2.irq_cdd);
+    let ctrl_audio = exp.cdd.read_control16();
+    assert_eq!(ctrl_audio & 0x0002, 0, "DRS must be 0 on INT4");
+    assert_eq!(
+        ctrl_audio & 0x0100,
+        0x0000,
+        "D/M bit 8 must be 0 on Audio Track 2"
+    );
+}
+
+#[test]
+fn mcd_02_comflags_byte_writes_all_four_addresses() {
+    let mut exp = McdExpansion::new(false);
+    exp.gate.com_flag_main = 0x11;
+    exp.gate.com_flag_sub = 0xAA;
+
+    // Main byte writes to BOTH `$A1200E` and `$A1200F` write `com_flag_main` without touching Sub!
+    exp.write_expansion8(0x00A1_200E, 0x22);
+    assert_eq!(
+        (exp.gate.com_flag_main, exp.gate.com_flag_sub),
+        (0x22, 0xAA)
+    );
+    exp.write_expansion8(0x00A1_200F, 0x33);
+    assert_eq!(
+        (exp.gate.com_flag_main, exp.gate.com_flag_sub),
+        (0x33, 0xAA)
+    );
+
+    // Sub byte writes to BOTH `$FF800E` and `$FF800F` write `com_flag_sub` without touching Main!
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_800E, 0xBB);
+        assert_eq!(
+            (sbus.exp.gate.com_flag_main, sbus.exp.gate.com_flag_sub),
+            (0x33, 0xBB)
+        );
+        sbus.write8(0x00FF_800F, 0xCC);
+        assert_eq!(
+            (sbus.exp.gate.com_flag_main, sbus.exp.gate.com_flag_sub),
+            (0x33, 0xCC)
+        );
+    }
+
+    // 16-bit writes also preserve the peer's flag byte.
+    exp.write_expansion16(0x00A1_200E, 0x4455);
+    assert_eq!(
+        (exp.gate.com_flag_main, exp.gate.com_flag_sub),
+        (0x44, 0xCC)
+    );
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write16(0x00FF_800E, 0x6677);
+        assert_eq!(
+            (sbus.exp.gate.com_flag_main, sbus.exp.gate.com_flag_sub),
+            (0x44, 0x77)
+        );
+    }
+}
+
+#[test]
+fn mcd_03_sub_1m_direct_word_ram_priority_modes() {
+    let mut exp = McdExpansion::new(false);
+    let mut sbus = McdSubBus { exp: &mut exp };
+    // Enter 1M mode (RET=0 -> Sub owns Bank 1), Priority = Off
+    sbus.write16(0x00FF_8002, 0x0004);
+    sbus.write8(0x000C_0000, 0xA0); // hi=0xA, lo=0x0
+    assert_eq!(sbus.read8(0x000C_0000), 0xA0);
+
+    // Underwrite (PM=1): hi nibble is non-zero (protected), lo nibble is zero (written)!
+    sbus.write16(0x00FF_8002, 0x000C);
+    sbus.write8(0x000C_0000, 0x5B);
+    assert_eq!(
+        sbus.read8(0x000C_0000),
+        0xAB,
+        "1M Direct Word RAM Underwrite must apply independently per nibble"
+    );
+
+    // Overwrite (PM=2): zero source nibble is skipped, non-zero source nibble overwrites!
+    sbus.write16(0x00FF_8002, 0x0014);
+    sbus.write8(0x000C_0000, 0x0C);
+    assert_eq!(
+        sbus.read8(0x000C_0000),
+        0xAC,
+        "1M Direct Word RAM Overwrite must skip 0 high nibble and write non-zero low nibble"
+    );
+    sbus.write8(0x000C_0000, 0xD0);
+    assert_eq!(
+        sbus.read8(0x000C_0000),
+        0xDC,
+        "1M Direct Word RAM Overwrite must write non-zero high nibble and skip 0 low nibble"
+    );
+}
+
+struct MultiTrackPregapDisc {
+    toc: DiscToc,
+}
+
+impl MultiTrackPregapDisc {
+    fn new_12_tracks() -> Self {
+        let mut tracks = Vec::new();
+        // Track 1: Data, LBA 0..100
+        tracks.push(TrackDescriptor {
+            number: 1,
+            session: 1,
+            mode: TrackMode::Mode1_2352,
+            start_lba: 0,
+            index1_lba: 0,
+            end_lba: 100,
+            virtual_pregap: 0,
+            file_pregap: 0,
+            backed_sectors: 100,
+            file_index: 0,
+            file_byte_offset: 0,
+            subchannel_size: 0,
+            sector_stride: RAW_SECTOR_SIZE,
+            swap_audio_bytes: false,
+            control: 0x04,
+        });
+        // Track 2: Audio with 150-sector INDEX 00 pregap (start_lba=100, index1_lba=250, end=500)
+        tracks.push(TrackDescriptor {
+            number: 2,
+            session: 1,
+            mode: TrackMode::Audio,
+            start_lba: 100,
+            index1_lba: 250,
+            end_lba: 500,
+            virtual_pregap: 0,
+            file_pregap: 150,
+            backed_sectors: 400,
+            file_index: 0,
+            file_byte_offset: 0,
+            subchannel_size: 0,
+            sector_stride: RAW_SECTOR_SIZE,
+            swap_audio_bytes: false,
+            control: 0x00,
+        });
+        // Tracks 3..=12: Audio tracks, each 300 sectors with a 10-sector pregap
+        let mut cursor = 500u32;
+        for num in 3..=12u8 {
+            tracks.push(TrackDescriptor {
+                number: num,
+                session: 1,
+                mode: TrackMode::Audio,
+                start_lba: cursor,
+                index1_lba: cursor + 10,
+                end_lba: cursor + 300,
+                virtual_pregap: 0,
+                file_pregap: 10,
+                backed_sectors: 300,
+                file_index: 0,
+                file_byte_offset: 0,
+                subchannel_size: 0,
+                sector_stride: RAW_SECTOR_SIZE,
+                swap_audio_bytes: false,
+                control: 0x00,
+            });
+            cursor += 300;
+        }
+        Self {
+            toc: DiscToc {
+                total_sectors: cursor,
+                tracks,
+            },
+        }
+    }
+}
+
+impl CdImage for MultiTrackPregapDisc {
+    fn read_sector_2352(
+        &mut self,
+        lba: u32,
+        out: &mut [u8; RAW_SECTOR_SIZE],
+    ) -> Result<(), CdError> {
+        if lba >= self.toc.total_sectors {
+            return Err(CdError::OutOfBounds {
+                lba,
+                total_sectors: self.toc.total_sectors,
+            });
+        }
+        out.fill(0);
+        Ok(())
+    }
+
+    fn toc(&self) -> &DiscToc {
+        &self.toc
+    }
+
+    fn disc_fingerprint(&self) -> [u8; 32] {
+        [0x42; 32]
+    }
+}
+
+#[test]
+fn mcd_04_cdd_track_start_rs8_bcd_and_index1_lba() {
+    let mut exp = McdExpansion::new(false);
+    exp.cdd
+        .mount_disc(Box::new(MultiTrackPregapDisc::new_12_tracks()));
+    let one_sector = (MCD_SUB_M68K_CLOCK_HZ / 75) + 1;
+
+    let send_tc = |cdd: &mut wasmulator_mcd::McdCdd, mut tc: [u8; 10]| {
+        let sum: u8 = tc[0..9].iter().copied().sum();
+        tc[9] = (!sum) & 0x0F;
+        for (i, &nib) in tc.iter().enumerate() {
+            cdd.write_tc_byte(i, nib);
+        }
+    };
+
+    // 1. TRACK_START for Track 10 (BCD 0x10) and Track 12 (BCD 0x12): RS8 MUST be BCD low digit!
+    let mut tc10 = [0u8; 10];
+    tc10[0] = cdd_cmd::REQUEST;
+    tc10[3] = cdd_req::TRACK_START;
+    tc10[4] = 1;
+    tc10[5] = 0;
+    send_tc(&mut exp.cdd, tc10);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert_eq!(exp.cdd.rs[8], 0x00, "Track 10 RS8 must be BCD 0, not 0xA");
+
+    let mut tc12 = [0u8; 10];
+    tc12[0] = cdd_cmd::REQUEST;
+    tc12[3] = cdd_req::TRACK_START;
+    tc12[4] = 1;
+    tc12[5] = 2;
+    send_tc(&mut exp.cdd, tc12);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert_eq!(exp.cdd.rs[8], 0x02, "Track 12 RS8 must be BCD 2, not 0xC");
+
+    // 2. TRACK_START for Track 2 must report INDEX 01 (LBA 250 = MSF 00:05:25), NOT INDEX 00 (LBA 100)!
+    let mut tc2 = [0u8; 10];
+    tc2[0] = cdd_cmd::REQUEST;
+    tc2[3] = cdd_req::TRACK_START;
+    tc2[4] = 0;
+    tc2[5] = 2;
+    send_tc(&mut exp.cdd, tc2);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    let exp_msf = Msf::from_lba(250);
+    assert_eq!(exp.cdd.rs[2] * 10 + exp.cdd.rs[3], exp_msf.minute);
+    assert_eq!(exp.cdd.rs[4] * 10 + exp.cdd.rs[5], exp_msf.second);
+    assert_eq!((exp.cdd.rs[6] & 0x07) * 10 + exp.cdd.rs[7], exp_msf.frame);
+
+    // 3. hle_play_audio_track(2) starts at INDEX 01 (LBA 250).
+    assert!(exp.cdd.hle_play_audio_track(2, false));
+    assert_eq!(exp.cdd.current_lba, 250);
+
+    // 4. REL_TIME reports time relative to INDEX 01 (250 + 75 -> 00:01:00).
+    exp.cdd.hle_stop();
+    exp.cdd.current_lba = 250 + 75;
+    let mut tc_rel = [0u8; 10];
+    tc_rel[0] = cdd_cmd::REQUEST;
+    tc_rel[3] = cdd_req::REL_TIME;
+    send_tc(&mut exp.cdd, tc_rel);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert_eq!(exp.cdd.rs[2] * 10 + exp.cdd.rs[3], 0);
+    assert_eq!(exp.cdd.rs[4] * 10 + exp.cdd.rs[5], 1);
+    assert_eq!(exp.cdd.rs[6] * 10 + exp.cdd.rs[7], 0);
+
+    // 5. TRACK_SKIP forward from Track 1 lands at Track 2 INDEX 01 (LBA 250).
+    exp.cdd.current_lba = 0;
+    let mut tc_skip = [0u8; 10];
+    tc_skip[0] = cdd_cmd::TRACK_SKIP;
+    tc_skip[5] = 1;
+    send_tc(&mut exp.cdd, tc_skip);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert_eq!(exp.cdd.current_lba, 250);
+
+    // 6. HLE _CDBIOS CDBTOCREAD for Track 2 reports INDEX 01 (LBA 250 -> 00:05:25).
+    let mut cpu = CpuM68k::new();
+    cpu.d[0] = u32::from(cdbios_fn::CDBTOCREAD);
+    cpu.d[1] = 2;
+    dispatch_sub_hle_trap(hle_trap::CDBIOS, &mut cpu, &mut exp);
+    assert_eq!(cpu.sr & 1, 0);
+    assert_eq!(cpu.d[0], 0x0005_2502);
+}
+
+#[test]
+fn mcd_05_cdc_decode_with_autorq_only() {
+    let mut exp = McdExpansion::new(false);
+    let mut payload = [0u8; USER_DATA_SIZE];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i * 13 + 5) & 0xFF) as u8;
+    }
+    let mut raw = [0u8; RAW_SECTOR_SIZE];
+    build_mode1_sector(42, &payload, &mut raw);
+
+    // Enable DECEN | AUTORQ WITHOUT WRRQ!
+    exp.cdc.ctrl0 = ctrl0::DECEN | ctrl0::AUTORQ;
+    exp.cdc.ifctrl = ifctrl::DECIEN;
+    let wa_before = exp.cdc.wa;
+    assert!(exp.cdc.receive_data_sector(&raw));
+    assert_ne!(exp.cdc.wa, wa_before, "AUTORQ must advance WA");
+
+    let mut readback = [0u8; USER_DATA_SIZE];
+    exp.cdc
+        .read_ring_slice((usize::from(exp.cdc.pt) + 4) & 0x3FFF, &mut readback);
+    assert_eq!(
+        readback, payload,
+        "LC89510 must store decoded sector payload when DECEN|AUTORQ is set without WRRQ"
+    );
+}
+
+#[test]
+fn mcd_06_bram_official_footer_and_sequential_records_over_8_files() {
+    // 1. Verify LOCKED official 64-byte Sega BRAM footer on BOTH 8 KiB and 128 KiB volumes!
+    for (size, expected_free) in [
+        (MCD_BRAM_INTERNAL_BYTES, 0x007Fu16),
+        (MCD_BRAM_CART_BYTES, 0x07FFu16),
+    ] {
+        let mut buf = vec![0u8; size];
+        format_bram(&mut buf);
+        assert!(is_bram_formatted(&buf));
+        let f = size - 64;
+        assert_eq!(&buf[f..f + 16], b"___________\x00\x00\x00\x00\x40");
+        for slot in 0..4 {
+            assert_eq!(
+                u16::from_be_bytes([buf[f + 0x10 + slot * 2], buf[f + 0x11 + slot * 2]]),
+                expected_free
+            );
+            assert_eq!(
+                u16::from_be_bytes([buf[f + 0x18 + slot * 2], buf[f + 0x19 + slot * 2]]),
+                0
+            );
+        }
+        assert_eq!(&buf[f + 0x20..f + 0x30], b"SEGA_CD_ROM\x00\x01\x00\x00\x00");
+        assert_eq!(&buf[f + 0x20..f + 0x30], BRAM_FORMAT_MAGIC_A);
+        assert_eq!(&buf[f + 0x30..f + 0x40], BRAM_FORMAT_MAGIC_B);
+        assert_eq!(bram_stats(&buf), (expected_free, 0));
+
+        // Swapped old version bytes (`00 01`) MUST be rejected!
+        let mut bad = buf.clone();
+        bad[f + 0x20..f + 0x30].copy_from_slice(b"SEGA_CD_ROM\x00\x00\x01\x00\x00");
+        assert!(!is_bram_formatted(&bad));
+    }
+
+    // 2. Verify >8 files on BOTH 8 KiB Internal (12 files) and 128 KiB Cart (20 files) + compaction!
+    for (size, n_files) in [
+        (MCD_BRAM_INTERNAL_BYTES, 12usize),
+        (MCD_BRAM_CART_BYTES, 20),
+    ] {
+        let mut buf = vec![0u8; size];
+        format_bram(&mut buf);
+        for i in 0..n_files {
+            let name_str = format!("FILE_{i:02}    ");
+            let mut name = [0u8; 11];
+            name.copy_from_slice(&name_str.as_bytes()[..11]);
+            let data = vec![(i as u8).wrapping_add(0x20); 64];
+            assert_eq!(bram_write_file(&mut buf, &name, 0, &data), Some(1));
+        }
+        // First record sits directly at byte offset 0!
+        assert_eq!(&buf[0..11], b"FILE_00    ");
+        assert_eq!(bram_list_files(&buf).len(), n_files);
+
+        // All 4 redundant file_count copies in footer must equal `n_files`!
+        let f = size - 64;
+        for slot in 0..4 {
+            assert_eq!(
+                u16::from_be_bytes([buf[f + 0x18 + slot * 2], buf[f + 0x19 + slot * 2]]),
+                n_files as u16
+            );
+        }
+
+        // Delete a middle file and verify compaction preserves every other file cleanly!
+        assert!(bram_delete_file(&mut buf, b"FILE_05    "));
+        assert_eq!(bram_list_files(&buf).len(), n_files - 1);
+        assert!(bram_read_file(&buf, b"FILE_05    ").is_none());
+        for i in 0..n_files {
+            if i == 5 {
+                continue;
+            }
+            let name_str = format!("FILE_{i:02}    ");
+            let mut name = [0u8; 11];
+            name.copy_from_slice(&name_str.as_bytes()[..11]);
+            let (_, payload) = bram_read_file(&buf, &name).expect("remaining file intact");
+            assert_eq!(payload[0], (i as u8).wrapping_add(0x20));
+        }
+    }
+}
+
+#[test]
+fn mcd_07_sub_reset_strobe_waits_for_sbrq_clear_and_debug_steppers() {
+    // Build a synthetic BYO BIOS that writes `$A12001 = 0x03` (SRES=1, SBRQ=1), THEN uploads
+    // Sub vectors (SSP=$7000, PC=$0200) and Sub code writing `$CAFE` to `$001000`, THEN writes
+    // `$A12001 = 0x01` (SRES=1, SBRQ=0).
+    let mut rom = vec![0u8; MCD_BIOS_BYTES];
+    let put32 =
+        |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    put32(&mut rom, 0x00, 0x00FF_FE00);
+    put32(&mut rom, 0x04, 0x0000_0300);
+
+    let mut code: Vec<u8> = Vec::new();
+    let emit16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+    let emit32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+    // MOVE.B #$03, ($00A12001).L (SRES=1, SBRQ=1 BEFORE PRG-RAM upload!)
+    emit16(&mut code, 0x13FC);
+    emit16(&mut code, 0x0003);
+    emit32(&mut code, 0x00A1_2001);
+    // Upload Sub SSP = $00007000 at $020000
+    emit16(&mut code, 0x23FC);
+    emit32(&mut code, 0x0000_7000);
+    emit32(&mut code, 0x0002_0000);
+    // Upload Sub PC = $00000200 at $020004
+    emit16(&mut code, 0x23FC);
+    emit32(&mut code, 0x0000_0200);
+    emit32(&mut code, 0x0002_0004);
+    // Upload Sub code at $020200: MOVE.W #$CAFE, ($00001000).L; STOP #$2700
+    emit16(&mut code, 0x33FC);
+    emit16(&mut code, 0x33FC);
+    emit32(&mut code, 0x0002_0200);
+    emit16(&mut code, 0x33FC);
+    emit16(&mut code, 0xCAFE);
+    emit32(&mut code, 0x0002_0202);
+    emit16(&mut code, 0x23FC);
+    emit32(&mut code, 0x0000_1000);
+    emit32(&mut code, 0x0002_0204);
+    emit16(&mut code, 0x23FC);
+    emit32(&mut code, 0x4E72_2700);
+    emit32(&mut code, 0x0002_0208);
+    // Now release SBRQ: MOVE.B #$01, ($00A12001).L (SRES=1, SBRQ=0!)
+    emit16(&mut code, 0x13FC);
+    emit16(&mut code, 0x0001);
+    emit32(&mut code, 0x00A1_2001);
+    // Main idle: STOP #$2700
+    emit16(&mut code, 0x4E72);
+    emit16(&mut code, 0x2700);
+    rom[0x0300..0x0300 + code.len()].copy_from_slice(&code);
+
+    // 1. Verify via normal `run_frame`:
+    let mut machine = McdMachine::with_config(McdConfig::default().with_region(McdRegion::Us));
+    machine
+        .mount_firmware(firmware_ids::BIOS_US, rom.clone())
+        .unwrap();
+    let _ = run_frames(&mut machine, 2, &[]);
+    assert_eq!(
+        read_u16_be(&machine.expansion().prg_ram[..], 0x1000),
+        0xCAFE,
+        "Sub 68k must fetch uploaded vectors only once SBRQ clears"
+    );
+
+    // 2. Verify via `step_instruction` & `step_cycles` debug steppers:
+    let mut dbg_m = McdMachine::with_config(McdConfig::default().with_region(McdRegion::Us));
+    dbg_m.mount_firmware(firmware_ids::BIOS_US, rom).unwrap();
+    let mut video = TestVideoSink::new();
+    let mut audio = VecAudioSink::with_capacity_frames(2048);
+    let inp = InputFrame::default();
+    let mut ctx = FrameContext {
+        input: &inp,
+        video: &mut video,
+        audio: &mut audio,
+        gpu_commands: None,
+        present_video: false,
+        drc_fill_ratio: 0.5,
+    };
+    for _ in 0..8 {
+        let _ = dbg_m.step_instruction(&mut ctx, None).unwrap();
+    }
+    let _ = dbg_m.step_cycles(400, &mut ctx).unwrap();
+    assert_eq!(
+        read_u16_be(&dbg_m.expansion().prg_ram[..], 0x1000),
+        0xCAFE,
+        "step_instruction/step_cycles must service deferred sub_reset_strobe"
+    );
+}
+
+#[test]
+fn mcd_08_1m_to_2m_word_ram_switch_awaits_main_dmna() {
+    let mut exp = McdExpansion::new(false);
+    // Enter 1M mode from Sub (`MODE=1, RET=0`)
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8003, 0x04);
+    }
+    assert!(exp.gate.word_ram_1m);
+    assert!(!exp.gate.dmna);
+    assert!(!exp.gate.pending_2m_switch);
+
+    // Sub requests 1M -> 2M owned by Sub (`MODE=0, RET=0`): must stay 1M + set DMNA=1!
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8003, 0x00);
+    }
+    assert!(
+        exp.gate.word_ram_1m,
+        "Must stay in 1M mode until Main acknowledges DMNA=1"
+    );
+    assert!(exp.gate.pending_2m_switch);
+    assert!(exp.gate.dmna);
+    assert_eq!(exp.gate.read_main_mem_mode16() & 0x0006, 0x0006);
+
+    // Main acknowledges with `$A12003 |= 0x02` (`DMNA=1`): switch to 2M owned by Sub completes!
+    exp.write_expansion8(0x00A1_2003, 0x02);
+    assert!(!exp.gate.word_ram_1m);
+    assert!(!exp.gate.pending_2m_switch);
+    assert!(!exp.gate.ret);
+    assert!(exp.gate.dmna);
+}
+
+#[test]
+fn mcd_09_sub_irq_ifl2_gate_mask_clear_and_cdc_sync() {
+    let mut exp = McdExpansion::new(false);
+
+    // (a) IFL2 gated on IEN2:
+    exp.gate.write_irq_mask(0x00); // IEN2 = 0
+    exp.write_expansion8(0x00A1_2000, 0x01); // Main writes IFL2=1
+    assert_eq!(
+        exp.gate.read_main_ctrl16() & 0x0100,
+        0,
+        "IFL2 must be ignored when IEN2 == 0"
+    );
+    exp.gate.write_irq_mask(sub_irq::MDINT); // Enable IEN2 later -> no stale INT2!
+    assert_eq!(exp.gate.sub_irq_level(), 0);
+    exp.write_expansion8(0x00A1_2000, 0x01); // Now IEN2 == 1 -> raises INT2!
+    assert_eq!(exp.gate.read_main_ctrl16() & 0x0100, 0x0100);
+    assert_eq!(exp.gate.sub_irq_level(), 2);
+
+    // (b) Clearing mask bits in `$FF8033` clears disabled pending latches:
+    exp.gate
+        .write_irq_mask(sub_irq::GFX | sub_irq::TIMER | sub_irq::CDD);
+    exp.gate
+        .raise_sub_irq(sub_irq::GFX | sub_irq::TIMER | sub_irq::CDD);
+    exp.gate.write_irq_mask(sub_irq::GFX); // Disables TIMER & CDD -> clears their pending bits!
+    assert_eq!(exp.gate.irq_pending & (sub_irq::TIMER | sub_irq::CDD), 0);
+    exp.gate
+        .write_irq_mask(sub_irq::GFX | sub_irq::TIMER | sub_irq::CDD);
+    assert_eq!(
+        exp.gate.sub_irq_level(),
+        1,
+        "Re-enabling cleared IRQ mask bits must not fire stale pending interrupts"
+    );
+
+    // (c) CDC INT5 sync across IFCTRL / STAT3 / DTACK:
+    exp.gate.write_irq_mask(sub_irq::CDC);
+    let mut raw = [0u8; RAW_SECTOR_SIZE];
+    build_mode1_sector(1, &[0x55; USER_DATA_SIZE], &mut raw);
+    exp.cdc.ctrl0 = ctrl0::DECEN | ctrl0::WRRQ;
+    exp.cdc.ifctrl = 0x00; // DECIEN disabled when sector arrives
+    assert!(!exp.cdc.receive_data_sector(&raw));
+    assert_eq!(exp.gate.sub_irq_level(), 0);
+
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        // Enable DECIEN via IFCTRL (AR=1): INT5 must immediately assert!
+        sbus.write8(0x00FF_8005, 1);
+        sbus.write8(0x00FF_8007, ifctrl::DECIEN | ifctrl::DTEIEN);
+        assert_eq!(sbus.exp.gate.sub_irq_level(), 5);
+
+        // Read STAT3 (AR=15) before acking INT5: clears DECI_N -> INT5 must clear!
+        sbus.write8(0x00FF_8005, 15);
+        let _ = sbus.read8(0x00FF_8007);
+        assert_eq!(sbus.exp.gate.sub_irq_level(), 0);
+
+        // Simulate DTEI pending -> write DTACK (AR=7) -> INT5 must clear!
+        sbus.exp.cdc.ifstat &= !ifstat::DTEI_N;
+        sbus.exp.sync_cdc_irq();
+        assert_eq!(sbus.exp.gate.sub_irq_level(), 5);
+        sbus.write8(0x00FF_8005, 7);
+        sbus.write8(0x00FF_8007, 0x00);
+        assert_eq!(sbus.exp.gate.sub_irq_level(), 0);
+    }
+}
+
+#[test]
+fn mcd_10_hint_vector_reset_defaults_and_zero_override() {
+    let mut machine = McdMachine::with_config(McdConfig::default().with_region(McdRegion::Us));
+    // HLE default: hint_vector == 0xFD00 -> `$000070` reads `$00FF_FD00`
+    assert_eq!(machine.expansion().gate.hint_vector, 0xFD00);
+    let hi = machine.expansion_mut().read_expansion16(0x0000_0070);
+    let lo = machine.expansion_mut().read_expansion16(0x0000_0072);
+    assert_eq!((u32::from(hi) << 16) | u32::from(lo), 0x00FF_FD00);
+
+    // Writing `$A12006 = 0x0000` MUST override `$000072..$000073` unconditionally -> `$00FF_0000`!
+    machine
+        .expansion_mut()
+        .write_expansion16(0x00A1_2006, 0x0000);
+    let hi0 = machine.expansion_mut().read_expansion16(0x0000_0070);
+    let lo0 = machine.expansion_mut().read_expansion16(0x0000_0072);
+    assert_eq!((u32::from(hi0) << 16) | u32::from(lo0), 0x00FF_0000);
+
+    // BYO BIOS reset default: hint_vector == 0xFFFF!
+    let mut rom = vec![0u8; MCD_BIOS_BYTES];
+    rom[0..4].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0300u32.to_be_bytes());
+    rom[0x70..0x74].copy_from_slice(&0x00FF_1234u32.to_be_bytes());
+    machine.mount_firmware(firmware_ids::BIOS_US, rom).unwrap();
+    assert_eq!(machine.expansion().gate.hint_vector, 0xFFFF);
+    assert_eq!(
+        machine.expansion_mut().read_expansion16(0x0000_0072),
+        0xFFFF
+    );
+    machine
+        .expansion_mut()
+        .write_expansion16(0x00A1_2006, 0x0000);
+    assert_eq!(
+        machine.expansion_mut().read_expansion16(0x0000_0072),
+        0x0000
+    );
+}
+
+#[test]
+fn mcd_11_fader_direct_write_snaps_and_clears_efdt() {
+    let mut exp = McdExpansion::new(false);
+    let one_sector = (MCD_SUB_M68K_CLOCK_HZ / 75) + 1;
+
+    // Start slow HLE fade down by 1/tick -> EFDT must remain 0 and fade must step smoothly.
+    exp.cdd.start_fade(0x0000, 1);
+    assert_eq!(exp.cdd.read_fader16() & 0x8000, 0);
+    let _ = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert_eq!(exp.cdd.fader_volume, 0x03FF);
+    assert_eq!(exp.cdd.read_fader16() & 0x8000, 0);
+
+    // Direct register write `$FF8034 = 0x4000` must immediately snap to 0x0400 with EFDT=0!
+    exp.cdd.write_fader16(0x4000);
+    assert_eq!(exp.cdd.fader_volume, 0x0400);
+    assert_eq!(exp.cdd.fader_target, 0x0400);
+    assert_eq!(exp.cdd.read_fader16(), 0x4000);
+}
+
+struct ContinuousAudioDisc {
+    toc: DiscToc,
+}
+
+impl ContinuousAudioDisc {
+    fn new() -> Self {
+        Self {
+            toc: DiscToc {
+                total_sectors: 1000,
+                tracks: vec![TrackDescriptor {
+                    number: 1,
+                    session: 1,
+                    mode: TrackMode::Audio,
+                    start_lba: 0,
+                    index1_lba: 0,
+                    end_lba: 1000,
+                    virtual_pregap: 0,
+                    file_pregap: 0,
+                    backed_sectors: 1000,
+                    file_index: 0,
+                    file_byte_offset: 0,
+                    subchannel_size: 0,
+                    sector_stride: RAW_SECTOR_SIZE,
+                    swap_audio_bytes: false,
+                    control: 0x00,
+                }],
+            },
+        }
+    }
+}
+
+impl CdImage for ContinuousAudioDisc {
+    fn read_sector_2352(
+        &mut self,
+        lba: u32,
+        out: &mut [u8; RAW_SECTOR_SIZE],
+    ) -> Result<(), CdError> {
+        // Continuous 100-sample triangle wave (max step = 640/32768 ~= 0.02, never drops to 0 pop!)
+        let base = u64::from(lba) * (CDDA_STEREO_SAMPLES_PER_SECTOR as u64);
+        for i in 0..CDDA_STEREO_SAMPLES_PER_SECTOR {
+            let n = base + i as u64;
+            let phase = (n % 100) as i32;
+            let val = if phase < 50 {
+                4000 + phase * 320
+            } else {
+                4000 + (100 - phase) * 320
+            } as i16;
+            let [lo, hi] = val.to_le_bytes();
+            out[i * 4] = lo;
+            out[i * 4 + 1] = hi;
+            out[i * 4 + 2] = lo;
+            out[i * 4 + 3] = hi;
+        }
+        Ok(())
+    }
+
+    fn toc(&self) -> &DiscToc {
+        &self.toc
+    }
+
+    fn disc_fingerprint(&self) -> [u8; 32] {
+        [0x77; 32]
+    }
+}
+
+#[test]
+fn mcd_12_cdda_fifo_600_frames_pal_and_ntsc_zero_glitches() {
+    for (label, master_hz, fm_samples_per_frame) in [
+        ("NTSC", MCD_NTSC_MASTER_CLOCK_HZ, 889usize),
+        ("PAL", MCD_PAL_MASTER_CLOCK_HZ, 1062usize),
+    ] {
+        let mut exp = McdExpansion::new(false);
+        exp.cdd.mount_disc(Box::new(ContinuousAudioDisc::new()));
+        assert!(exp.cdd.hle_play_audio_track(1, true));
+        exp.cdd.set_fader_immediate(0x0400);
+
+        let mut sub_accum = 0u64;
+        let mut started = false;
+        let mut prev_l = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let total_fm_samples = 600 * fm_samples_per_frame;
+
+        for _ in 0..total_fm_samples {
+            sub_accum += 1008u64 * u64::from(MCD_SUB_M68K_CLOCK_HZ);
+            let sub_cyc = (sub_accum / u64::from(master_hz)) as u32;
+            sub_accum %= u64::from(master_hz);
+            let _ = exp.cdd.tick(sub_cyc, &mut exp.cdc);
+
+            let (l, _) = exp.step_external_audio_for_fm_sample(master_hz);
+            assert!(
+                exp.cdd.cdda_ring_len < CDDA_RING_FRAMES,
+                "{label}: CD-DA FIFO ring must never overflow across 600 frames"
+            );
+            if started {
+                assert!(
+                    l > 0.05,
+                    "{label}: CD-DA must never drop to a zero pop at 75 Hz sector boundaries (got {l})"
+                );
+                max_delta = max_delta.max((l - prev_l).abs());
+            } else if l > 0.05 {
+                started = true;
+            }
+            prev_l = l;
+        }
+        assert!(started, "{label}: CD-DA waveform started");
+        assert!(
+            max_delta < 0.02,
+            "{label}: CD-DA waveform must stay continuous across 600 frames (max_delta={max_delta})"
+        );
+    }
+}
+
+struct ModuleHeaderSpDisc {
+    toc: DiscToc,
+    sectors: Vec<[u8; USER_DATA_SIZE]>,
+}
+
+impl ModuleHeaderSpDisc {
+    fn new() -> Self {
+        let mut sectors = vec![[0u8; USER_DATA_SIZE]; 8];
+        // Sector 0 header: IP @ LBA 1 (64B), SP @ LBA 2 (256B)
+        let s0 = &mut sectors[0];
+        s0[0x00..0x10].copy_from_slice(b"SEGADISCSYSTEM  ");
+        s0[0x30..0x34].copy_from_slice(&0x0000_0800u32.to_be_bytes());
+        s0[0x34..0x38].copy_from_slice(&64u32.to_be_bytes());
+        s0[0x40..0x44].copy_from_slice(&0x0000_1000u32.to_be_bytes());
+        s0[0x44..0x48].copy_from_slice(&256u32.to_be_bytes());
+        s0[0x1F0..0x200].copy_from_slice(b"U               ");
+
+        // Main IP @ LBA 1: triggers Sub INT2 (`MOVE.B #$01, $A12000`) in a loop
+        let ip = &mut sectors[1];
+        // MOVE.B #$01, ($00A12000).L; BRA.S -8
+        ip[0..10].copy_from_slice(&[0x13, 0xFC, 0x00, 0x01, 0x00, 0xA1, 0x20, 0x00, 0x60, 0xF6]);
+
+        // Sub SP @ LBA 2 (loaded at `$006000`): Sega Sub-CPU Module Header!
+        let sp = &mut sectors[2];
+        sp[0x00..0x0C].copy_from_slice(b"MAIN       \x00");
+        sp[0x18..0x1C].copy_from_slice(&0x0000_0020u32.to_be_bytes()); // tbl_off = 0x20 -> `$6020`
+                                                                       // Jump table at `$6020` (offsets relative to `$6020`!):
+        sp[0x20..0x22].copy_from_slice(&0x0010u16.to_be_bytes()); // SP_INIT = `$6030`
+        sp[0x22..0x24].copy_from_slice(&0x0030u16.to_be_bytes()); // SP_MAIN = `$6050`
+        sp[0x24..0x26].copy_from_slice(&0x0050u16.to_be_bytes()); // SP_INT2 = `$6070`
+
+        // SP_INIT @ `$6030`: MOVE.W #$1111, ($00008000).L; MOVE.W #$0004, ($00FF8032).L; RTS
+        sp[0x30..0x42].copy_from_slice(&[
+            0x33, 0xFC, 0x11, 0x11, 0x00, 0x00, 0x80, 0x00, // MOVE.W #$1111, $8000
+            0x33, 0xFC, 0x00, 0x04, 0x00, 0xFF, 0x80, 0x32, // MOVE.W #$0004, $FF8032 (IEN2)
+            0x4E, 0x75, // RTS
+        ]);
+        // SP_MAIN @ `$6050`: MOVE.W #$2222, ($00008002).L; STOP #$2000; BRA.S -6
+        sp[0x50..0x5E].copy_from_slice(&[
+            0x33, 0xFC, 0x22, 0x22, 0x00, 0x00, 0x80, 0x02, // MOVE.W #$2222, $8002
+            0x4E, 0x72, 0x20, 0x00, // STOP #$2000
+            0x60, 0xFA, // BRA.S -6
+        ]);
+        // SP_INT2 @ `$6070`: ADDQ.W #1, ($00008004).L; RTE
+        sp[0x70..0x78].copy_from_slice(&[
+            0x52, 0x79, 0x00, 0x00, 0x80, 0x04, // ADDQ.W #1, $8004
+            0x4E, 0x73, // RTE
+        ]);
+
+        Self {
+            toc: DiscToc {
+                total_sectors: 8,
+                tracks: vec![TrackDescriptor {
+                    number: 1,
+                    session: 1,
+                    mode: TrackMode::Mode1_2352,
+                    start_lba: 0,
+                    index1_lba: 0,
+                    end_lba: 8,
+                    virtual_pregap: 0,
+                    file_pregap: 0,
+                    backed_sectors: 8,
+                    file_index: 0,
+                    file_byte_offset: 0,
+                    subchannel_size: 0,
+                    sector_stride: RAW_SECTOR_SIZE,
+                    swap_audio_bytes: false,
+                    control: 0x04,
+                }],
+            },
+            sectors,
+        }
+    }
+}
+
+impl CdImage for ModuleHeaderSpDisc {
+    fn read_sector_2352(
+        &mut self,
+        lba: u32,
+        out: &mut [u8; RAW_SECTOR_SIZE],
+    ) -> Result<(), CdError> {
+        if lba >= self.toc.total_sectors {
+            return Err(CdError::OutOfBounds {
+                lba,
+                total_sectors: self.toc.total_sectors,
+            });
+        }
+        build_mode1_sector(lba, &self.sectors[lba as usize], out);
+        Ok(())
+    }
+
+    fn toc(&self) -> &DiscToc {
+        &self.toc
+    }
+
+    fn disc_fingerprint(&self) -> [u8; 32] {
+        [0x13; 32]
+    }
+}
+
+#[test]
+fn mcd_13_hle_sub_bios_module_header_cdctrn_fdrset_cdcread() {
+    // (a) Sega Sub-CPU Module Header: `$6000 + tbl_off + off`, `JSR SP_INIT; JMP SP_MAIN`, `SP_INT2`
+    let mut machine = McdMachine::new();
+    machine.mount_disc_image(Box::new(ModuleHeaderSpDisc::new()), false);
+    let _ = run_frames(&mut machine, 3, &[]);
+    assert_eq!(
+        read_u16_be(&machine.expansion().prg_ram[..], 0x8000),
+        0x1111,
+        "SP_INIT must run at $6000 + tbl_off + init_off"
+    );
+    assert_eq!(
+        read_u16_be(&machine.expansion().prg_ram[..], 0x8002),
+        0x2222,
+        "SP_MAIN must run after SP_INIT returns via RTS"
+    );
+    assert!(
+        read_u16_be(&machine.expansion().prg_ram[..], 0x8004) > 0,
+        "SP_INT2 must be installed into IRQ2_VEC ($5F86) and fire on Main INT2"
+    );
+
+    // (b) CDCTRN increments A0 += 0x800 and A1 += 4 across 2 sequential sectors!
+    let mut exp = McdExpansion::new(false);
+    let mut cpu = CpuM68k::new();
+    exp.cdc.ctrl0 = ctrl0::DECEN | ctrl0::WRRQ;
+    cpu.a[0] = 0x0001_0000;
+    cpu.a[1] = 0x0001_4000;
+    for sec_idx in 0u8..2 {
+        let mut raw = [0u8; RAW_SECTOR_SIZE];
+        let payload = [0xA0 + sec_idx; USER_DATA_SIZE];
+        build_mode1_sector(u32::from(sec_idx), &payload, &mut raw);
+        let _ = exp.cdc.receive_data_sector(&raw);
+        cpu.d[0] = u32::from(cdbios_fn::CDCTRN);
+        dispatch_sub_hle_trap(hle_trap::CDBIOS, &mut cpu, &mut exp);
+        assert_eq!(cpu.sr & 1, 0);
+    }
+    assert_eq!(
+        cpu.a[0], 0x0001_1000,
+        "CDCTRN must advance A0 by 0x800 per sector"
+    );
+    assert_eq!(
+        cpu.a[1], 0x0001_4008,
+        "CDCTRN must advance A1 by 4 per sector"
+    );
+    assert_eq!(exp.prg_ram[0x10000], 0xA0);
+    assert_eq!(exp.prg_ram[0x10800], 0xA1);
+
+    // (c) FDRSET(0x0400) == 100% (`0x0400`) and FDRCHG without wrong `>> 4` shift!
+    cpu.d[0] = u32::from(cdbios_fn::FDRSET);
+    cpu.d[1] = 0x0400;
+    dispatch_sub_hle_trap(hle_trap::CDBIOS, &mut cpu, &mut exp);
+    assert_eq!(exp.cdd.fader_volume, 0x0400);
+
+    cpu.d[0] = u32::from(cdbios_fn::FDRCHG);
+    cpu.d[1] = 0x0200_0008;
+    dispatch_sub_hle_trap(hle_trap::CDBIOS, &mut cpu, &mut exp);
+    assert_eq!(exp.cdd.fader_target, 0x0200);
+    assert_eq!(exp.cdd.fader_step, 0x0008);
+
+    // (d) CDCREAD returns BCD `00MMSSFF` in D0!
+    exp.cdc.head = [0x01, 0x23, 0x45, 0x01];
+    exp.cdc.ifstat &= !ifstat::DECI_N;
+    cpu.d[0] = u32::from(cdbios_fn::CDCREAD);
+    dispatch_sub_hle_trap(hle_trap::CDBIOS, &mut cpu, &mut exp);
+    assert_eq!(cpu.sr & 1, 0);
+    assert_eq!(cpu.d[0], 0x0001_2345);
+}
+
+#[test]
+fn mcd_14_sub_timer_n_plus_1_and_subcode_int6() {
+    let mut exp = McdExpansion::new(false);
+    // Timer N=1 must fire every (1 + 1) * 384 = 768 Sub cycles!
+    exp.gate.write_irq_mask(sub_irq::TIMER);
+    exp.gate.write_timer_reload(1);
+    exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES);
+    assert_eq!(
+        exp.gate.sub_irq_level(),
+        0,
+        "N=1 must NOT fire after 1 tick"
+    );
+    exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES);
+    assert_eq!(exp.gate.sub_irq_level(), 3, "N=1 must fire after 2 ticks");
+    exp.gate.ack_sub_irq(3);
+    exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES);
+    assert_eq!(exp.gate.sub_irq_level(), 0);
+    exp.gate.tick_timers(MCD_TIMER_PRESCALER_CYCLES);
+    assert_eq!(exp.gate.sub_irq_level(), 3);
+
+    // Subcode INT6 fires unconditionally from CDD regardless of `$FF806A` bit 7, masked by IEN6!
+    let disc = SyntheticMcdDisc::for_case(McdSmokeCase::UsNtscAsic2m6Button);
+    exp.cdd.mount_disc(Box::new(disc));
+    exp.cdd.write_subcode_ctrl16(0x0000); // `$FF806A` bit 7 = 0!
+    assert!(exp.cdd.hle_start_data_read(0, Some(2)));
+    let one_sector = (MCD_SUB_M68K_CLOCK_HZ / 75) + 1;
+    let ev = exp.cdd.tick(one_sector, &mut exp.cdc);
+    assert!(
+        ev.irq_subcode,
+        "75 Hz subcode update must always signal INT6"
+    );
+    exp.gate.write_irq_mask(0x00);
+    exp.gate.raise_sub_irq(sub_irq::SUBCODE);
+    assert_eq!(exp.gate.sub_irq_level(), 0);
+    exp.gate.write_irq_mask(sub_irq::SUBCODE);
+    exp.gate.raise_sub_irq(sub_irq::SUBCODE);
+    assert_eq!(exp.gate.sub_irq_level(), 6);
+}
+
+#[test]
+fn mcd_15_cdc_dbch_ar15_wrap_byte_read_guards_and_2m_dma_ret_guard() {
+    let mut exp = McdExpansion::new(false);
+
+    // 1. DBCH (AR=3) upper nibble is 0xF only on `edt`, NOT `ifstat & 0xF0`!
+    exp.cdc.dbc = 0x07FF;
+    exp.cdc.edt = false;
+    exp.cdc.ifstat = ifstat::IDLE; // 0xFF
+    exp.cdc.ar = 3;
+    assert_eq!(exp.cdc.read_reg_data(), 0x07);
+    exp.cdc.dbc = 0x0FFF;
+    exp.cdc.edt = true;
+    exp.cdc.ar = 3;
+    assert_eq!(exp.cdc.read_reg_data(), 0xFF);
+
+    // 2. AR=15 RESET wraps AR from 15 to 0!
+    exp.cdc.ar = 15;
+    assert!(!exp.cdc.write_reg_data(0x00));
+    assert_eq!(exp.cdc.ar, 0, "Writing Reg 15 RESET must wrap AR to 0");
+
+    // 3. Even `$FF8006` read has no CDC side effect (does not advance AR or ack STAT3)!
+    exp.cdc.ifstat &= !ifstat::DECI_N;
+    exp.cdc.ar = 15;
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        assert_eq!(sbus.read8(0x00FF_8006), 0x00);
+        assert_eq!(sbus.exp.cdc.ar, 15);
+        assert_eq!(sbus.exp.cdc.ifstat & ifstat::DECI_N, 0);
+        let _ = sbus.read8(0x00FF_8007); // Odd byte acks STAT3 and wraps AR -> 0
+        assert_eq!(sbus.exp.cdc.ar, 0);
+        assert_ne!(sbus.exp.cdc.ifstat & ifstat::DECI_N, 0);
+    }
+
+    // 4. Byte reads of `$A12008`/`$A12009` and `$FF8008`/`$FF8009` do not double-pop host FIFO!
+    exp.cdc.ram[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    exp.cdc.write_mode_hi(dma_dest::MAIN_HOST);
+    exp.cdc.dac = 0;
+    exp.cdc.dbc = 3;
+    let _ = exp.cdc.execute_dma(
+        &mut exp.prg_ram,
+        &mut exp.prg_dirty,
+        &mut exp.word_ram,
+        &mut exp.word_dirty,
+        false,
+        true,
+        0,
+        &mut exp.rf5c68,
+        &mut exp.pcm_dirty,
+    );
+    assert_eq!(exp.read_expansion8(0x00A1_2008), 0x12);
+    assert_eq!(exp.read_expansion8(0x00A1_2009), 0x34);
+    assert_eq!(exp.read_expansion16(0x00A1_2008), 0x5678);
+
+    exp.cdc.write_mode_hi(dma_dest::SUB_HOST);
+    exp.cdc.dac = 0;
+    exp.cdc.dbc = 3;
+    let _ = exp.cdc.execute_dma(
+        &mut exp.prg_ram,
+        &mut exp.prg_dirty,
+        &mut exp.word_ram,
+        &mut exp.word_dirty,
+        false,
+        true,
+        0,
+        &mut exp.rf5c68,
+        &mut exp.pcm_dirty,
+    );
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        assert_eq!(sbus.read8(0x00FF_8008), 0x12);
+        assert_eq!(sbus.read8(0x00FF_8009), 0x34);
+        assert_eq!(sbus.read16(0x00FF_8008), 0x5678);
+    }
+
+    // 5. 2M Word RAM CDC DMA blocked while `RET == 1` (Main owns 2M Word RAM)!
+    exp.gate.word_ram_1m = false;
+    exp.gate.ret = true;
+    exp.word_ram[0x2000..0x2004].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8004, dma_dest::WORD_RAM);
+        sbus.write16(0x00FF_800A, 0x0400); // 0x2000
+        sbus.write8(0x00FF_8005, 1);
+        sbus.write8(0x00FF_8007, ifctrl::DOUTEN); // AR=1 IFCTRL
+        sbus.write8(0x00FF_8007, 0x03); // AR=2 DBCL=3 (4 bytes)
+        sbus.write8(0x00FF_8007, 0x00); // AR=3 DBCH=0
+        sbus.write8(0x00FF_8007, 0x00); // AR=4 DACL=0
+        sbus.write8(0x00FF_8007, 0x00); // AR=5 DACH=0
+        sbus.write8(0x00FF_8007, 0x00); // AR=6 DTTRG!
+    }
+    assert_eq!(
+        &exp.word_ram[0x2000..0x2004],
+        &[0xEE, 0xEE, 0xEE, 0xEE],
+        "2M Word RAM CDC DMA must be blocked while Main owns Word RAM (RET=1)"
+    );
+    // Once Main hands over (`ret = false`), the exact same DMA succeeds!
+    exp.gate.ret = false;
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8004, dma_dest::WORD_RAM);
+        sbus.write16(0x00FF_800A, 0x0400);
+        sbus.write8(0x00FF_8005, 2);
+        sbus.write8(0x00FF_8007, 0x03);
+        sbus.write8(0x00FF_8007, 0x00);
+        sbus.write8(0x00FF_8007, 0x00);
+        sbus.write8(0x00FF_8007, 0x00);
+        sbus.write8(0x00FF_8007, 0x00); // DTTRG!
+    }
+    assert_eq!(&exp.word_ram[0x2000..0x2004], &[0x12, 0x34, 0x56, 0x78]);
+}
+
+#[test]
+fn mcd_16_asic_sms0_alignment_masks_and_8bit_reg_writes() {
+    let mut exp = McdExpansion::new(false);
+    exp.gate.word_ram_1m = false;
+    exp.gate.ret = false; // Sub owns 2M Word RAM
+
+    // Put pixel color `7` at (0,0) of Stamp 1 (`16x16` at `0x0080`) and color `9` at (0,0) of Stamp 4 (`32x32` at `0x0200`)
+    exp.word_ram[0x0080] = 0x70;
+    exp.word_ram[0x0200] = 0x90;
+    // Stamp Map for SMS=0, STS=0 (512 B aligned @ `0x4000`): put Stamp 1 at `0x4000`, Stamp 0 at `0x4080`!
+    exp.word_ram[0x4000..0x4002].copy_from_slice(&0x0001u16.to_be_bytes());
+    // Trace Vector Table @ `0x6000` (`0x1800 << 2`): X=0, Y=0, dX=1.0, dY=0.0
+    exp.word_ram[0x6004..0x6006].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    // Configure ALL ASIC registers purely via 8-bit writes (`$FF8059..$FF8067`)!
+    // Unaligned `stamp_map_addr = 0x1020` (`0x4080 >> 2`) must align down by `0x3FE00` to `0x4000`!
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8059, 0x00); // SMS=0, STS=0, RPT=0
+        sbus.write8(0x00FF_805A, 0x10); // stamp_map_addr hi = 0x10
+        sbus.write8(0x00FF_805B, 0x20); // stamp_map_addr lo = 0x20 -> 0x4080 masked to 0x4000!
+        sbus.write8(0x00FF_805D, 0x00); // vcell = 1
+        sbus.write8(0x00FF_805E, 0x20); // img_start_addr = 0x2000 -> `0x8000`
+        sbus.write8(0x00FF_805F, 0x00);
+        sbus.write8(0x00FF_8061, 0x00); // offset = 0
+        sbus.write8(0x00FF_8062, 0x00); // hdots hi
+        sbus.write8(0x00FF_8063, 0x04); // hdots lo = 4
+        sbus.write8(0x00FF_8065, 0x01); // vdots = 1
+        sbus.write8(0x00FF_8066, 0x18); // trace_vector_addr hi -> must NOT trigger render yet!
+        assert!(!sbus.exp.asic.busy);
+        sbus.write8(0x00FF_8067, 0x00); // trace_vector_addr lo -> triggers render!
+        assert!(sbus.exp.asic.busy);
+    }
+    assert_eq!(
+        exp.word_ram[0x8000] >> 4,
+        7,
+        "SMS=0,STS=0 must mask stamp_map_addr with 0x3FE00 (512 B) and trigger on $FF8067"
+    );
+
+    // SMS=0, STS=1 (128 B aligned -> `0x3FF80`): put Stamp 4 at `0x4080`, pass `0x40A0` (`0x1028 << 2`)!
+    exp.word_ram[0x4080..0x4082].copy_from_slice(&0x0004u16.to_be_bytes());
+    exp.word_ram[0x8000] = 0x00;
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FF_8059, 0x02); // SMS=0, STS=1
+        sbus.write8(0x00FF_805A, 0x10);
+        sbus.write8(0x00FF_805B, 0x28); // 0x40A0 & 0x3FF80 == 0x4080!
+        sbus.write8(0x00FF_8066, 0x18);
+        sbus.write8(0x00FF_8067, 0x00);
+    }
+    assert_eq!(
+        exp.word_ram[0x8000] >> 4,
+        9,
+        "SMS=0,STS=1 must mask stamp_map_addr with 0x3FF80 (128 B)"
+    );
+}
+
+#[test]
+fn mcd_17_subcode_and_main_sub_region_mirrors() {
+    let mut exp = McdExpansion::new(false);
+
+    // 1. Subcode ring mirror `$FF8180..=$FF81FF` mirrors `$FF8100..=$FF817F` (mod 64 words)!
+    exp.cdd.subcode_buf[0] = 0x1234;
+    exp.cdd.subcode_buf[63] = 0xABCD;
+    assert_eq!(peek_sub8(&exp, 0x00FF_8180), 0x12);
+    assert_eq!(peek_sub8(&exp, 0x00FF_81FF), 0xCD);
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        assert_eq!(sbus.read16(0x00FF_8180), 0x1234);
+        assert_eq!(sbus.read16(0x00FF_81FE), 0xABCD);
+    }
+
+    // 2. Main mirrors: `$040000` -> BIOS `$000000`, `$060000` -> PRG-RAM `$020000`, `$240000` -> Word RAM `$200000`!
+    exp.gate.sub_bus_req = true;
+    exp.gate.word_ram_1m = false;
+    exp.gate.ret = true;
+    assert_eq!(
+        exp.read_expansion16(0x0004_0000),
+        exp.read_expansion16(0x0000_0000)
+    );
+    exp.write_expansion16(0x0006_0100, 0xBEEF);
+    assert_eq!(exp.read_expansion16(0x0002_0100), 0xBEEF);
+    exp.write_expansion16(0x0024_0200, 0xCAFE);
+    assert_eq!(exp.read_expansion16(0x0020_0200), 0xCAFE);
+    assert!(exp.vdp_dma_one_word_delay(0x0024_0200));
+
+    // 3. Sub BRAM mirror `$FE4000..=$FEFFFF` mirrors `$FE0000..=$FE3FFF`!
+    {
+        let mut sbus = McdSubBus { exp: &mut exp };
+        sbus.write8(0x00FE_4001, 0x5E);
+        assert_eq!(sbus.read8(0x00FE_0001), 0x5E);
+        assert_eq!(sbus.read8(0x00FE_C001), 0x5E);
+        assert_eq!(peek_sub8(sbus.exp, 0x00FE_8001), 0x5E);
+    }
+}
+
+#[test]
+fn mcd_18_comm_early_yield_proportional_and_signed_overshoot_debt() {
+    // Build a synthetic BYO BIOS where Main runs a tight COMCMD0 write loop (`MOVE.W #$1234, $A12010;
+    // BRA.S -10`) every single instruction! Without proportional yield advance, Main would fall
+    // behind VDP scanlines and build unbounded accumulator lag; without signed overshoot debt,
+    // Main & Sub would overclock by ~1-3%.
+    let mut rom = vec![0u8; MCD_BIOS_BYTES];
+    rom[0..4].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0x0000_0300u32.to_be_bytes());
+    // MOVE.W #$1234, ($00A12010).L (16 cyc); BRA.S -10 (10 cyc) -> 26 cycles/iter
+    rom[0x300..0x30A]
+        .copy_from_slice(&[0x33, 0xFC, 0x12, 0x34, 0x00, 0xA1, 0x20, 0x10, 0x60, 0xF6]);
+
+    let mut machine = McdMachine::with_config(McdConfig::default().with_region(McdRegion::Us));
+    machine.mount_firmware(firmware_ids::BIOS_US, rom).unwrap();
+    // Upload a tight NOP loop on Sub 68k and release Sub!
+    machine.expansion_mut().prg_ram[0..4].copy_from_slice(&0x0000_7000u32.to_be_bytes());
+    machine.expansion_mut().prg_ram[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+    // Sub @ $0200: DIVU #1, D0 (high-cycle insn -> tests overshoot!) or NOP; BRA.S -4
+    machine.expansion_mut().prg_ram[0x200..0x204].copy_from_slice(&[0x4E, 0x71, 0x60, 0xFC]);
+    machine.expansion_mut().write_expansion8(0x00A1_2001, 0x01);
+
+    let frames = 60u32;
+    let _ = run_frames(&mut machine, frames, &[]);
+
+    // Exact expected cycles for 60 NTSC frames (262 * 3420 = 896,040 master cycles/frame):
+    // Main 68k: 60 * 896,040 / 7 = 7,680,342.8 cycles
+    // Sub 68k:  60 * 896,040 * 12,500,000 / 53,693,175 = 12,516,115.9 cycles
+    let expected_main = (u64::from(frames) * 262 * 3420) / 7;
+    let expected_sub = (u64::from(frames) * 262 * 3420 * u64::from(MCD_SUB_M68K_CLOCK_HZ))
+        / u64::from(MCD_NTSC_MASTER_CLOCK_HZ);
+    let actual_main = machine.main_m68k().total_cycles;
+    let actual_sub = machine.sub_m68k().total_cycles;
+
+    let main_err_pct =
+        ((actual_main as f64 - expected_main as f64).abs() / expected_main as f64) * 100.0;
+    let sub_err_pct =
+        ((actual_sub as f64 - expected_sub as f64).abs() / expected_sub as f64) * 100.0;
+    assert!(
+        main_err_pct < 0.25,
+        "Main 68k tight COMM loop drifted by {main_err_pct:.3}% (actual={actual_main}, expected={expected_main})"
+    );
+    assert!(
+        sub_err_pct < 0.25,
+        "Sub 68k cycles drifted by {sub_err_pct:.3}% (actual={actual_sub}, expected={expected_sub})"
+    );
+}
+
+#[test]
+fn wh_05_hot_swap_cue_manifest_preserves_wram_and_prg_ram() {
+    let mut disc1 = SyntheticMcdDisc::for_case(McdSmokeCase::UsNtscAsic2m6Button);
+    let (cue1, bin1) = disc1.to_cue_and_bin("disc1.bin");
+    let mut disc2 = SyntheticMcdDisc::for_case(McdSmokeCase::JpNtsc3Button);
+    let (cue2, bin2) = disc2.to_cue_and_bin("disc2.bin");
+
+    let mut machine = McdMachine::new();
+    machine.mount_cue_track("disc1.bin", bin1);
+    machine.load_cue_manifest(&cue1).unwrap();
+    let fp1 = machine.media_fingerprint();
+    let _ = run_frames(&mut machine, 10, &[]);
+
+    // Plant live RAM sentinels in both Main WRAM and Sub PRG-RAM
+    machine.md_bus_mut().wram[0x4000] = 0xA5;
+    machine.expansion_mut().prg_ram[0x70000] = 0x5A;
+
+    // Hot-swap via staged `.cue` + `.bin` (`WH-05`)!
+    machine.mount_cue_track("disc2.bin", bin2);
+    machine.swap_cue_manifest(&cue2).unwrap();
+
+    assert_ne!(
+        machine.media_fingerprint(),
+        fp1,
+        "swap_cue_manifest must mount the new disc"
+    );
+    assert_eq!(
+        machine.md_bus().wram[0x4000],
+        0xA5,
+        "swap_cue_manifest must preserve Main 68k WRAM"
+    );
+    assert_eq!(
+        machine.expansion().prg_ram[0x70000],
+        0x5A,
+        "swap_cue_manifest must preserve Sub 68k PRG-RAM"
+    );
 }

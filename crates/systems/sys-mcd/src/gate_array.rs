@@ -54,8 +54,10 @@ pub struct McdGateArray {
     // ---- Shared Word RAM `2M` / `1M` Arbitration (`$A12002` / `$FF8002`) ----
     /// `false` = `2M` Mode (single `256 KiB` bank), `true` = `1M` Mode (dual `128 KiB` banks).
     pub word_ram_1m: bool,
+    /// Pending `1M -> 2M` switch requested by Sub (`MODE=0, RET=0`) awaiting Main `DMNA=1`.
+    pub pending_2m_switch: bool,
     /// `DMNA` bit: in `2M` mode `true` means Main handed Word RAM to Sub; in `1M` mode `true`
-    /// indicates a bank swap request is latched.
+    /// indicates a bank swap or `1M -> 2M` switch request is latched.
     pub dmna: bool,
     /// `RET` bit:
     /// - In `2M` mode: `true` = Main owns all `256 KiB`, `false` = Sub owns all `256 KiB`.
@@ -108,15 +110,16 @@ impl McdGateArray {
         Self {
             sub_reset_released: false,
             sub_bus_req: true,
-            sub_reset_strobe: false,
+            sub_reset_strobe: true,
             led_ctrl: 0,
             prg_wp: 0,
             prg_bank: 0,
             word_ram_1m: false,
+            pending_2m_switch: false,
             dmna: false,
             ret: true, // Power-on default: 2M mode owned by Main 68k (`RET = 1`)
             priority_mode: PriorityMode::Off,
-            hint_vector: 0x0000,
+            hint_vector: 0xFFFF,
             com_flag_main: 0,
             com_flag_sub: 0,
             com_cmd: [0; 8],
@@ -208,7 +211,8 @@ impl McdGateArray {
 
     /// Writes Main `$A12000` (even byte = `IFL2`, odd byte = `SBRQ` / `SRES`).
     pub fn write_main_ctrl_hi(&mut self, val: u8) {
-        if (val & 0x01) != 0 {
+        // Real hardware gates `IFL2` on `IEN2` (`$FF8033` bit 2): ignored when `IEN2 == 0`.
+        if (val & 0x01) != 0 && (self.irq_mask & sub_irq::MDINT) != 0 {
             self.raise_sub_irq(sub_irq::MDINT);
             self.comm_yield_hint = true;
         }
@@ -217,7 +221,8 @@ impl McdGateArray {
     pub fn write_main_ctrl_lo(&mut self, val: u8) {
         let next_sres = (val & 0x01) != 0;
         let next_sbrq = (val & 0x02) != 0;
-        if next_sres && !self.sub_reset_released {
+        // Latch Sub 68k reset strobe whenever `!SRES` (executed only once `SRES=1 && SBRQ=0`).
+        if !next_sres || !self.sub_reset_released {
             self.sub_reset_strobe = true;
         }
         self.sub_reset_released = next_sres;
@@ -250,6 +255,12 @@ impl McdGateArray {
                 // 2M Mode: Main writing `DMNA = 1` transfers Word RAM ownership to Sub 68k!
                 self.dmna = true;
                 self.ret = false;
+            } else if self.pending_2m_switch {
+                // Complete pending `1M -> 2M` switch requested by Sub (`MODE=0, RET=0`)!
+                self.word_ram_1m = false;
+                self.pending_2m_switch = false;
+                self.ret = false;
+                self.dmna = true;
             } else {
                 // 1M Mode: Main writing `DMNA = 1` latches bank-swap request for Sub 68k.
                 self.dmna = true;
@@ -285,15 +296,23 @@ impl McdGateArray {
         let req_ret = (val & 0x01) != 0;
 
         if next_1m != self.word_ram_1m {
-            self.word_ram_1m = next_1m;
             if next_1m {
                 // Entering 1M Mode: Sub selects bank via `RET`; clear pending `DMNA`.
+                self.word_ram_1m = true;
+                self.pending_2m_switch = false;
                 self.ret = req_ret;
                 self.dmna = false;
+            } else if req_ret {
+                // Returning to 2M Mode with `RET = 1`: immediately gives full 2M Word RAM to Main.
+                self.word_ram_1m = false;
+                self.pending_2m_switch = false;
+                self.ret = true;
+                self.dmna = false;
             } else {
-                // Returning to 2M Mode: `RET = 1` gives Word RAM to Main, `0` keeps with Sub.
-                self.ret = req_ret;
-                self.dmna = !req_ret;
+                // Returning to 2M Mode with `RET = 0`: stay in 1M mode and set `DMNA = 1` until
+                // Main relinquishes its 1M bank by writing `DMNA = 1` to `$A12003`.
+                self.pending_2m_switch = true;
+                self.dmna = true;
             }
         } else if !self.word_ram_1m {
             // 2M Mode: Sub writing `RET = 1` returns Word RAM to Main 68k (`DMNA = 0`).
@@ -302,7 +321,9 @@ impl McdGateArray {
                 self.dmna = false;
             }
         } else {
-            // 1M Mode: Sub toggles/sets `RET` to atomically swap Bank 0 <-> Bank 1 between CPUs!
+            // 1M Mode: Sub stays in 1M (canceling any pending 2M request); changing `RET`
+            // atomically swaps Bank 0 <-> Bank 1 between CPUs and clears `DMNA`.
+            self.pending_2m_switch = false;
             if req_ret != self.ret {
                 self.ret = req_ret;
                 self.dmna = false;
@@ -316,9 +337,10 @@ impl McdGateArray {
         self.timer_counter = val;
     }
 
-    /// Writes `$FF8032` / `$FF8033` (`IRQ_MASK` bits `6..1`).
+    /// Writes `$FF8032` / `$FF8033` (`IRQ_MASK` bits `6..1`), clearing disabled pending bits.
     pub fn write_irq_mask(&mut self, val: u8) {
         self.irq_mask = val & sub_irq::ALL_MASK;
+        self.irq_pending &= self.irq_mask;
     }
 
     /// Asserts a Sub-CPU IRQ bit (`sub_irq::*`).
@@ -370,15 +392,12 @@ impl McdGateArray {
             self.stopwatch = (self.stopwatch.wrapping_add(1)) & 0x0FFF;
 
             if self.timer_reload != 0 {
+                // Real hardware fires `INT3` on `0 -> reload` underflow (`(N + 1) * 384` Sub cycles).
                 if self.timer_counter == 0 {
                     self.timer_counter = self.timer_reload;
                     self.raise_sub_irq(sub_irq::TIMER);
                 } else {
                     self.timer_counter -= 1;
-                    if self.timer_counter == 0 {
-                        self.timer_counter = self.timer_reload;
-                        self.raise_sub_irq(sub_irq::TIMER);
-                    }
                 }
             }
         }
