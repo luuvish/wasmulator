@@ -941,7 +941,11 @@ fn run_single_step_vector_json(json_text: &str, decimal_mode: bool, max_cases: u
         let fin = case.field("final");
         let expected_cycles = case.field("cycles").as_arr();
 
-        let mut cpu = Cpu6502::new(Cpu6502Config { decimal_mode });
+        let mut cpu = Cpu6502::new(if decimal_mode {
+            Cpu6502Config::mos_6502()
+        } else {
+            Cpu6502Config::ricoh_2a03()
+        });
         cpu.pc = init.field("pc").as_u16();
         cpu.sp = init.field("s").as_u8();
         cpu.a = init.field("a").as_u8();

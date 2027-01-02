@@ -10,8 +10,10 @@
 //! (`NgpCheatDecoder`), Nintendo Virtual Boy (`VbCheatDecoder`), IBM PC / MS-DOS
 //! (`DosCheatDecoder`), Fujitsu FM Towns (`FmTownsCheatDecoder`), Sega Mega-CD / Sega CD
 //! (`McdActionReplayDecoder`), Commodore 64 (`C64CheatDecoder`), Commodore Amiga
-//! (`AmigaCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory cheats, CoW
-//! Fastmem ROM patch coordinator, per-frame RAM applicator, and interactive RAM Searcher.
+//! (`AmigaCheatDecoder`), ColecoVision (`ColecoCheatDecoder`), Atari 2600 / 7800
+//! (`AtariCheatDecoder`), Atari Lynx (`LynxCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw
+//! RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
+//! interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -6475,6 +6477,10 @@ pub use p19::*;
 mod p20;
 pub use p20::*;
 
+#[path = "cheat_p21.rs"]
+mod p21;
+pub use p21::*;
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -7278,6 +7284,18 @@ impl CheatEngine {
             return AmigaCheatDecoder.decode(trimmed);
         }
 
+        if system == SystemId::Coleco {
+            return ColecoCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Atari {
+            return AtariCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Lynx {
+            return LynxCheatDecoder.decode(trimmed);
+        }
+
         if system == SystemId::Sega32x {
             if trimmed.contains(':')
                 || MdParDecoder::looks_like_md_par(trimmed)
@@ -7371,6 +7389,9 @@ impl CheatEngine {
             SystemId::FmTowns => FmTownsCheatDecoder.decode(trimmed),
             SystemId::C64 => C64CheatDecoder.decode(trimmed),
             SystemId::Amiga => AmigaCheatDecoder.decode(trimmed),
+            SystemId::Coleco => ColecoCheatDecoder.decode(trimmed),
+            SystemId::Atari => AtariCheatDecoder.decode(trimmed),
+            SystemId::Lynx => LynxCheatDecoder.decode(trimmed),
             SystemId::Sega32x => Sega32xActionReplayDecoder.decode(trimmed),
             SystemId::Mcd => McdActionReplayDecoder.decode(trimmed),
             SystemId::Pce => {

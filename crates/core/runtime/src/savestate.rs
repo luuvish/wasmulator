@@ -407,6 +407,7 @@ mod tests {
         // SystemId::Dc = 16, SystemId::Saturn = 17, SystemId::NeoGeo = 18, SystemId::Cps = 19,
         // SystemId::Ws = 20, SystemId::Ngp = 21, SystemId::Vb = 22, SystemId::Dos = 23,
         // SystemId::FmTowns = 24, SystemId::C64 = 25, SystemId::Amiga = 26,
+        // SystemId::Coleco = 27, SystemId::Atari = 28, SystemId::Lynx = 29,
         // SystemId::Sega32x = 30, and SystemId::Mcd = 31 are active in
         // WMLT headers.
         for (raw_id, expected) in [
@@ -427,6 +428,9 @@ mod tests {
             (24u16, SystemId::FmTowns),
             (25u16, SystemId::C64),
             (26u16, SystemId::Amiga),
+            (27u16, SystemId::Coleco),
+            (28u16, SystemId::Atari),
+            (29u16, SystemId::Lynx),
             (30u16, SystemId::Sega32x),
             (31u16, SystemId::Mcd),
         ] {
@@ -438,8 +442,8 @@ mod tests {
             );
         }
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = encoded.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -528,8 +532,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -604,8 +608,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -672,8 +676,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -759,8 +763,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -826,8 +830,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -895,8 +899,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -984,8 +988,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1079,8 +1083,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1160,8 +1164,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1249,8 +1253,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1330,8 +1334,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1421,8 +1425,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1513,8 +1517,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1616,8 +1620,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1714,8 +1718,8 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1813,8 +1817,274 @@ mod tests {
             }
         );
 
-        // Reserved discriminants (`27..=29`, `32..=35`) remain rejected as UnknownSystemId.
-        for reserved in [27u16, 29, 32, 35] {
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
+            let mut raw = compressed.clone();
+            raw[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&raw).unwrap_err(),
+                SaveStateError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmlt_round_trip_for_coleco_and_rejects_reserved_system_ids() {
+        let mut writer = SaveStateWriter::new(SystemId::Coleco, 1);
+        let sgm_ram = vec![0x27u8; 32 * 1024];
+        let vram = vec![0x99u8; 16 * 1024];
+        writer
+            .write_section_bytes("CPU_Z80", 1, &[0x00, 0x80, 0xFF, 0x73])
+            .unwrap();
+        writer
+            .write_section_bytes("TMS9918A", 1, &[0x02, 0xE0, 0x06, 0x80])
+            .unwrap();
+        writer.write_section_bytes("VRAM", 1, &vram).unwrap();
+        writer.write_section_bytes("SGM_RAM", 1, &sgm_ram).unwrap();
+        writer
+            .write_section_bytes("SN76489_AY", 1, &[0x9F, 0xBF, 0xDF, 0xFF])
+            .unwrap();
+
+        let fp = [0x27u8; 32];
+        let compressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        let uncompressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: false,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+        // Wire discriminant 27 (LE) stored at header offset 8..10.
+        assert_eq!(u16::from_le_bytes([compressed[8], compressed[9]]), 27);
+
+        let (hdr, reader) = decode_wmlt(
+            &compressed,
+            Some(SystemId::Coleco),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(hdr.is_compressed());
+        assert_eq!(hdr.system_id, SystemId::Coleco);
+        assert_eq!(reader.read_section_bytes("VRAM").unwrap().1, &vram[..]);
+        assert_eq!(
+            reader.read_section_bytes("SGM_RAM").unwrap().1,
+            &sgm_ram[..]
+        );
+
+        let (hdr_raw, reader_raw) = decode_wmlt(
+            &uncompressed,
+            Some(SystemId::Coleco),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(!hdr_raw.is_compressed());
+        assert_eq!(hdr_raw.system_id, SystemId::Coleco);
+        assert_eq!(
+            reader_raw.read_section_bytes("TMS9918A").unwrap().1,
+            &[0x02, 0xE0, 0x06, 0x80]
+        );
+
+        // Cross-system mismatch rejected cleanly.
+        assert_eq!(
+            decode_wmlt(&compressed, Some(SystemId::Atari), None, None).unwrap_err(),
+            SaveStateError::SystemMismatch {
+                expected: SystemId::Atari,
+                actual: SystemId::Coleco,
+            }
+        );
+
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
+            let mut raw = compressed.clone();
+            raw[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&raw).unwrap_err(),
+                SaveStateError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmlt_round_trip_for_atari_and_rejects_reserved_system_ids() {
+        let mut writer = SaveStateWriter::new(SystemId::Atari, 1);
+        let work_ram = vec![0x78u8; 4 * 1024];
+        let exram = vec![0x26u8; 16 * 1024];
+        writer
+            .write_section_bytes("CPU_6502", 1, &[0x00, 0xF0, 0xFD, 0x24])
+            .unwrap();
+        writer
+            .write_section_bytes("TIA_RIOT", 1, &[0x00, 0x02, 0x80, 0xFF])
+            .unwrap();
+        writer
+            .write_section_bytes("MARIA_POKEY", 1, &[0x40, 0x20, 0x00, 0x0F])
+            .unwrap();
+        writer
+            .write_section_bytes("WORK_RAM", 1, &work_ram)
+            .unwrap();
+        writer.write_section_bytes("EXRAM", 1, &exram).unwrap();
+
+        let fp = [0x28u8; 32];
+        let compressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        let uncompressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: false,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+        // Wire discriminant 28 (LE) stored at header offset 8..10.
+        assert_eq!(u16::from_le_bytes([compressed[8], compressed[9]]), 28);
+
+        let (hdr, reader) = decode_wmlt(
+            &compressed,
+            Some(SystemId::Atari),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(hdr.is_compressed());
+        assert_eq!(hdr.system_id, SystemId::Atari);
+        assert_eq!(
+            reader.read_section_bytes("WORK_RAM").unwrap().1,
+            &work_ram[..]
+        );
+        assert_eq!(reader.read_section_bytes("EXRAM").unwrap().1, &exram[..]);
+
+        let (hdr_raw, reader_raw) = decode_wmlt(
+            &uncompressed,
+            Some(SystemId::Atari),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(!hdr_raw.is_compressed());
+        assert_eq!(hdr_raw.system_id, SystemId::Atari);
+        assert_eq!(
+            reader_raw.read_section_bytes("MARIA_POKEY").unwrap().1,
+            &[0x40, 0x20, 0x00, 0x0F]
+        );
+
+        // Cross-system mismatch rejected cleanly.
+        assert_eq!(
+            decode_wmlt(&compressed, Some(SystemId::Lynx), None, None).unwrap_err(),
+            SaveStateError::SystemMismatch {
+                expected: SystemId::Lynx,
+                actual: SystemId::Atari,
+            }
+        );
+
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
+            let mut raw = compressed.clone();
+            raw[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmltHeader::from_bytes(&raw).unwrap_err(),
+                SaveStateError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmlt_round_trip_for_lynx_and_rejects_reserved_system_ids() {
+        let mut writer = SaveStateWriter::new(SystemId::Lynx, 1);
+        let main_ram = vec![0x65u8; 64 * 1024];
+        writer
+            .write_section_bytes("CPU_65SC02", 1, &[0x00, 0x02, 0xFF, 0x24])
+            .unwrap();
+        writer
+            .write_section_bytes("MAIN_RAM", 1, &main_ram)
+            .unwrap();
+        writer
+            .write_section_bytes("SUZY", 1, &[0x01, 0x00, 0xFC, 0x90])
+            .unwrap();
+        writer
+            .write_section_bytes("MIKEY", 1, &[0x9E, 0xFD, 0x0F, 0xFF])
+            .unwrap();
+
+        let fp = [0x29u8; 32];
+        let compressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: true,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        let uncompressed = encode_wmlt(
+            &writer,
+            WmltOptions {
+                compress: false,
+                media_fingerprint: fp,
+            },
+        )
+        .unwrap();
+        assert!(compressed.len() < uncompressed.len());
+        // Wire discriminant 29 (LE) stored at header offset 8..10.
+        assert_eq!(u16::from_le_bytes([compressed[8], compressed[9]]), 29);
+
+        let (hdr, reader) = decode_wmlt(
+            &compressed,
+            Some(SystemId::Lynx),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(hdr.is_compressed());
+        assert_eq!(hdr.system_id, SystemId::Lynx);
+        assert_eq!(
+            reader.read_section_bytes("MAIN_RAM").unwrap().1,
+            &main_ram[..]
+        );
+        assert_eq!(
+            reader.read_section_bytes("SUZY").unwrap().1,
+            &[0x01, 0x00, 0xFC, 0x90]
+        );
+
+        let (hdr_raw, reader_raw) = decode_wmlt(
+            &uncompressed,
+            Some(SystemId::Lynx),
+            Some((1, SchemaPolicy::StrictExact)),
+            Some(fp),
+        )
+        .unwrap();
+        assert!(!hdr_raw.is_compressed());
+        assert_eq!(hdr_raw.system_id, SystemId::Lynx);
+        assert_eq!(
+            reader_raw.read_section_bytes("MIKEY").unwrap().1,
+            &[0x9E, 0xFD, 0x0F, 0xFF]
+        );
+
+        // Cross-system mismatch rejected cleanly.
+        assert_eq!(
+            decode_wmlt(&compressed, Some(SystemId::Coleco), None, None).unwrap_err(),
+            SaveStateError::SystemMismatch {
+                expected: SystemId::Coleco,
+                actual: SystemId::Lynx,
+            }
+        );
+
+        // Reserved discriminants (`32..=35`) remain rejected as UnknownSystemId.
+        for reserved in [32u16, 33, 34, 35] {
             let mut raw = compressed.clone();
             raw[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

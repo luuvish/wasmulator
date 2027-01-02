@@ -20,11 +20,11 @@ use crate::storage::StorageError;
 /// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`),
 /// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`),
 /// `23 = Dos`, `24 = FmTowns` & `31 = Mcd` activate Phase 19 (`sys-dos`, `sys-fmtowns`, and
-/// independent `sys-mcd`), and `25 = C64` & `26 = Amiga` activate Phase 20 (`sys-c64` and
-/// `sys-amiga`).
-/// Discriminants `1..=26, 30, 31` are active; `27..=29` and `32..=35` remain permanently reserved
-/// in `docs/PLAN.md` to preserve `.wstate` / `.wmov` wire compatibility and are activated as
-/// future phases open.
+/// independent `sys-mcd`), `25 = C64` & `26 = Amiga` activate Phase 20 (`sys-c64` and
+/// `sys-amiga`), and `27 = Coleco`, `28 = Atari` & `29 = Lynx` activate Phase 21 (`sys-coleco`,
+/// `sys-atari`, and `sys-lynx`).
+/// Discriminants `1..=31` are active; `32..=35` remain permanently reserved in `docs/PLAN.md` to
+/// preserve `.wstate` / `.wmov` wire compatibility and are activated as Wave 3 phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -54,6 +54,9 @@ pub enum SystemId {
     FmTowns = 24,
     C64 = 25,
     Amiga = 26,
+    Coleco = 27,
+    Atari = 28,
+    Lynx = 29,
     Sega32x = 30,
     Mcd = 31,
 }
@@ -89,6 +92,9 @@ impl SystemId {
             24 => Some(Self::FmTowns),
             25 => Some(Self::C64),
             26 => Some(Self::Amiga),
+            27 => Some(Self::Coleco),
+            28 => Some(Self::Atari),
+            29 => Some(Self::Lynx),
             30 => Some(Self::Sega32x),
             31 => Some(Self::Mcd),
             _ => None,
@@ -125,12 +131,15 @@ impl SystemId {
             Self::FmTowns => "fmtowns",
             Self::C64 => "c64",
             Self::Amiga => "amiga",
+            Self::Coleco => "coleco",
+            Self::Atari => "atari",
+            Self::Lynx => "lynx",
             Self::Sega32x => "32x",
             Self::Mcd => "mcd",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"dos"` / `"msdos"` / `"ms-dos"` / `"pc"`, `"fmtowns"` / `"fm-towns"` / `"towns"`, `"c64"` / `"commodore64"` / `"commodore-64"`, `"amiga"` / `"amiga500"` / `"a500"` / `"amiga1200"` / `"a1200"`, `"32x"` / `"sega32x"` / `"sega-32x"`, `"mcd"` / `"megacd"` / `"mega-cd"` / `"segacd"` / `"sega-cd"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"dos"` / `"msdos"` / `"ms-dos"` / `"pc"`, `"fmtowns"` / `"fm-towns"` / `"towns"`, `"c64"` / `"commodore64"` / `"commodore-64"`, `"amiga"` / `"amiga500"` / `"a500"` / `"amiga1200"` / `"a1200"`, `"coleco"` / `"colecovision"` / `"coleco-vision"`, `"atari"` / `"atari2600"` / `"atari-2600"` / `"2600"` / `"vcs"` / `"atari7800"` / `"atari-7800"` / `"7800"` / `"prosystem"`, `"lynx"` / `"atarilynx"` / `"atari-lynx"`, `"32x"` / `"sega32x"` / `"sega-32x"`, `"mcd"` / `"megacd"` / `"mega-cd"` / `"segacd"` / `"sega-cd"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -216,6 +225,27 @@ impl SystemId {
             || slug.eq_ignore_ascii_case("a1200")
         {
             Some(Self::Amiga)
+        } else if slug.eq_ignore_ascii_case("coleco")
+            || slug.eq_ignore_ascii_case("colecovision")
+            || slug.eq_ignore_ascii_case("coleco-vision")
+        {
+            Some(Self::Coleco)
+        } else if slug.eq_ignore_ascii_case("atari")
+            || slug.eq_ignore_ascii_case("atari2600")
+            || slug.eq_ignore_ascii_case("atari-2600")
+            || slug.eq_ignore_ascii_case("2600")
+            || slug.eq_ignore_ascii_case("vcs")
+            || slug.eq_ignore_ascii_case("atari7800")
+            || slug.eq_ignore_ascii_case("atari-7800")
+            || slug.eq_ignore_ascii_case("7800")
+            || slug.eq_ignore_ascii_case("prosystem")
+        {
+            Some(Self::Atari)
+        } else if slug.eq_ignore_ascii_case("lynx")
+            || slug.eq_ignore_ascii_case("atarilynx")
+            || slug.eq_ignore_ascii_case("atari-lynx")
+        {
+            Some(Self::Lynx)
         } else if slug.eq_ignore_ascii_case("32x")
             || slug.eq_ignore_ascii_case("sega32x")
             || slug.eq_ignore_ascii_case("sega-32x")
@@ -569,6 +599,15 @@ mod tests {
             (26, "amiga", SystemId::Amiga),
             (26, "AMIGA", SystemId::Amiga),
             (26, "Amiga", SystemId::Amiga),
+            (27, "coleco", SystemId::Coleco),
+            (27, "COLECO", SystemId::Coleco),
+            (27, "Coleco", SystemId::Coleco),
+            (28, "atari", SystemId::Atari),
+            (28, "ATARI", SystemId::Atari),
+            (28, "Atari", SystemId::Atari),
+            (29, "lynx", SystemId::Lynx),
+            (29, "LYNX", SystemId::Lynx),
+            (29, "Lynx", SystemId::Lynx),
             (30, "32x", SystemId::Sega32x),
             (30, "32X", SystemId::Sega32x),
             (31, "mcd", SystemId::Mcd),
@@ -668,6 +707,51 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Amiga));
         }
         assert_eq!(SystemId::Amiga.as_str(), "amiga");
+        // ColecoVision slug aliases resolve cleanly to canonical `"coleco"`.
+        for alias in [
+            "colecovision",
+            "ColecoVision",
+            "COLECOVISION",
+            "coleco-vision",
+            "COLECO-VISION",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Coleco));
+        }
+        assert_eq!(SystemId::Coleco.as_str(), "coleco");
+        // Atari 2600 / 7800 slug aliases resolve cleanly to canonical `"atari"`.
+        for alias in [
+            "atari2600",
+            "Atari2600",
+            "ATARI2600",
+            "atari-2600",
+            "ATARI-2600",
+            "2600",
+            "vcs",
+            "VCS",
+            "atari7800",
+            "Atari7800",
+            "ATARI7800",
+            "atari-7800",
+            "ATARI-7800",
+            "7800",
+            "prosystem",
+            "ProSystem",
+            "PROSYSTEM",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Atari));
+        }
+        assert_eq!(SystemId::Atari.as_str(), "atari");
+        // Atari Lynx slug aliases resolve cleanly to canonical `"lynx"`.
+        for alias in [
+            "atarilynx",
+            "AtariLynx",
+            "ATARILYNX",
+            "atari-lynx",
+            "ATARI-LYNX",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Lynx));
+        }
+        assert_eq!(SystemId::Lynx.as_str(), "lynx");
         // Sega 32X slug aliases resolve cleanly to canonical `"32x"`.
         for alias in ["sega32x", "SEGA32X", "Sega32x", "sega-32x", "SEGA-32X"] {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Sega32x));
@@ -681,9 +765,9 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Mcd));
         }
         assert_eq!(SystemId::Mcd.as_str(), "mcd");
-        // Reserved wire discriminants (`0`, `27..=29`, `32..=35`) stay inactive until future phases open.
+        // Reserved wire discriminants (`0`, `32..=35`) stay inactive until Wave 3 phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in (27..=29).chain(32..=35) {
+        for reserved in 32..=35 {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
@@ -1105,6 +1189,90 @@ mod tests {
         assert!((amiga_desc.native_fps() - 50.0).abs() < 0.001);
         assert_eq!(amiga_desc.displays[0].max_width, 640);
         assert_eq!(amiga_desc.displays[0].max_height, 512);
+
+        const COLECO_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "TMS9918A",
+            max_width: 256,
+            max_height: 192,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let coleco_desc = SystemDescriptor {
+            id: SystemId::Coleco,
+            display_name: "ColecoVision",
+            native_fps_num: 3_579_545,
+            native_fps_den: 59_736,
+            displays: COLECO_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((coleco_desc.native_fps() - 59.9227).abs() < 0.001);
+        assert_eq!(coleco_desc.displays[0].max_width, 256);
+        assert_eq!(coleco_desc.displays[0].max_height, 192);
+
+        const ATARI_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "TIA / MARIA",
+            max_width: 320,
+            max_height: 240,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let atari_desc = SystemDescriptor {
+            id: SystemId::Atari,
+            display_name: "Atari 2600 / 7800",
+            native_fps_num: 5994,
+            native_fps_den: 100,
+            displays: ATARI_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((atari_desc.native_fps() - 59.94).abs() < 0.001);
+        assert_eq!(atari_desc.displays[0].max_width, 320);
+        assert_eq!(atari_desc.displays[0].max_height, 240);
+
+        const LYNX_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "Mikey LCD",
+            max_width: 160,
+            max_height: 102,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 80,
+            aspect_den: 51,
+            touch_capable: false,
+        }];
+        let lynx_desc = SystemDescriptor {
+            id: SystemId::Lynx,
+            display_name: "Atari Lynx",
+            native_fps_num: 60,
+            native_fps_den: 1,
+            displays: LYNX_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((lynx_desc.native_fps() - 60.0).abs() < 0.001);
+        assert_eq!(lynx_desc.displays[0].max_width, 160);
+        assert_eq!(lynx_desc.displays[0].max_height, 102);
     }
 
     #[test]

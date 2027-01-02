@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Clean-room MOS 6502 and Ricoh 2A03 CPU implementation.
+//! Clean-room MOS 6502, Ricoh 2A03, MOS 6510, MOS 6507, Atari 6502C ("SALLY"),
+//! and WDC 65SC02 CMOS CPU implementation.
 //!
 //! Designed for zero dynamic dispatch and zero heap allocation in hot loops:
 //! callers implement [`Bus6502`] on their system bus and invoke [`Cpu6502::step`]
@@ -13,10 +14,13 @@ extern crate alloc;
 
 pub mod disasm;
 mod exec;
+mod exec_65sc02;
 pub mod opcodes;
 
-pub use disasm::{disassemble_at, DisassembledInstruction};
-pub use opcodes::{AddressingMode, OpcodeInfo, OPCODE_TABLE};
+pub use disasm::{disassemble_at, disassemble_at_variant, DisassembledInstruction};
+pub use opcodes::{
+    opcode_table_for, AddressingMode, OpcodeInfo, OPCODE_TABLE, OPCODE_TABLE_65SC02,
+};
 
 /// Processor status (`P`) flag bit masks (`NV-BDIZC`).
 pub mod flags {
@@ -48,15 +52,76 @@ pub mod vectors {
     pub const IRQ: u16 = 0xFFFE;
 }
 
+/// Hardware silicon variant emulated by [`Cpu6502`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Cpu6502Variant {
+    /// Standard NMOS 6502 / Ricoh 2A03 / MOS 6510 (16-bit bus, NMOS undocumented opcodes,
+    /// indirect JMP page-wrap bug, NMOS decimal flags, `RDY` stalls reads only).
+    #[default]
+    Nmos6502 = 0,
+    /// Atari 2600 MOS 6507 (28-pin NMOS 6502: 13-bit `$0000..=$1FFF` address bus masking,
+    /// no external `IRQ`/`NMI` hardware pins, `RDY` stalls reads for TIA `WSYNC`).
+    Mos6507 = 1,
+    /// Atari 7800 Atari 6502C "SALLY" (NMOS 6502 with hardware `HALT` bus-stealing DMA hook
+    /// via [`Bus6502::halt_low`] / [`Bus6502::on_halt_cycle`], completing in-flight writes
+    /// before relinquishing the bus to MARIA on the next read cycle).
+    Sally6502C = 2,
+    /// WDC 65C02 / 65SC02 CMOS core (Atari Lynx Mikey): full CMOS instruction set (`BRA`,
+    /// `PHX/PHY/PLX/PLY`, `STZ`, `TRB/TSB`, `(zp)`, `INC A`/`DEC A`, `JMP (abs,X)`,
+    /// `BIT #imm`/`zp,X`/`abs,X`, `RMB0-7`/`SMB0-7`/`BBR0-7`/`BBS0-7`, `WAI`/`STP`), fixed
+    /// `JMP ($xxFF)` page boundary (+1 cycle), CMOS decimal mode (`D` cleared on reset/BRK/
+    /// IRQ/NMI, +1 cycle and valid `N`/`Z`/`V`/`C` on `ADC`/`SBC`), CMOS RMW dummy-read cycles,
+    /// exact CMOS NOP lengths/cycles, and `RDY`/`HALT` stalling both read and write cycles.
+    Wdc65SC02 = 3,
+}
+
+impl Cpu6502Variant {
+    /// Convert a serialized discriminant byte back into a [`Cpu6502Variant`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Nmos6502),
+            1 => Some(Self::Mos6507),
+            2 => Some(Self::Sally6502C),
+            3 => Some(Self::Wdc65SC02),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for CMOS 65C02/65SC02 silicon.
+    #[inline]
+    pub const fn is_cmos(self) -> bool {
+        matches!(self, Self::Wdc65SC02)
+    }
+
+    /// Default external address bus mask for this silicon variant.
+    #[inline]
+    pub const fn default_address_mask(self) -> u16 {
+        match self {
+            Self::Mos6507 => 0x1FFF,
+            Self::Nmos6502 | Self::Sally6502C | Self::Wdc65SC02 => 0xFFFF,
+        }
+    }
+
+    /// Whether external hardware `IRQ`/`NMI` pins are bonded on this silicon variant.
+    #[inline]
+    pub const fn default_interrupts_enabled(self) -> bool {
+        !matches!(self, Self::Mos6507)
+    }
+}
+
 /// Static-dispatch 6502 memory bus interface.
 ///
 /// Implementing this trait directly on a concrete system bus eliminates virtual
 /// calls and lets the compiler inline fastmem lookups into [`Cpu6502::step`].
 pub trait Bus6502 {
-    /// Read one byte from the 16-bit address space (may trigger MMIO side effects).
+    /// Read one byte from the address space (masked by `Cpu6502::address_mask`, e.g., 13-bit
+    /// `0x1FFF` on MOS 6507; may trigger MMIO side effects).
     fn read(&mut self, addr: u16) -> u8;
 
-    /// Write one byte to the 16-bit address space.
+    /// Write one byte to the address space (masked by `Cpu6502::address_mask`).
     fn write(&mut self, addr: u16, val: u8);
 
     /// Side-effect-free memory read used by disassemblers, debuggers, and tracing.
@@ -71,55 +136,141 @@ pub trait Bus6502 {
     }
 
     /// Optional per-cycle bus tick invoked once at the start of every CPU clock cycle
-    /// (including `RDY`-stalled read cycles, `RESET`, and `JAM` idle cycles).
+    /// (including `RDY`/`HALT`-stalled cycles, `RESET`, `WAI`, `STP`, and `JAM` idle cycles).
     ///
     /// Default no-op: compiles away with zero overhead on buses that advance peripherals
     /// inside `read`/`write` (such as `sys-nes`), while letting cycle-exact systems like
-    /// Commodore 64 (`sys-c64`) advance VIC-II, CIA 6526, and SID on every CPU cycle.
+    /// Commodore 64 (`sys-c64`), Atari 2600/7800 (`sys-atari`), and Atari Lynx (`sys-lynx`)
+    /// advance peripherals on every CPU cycle.
     #[inline]
     fn on_cycle(&mut self) {}
 
     /// Optional hardware `RDY` stall input (`true` = `RDY` pulled low, e.g., C64 VIC-II
-    /// `BA` low during badlines and sprite DMA, or Atari 2600 TIA `WSYNC`).
+    /// `BA` low during badlines and sprite DMA, Atari 2600 TIA `WSYNC`, or Lynx Suzy DMA).
     ///
-    /// Per NMOS 6502 / MOS 6510 hardware, `RDY` stalls only **read** cycles (never write
-    /// cycles): while `rdy_low()` returns `true` on a read cycle, [`Cpu6502`] advances the
-    /// bus one cycle at a time via [`Bus6502::on_cycle`] without completing the read until
-    /// `rdy_low()` becomes `false`.
+    /// - On NMOS variants (`Nmos6502`, `Mos6507`, `Sally6502C`), `RDY` stalls only **read**
+    ///   cycles (never write cycles).
+    /// - On CMOS [`Cpu6502Variant::Wdc65SC02`], `RDY` stalls **both read and write** cycles
+    ///   per WDC 65C02 hardware.
     ///
     /// Default `false`: compiles completely away via static dispatch when unused.
     #[inline]
     fn rdy_low(&self) -> bool {
         false
     }
+
+    /// Optional hardware `HALT` bus-stealing DMA input (`true` = `HALT` asserted low, e.g.,
+    /// Atari 7800 MARIA DMA halting 6502C "SALLY" or Atari Lynx Suzy bus request halting Mikey).
+    ///
+    /// - On [`Cpu6502Variant::Sally6502C`], `HALT` completes any in-flight write cycle(s) and
+    ///   relinquishes the bus on the next read cycle, invoking [`Bus6502::on_halt_cycle`]
+    ///   alongside [`Bus6502::on_cycle`] for each yielded DMA cycle.
+    /// - On [`Cpu6502Variant::Wdc65SC02`], `HALT` stalls both read and write cycles, invoking
+    ///   [`Bus6502::on_halt_cycle`] alongside [`Bus6502::on_cycle`] for each yielded DMA cycle.
+    /// - Ignored on [`Cpu6502Variant::Nmos6502`] and [`Cpu6502Variant::Mos6507`].
+    ///
+    /// Default `false`: compiles completely away via static dispatch when unused.
+    #[inline]
+    fn halt_low(&self) -> bool {
+        false
+    }
+
+    /// Optional notification invoked once per bus cycle that the CPU actually yields while
+    /// [`Bus6502::halt_low`] is asserted (never invoked during in-flight SALLY write cycles).
+    ///
+    /// Lets DMA controllers such as Atari 7800 MARIA or Atari Lynx Suzy decrement their exact
+    /// remaining DMA cycle budget only once the CPU has truly released the bus.
+    #[inline]
+    fn on_halt_cycle(&mut self) {}
 }
 
-/// Configuration for selecting between standard NMOS 6502 and Ricoh 2A03 (NES).
+#[cfg(feature = "serde")]
+const fn default_address_mask_u16() -> u16 {
+    0xFFFF
+}
+
+#[cfg(feature = "serde")]
+const fn default_true() -> bool {
+    true
+}
+
+/// Configuration selecting silicon variant, decimal mode, address bus width, and interrupt pins.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cpu6502Config {
     /// Enable BCD arithmetic in `ADC`/`SBC`/`ARR`.
-    /// `true` for MOS 6502, `false` for Ricoh 2A03 (NES).
+    /// `true` for MOS 6502 / 6510 / 6507 / SALLY / 65SC02, `false` for Ricoh 2A03 (NES).
     pub decimal_mode: bool,
+    /// Silicon variant controlling ISA extensions, halt hooks, and CMOS fixes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub variant: Cpu6502Variant,
+    /// External address-bus bit mask applied to every bus access (`0xFFFF` or `0x1FFF` on 6507).
+    #[cfg_attr(feature = "serde", serde(default = "default_address_mask_u16"))]
+    pub address_mask: u16,
+    /// Whether external hardware `IRQ`/`NMI` pins are active (`false` on MOS 6507).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub interrupts_enabled: bool,
 }
 
 impl Cpu6502Config {
-    /// Configuration for the NES Ricoh 2A03 (decimal arithmetic disabled).
+    /// Configuration for the NES Ricoh 2A03 (NMOS 6502 with decimal arithmetic disabled).
     pub const fn ricoh_2a03() -> Self {
         Self {
             decimal_mode: false,
+            variant: Cpu6502Variant::Nmos6502,
+            address_mask: 0xFFFF,
+            interrupts_enabled: true,
         }
     }
 
     /// Configuration for the standard NMOS MOS 6502 (decimal arithmetic enabled).
     pub const fn mos_6502() -> Self {
-        Self { decimal_mode: true }
+        Self {
+            decimal_mode: true,
+            variant: Cpu6502Variant::Nmos6502,
+            address_mask: 0xFFFF,
+            interrupts_enabled: true,
+        }
     }
 
     /// Configuration for the Commodore 64 MOS 6510 (NMOS 6502 ISA with BCD decimal mode enabled;
     /// on-chip `$00`/`$01` I/O port and PLA banking are decoded by the system bus).
     pub const fn mos_6510() -> Self {
         Self::mos_6502()
+    }
+
+    /// Configuration for the Atari 2600 MOS 6507 (NMOS 6502 with 13-bit `$0000..=$1FFF` address
+    /// bus masking, no external `IRQ`/`NMI` pins, `RDY` read stalls for TIA `WSYNC`, and BCD
+    /// decimal mode enabled).
+    pub const fn mos_6507() -> Self {
+        Self {
+            decimal_mode: true,
+            variant: Cpu6502Variant::Mos6507,
+            address_mask: 0x1FFF,
+            interrupts_enabled: false,
+        }
+    }
+
+    /// Configuration for the Atari 7800 Atari 6502C "SALLY" (NMOS 6502 with `HALT` bus-stealing
+    /// DMA support for MARIA, 16-bit address bus, `IRQ`/`NMI`, and BCD decimal mode enabled).
+    pub const fn sally_6502c() -> Self {
+        Self {
+            decimal_mode: true,
+            variant: Cpu6502Variant::Sally6502C,
+            address_mask: 0xFFFF,
+            interrupts_enabled: true,
+        }
+    }
+
+    /// Configuration for the Atari Lynx Mikey WDC 65SC02 CMOS core (full 65C02/65SC02 ISA,
+    /// CMOS decimal mode & `JMP ($xxFF)` fixes, `WAI`/`STP`, and `RDY`/`HALT` read+write stalls).
+    pub const fn wdc_65sc02() -> Self {
+        Self {
+            decimal_mode: true,
+            variant: Cpu6502Variant::Wdc65SC02,
+            address_mask: 0xFFFF,
+            interrupts_enabled: true,
+        }
     }
 }
 
@@ -157,7 +308,7 @@ pub struct Cpu6502Trace {
     pub cycles: u64,
 }
 
-/// Clean-room MOS 6502 / Ricoh 2A03 CPU core.
+/// Clean-room MOS 6502 / Ricoh 2A03 / MOS 6510 / MOS 6507 / 6502C SALLY / WDC 65SC02 CPU core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cpu6502 {
@@ -177,6 +328,15 @@ pub struct Cpu6502 {
     pub cycles: u64,
     /// Enable BCD arithmetic in `ADC`/`SBC`/`ARR` (`false` on Ricoh 2A03).
     pub decimal_mode: bool,
+    /// Active silicon variant (`Nmos6502`, `Mos6507`, `Sally6502C`, or `Wdc65SC02`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    variant: Cpu6502Variant,
+    /// Address-bus bit mask applied to every bus read/write/peek (`0xFFFF`, or `0x1FFF` on 6507).
+    #[cfg_attr(feature = "serde", serde(default = "default_address_mask_u16"))]
+    address_mask: u16,
+    /// Whether external hardware `IRQ`/`NMI` pins are active (`false` on MOS 6507).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    interrupts_enabled: bool,
     /// Current state of the NMI input line (for rising-edge detection).
     nmi_line: bool,
     /// Latched pending NMI edge awaiting service.
@@ -186,8 +346,14 @@ pub struct Cpu6502 {
     /// Previous `I` flag sampled before `CLI`/`SEI`/`PLP` to model 6502
     /// penultimate-cycle IRQ polling latency.
     delayed_irq_i: Option<bool>,
-    /// True after executing a `JAM`/`KIL` undocumented halt opcode until reset.
+    /// True after executing an NMOS `JAM`/`KIL` undocumented halt opcode until reset.
     jammed: bool,
+    /// True while halted inside CMOS `WAI` (`$CB`) awaiting `IRQ`, `NMI`, or `RESET`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    waiting: bool,
+    /// True while halted inside CMOS `STP` (`$DB`) awaiting hardware `RESET`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    stopped: bool,
 }
 
 impl Default for Cpu6502 {
@@ -208,11 +374,16 @@ impl Cpu6502 {
             p: flags::I | flags::U,
             cycles: 0,
             decimal_mode: config.decimal_mode,
+            variant: config.variant,
+            address_mask: config.address_mask,
+            interrupts_enabled: config.interrupts_enabled,
             nmi_line: false,
             nmi_pending: false,
             irq_line: false,
             delayed_irq_i: None,
             jammed: false,
+            waiting: false,
+            stopped: false,
         }
     }
 
@@ -231,9 +402,43 @@ impl Cpu6502 {
         Self::new(Cpu6502Config::mos_6510())
     }
 
+    /// Construct an Atari 2600 MOS 6507 CPU (13-bit address bus, no external IRQ/NMI pins).
+    pub const fn new_6507() -> Self {
+        Self::new(Cpu6502Config::mos_6507())
+    }
+
+    /// Construct an Atari 7800 Atari 6502C "SALLY" CPU (NMOS 6502 + `HALT` bus-stealing DMA).
+    pub const fn new_sally() -> Self {
+        Self::new(Cpu6502Config::sally_6502c())
+    }
+
+    /// Construct an Atari Lynx Mikey WDC 65SC02 CMOS CPU.
+    pub const fn new_65sc02() -> Self {
+        Self::new(Cpu6502Config::wdc_65sc02())
+    }
+
+    /// Active silicon variant for this CPU instance.
+    #[inline]
+    pub const fn variant(&self) -> Cpu6502Variant {
+        self.variant
+    }
+
+    /// External address-bus bit mask applied to every bus access (`0xFFFF`, or `0x1FFF` on 6507).
+    #[inline]
+    pub const fn address_mask(&self) -> u16 {
+        self.address_mask
+    }
+
+    /// Returns whether external hardware `IRQ`/`NMI` pins are active (`false` on MOS 6507).
+    #[inline]
+    pub const fn interrupts_enabled(&self) -> bool {
+        self.interrupts_enabled
+    }
+
     /// Power-on initialization followed by the 7-cycle hardware RESET sequence.
     ///
-    /// Leaves `A=0, X=0, Y=0, SP=0xFD, P=0x24, cycles=7` and `PC` loaded from `$FFFC..=$FFFD`.
+    /// Leaves `A=0, X=0, Y=0, SP=0xFD, P=0x24, cycles=7` and `PC` loaded from `$FFFC..=$FFFD`
+    /// (masked by `self.address_mask`, i.e., `$1FFC..=$1FFD` on MOS 6507).
     pub fn power_on<B: Bus6502>(&mut self, bus: &mut B) {
         self.a = 0;
         self.x = 0;
@@ -246,59 +451,75 @@ impl Cpu6502 {
         self.irq_line = false;
         self.delayed_irq_i = None;
         self.jammed = false;
+        self.waiting = false;
+        self.stopped = false;
         self.reset(bus);
     }
 
     /// Execute the 7-cycle hardware RESET sequence.
     ///
-    /// Matches MOS 6502 / 2A03 reset behavior: preserves `A`, `X`, `Y`, decrements `SP`
-    /// by 3 via suppressed stack writes (dummy reads), sets `I = 1`, clears `jammed` and
-    /// any pending NMI edge, loads `PC` from `$FFFC..=$FFFD`, and adds 7 cycles.
+    /// Matches MOS 6502 / 2A03 / 6507 / SALLY / 65SC02 reset behavior: preserves `A`, `X`, `Y`,
+    /// decrements `SP` by 3 via suppressed stack writes (dummy reads), sets `I = 1`, clears `D`
+    /// on CMOS `Wdc65SC02`, clears `jammed`/`waiting`/`stopped` and any pending NMI edge, loads
+    /// `PC` from `$FFFC..=$FFFD` (masked by `address_mask`), and adds 7 cycles.
     pub fn reset<B: Bus6502>(&mut self, bus: &mut B) {
         self.jammed = false;
+        self.waiting = false;
+        self.stopped = false;
         self.nmi_pending = false;
         self.delayed_irq_i = None;
+        let mask = self.address_mask;
         // T0, T1: dummy reads at PC
         bus.on_cycle();
-        let _ = bus.read(self.pc);
+        let _ = bus.read(self.pc & mask);
         bus.on_cycle();
-        let _ = bus.read(self.pc);
+        let _ = bus.read(self.pc & mask);
         // T2, T3, T4: 3 suppressed stack pushes (reads) decrementing SP
         bus.on_cycle();
-        let _ = bus.read(0x0100 | u16::from(self.sp));
+        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
         self.sp = self.sp.wrapping_sub(1);
         bus.on_cycle();
-        let _ = bus.read(0x0100 | u16::from(self.sp));
+        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
         self.sp = self.sp.wrapping_sub(1);
         bus.on_cycle();
-        let _ = bus.read(0x0100 | u16::from(self.sp));
+        let _ = bus.read((0x0100 | u16::from(self.sp)) & mask);
         self.sp = self.sp.wrapping_sub(1);
         self.set_flag(flags::I, true);
+        if self.variant.is_cmos() {
+            self.set_flag(flags::D, false);
+        }
         self.p |= flags::U;
         // T5, T6: fetch reset vector
         bus.on_cycle();
-        let lo = bus.read(vectors::RESET);
+        let lo = bus.read(vectors::RESET & mask);
         bus.on_cycle();
-        let hi = bus.read(vectors::RESET.wrapping_add(1));
+        let hi = bus.read(vectors::RESET.wrapping_add(1) & mask);
         self.pc = u16::from_le_bytes([lo, hi]);
         self.cycles = self.cycles.wrapping_add(7);
     }
 
     /// Drive the edge-triggered NMI input line (`true` = asserted / active).
     ///
-    /// A `false -> true` transition latches a pending NMI.
+    /// A `false -> true` transition latches a pending NMI when [`Self::interrupts_enabled`] is
+    /// `true` (ignored on 28-pin MOS 6507 which has no external NMI pin).
     #[inline]
     pub fn set_nmi_line(&mut self, asserted: bool) {
+        if !self.interrupts_enabled {
+            return;
+        }
         if asserted && !self.nmi_line {
             self.nmi_pending = true;
         }
         self.nmi_line = asserted;
     }
 
-    /// Directly trigger a pending NMI edge (convenience wrapper for pulse-style callers).
+    /// Directly trigger a pending NMI edge (convenience wrapper for pulse-style callers;
+    /// ignored on MOS 6507 where [`Self::interrupts_enabled`] is `false`).
     #[inline]
     pub fn trigger_nmi(&mut self) {
-        self.nmi_pending = true;
+        if self.interrupts_enabled {
+            self.nmi_pending = true;
+        }
     }
 
     /// Query whether an NMI edge is currently latched and awaiting service.
@@ -313,10 +534,13 @@ impl Cpu6502 {
         self.nmi_line
     }
 
-    /// Drive the level-sensitive IRQ input line (`true` = asserted / active).
+    /// Drive the level-sensitive IRQ input line (`true` = asserted / active;
+    /// ignored on MOS 6507 where [`Self::interrupts_enabled`] is `false`).
     #[inline]
     pub fn set_irq_line(&mut self, asserted: bool) {
-        self.irq_line = asserted;
+        if self.interrupts_enabled {
+            self.irq_line = asserted;
+        }
     }
 
     /// Query whether the IRQ input line is currently asserted.
@@ -325,10 +549,33 @@ impl Cpu6502 {
         self.irq_line
     }
 
-    /// Query whether the CPU is halted by an undocumented `JAM`/`KIL` opcode.
+    /// Query whether the CPU is halted by an NMOS undocumented `JAM`/`KIL` opcode.
     #[inline]
     pub const fn is_jammed(&self) -> bool {
         self.jammed
+    }
+
+    /// Query whether the CPU is waiting inside a WDC 65SC02 `WAI` (`$CB`) instruction.
+    #[inline]
+    pub const fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Query whether the CPU is stopped inside a WDC 65SC02 `STP` (`$DB`) instruction.
+    #[inline]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Charge `count` bus-stolen DMA stall cycles (e.g., Atari 7800 MARIA DMA or Atari Lynx
+    /// Suzy blitter bursts accounted at an instruction boundary), advancing `self.cycles` and
+    /// ticking [`Bus6502::on_cycle`] once per stolen cycle.
+    #[inline]
+    pub fn stall_cycles<B: Bus6502>(&mut self, bus: &mut B, count: u32) {
+        for _ in 0..count {
+            bus.on_cycle();
+        }
+        self.cycles = self.cycles.wrapping_add(u64::from(count));
     }
 
     /// Return whether a specific processor status flag bit is set.
@@ -355,16 +602,18 @@ impl Cpu6502 {
 
     /// Capture a side-effect-free trace snapshot of the current instruction at `self.pc`.
     pub fn trace_snapshot<B: Bus6502>(&self, bus: &B) -> Cpu6502Trace {
-        let opcode = bus.peek(self.pc);
-        let info = &OPCODE_TABLE[usize::from(opcode)];
+        let mask = self.address_mask;
+        let opcode = bus.peek(self.pc & mask);
+        let table = opcode_table_for(self.variant);
+        let info = &table[usize::from(opcode)];
         let len = info.mode.instruction_len();
         let mut bytes = [0u8; 3];
         bytes[0] = opcode;
         if len >= 2 {
-            bytes[1] = bus.peek(self.pc.wrapping_add(1));
+            bytes[1] = bus.peek(self.pc.wrapping_add(1) & mask);
         }
         if len >= 3 {
-            bytes[2] = bus.peek(self.pc.wrapping_add(2));
+            bytes[2] = bus.peek(self.pc.wrapping_add(2) & mask);
         }
         Cpu6502Trace {
             pc: self.pc,
@@ -383,16 +632,16 @@ impl Cpu6502 {
     /// Execute one instruction (or service a pending NMI/IRQ) and return elapsed CPU cycles.
     ///
     /// This is the hot-loop execution entry point: zero dynamic dispatch, zero allocations.
-    /// Saturates at `u8::MAX` only if a bus holds `RDY` low for more than 255 cycles in a single
-    /// instruction (see [`Cpu6502::step_exact`] for exact `u32` cycle counts; `self.cycles` always
-    /// records the exact un-clamped total).
+    /// Saturates at `u8::MAX` only if a bus holds `RDY`/`HALT` low for more than 255 cycles in a
+    /// single instruction (see [`Cpu6502::step_exact`] for exact `u32` cycle counts; `self.cycles`
+    /// always records the exact un-clamped total).
     #[inline]
     pub fn step<B: Bus6502>(&mut self, bus: &mut B) -> u8 {
         self.step_internal(bus).min(u32::from(u8::MAX)) as u8
     }
 
     /// Execute one instruction (or service a pending NMI/IRQ) and return the exact elapsed CPU
-    /// cycle count as `u32` (including any `RDY` stall cycles).
+    /// cycle count as `u32` (including any `RDY`/`HALT` stall cycles).
     #[inline]
     pub fn step_exact<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
         self.step_internal(bus)
@@ -415,6 +664,11 @@ impl Cpu6502 {
     }
 
     /// Serialize CPU state into a deterministic 20-byte little-endian snapshot.
+    ///
+    /// Backward-compatible bit-for-bit with existing NES 2A03 and C64 6510 20-byte snapshots:
+    /// bytes `17..=19` and bits `5..=7` of byte `15` remain `0` for `Nmos6502` with full 16-bit
+    /// bus and interrupts enabled, while encoding `variant`, `waiting`, `stopped`,
+    /// `!interrupts_enabled`, and `address_mask ^ 0xFFFF` for 6507, SALLY, and 65SC02.
     pub fn to_bytes(&self) -> [u8; 20] {
         let mut out = [0u8; 20];
         out[0] = self.a;
@@ -443,12 +697,25 @@ impl Cpu6502 {
         if self.jammed {
             bits |= 1 << 4;
         }
+        if self.waiting {
+            bits |= 1 << 5;
+        }
+        if self.stopped {
+            bits |= 1 << 6;
+        }
+        if !self.interrupts_enabled {
+            bits |= 1 << 7;
+        }
         out[15] = bits;
         out[16] = match self.delayed_irq_i {
             None => 0,
             Some(false) => 1,
             Some(true) => 2,
         };
+        out[17] = self.variant as u8;
+        let inv_mask = (self.address_mask ^ 0xFFFF).to_le_bytes();
+        out[18] = inv_mask[0];
+        out[19] = inv_mask[1];
         out
     }
 
@@ -460,6 +727,8 @@ impl Cpu6502 {
             2 => Some(true),
             _ => None,
         };
+        let variant = Cpu6502Variant::from_u8(bytes[17]).unwrap_or(Cpu6502Variant::Nmos6502);
+        let address_mask = u16::from_le_bytes([bytes[18], bytes[19]]) ^ 0xFFFF;
         let mut cyc = [0u8; 8];
         cyc.copy_from_slice(&bytes[7..15]);
         Self {
@@ -471,10 +740,15 @@ impl Cpu6502 {
             p: bytes[6],
             cycles: u64::from_le_bytes(cyc),
             decimal_mode: (bits & (1 << 0)) != 0,
+            variant,
+            address_mask,
+            interrupts_enabled: (bits & (1 << 7)) == 0,
             nmi_line: (bits & (1 << 1)) != 0,
             nmi_pending: (bits & (1 << 2)) != 0,
             irq_line: (bits & (1 << 3)) != 0,
             jammed: (bits & (1 << 4)) != 0,
+            waiting: (bits & (1 << 5)) != 0,
+            stopped: (bits & (1 << 6)) != 0,
             delayed_irq_i,
         }
     }

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! Lightweight, side-effect-free MOS 6502 disassembler.
+//! Lightweight, side-effect-free MOS 6502 / 6507 / 6502C SALLY / WDC 65SC02 disassembler.
 
 use core::fmt;
 
 #[cfg(feature = "alloc")]
 use alloc::string::{String, ToString};
 
-use crate::opcodes::{AddressingMode, OPCODE_TABLE};
-use crate::Bus6502;
+use crate::opcodes::{opcode_table_for, AddressingMode};
+use crate::{Bus6502, Cpu6502Variant};
 
-/// Decoded single instruction produced by [`disassemble_at`].
+/// Decoded single instruction produced by [`disassemble_at`] or [`disassemble_at_variant`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DisassembledInstruction {
     /// Start address of the instruction.
@@ -20,11 +20,11 @@ pub struct DisassembledInstruction {
     pub bytes: [u8; 3],
     /// Instruction length in bytes (`1..=3`).
     pub len: u8,
-    /// Assembly mnemonic (e.g., `"LDA"`, `"LAX"`).
+    /// Assembly mnemonic (e.g., `"LDA"`, `"LAX"`, `"STZ"`, `"BBR0"`).
     pub mnemonic: &'static str,
     /// Addressing mode.
     pub mode: AddressingMode,
-    /// True for official opcodes, false for undocumented opcodes.
+    /// True for official opcodes of the decoded variant, false for undocumented opcodes / NOPs.
     pub official: bool,
 }
 
@@ -49,6 +49,16 @@ impl fmt::Display for DisassembledInstruction {
             AddressingMode::ZeroPage => write!(f, "{}{} ${:02X}", prefix, self.mnemonic, b1),
             AddressingMode::ZeroPageX => write!(f, "{}{} ${:02X},X", prefix, self.mnemonic, b1),
             AddressingMode::ZeroPageY => write!(f, "{}{} ${:02X},Y", prefix, self.mnemonic, b1),
+            AddressingMode::ZeroPageIndirect => {
+                write!(f, "{}{} (${:02X})", prefix, self.mnemonic, b1)
+            }
+            AddressingMode::ZeroPageRelative => {
+                let target = self
+                    .addr
+                    .wrapping_add(3)
+                    .wrapping_add(i16::from(b2 as i8) as u16);
+                write!(f, "{}{} ${:02X},${:04X}", prefix, self.mnemonic, b1, target)
+            }
             AddressingMode::Relative => {
                 let target = self
                     .addr
@@ -60,24 +70,39 @@ impl fmt::Display for DisassembledInstruction {
             AddressingMode::AbsoluteX => write!(f, "{}{} ${:04X},X", prefix, self.mnemonic, addr16),
             AddressingMode::AbsoluteY => write!(f, "{}{} ${:04X},Y", prefix, self.mnemonic, addr16),
             AddressingMode::Indirect => write!(f, "{}{} (${:04X})", prefix, self.mnemonic, addr16),
+            AddressingMode::AbsoluteIndexedIndirect => {
+                write!(f, "{}{} (${:04X},X)", prefix, self.mnemonic, addr16)
+            }
             AddressingMode::IndirectX => write!(f, "{}{} (${:02X},X)", prefix, self.mnemonic, b1),
             AddressingMode::IndirectY => write!(f, "{}{} (${:02X}),Y", prefix, self.mnemonic, b1),
         }
     }
 }
 
-/// Disassemble one instruction at `addr` using side-effect-free [`Bus6502::peek`].
+/// Disassemble one NMOS 6502 instruction at `addr` using side-effect-free [`Bus6502::peek`].
 pub fn disassemble_at<B: Bus6502>(bus: &B, addr: u16) -> DisassembledInstruction {
-    let opcode = bus.peek(addr);
-    let info = &OPCODE_TABLE[usize::from(opcode)];
+    disassemble_at_variant(bus, addr, Cpu6502Variant::Nmos6502)
+}
+
+/// Disassemble one instruction at `addr` for a specific [`Cpu6502Variant`] using side-effect-free
+/// [`Bus6502::peek`] (selecting NMOS vs 65SC02 opcodes and applying 13-bit address masking for
+/// [`Cpu6502Variant::Mos6507`]).
+pub fn disassemble_at_variant<B: Bus6502>(
+    bus: &B,
+    addr: u16,
+    variant: Cpu6502Variant,
+) -> DisassembledInstruction {
+    let mask = variant.default_address_mask();
+    let opcode = bus.peek(addr & mask);
+    let info = &opcode_table_for(variant)[usize::from(opcode)];
     let len = info.mode.instruction_len();
     let mut bytes = [0u8; 3];
     bytes[0] = opcode;
     if len >= 2 {
-        bytes[1] = bus.peek(addr.wrapping_add(1));
+        bytes[1] = bus.peek(addr.wrapping_add(1) & mask);
     }
     if len >= 3 {
-        bytes[2] = bus.peek(addr.wrapping_add(2));
+        bytes[2] = bus.peek(addr.wrapping_add(2) & mask);
     }
     DisassembledInstruction {
         addr,
