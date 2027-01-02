@@ -77,6 +77,6 @@ pub use factory::{
 };
 pub use storage::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,
-    probe_hdf_is_amiga, resolve_media_slot_for_path, GrowableHostSaveStorage, HostFileBlockStorage,
-    DEFAULT_HOST_LRU_BLOCKS,
+    probe_hdf_is_amiga, probe_phase21_system, resolve_media_slot_for_path, GrowableHostSaveStorage,
+    HostFileBlockStorage, COLECO_PROBE_MAX_BYTES, COLECO_PROBE_MIN_BYTES, DEFAULT_HOST_LRU_BLOCKS,
 };

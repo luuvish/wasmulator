@@ -170,6 +170,42 @@ fn coleco_autodetects_col_runs_ntsc_pal_sgm_overscan_trace_audio_save_and_byo_bi
     let img_pal = read_rgba_png(&png_pal).unwrap();
     assert_eq!((img_pal.width, img_pal.height), (288, 216));
 
+    // 3. P21HW-01: Save-before-cart `--media` ordering (`--media save.eep --media cart.col`)
+    //    persists Activision/MegaCart 24C256 EEPROM writes (`0xC7` at `0x0012`) cleanly on shutdown.
+    let mega_bytes = fs::read(&mega_col).unwrap();
+    // Place the boot bank at offset 0 of a 64 KiB image so `ColecoCartridge` auto-detects
+    // `ActivisionEeprom` with a brand-new deferred `.eep` file (no pre-existing file needed).
+    let mut act_64k = vec![0xFFu8; 64 * 1024];
+    act_64k[0..16 * 1024].copy_from_slice(&mega_bytes[7 * 16 * 1024..8 * 16 * 1024]);
+    let act_col = dir.join("activision_eeprom.col");
+    fs::write(&act_col, &act_64k).unwrap();
+    let order_eep = dir.join("order_activision.eep");
+    let rep_order = execute_run(
+        &RunArgs {
+            system: Some(String::from("coleco")),
+            media: vec![
+                order_eep.to_string_lossy().into_owned(),
+                act_col.to_string_lossy().into_owned(),
+            ],
+            coleco_bios_mode: Some(String::from("hle")),
+            frames: Some(25),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(rep_order.system, SystemId::Coleco);
+    let eep_persisted = fs::read(&order_eep).unwrap();
+    assert_eq!(
+        eep_persisted.len(),
+        32 * 1024,
+        "ColecoVision Activision 24C256 EEPROM save must persist exact 32 KiB on shutdown"
+    );
+    assert_eq!(
+        eep_persisted[0x0012], 0xC7,
+        "ColecoVision Z80 I2C EEPROM write (0xC7 at 0x0012) must persist intact"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

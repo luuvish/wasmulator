@@ -275,14 +275,13 @@ impl BlockStorage for GrowableHostSaveStorage {
         let file = self.ensure_open()?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StorageError::Io(e.to_string()))?;
-        let n = file
-            .write(data)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        if n > 0 {
-            self.len = self.len.max(offset + n as u64);
+        if !data.is_empty() {
+            file.write_all(data)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            self.len = self.len.max(offset + data.len() as u64);
             self.dirty = true;
         }
-        Ok(n)
+        Ok(data.len())
     }
 
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
@@ -346,6 +345,69 @@ pub fn probe_hdf_is_amiga(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Minimum ColecoVision cartridge size (`8 KiB`) for `$AA55`/`$55AA` header probing on `.bin`/`.rom`.
+pub const COLECO_PROBE_MIN_BYTES: u64 = 8 * 1024;
+/// Maximum ColecoVision MegaCart size (`1 MiB`) for `$AA55`/`$55AA` header probing on `.bin`/`.rom`.
+pub const COLECO_PROBE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Probes an existing `.bin` or `.rom` file for Phase 21 header signatures:
+/// - Atari 7800 `.a78` (`"ATARI7800"` at offset `1..10`)
+/// - Atari Lynx `.lnx` (`"LYNX"` at `0..4`) or BLL `.o` (`0x80 0x08 .... "BS93"`)
+/// - ColecoVision (`$AA $55` or `$55 $AA` at `0..2`) strictly within `8 KiB..=1 MiB` while
+///   excluding NES (`"NES\x1A"`), Mega Drive (`"SEGA"` at `0x100`), and Master System / Game Gear
+///   (`"TMR SEGA"` at `0x1FF0`/`0x3FF0`/`0x7FF0`).
+#[must_use]
+pub fn probe_phase21_system(path: &Path) -> Option<SystemId> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut head = [0u8; 512];
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        match f.read(&mut head[head_len..]) {
+            Ok(0) => break,
+            Ok(k) => head_len += k,
+            Err(_) => return None,
+        }
+    }
+
+    // Never hijack iNES ROMs.
+    if head_len >= 4 && &head[0..4] == b"NES\x1A" {
+        return None;
+    }
+
+    if head_len >= 10 && &head[1..10] == b"ATARI7800" {
+        return Some(SystemId::Atari);
+    }
+
+    if (head_len >= 4 && &head[0..4] == b"LYNX")
+        || (head_len >= 10 && head[0] == 0x80 && head[1] == 0x08 && &head[6..10] == b"BS93")
+    {
+        return Some(SystemId::Lynx);
+    }
+
+    if head_len >= 2
+        && ((head[0] == 0xAA && head[1] == 0x55) || (head[0] == 0x55 && head[1] == 0xAA))
+        && (COLECO_PROBE_MIN_BYTES..=COLECO_PROBE_MAX_BYTES).contains(&file_len)
+    {
+        // Exclude Mega Drive / Genesis headers ("SEGA" at $0100).
+        if head_len >= 0x104 && &head[0x100..0x104] == b"SEGA" {
+            return None;
+        }
+        // Exclude Master System / Game Gear headers ("TMR SEGA" at $7FF0 / $3FF0 / $1FF0).
+        for sms_off in [0x7FF0u64, 0x3FF0u64, 0x1FF0u64] {
+            if file_len >= sms_off + 8 && f.seek(SeekFrom::Start(sms_off)).is_ok() {
+                let mut sig = [0u8; 8];
+                if f.read_exact(&mut sig).is_ok() && &sig == b"TMR SEGA" {
+                    return None;
+                }
+            }
+        }
+        return Some(SystemId::Coleco);
+    }
+
+    None
 }
 
 /// Infers the most likely [`SystemId`] from a media file extension.
@@ -1372,6 +1434,128 @@ mod tests {
 
         // Non-existent path returns false cleanly
         assert!(!probe_hdf_is_amiga(&dir.join("missing.hdf")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growable_host_save_storage_grows_short_lynx_eeprom_without_truncation() {
+        let dir = temp_dir("lynx_eeprom_grow");
+        let eep_path = dir.join("game.eep");
+
+        // Pre-populate an existing 128 B (93C46) EEPROM file on disk.
+        let mut init_128 = vec![0xFFu8; 128];
+        init_128[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        fs::write(&eep_path, &init_128).unwrap();
+
+        // Grow to 512 B (93C66) and flush without truncation.
+        let mut store = GrowableHostSaveStorage::open_or_defer(eep_path.clone()).unwrap();
+        assert_eq!(store.len(), 128);
+        let mut payload_512 = vec![0x5Au8; 512];
+        payload_512[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        payload_512[508..512].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        assert_eq!(store.write_at(0, &payload_512).unwrap(), 512);
+        assert_eq!(store.len(), 512);
+        store.flush().unwrap();
+        assert_eq!(fs::read(&eep_path).unwrap(), payload_512);
+
+        // Grow further to 2048 B (93C86) and verify reopen round-trip.
+        let mut payload_2048 = vec![0xA5u8; 2048];
+        payload_2048[0..512].copy_from_slice(&payload_512);
+        payload_2048[2044..2048].copy_from_slice(&[0x13, 0x37, 0xC0, 0xDE]);
+        assert_eq!(store.write_at(0, &payload_2048).unwrap(), 2048);
+        assert_eq!(store.len(), 2048);
+        store.flush().unwrap();
+
+        let mut reopened = GrowableHostSaveStorage::open_or_defer(eep_path).unwrap();
+        assert_eq!(reopened.len(), 2048);
+        assert_eq!(reopened.read_all().unwrap(), payload_2048);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_phase21_system_guards_coleco_size_and_excludes_a2600_md_sms_nes() {
+        let dir = temp_dir("probe_p21");
+
+        // 4 KiB Atari 2600 `.bin` starting with TAX; EOR zp,X ($AA $55) must NOT detect as Coleco.
+        let a26_bin = dir.join("vcs_4k.bin");
+        let mut a26_data = vec![0xEAu8; 4096];
+        a26_data[0] = 0xAA;
+        a26_data[1] = 0x55;
+        fs::write(&a26_bin, &a26_data).unwrap();
+        assert_eq!(probe_phase21_system(&a26_bin), None);
+
+        // Mega Drive `.bin` with $AA $55 at 0..2 and "SEGA" at 0x100 must NOT detect as Coleco.
+        let md_bin = dir.join("genesis.bin");
+        let mut md_data = vec![0u8; 16 * 1024];
+        md_data[0] = 0xAA;
+        md_data[1] = 0x55;
+        md_data[0x100..0x104].copy_from_slice(b"SEGA");
+        fs::write(&md_bin, &md_data).unwrap();
+        assert_eq!(probe_phase21_system(&md_bin), None);
+
+        // SMS `.bin` with $55 $AA at 0..2 and "TMR SEGA" at 0x7FF0 must NOT detect as Coleco.
+        let sms_bin = dir.join("master_system.bin");
+        let mut sms_data = vec![0u8; 32 * 1024];
+        sms_data[0] = 0x55;
+        sms_data[1] = 0xAA;
+        sms_data[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+        fs::write(&sms_bin, &sms_data).unwrap();
+        assert_eq!(probe_phase21_system(&sms_bin), None);
+
+        // NES header in `.bin` must NOT detect as Phase 21.
+        let nes_bin = dir.join("ines.bin");
+        let mut nes_data = vec![0u8; 16 * 1024];
+        nes_data[0..4].copy_from_slice(b"NES\x1A");
+        fs::write(&nes_bin, &nes_data).unwrap();
+        assert_eq!(probe_phase21_system(&nes_bin), None);
+
+        // Oversized (> 1 MiB) `.bin` starting with $AA $55 (e.g. CD track) must NOT detect as Coleco.
+        let big_bin = dir.join("cd_track.bin");
+        let mut big_data = vec![0u8; 1024 * 1024 + 512];
+        big_data[0] = 0xAA;
+        big_data[1] = 0x55;
+        fs::write(&big_bin, &big_data).unwrap();
+        assert_eq!(probe_phase21_system(&big_bin), None);
+
+        // Valid 8 KiB & 32 KiB Coleco `.bin`/`.rom` ($AA55 and $55AA) detect as Coleco.
+        let col_aa55 = dir.join("coleco_8k.bin");
+        let mut c1 = vec![0u8; 8192];
+        c1[0] = 0xAA;
+        c1[1] = 0x55;
+        fs::write(&col_aa55, &c1).unwrap();
+        assert_eq!(probe_phase21_system(&col_aa55), Some(SystemId::Coleco));
+
+        let col_55aa = dir.join("coleco_32k.rom");
+        let mut c2 = vec![0u8; 32 * 1024];
+        c2[0] = 0x55;
+        c2[1] = 0xAA;
+        fs::write(&col_55aa, &c2).unwrap();
+        assert_eq!(probe_phase21_system(&col_55aa), Some(SystemId::Coleco));
+
+        // Valid Atari 7800 header in `.bin` detects as Atari.
+        let a78_bin = dir.join("prosystem.bin");
+        let mut a78 = vec![0u8; 128 + 16 * 1024];
+        a78[0] = 1;
+        a78[1..10].copy_from_slice(b"ATARI7800");
+        fs::write(&a78_bin, &a78).unwrap();
+        assert_eq!(probe_phase21_system(&a78_bin), Some(SystemId::Atari));
+
+        // Valid Lynx `.lnx` and BLL `.o` headers in `.bin` detect as Lynx.
+        let lnx_bin = dir.join("handheld.bin");
+        let mut lnx = vec![0u8; 64 + 1024];
+        lnx[0..4].copy_from_slice(b"LYNX");
+        fs::write(&lnx_bin, &lnx).unwrap();
+        assert_eq!(probe_phase21_system(&lnx_bin), Some(SystemId::Lynx));
+
+        let bll_bin = dir.join("homebrew.bin");
+        let mut bll = vec![0u8; 128];
+        bll[0] = 0x80;
+        bll[1] = 0x08;
+        bll[6..10].copy_from_slice(b"BS93");
+        fs::write(&bll_bin, &bll).unwrap();
+        assert_eq!(probe_phase21_system(&bll_bin), Some(SystemId::Lynx));
 
         let _ = fs::remove_dir_all(&dir);
     }

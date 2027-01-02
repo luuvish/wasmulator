@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError};
 use wasmulator_native_engine::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,
-    probe_hdf_is_amiga, GrowableHostSaveStorage, DEFAULT_HOST_LRU_BLOCKS,
+    probe_hdf_is_amiga, probe_phase21_system, GrowableHostSaveStorage, DEFAULT_HOST_LRU_BLOCKS,
 };
 use wasmulator_runtime::{LruBlockCache, LRU_BLOCK_SIZE};
 
@@ -290,6 +290,14 @@ impl ServerMediaManager {
                         .ok()
                         .is_some_and(|p| probe_hdf_is_amiga(&p));
                     Some(String::from(if is_amiga { "amiga" } else { "x68k" }))
+                } else if ext == "bin" || ext == "rom" {
+                    let probed = jail
+                        .resolve_existing(&f.rel_path)
+                        .ok()
+                        .and_then(|p| probe_phase21_system(&p));
+                    probed
+                        .or_else(|| infer_system_from_extension(&ext))
+                        .map(|s| s.as_str().to_string())
                 } else {
                     infer_system_from_extension(&ext).map(|s| s.as_str().to_string())
                 };
@@ -595,6 +603,80 @@ mod tests {
         assert_eq!(by_name.get("dh0_ffs.hdf"), Some(&Some("amiga")));
         assert_eq!(by_name.get("human68k.hdf"), Some(&Some("x68k")));
         assert_eq!(by_name.get("raw_headerless.hdf"), Some(&Some("x68k")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_library_probes_phase21_bin_and_rom_headers_without_false_positives() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_media_p21_probe_{}_{}",
+            std::process::id(),
+            generate_token_128().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Valid Phase 21 extensions + headered .bin/.rom files.
+        let mut coleco_bin = vec![0u8; 8192];
+        coleco_bin[0..2].copy_from_slice(&[0xAA, 0x55]);
+        fs::write(dir.join("coleco_cart.bin"), &coleco_bin).unwrap();
+        fs::write(dir.join("coleco_fast.rom"), {
+            let mut b = vec![0u8; 16 * 1024];
+            b[0..2].copy_from_slice(&[0x55, 0xAA]);
+            b
+        })
+        .unwrap();
+        fs::write(dir.join("native.col"), &coleco_bin).unwrap();
+
+        let mut a78_bin = vec![0u8; 128 + 16 * 1024];
+        a78_bin[0] = 1;
+        a78_bin[1..10].copy_from_slice(b"ATARI7800");
+        fs::write(dir.join("prosystem.bin"), &a78_bin).unwrap();
+        fs::write(dir.join("prosystem.a78"), &a78_bin).unwrap();
+
+        let mut lnx_bin = vec![0u8; 64 + 1024];
+        lnx_bin[0..4].copy_from_slice(b"LYNX");
+        fs::write(dir.join("handheld.bin"), &lnx_bin).unwrap();
+        fs::write(dir.join("handheld.lnx"), &lnx_bin).unwrap();
+
+        // Collision guards: 4 KiB $AA $55 Atari 2600 .bin, Mega Drive .bin, SMS .bin, MSX .rom.
+        let mut a26_4k = vec![0xEAu8; 4096];
+        a26_4k[0..2].copy_from_slice(&[0xAA, 0x55]);
+        fs::write(dir.join("a2600_4k.bin"), &a26_4k).unwrap();
+
+        let mut md_bin = vec![0u8; 16 * 1024];
+        md_bin[0..2].copy_from_slice(&[0xAA, 0x55]);
+        md_bin[0x100..0x104].copy_from_slice(b"SEGA");
+        fs::write(dir.join("megadrive.bin"), &md_bin).unwrap();
+
+        let mut sms_bin = vec![0u8; 32 * 1024];
+        sms_bin[0..2].copy_from_slice(&[0x55, 0xAA]);
+        sms_bin[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+        fs::write(dir.join("sms.bin"), &sms_bin).unwrap();
+
+        let mut msx_rom = vec![0u8; 16 * 1024];
+        msx_rom[0..2].copy_from_slice(b"AB");
+        fs::write(dir.join("msx_game.rom"), &msx_rom).unwrap();
+
+        let mgr = ServerMediaManager::from_paths(Some(&dir), None, None).unwrap();
+        let items = mgr.list_library().unwrap();
+        let by_name: HashMap<&str, Option<&str>> = items
+            .iter()
+            .map(|e| (e.name.as_str(), e.inferred_system.as_deref()))
+            .collect();
+
+        assert_eq!(by_name.get("coleco_cart.bin"), Some(&Some("coleco")));
+        assert_eq!(by_name.get("coleco_fast.rom"), Some(&Some("coleco")));
+        assert_eq!(by_name.get("native.col"), Some(&Some("coleco")));
+        assert_eq!(by_name.get("prosystem.bin"), Some(&Some("atari")));
+        assert_eq!(by_name.get("prosystem.a78"), Some(&Some("atari")));
+        assert_eq!(by_name.get("handheld.bin"), Some(&Some("lynx")));
+        assert_eq!(by_name.get("handheld.lnx"), Some(&Some("lynx")));
+
+        assert_ne!(by_name.get("a2600_4k.bin"), Some(&Some("coleco")));
+        assert_ne!(by_name.get("megadrive.bin"), Some(&Some("coleco")));
+        assert_ne!(by_name.get("sms.bin"), Some(&Some("coleco")));
+        assert_eq!(by_name.get("msx_game.rom"), Some(&Some("msx")));
 
         let _ = fs::remove_dir_all(&dir);
     }

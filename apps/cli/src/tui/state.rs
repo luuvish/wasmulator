@@ -42,7 +42,7 @@ use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::GbaMachine;
 #[cfg(feature = "sys-lynx")]
-use wasmulator_lynx::{LynxMachine, LynxModel, LynxOrientation};
+use wasmulator_lynx::{LynxEffectiveOrientation, LynxMachine, LynxModel, LynxOrientation};
 #[cfg(feature = "sys-mcd")]
 use wasmulator_mcd::{McdEffectiveRegion, McdMachine, McdPadMode, McdVideoOptions};
 #[cfg(feature = "sys-md")]
@@ -629,7 +629,7 @@ pub struct TuiApp {
     pub coleco_controller_label: String,
     pub coleco_byo_bios: bool,
 
-    /// Atari 2600/7800 live hardware configuration badges & toggles (`F6`/`F11`/`F12`/`B`).
+    /// Atari 2600/7800 live hardware configuration badges & toggles (`F6`/`F11`/`F12`/`B`/`L`/`D`/`P`/`G`/`S`).
     pub atari_is_7800: bool,
     pub atari_model_label: String,
     pub atari_region_label: String,
@@ -639,6 +639,11 @@ pub struct TuiApp {
     pub atari_pokey_label: String,
     pub atari_hsc_enabled: bool,
     pub atari_bw_mode: bool,
+    pub atari_left_diff_a: bool,
+    pub atari_right_diff_a: bool,
+    pub atari_pause_7800: bool,
+    atari_reset_hold_frames: u8,
+    atari_select_hold_frames: u8,
 
     /// Atari Lynx live hardware configuration badges & toggles (`F6`/`F11`/`F12`).
     pub lynx_model_label: String,
@@ -1948,6 +1953,11 @@ impl TuiApp {
             atari_pokey_label,
             atari_hsc_enabled,
             atari_bw_mode: false,
+            atari_left_diff_a: false,
+            atari_right_diff_a: false,
+            atari_pause_7800: false,
+            atari_reset_hold_frames: 0,
+            atari_select_hold_frames: 0,
             lynx_model_label,
             lynx_orientation_label,
             lynx_is_vertical,
@@ -6771,7 +6781,56 @@ impl TuiApp {
         );
     }
 
-    /// Cycles Atari Lynx orientation (`normal` -> `left-90` -> `right-90` -> `auto`) live (`F6`).
+    /// Toggles Atari Left Difficulty console switch (`B`/Novice vs `A`/Expert) live (`L` / `Alt+l`).
+    pub fn toggle_atari_left_diff(&mut self) {
+        self.atari_left_diff_a = !self.atari_left_diff_a;
+        self.status_message = format!(
+            "Atari Left Difficulty: {}",
+            if self.atari_left_diff_a {
+                "A (Expert)"
+            } else {
+                "B (Novice)"
+            }
+        );
+    }
+
+    /// Toggles Atari Right Difficulty console switch (`B`/Novice vs `A`/Expert) live (`D` / `Alt+r`).
+    pub fn toggle_atari_right_diff(&mut self) {
+        self.atari_right_diff_a = !self.atari_right_diff_a;
+        self.status_message = format!(
+            "Atari Right Difficulty: {}",
+            if self.atari_right_diff_a {
+                "A (Expert)"
+            } else {
+                "B (Novice)"
+            }
+        );
+    }
+
+    /// Toggles Atari 7800 Console Pause button (`PAUSE_7800`) live (`P`).
+    pub fn toggle_atari_pause_7800(&mut self) {
+        self.atari_pause_7800 = !self.atari_pause_7800;
+        self.status_message = format!(
+            "Atari 7800 Pause Switch: {}",
+            if self.atari_pause_7800 { "ON" } else { "OFF" }
+        );
+    }
+
+    /// Pulses Atari Console Game Reset switch (`RESET`, 6 frames) live (`G`).
+    pub fn pulse_atari_reset_switch(&mut self) {
+        self.atari_reset_hold_frames = 6;
+        self.status_message = String::from("Atari Console Switch: GAME RESET");
+    }
+
+    /// Pulses Atari Console Game Select switch (`SELECT`, 6 frames) live (`S`).
+    pub fn pulse_atari_select_switch(&mut self) {
+        self.atari_select_hold_frames = 6;
+        self.status_message = String::from("Atari Console Switch: GAME SELECT");
+    }
+
+    /// Cycles Atari Lynx orientation (`normal` -> `left-90` -> `right-90` -> `normal`) live (`F6`),
+    /// starting from the active `effective_orientation()` so Right-90 carts in `"auto"` mode advance
+    /// cleanly to `"normal"`.
     pub fn cycle_lynx_orientation(&mut self) {
         #[cfg(feature = "sys-lynx")]
         {
@@ -6779,10 +6838,10 @@ impl TuiApp {
                 return;
             };
             let cfg = l.config();
-            let next = match cfg.orientation {
-                LynxOrientation::Auto | LynxOrientation::Normal => LynxOrientation::Left90,
-                LynxOrientation::Left90 => LynxOrientation::Right90,
-                LynxOrientation::Right90 => LynxOrientation::Normal,
+            let next = match l.effective_orientation() {
+                LynxEffectiveOrientation::Normal => LynxOrientation::Left90,
+                LynxEffectiveOrientation::Left90 => LynxOrientation::Right90,
+                LynxEffectiveOrientation::Right90 => LynxOrientation::Normal,
             };
             l.set_orientation(next, cfg.auto_rotate_controls);
             let eff = l.effective_orientation();
@@ -7320,8 +7379,25 @@ impl TuiApp {
             self.current_input.system_flags = C64_SYSTEM_FLAG_RESTORE_NMI;
         }
         #[cfg(feature = "sys-atari")]
-        if self.machine.descriptor().id == SystemId::Atari && self.atari_bw_mode {
-            self.current_input.system_flags |= atari_system_flags::BW_MODE;
+        if self.machine.descriptor().id == SystemId::Atari {
+            if self.atari_reset_hold_frames > 0 {
+                self.current_input.system_flags |= atari_system_flags::RESET;
+            }
+            if self.atari_select_hold_frames > 0 {
+                self.current_input.system_flags |= atari_system_flags::SELECT;
+            }
+            if self.atari_bw_mode {
+                self.current_input.system_flags |= atari_system_flags::BW_MODE;
+            }
+            if self.atari_left_diff_a {
+                self.current_input.system_flags |= atari_system_flags::LEFT_DIFF_A;
+            }
+            if self.atari_right_diff_a {
+                self.current_input.system_flags |= atari_system_flags::RIGHT_DIFF_A;
+            }
+            if self.atari_pause_7800 {
+                self.current_input.system_flags |= atari_system_flags::PAUSE_7800;
+            }
         }
         if self.relative_mouse_active() {
             self.current_input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
@@ -7393,6 +7469,8 @@ impl TuiApp {
             }
         }
         self.c64_restore_hold_frames = self.c64_restore_hold_frames.saturating_sub(1);
+        self.atari_reset_hold_frames = self.atari_reset_hold_frames.saturating_sub(1);
+        self.atari_select_hold_frames = self.atari_select_hold_frames.saturating_sub(1);
     }
 
     #[cfg(feature = "sys-msx")]
@@ -7690,6 +7768,27 @@ impl TuiApp {
         let is_lynx = self.machine.descriptor().id == SystemId::Lynx;
 
         if is_coleco {
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('1') => {
+                        self.toggle_panel(0);
+                        return Ok(());
+                    }
+                    KeyCode::Char('2') => {
+                        self.toggle_panel(1);
+                        return Ok(());
+                    }
+                    KeyCode::Char('3') => {
+                        self.toggle_panel(2);
+                        return Ok(());
+                    }
+                    KeyCode::Char('4') => {
+                        self.toggle_panel(3);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             match key.code {
                 KeyCode::F(6) => {
                     self.cycle_coleco_controller();
@@ -7715,8 +7814,20 @@ impl TuiApp {
                     self.press_gamepad_bit(8);
                     return Ok(());
                 }
-                KeyCode::Enter => {
+                KeyCode::Char('1') | KeyCode::Enter => {
                     self.press_gamepad_bit(9); // Keypad 1 (standard game start)
+                    return Ok(());
+                }
+                KeyCode::Char('2') => {
+                    self.press_gamepad_bit(10); // Keypad 2
+                    return Ok(());
+                }
+                KeyCode::Char('3') => {
+                    self.press_gamepad_bit(11); // Keypad 3
+                    return Ok(());
+                }
+                KeyCode::Char('4') => {
+                    self.press_gamepad_bit(12); // Keypad 4
                     return Ok(());
                 }
                 KeyCode::Char('5') => {
@@ -7752,6 +7863,19 @@ impl TuiApp {
         }
 
         if is_atari {
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('l') | KeyCode::Char('L') => {
+                        self.toggle_atari_left_diff();
+                        return Ok(());
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.toggle_atari_right_diff();
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             match key.code {
                 KeyCode::F(6) => {
                     self.cycle_atari_controller();
@@ -7767,6 +7891,26 @@ impl TuiApp {
                 }
                 KeyCode::Char('B') => {
                     self.toggle_atari_bw_mode();
+                    return Ok(());
+                }
+                KeyCode::Char('L') => {
+                    self.toggle_atari_left_diff();
+                    return Ok(());
+                }
+                KeyCode::Char('D') => {
+                    self.toggle_atari_right_diff();
+                    return Ok(());
+                }
+                KeyCode::Char('P') => {
+                    self.toggle_atari_pause_7800();
+                    return Ok(());
+                }
+                KeyCode::Char('G') => {
+                    self.pulse_atari_reset_switch();
+                    return Ok(());
+                }
+                KeyCode::Char('S') => {
+                    self.pulse_atari_select_switch();
                     return Ok(());
                 }
                 _ => {}
@@ -11159,6 +11303,98 @@ mod tests {
         lynx_app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
         lynx_app.step_frame().unwrap();
         assert_ne!(lynx_app.current_input.pad_buttons[0] & (1 << 8), 0);
+    }
+
+    #[cfg(all(feature = "sys-coleco", feature = "sys-atari"))]
+    #[test]
+    fn p21hw_05_tui_coleco_keypad_1_to_4_and_atari_console_switches() {
+        // 1. ColecoVision: '1'..'4' map directly to KEY_1..KEY_4 (bits 9..12) without toggling panels,
+        //    while Alt+1..Alt+4 toggle panel visibility cleanly.
+        let mut coleco_app = TuiApp::new(
+            Box::new(ColecoMachine::new()),
+            String::from("coleco-synthetic-smoke.col"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert_eq!(coleco_app.panels_visible, [true, true, true, true]);
+        for (ch, bit) in [('1', 9u32), ('2', 10), ('3', 11), ('4', 12)] {
+            coleco_app
+                .handle_key(KeyEvent::from(KeyCode::Char(ch)))
+                .unwrap();
+            coleco_app.step_frame().unwrap();
+            assert_ne!(
+                coleco_app.current_input.pad_buttons[0] & (1 << bit),
+                0,
+                "Coleco keypad '{ch}' must assert bit {bit}"
+            );
+            assert_eq!(
+                coleco_app.panels_visible,
+                [true, true, true, true],
+                "Coleco keypad '{ch}' must not toggle panels"
+            );
+        }
+        // Alt+2 toggles panel 1 (CPU/Disasm) off and back on.
+        coleco_app
+            .handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))
+            .unwrap();
+        assert!(!coleco_app.panels_visible[1]);
+        coleco_app
+            .handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT))
+            .unwrap();
+        assert!(coleco_app.panels_visible[1]);
+
+        // 2. Atari 2600/7800: LEFT_DIFF_A ('L' / Alt+l), RIGHT_DIFF_A ('D' / Alt+r),
+        //    PAUSE_7800 ('P'), RESET ('G'), and SELECT ('S') console switch flags.
+        let mut atari_app = TuiApp::new(
+            Box::new(AtariMachine::new()),
+            String::from("atari7800-synthetic-smoke.a78"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('L')))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('D')))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('P')))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('G')))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('S')))
+            .unwrap();
+        atari_app.step_frame().unwrap();
+
+        let flags = atari_app.current_input.system_flags;
+        assert_ne!(flags & atari_system_flags::LEFT_DIFF_A, 0);
+        assert_ne!(flags & atari_system_flags::RIGHT_DIFF_A, 0);
+        assert_ne!(flags & atari_system_flags::PAUSE_7800, 0);
+        assert_ne!(flags & atari_system_flags::RESET, 0);
+        assert_ne!(flags & atari_system_flags::SELECT, 0);
+
+        // Toggling L, D, P again clears LEFT_DIFF_A, RIGHT_DIFF_A, PAUSE_7800.
+        atari_app
+            .handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT))
+            .unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('P')))
+            .unwrap();
+        atari_app.step_frame().unwrap();
+        let flags_after = atari_app.current_input.system_flags;
+        assert_eq!(flags_after & atari_system_flags::LEFT_DIFF_A, 0);
+        assert_eq!(flags_after & atari_system_flags::RIGHT_DIFF_A, 0);
+        assert_eq!(flags_after & atari_system_flags::PAUSE_7800, 0);
     }
 
     #[cfg(feature = "sys-c64")]

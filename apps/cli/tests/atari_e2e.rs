@@ -176,6 +176,45 @@ fn atari_autodetects_a26_and_a78_runs_2600_7800_pokey_hsc_savekey_trace_audio_an
     assert!(img_7800.width == 160 || img_7800.width == 320);
     assert_eq!(img_7800.height, 240);
 
+    // 3. P21HW-01 / P21HW-08: Save-before-cart `--media` ordering mounting HSC NVRAM (Slot 1)
+    //    and SaveKey EEPROM (Slot 2) before the `.a78` cart persists HSC NVRAM cleanly on shutdown.
+    let hsc_smoke = dir.join("pal_hsc.a78");
+    fs::write(
+        &hsc_smoke,
+        build_smoke_rom(AtariSmokeScenario::A7800PalPokey0450Hsc),
+    )
+    .unwrap();
+    let order_hsc = dir.join("order_scores.hsc");
+    let order_sk = dir.join("order_savekey.eep");
+    let rep_order = execute_run(
+        &RunArgs {
+            system: Some(String::from("atari")),
+            media: vec![
+                order_hsc.to_string_lossy().into_owned(),
+                order_sk.to_string_lossy().into_owned(),
+                hsc_smoke.to_string_lossy().into_owned(),
+            ],
+            atari_model: Some(String::from("auto")),
+            region: Some(String::from("pal")),
+            atari_hsc: Some(true),
+            frames: Some(20),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(rep_order.system, SystemId::Atari);
+    let hsc_bytes = fs::read(&order_hsc).unwrap();
+    assert_eq!(
+        hsc_bytes.len(),
+        4096,
+        "Atari 7800 HSC NVRAM must flush exact 4 KiB on shutdown"
+    );
+    assert_ne!(
+        hsc_bytes[0], 0xFF,
+        "Atari 7800 PAL HSC smoke ROM must persist non-blank score byte at $1000"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

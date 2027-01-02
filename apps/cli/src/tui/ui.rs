@@ -633,9 +633,12 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ""
         };
         let bw = if app.atari_bw_mode { "|B&W" } else { "" };
+        let ldiff = if app.atari_left_diff_a { "|LD:A" } else { "" };
+        let rdiff = if app.atari_right_diff_a { "|RD:A" } else { "" };
+        let p78 = if app.atari_pause_7800 { "|P78" } else { "" };
         Span::styled(
             format!(
-                " CPU:{} [{} {}|{}{phos}{art}{bw}] ",
+                " CPU:{} [{} {}|{}{phos}{art}{bw}{ldiff}{rdiff}{p78}] ",
                 app.inspector_cache.cpu_label,
                 app.atari_model_label,
                 app.atari_region_label,
@@ -3541,9 +3544,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_mcd {
         " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]M68k/S68k/Z80 [F6]3B/6B [F11]Deint [F12]Comp [F5/F9]State [?]Help [q]Quit"
     } else if is_coleco {
-        " [Arr=Joy z/x=FireL/R a/d=SA-P/B 0/5-9/*/#:Keypad] [F6]Ctrl [F11]SprLim [F12]Overscan [F5/F9]State [?]Help [q]Quit"
+        " [Arr=Joy z/x=FireL/R a/d=SA-P/B 0-9/*/#:Keypad] [Alt+1-4]Panels [F6]Ctrl [F11]SprLim [F12]Overscan [?]Help [q]Quit"
     } else if is_atari {
-        " [Arr=Joy z/x=FireL/R s=Select Ret=Reset/Pause] [F6]Ctrl [F11]Phos [F12]Art [B]Color/BW [F5/F9]State [?]Help [q]Quit"
+        " [Arr=Joy z/x=FireL/R S=Sel G=Reset P=7800Pause] [F6]Ctrl [F11]Phos [F12]Art [B]Color/BW [L/D]Diff [?]Help [q]Quit"
     } else if is_lynx {
         " [Arr=D-Pad z=A x=B w/a=OPT1 e/s=OPT2 Ret=Pause] [F6]TATE/Ori [F11]Grid [F12]LCD-CC [F5/F9]State [?]Help [q]Quit"
     } else {
@@ -3638,9 +3641,9 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F6/Ctrl+K=C64 KB Capture (PgUp/Pause=RESTORE NMI)  F8=DISK8  F12=Borders  J=JoySwap  M=1351\n\
   Amiga     : Space/Arrows/Enter -> CIAA RawKey+Joy/CD32  p/F2=Pause\n\
               F6/Ctrl+K=Amiga KB Capture (Ins/PgDn=HELP)  F8/S+F8=DF0/DF1  F12=Bob/Weave  T=Turbo  M=CD32\n\
-  Coleco    : Arrows=Joy  Z/X=Fire L/R  A/D=Purple/Blue  0,5-9,*,#=Keypad  Enter=Key1\n\
+  Coleco    : Arrows=Joy  Z/X=Fire L/R  A/D=Purple/Blue  0-9,*,#=Keypad  Enter=Key1  Alt+1-4=Panels\n\
               F6=Ctrl(Std/SA/Roller)  F11=SprLimit  F12=Overscan(288x216)\n\
-  Atari     : Arrows=Joy  Z/X=Fire L/R  S=Select  Enter=Reset/7800 Pause\n\
+  Atari     : Arrows=Joy  Z/X=Fire L/R  S=Select  G=Reset  P=7800 Pause  L/D=L/R Diff\n\
               F6=Ctrl(Joy/Paddle/ProLine)  F11=Phosphor  F12=Artifact  B=Color/B&W\n\
   Lynx      : Arrows=D-Pad  Z=A  X=B  W/A=OPT1  E/S=OPT2  Enter=Pause\n\
               F6=TATE/Ori(Normal/Left-90/Right-90)  F11=LCD-Grid  F12=LCD-CC\n\

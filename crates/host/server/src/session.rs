@@ -578,11 +578,15 @@ impl ServerSession {
 
         let mut extra = Vec::new();
         let outcome = match op {
-            ControlOp::Ping => Ok(serde_json::json!({
-                "pong": true,
-                "protocolVersion": LOCAL_SERVER_PROTOCOL_VERSION,
-                "activeSystem": self.active_system.map(SystemId::as_str),
-            })),
+            ControlOp::Ping => {
+                let mut out = serde_json::json!({
+                    "pong": true,
+                    "protocolVersion": LOCAL_SERVER_PROTOCOL_VERSION,
+                    "activeSystem": self.active_system.map(SystemId::as_str),
+                });
+                self.attach_phase21_runtime_status(&mut out);
+                Ok(out)
+            }
             ControlOp::ListLibrary => self.op_list_library(),
             ControlOp::LoadSystem => self.op_load_system(&req.params),
             ControlOp::Reset => self.op_reset(&req.params),
@@ -603,6 +607,120 @@ impl ServerSession {
             Err(err) => ControlRespPayload::err(req.req_id, err.to_string()),
         };
         (resp, extra)
+    }
+
+    /// Appends live Phase 21 runtime status fields (`atariActiveModel` for Atari 2600/7800 and
+    /// `lynxEffectiveOrientation` + `effectiveOrientation` for Atari Lynx) so LocalServer
+    /// responses match `WasmHybridCore` 1:1.
+    fn attach_phase21_runtime_status(&self, out: &mut serde_json::Value) {
+        let Some(machine) = self.machine.as_deref() else {
+            return;
+        };
+        match self.active_system {
+            Some(SystemId::Atari) => {
+                if let Some(snap) = inspect_atari_runtime_config(machine) {
+                    out["atariActiveModel"] = serde_json::json!(snap.active_model);
+                }
+            }
+            Some(SystemId::Lynx) => {
+                if let Some(snap) = inspect_lynx_runtime_config(machine) {
+                    out["lynxEffectiveOrientation"] =
+                        serde_json::json!(snap.effective_orientation);
+                    out["effectiveOrientation"] = serde_json::json!(snap.effective_orientation);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn attach_jailed_save_slot(
+        &mut self,
+        machine: &mut dyn NativeMachine,
+        system: SystemId,
+        save_rel: &str,
+        save_slot: u8,
+    ) -> Result<(), ServerError> {
+        if system == SystemId::Dos && save_slot == 2 {
+            let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                ServerError::Security(String::from(
+                    "--saves-dir is not configured on this server",
+                ))
+            })?;
+            let target = jail.resolve_for_write(save_rel)?;
+            if target.is_file() {
+                let bytes = std::fs::read(&target)?;
+                if !bytes.is_empty() {
+                    if let Err(err) = import_dos_cow_overlay(machine, 2, &bytes) {
+                        eprintln!(
+                            "warning: ignoring corrupt/mismatched DOS WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                            target.display()
+                        );
+                        let _ = import_dos_cow_overlay(machine, 2, &[]);
+                    }
+                }
+            }
+            self.dos_cow_save_path = Some(target);
+        } else if system == SystemId::FmTowns && save_slot == 3 {
+            let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                ServerError::Security(String::from(
+                    "--saves-dir is not configured on this server",
+                ))
+            })?;
+            let target = jail.resolve_for_write(save_rel)?;
+            if target.is_file() {
+                let bytes = std::fs::read(&target)?;
+                if !bytes.is_empty() {
+                    if let Err(err) = import_fmtowns_cow_overlay(machine, 3, &bytes) {
+                        eprintln!(
+                            "warning: ignoring corrupt/mismatched FM Towns WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                            target.display()
+                        );
+                        let _ = import_fmtowns_cow_overlay(machine, 3, &[]);
+                    }
+                }
+            }
+            self.fmtowns_cow_save_path = Some(target);
+        } else if system == SystemId::FmTowns && save_slot == 4 {
+            let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                ServerError::Security(String::from(
+                    "--saves-dir is not configured on this server",
+                ))
+            })?;
+            let target = jail.resolve_for_write(save_rel)?;
+            if target.is_file() {
+                let bytes = std::fs::read(&target)?;
+                if !bytes.is_empty() {
+                    machine.mount_media(4, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+                }
+            }
+            self.fmtowns_cmos_save_path = Some(target);
+        } else if system == SystemId::Amiga && save_slot == 4 {
+            let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                ServerError::Security(String::from(
+                    "--saves-dir is not configured on this server",
+                ))
+            })?;
+            let target = jail.resolve_for_write(save_rel)?;
+            if target.is_file() {
+                let bytes = std::fs::read(&target)?;
+                if !bytes.is_empty() {
+                    if let Err(err) = import_amiga_cow_overlay(machine, 4, &bytes) {
+                        eprintln!(
+                            "warning: ignoring corrupt/mismatched Amiga WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                            target.display()
+                        );
+                        let _ = import_amiga_cow_overlay(machine, 4, &[]);
+                    }
+                }
+            }
+            self.amiga_cow_save_path = Some(target);
+        } else {
+            let save_storage =
+                self.media_manager
+                    .open_jailed_save_for_slot(save_rel, system, save_slot)?;
+            machine.mount_media(save_slot, save_storage)?;
+        }
+        Ok(())
     }
 
     /// Flushes persistent storage (SRAM, BRAM, sparse `WCOV` CoW HDD overlays, and FM Towns CMOS)
@@ -736,91 +854,12 @@ impl ServerSession {
             }
         }
 
-        // Attach jailed save slot (SRAM / BRAM / sparse WCOV CoW overlay / FM Towns CMOS)
-        // if requested and `--saves-dir` is configured.
-        if let Some(ref save_rel) = load.save_path {
-            let save_slot = resolve_media_slot_for_path(system, Path::new(save_rel));
-            if system == SystemId::Dos && save_slot == 2 {
-                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
-                    ServerError::Security(String::from(
-                        "--saves-dir is not configured on this server",
-                    ))
-                })?;
-                let target = jail.resolve_for_write(save_rel)?;
-                if target.is_file() {
-                    let bytes = std::fs::read(&target)?;
-                    if !bytes.is_empty() {
-                        if let Err(err) = import_dos_cow_overlay(machine.as_mut(), 2, &bytes) {
-                            eprintln!(
-                                "warning: ignoring corrupt/mismatched DOS WCOV overlay '{}': {err}; resetting to clean empty overlay",
-                                target.display()
-                            );
-                            let _ = import_dos_cow_overlay(machine.as_mut(), 2, &[]);
-                        }
-                    }
-                }
-                self.dos_cow_save_path = Some(target);
-            } else if system == SystemId::FmTowns && save_slot == 3 {
-                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
-                    ServerError::Security(String::from(
-                        "--saves-dir is not configured on this server",
-                    ))
-                })?;
-                let target = jail.resolve_for_write(save_rel)?;
-                if target.is_file() {
-                    let bytes = std::fs::read(&target)?;
-                    if !bytes.is_empty() {
-                        if let Err(err) = import_fmtowns_cow_overlay(machine.as_mut(), 3, &bytes) {
-                            eprintln!(
-                                "warning: ignoring corrupt/mismatched FM Towns WCOV overlay '{}': {err}; resetting to clean empty overlay",
-                                target.display()
-                            );
-                            let _ = import_fmtowns_cow_overlay(machine.as_mut(), 3, &[]);
-                        }
-                    }
-                }
-                self.fmtowns_cow_save_path = Some(target);
-            } else if system == SystemId::FmTowns && save_slot == 4 {
-                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
-                    ServerError::Security(String::from(
-                        "--saves-dir is not configured on this server",
-                    ))
-                })?;
-                let target = jail.resolve_for_write(save_rel)?;
-                if target.is_file() {
-                    let bytes = std::fs::read(&target)?;
-                    if !bytes.is_empty() {
-                        machine
-                            .mount_media(4, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
-                    }
-                }
-                self.fmtowns_cmos_save_path = Some(target);
-            } else if system == SystemId::Amiga && save_slot == 4 {
-                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
-                    ServerError::Security(String::from(
-                        "--saves-dir is not configured on this server",
-                    ))
-                })?;
-                let target = jail.resolve_for_write(save_rel)?;
-                if target.is_file() {
-                    let bytes = std::fs::read(&target)?;
-                    if !bytes.is_empty() {
-                        if let Err(err) = import_amiga_cow_overlay(machine.as_mut(), 4, &bytes) {
-                            eprintln!(
-                                "warning: ignoring corrupt/mismatched Amiga WCOV overlay '{}': {err}; resetting to clean empty overlay",
-                                target.display()
-                            );
-                            let _ = import_amiga_cow_overlay(machine.as_mut(), 4, &[]);
-                        }
-                    }
-                }
-                self.amiga_cow_save_path = Some(target);
-            } else {
-                let save_storage = self
-                    .media_manager
-                    .open_jailed_save_for_slot(save_rel, system, save_slot)?;
-                machine.mount_media(save_slot, save_storage)?;
-            }
+        // Attach jailed save slot(s) (SRAM / BRAM / EEPROM / Atari 7800 HSC NVRAM + SaveKey
+        // EEPROM / sparse WCOV CoW overlay / FM Towns CMOS) if requested and `--saves-dir` is
+        // configured. Supports `savePath`, `hscSavePath`, and `auxSavePaths` simultaneously.
+        let save_bindings = collect_load_system_save_slots(system, &load)?;
+        for (save_slot, save_rel) in &save_bindings {
+            self.attach_jailed_save_slot(machine.as_mut(), system, save_rel, *save_slot)?;
         }
 
         let desc = machine.descriptor();
@@ -851,6 +890,11 @@ impl ServerSession {
         if let Some(slot_id) = mounted_slot_id {
             out["mountedSlotId"] = serde_json::json!(slot_id);
         }
+        if !save_bindings.is_empty() {
+            let slots: Vec<u8> = save_bindings.iter().map(|(s, _)| *s).collect();
+            out["mountedSaveSlots"] = serde_json::json!(slots);
+        }
+        self.attach_phase21_runtime_status(&mut out);
         Ok(out)
     }
 
@@ -963,7 +1007,9 @@ impl ServerSession {
         self.rewind.clear();
         self.encoder.reset_all_displays();
         self.cached_3d_frame = None;
-        Ok(serde_json::json!({ "reset": kind_str }))
+        let mut out = serde_json::json!({ "reset": kind_str });
+        self.attach_phase21_runtime_status(&mut out);
+        Ok(out)
     }
 
     fn op_set_config(
@@ -3189,9 +3235,12 @@ impl ServerSession {
             out["colecoConfig"] = serde_json::to_value(snap)?;
         }
         if let Some(snap) = atari_snapshot {
+            out["atariActiveModel"] = serde_json::json!(snap.active_model);
             out["atariConfig"] = serde_json::to_value(snap)?;
         }
         if let Some(snap) = lynx_snapshot {
+            out["lynxEffectiveOrientation"] = serde_json::json!(snap.effective_orientation);
+            out["effectiveOrientation"] = serde_json::json!(snap.effective_orientation);
             out["lynxConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
@@ -4098,12 +4147,14 @@ impl ServerSession {
                 }
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
-                Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "mounted": true,
                     "mode": "inline",
                     "slotId": slot_id,
                     "sizeBytes": size_bytes,
-                }))
+                });
+                self.attach_phase21_runtime_status(&mut out);
+                Ok(out)
             }
             "remote-chunks" | "remote_chunks" => {
                 let size_bytes = params
@@ -4139,12 +4190,14 @@ impl ServerSession {
                 }
                 self.encoder.reset_all_displays();
                 self.cached_3d_frame = None;
-                Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "mounted": true,
                     "mode": "remote-chunks",
                     "slotId": slot_id,
                     "sizeBytes": size_bytes,
-                }))
+                });
+                self.attach_phase21_runtime_status(&mut out);
+                Ok(out)
             }
             other => Err(ServerError::Session(format!(
                 "unknown mount_drag_media mode '{other}'"
@@ -4183,11 +4236,76 @@ impl ServerSession {
         self.rewind.clear();
         self.encoder.reset_all_displays();
         self.cached_3d_frame = None;
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "ejected": true,
             "slotId": slot_id,
-        }))
+        });
+        self.attach_phase21_runtime_status(&mut out);
+        Ok(out)
     }
+}
+
+impl Drop for ServerSession {
+    fn drop(&mut self) {
+        self.flush_persistent();
+    }
+}
+
+fn parse_save_slot_spec(raw: &str) -> (Option<u8>, &str) {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let rhs_trim = rhs.trim();
+        if !rhs_trim.is_empty() {
+            if let Ok(slot_id) = lhs.trim().parse::<u8>() {
+                return (Some(slot_id), rhs_trim);
+            }
+        }
+    }
+    (None, trimmed)
+}
+
+fn collect_load_system_save_slots(
+    system: SystemId,
+    load: &LoadSystemParams,
+) -> Result<Vec<(u8, String)>, ServerError> {
+    let mut bindings: Vec<(u8, String)> = Vec::new();
+    let mut push_entry = |raw: &str, default_slot: Option<u8>| -> Result<(), ServerError> {
+        let (explicit_slot, rel) = parse_save_slot_spec(raw);
+        if rel.is_empty() {
+            return Ok(());
+        }
+        let slot_id = explicit_slot
+            .or(default_slot)
+            .unwrap_or_else(|| resolve_media_slot_for_path(system, Path::new(rel)));
+        if let Some((_, existing)) = bindings.iter().find(|(s, _)| *s == slot_id) {
+            if existing == rel {
+                return Ok(());
+            }
+            return Err(ServerError::Session(format!(
+                "save slot {slot_id} specified multiple times ('{existing}' vs '{rel}')"
+            )));
+        }
+        bindings.push((slot_id, rel.to_string()));
+        Ok(())
+    };
+
+    if let Some(ref save_rel) = load.save_path {
+        push_entry(save_rel, None)?;
+    }
+    if let Some(ref hsc_rel) = load.hsc_save_path {
+        let hsc_default = if system == SystemId::Atari {
+            Some(1)
+        } else {
+            None
+        };
+        push_entry(hsc_rel, hsc_default)?;
+    }
+    if let Some(ref aux_list) = load.aux_save_paths {
+        for aux_rel in aux_list {
+            push_entry(aux_rel, None)?;
+        }
+    }
+    Ok(bindings)
 }
 
 fn is_primary_drag_slot(system: Option<SystemId>, slot_id: u8) -> bool {
@@ -8630,5 +8748,425 @@ mod tests {
                 err_resp.result
             );
         }
+    }
+
+    /// Clean-room Atari 7800 `.a78` ROM (`128 B` header + `16 KiB` 6502C ROM at `$C000..=$FFFF`)
+    /// that unlocks 7800 mode, writes `[0x48, 0x53, 0x43, 0x21]` to HSC NVRAM `$1000..=$1003`,
+    /// and bit-bangs an I2C 24LC256 SaveKey write of `[0x5A, 0xA5]` at EEPROM address `0x0010`.
+    #[cfg(feature = "sys-atari")]
+    fn build_clean_room_a78_hsc_and_savekey_rom() -> Vec<u8> {
+        let mut rom = vec![0xEAu8; 16 * 1024];
+        let mut code: Vec<u8> = Vec::new();
+        let emit_i2c_byte = |out: &mut Vec<u8>, byte: u8| {
+            for bit_idx in (0..8).rev() {
+                let sda = if ((byte >> bit_idx) & 1) != 0 {
+                    0x04u8
+                } else {
+                    0x00u8
+                };
+                // Drive SDA with SCL=0, pulse SCL=1, drop SCL=0.
+                out.extend_from_slice(&[0xA9, sda, 0x8D, 0x80, 0x02]);
+                out.extend_from_slice(&[0xA9, sda | 0x08, 0x8D, 0x80, 0x02]);
+                out.extend_from_slice(&[0xA9, sda, 0x8D, 0x80, 0x02]);
+            }
+            // 9th ACK clock (release SDA high: 0x04 -> 0x0C -> 0x04).
+            out.extend_from_slice(&[0xA9, 0x04, 0x8D, 0x80, 0x02]);
+            out.extend_from_slice(&[0xA9, 0x0C, 0x8D, 0x80, 0x02]);
+            out.extend_from_slice(&[0xA9, 0x04, 0x8D, 0x80, 0x02]);
+        };
+
+        // SEI; CLD; LDX #$FF; TXS
+        code.extend_from_slice(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]);
+        // Unlock Atari 7800 MARIA/HSC bus (`INPTCTRL` $0001 = $07)
+        code.extend_from_slice(&[0xA9, 0x07, 0x8D, 0x01, 0x00]);
+        // Write HSC NVRAM $1000..=$1003 = "HSC!"
+        for (i, b) in [0x48u8, 0x53, 0x43, 0x21].into_iter().enumerate() {
+            code.extend_from_slice(&[0xA9, b, 0x8D, i as u8, 0x10]);
+        }
+        // Configure RIOT Port A bits 2 & 3 (SaveKey SDA/SCL) as outputs (`SWACNT` $0281 = $0C)
+        code.extend_from_slice(&[0xA9, 0x0C, 0x8D, 0x81, 0x02]);
+        // Idle (SDA=1, SCL=1) -> START (SDA=0, SCL=1) -> SCL=0
+        code.extend_from_slice(&[0xA9, 0x0C, 0x8D, 0x80, 0x02]);
+        code.extend_from_slice(&[0xA9, 0x08, 0x8D, 0x80, 0x02]);
+        code.extend_from_slice(&[0xA9, 0x00, 0x8D, 0x80, 0x02]);
+        // 24LC256 write: dev=0xA0, addr_hi=0x00, addr_lo=0x10, data=[0x5A, 0xA5]
+        for byte in [0xA0u8, 0x00, 0x10, 0x5A, 0xA5] {
+            emit_i2c_byte(&mut code, byte);
+        }
+        // STOP: SDA=0,SCL=0 -> SDA=0,SCL=1 -> SDA=1,SCL=1
+        code.extend_from_slice(&[0xA9, 0x00, 0x8D, 0x80, 0x02]);
+        code.extend_from_slice(&[0xA9, 0x08, 0x8D, 0x80, 0x02]);
+        code.extend_from_slice(&[0xA9, 0x0C, 0x8D, 0x80, 0x02]);
+        // Halt loop: JMP self
+        let loop_addr = 0xC000u16 + code.len() as u16;
+        code.push(0x4C);
+        code.extend_from_slice(&loop_addr.to_le_bytes());
+
+        rom[..code.len()].copy_from_slice(&code);
+        // 6502 vectors at $FFFA..=$FFFF -> all $C000
+        let vec_off = 16 * 1024 - 6;
+        rom[vec_off..vec_off + 2].copy_from_slice(&0xC000u16.to_le_bytes());
+        rom[vec_off + 2..vec_off + 4].copy_from_slice(&0xC000u16.to_le_bytes());
+        rom[vec_off + 4..vec_off + 6].copy_from_slice(&0xC000u16.to_le_bytes());
+
+        let mut a78 = vec![0u8; 128 + rom.len()];
+        a78[0] = 3; // version
+        a78[1..10].copy_from_slice(b"ATARI7800");
+        a78[17..33].copy_from_slice(b"WASMULATOR QA78 ");
+        a78[49..53].copy_from_slice(&(rom.len() as u32).to_be_bytes());
+        a78[57] = 0; // NTSC
+        a78[58] = 0x01; // HSC enabled bit
+        a78[128..].copy_from_slice(&rom);
+        a78
+    }
+
+    /// Clean-room Atari Lynx `.lnx` ROM with header rotation (`rotation_byte`: 0=normal, 1=left-90,
+    /// 2=right-90) and `93C66` (512 B, 16-bit) EEPROM that writes `0xC0DE` to word address `0xFA`
+    /// (byte offset `500..502`, proving growth beyond 128 B without truncation).
+    #[cfg(feature = "sys-lynx")]
+    fn build_clean_room_lynx_93c66_lnx(rotation_byte: u8) -> Vec<u8> {
+        let mut code: Vec<u8> = Vec::new();
+        let emit_raise_cs = |out: &mut Vec<u8>| {
+            // SYSCTL1 ($FD87): strobe high then low resets cartridge counter to 0 (CS=0),
+            // then 128 reads of RCART0 ($FCB2) sets bit 7 (CS=1).
+            out.extend_from_slice(&[0xA9, 0x03, 0x8D, 0x87, 0xFD]);
+            out.extend_from_slice(&[0xA9, 0x02, 0x8D, 0x87, 0xFD]);
+            out.extend_from_slice(&[0xA2, 0x80]); // LDX #128
+            out.extend_from_slice(&[0xAD, 0xB2, 0xFC]); // LDA $FCB2
+            out.push(0xCA); // DEX
+            out.extend_from_slice(&[0xD0, 0xFA]); // BNE -6
+        };
+        let emit_bit = |out: &mut Vec<u8>, di: bool| {
+            out.extend_from_slice(&[0xA9, 0x1A, 0x8D, 0x8A, 0xFD]); // IODIR: AUDIN output
+            out.extend_from_slice(&[0xA9, if di { 0x18 } else { 0x08 }, 0x8D, 0x8B, 0xFD]);
+            // 4 reads of RCART0 pulse A1 (EEPROM CLK) high then low.
+            for _ in 0..4 {
+                out.extend_from_slice(&[0xAD, 0xB2, 0xFC]);
+            }
+        };
+
+        // SEI
+        code.push(0x78);
+        // 1. 93C66 16-bit EWEN: start=1, op=00, 8-bit addr=11000000 (11 bits)
+        emit_raise_cs(&mut code);
+        for bit in [
+            true, false, false, true, true, false, false, false, false, false, false,
+        ] {
+            emit_bit(&mut code, bit);
+        }
+        // 2. 93C66 16-bit WRITE word 0xC0DE to word address 0xFA (byte offset 500..502)
+        emit_raise_cs(&mut code);
+        let cmd_and_addr: u16 = (0b101 << 8) | 0x00FA;
+        for shift in (0..11).rev() {
+            emit_bit(&mut code, ((cmd_and_addr >> shift) & 1) != 0);
+        }
+        let word: u16 = 0xC0DE;
+        for shift in (0..16).rev() {
+            emit_bit(&mut code, ((word >> shift) & 1) != 0);
+        }
+        // Drop CS (strobe high/low) to commit write
+        code.extend_from_slice(&[0xA9, 0x03, 0x8D, 0x87, 0xFD]);
+        code.extend_from_slice(&[0xA9, 0x02, 0x8D, 0x87, 0xFD]);
+        // Idle spin loop
+        let loop_pc = 0x0400u16 + code.len() as u16;
+        code.push(0x4C);
+        code.extend_from_slice(&loop_pc.to_le_bytes());
+
+        let page0: usize = 256;
+        let mut bank0 = vec![0xFFu8; page0 * 256];
+        bank0[0..4].copy_from_slice(b"WMLX");
+        bank0[4..6].copy_from_slice(&0x0400u16.to_le_bytes());
+        bank0[6..8].copy_from_slice(&0x0400u16.to_le_bytes());
+        bank0[8..10].copy_from_slice(&(code.len() as u16).to_le_bytes());
+        bank0[10..10 + code.len()].copy_from_slice(&code);
+
+        let mut header = [0u8; 64];
+        header[0..4].copy_from_slice(b"LYNX");
+        header[4..6].copy_from_slice(&(page0 as u16).to_le_bytes());
+        header[8..10].copy_from_slice(&1u16.to_le_bytes());
+        header[10..26].copy_from_slice(b"WASMULATOR QA93 ");
+        header[58] = rotation_byte; // 2 = Right-90
+        header[60] = 3; // E93C66 (512 B, 16-bit)
+
+        let mut out = Vec::with_capacity(64 + bank0.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&bank0);
+        out
+    }
+
+    #[cfg(all(feature = "sys-atari", feature = "sys-lynx"))]
+    #[test]
+    fn p21hw_08_04_09_03_atari_dual_hsc_savekey_lynx_right90_and_save_before_cart_persist() {
+        use crate::security::generate_token_128;
+
+        let base = std::env::temp_dir().join(format!(
+            "wasmulator_p21hw_session_{}_{}",
+            std::process::id(),
+            generate_token_128().unwrap()
+        ));
+        let roms_dir = base.join("roms");
+        let saves_dir = base.join("saves");
+        std::fs::create_dir_all(&roms_dir).unwrap();
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let a78_bytes = build_clean_room_a78_hsc_and_savekey_rom();
+        std::fs::write(roms_dir.join("prosystem.a78"), &a78_bytes).unwrap();
+        let lnx_right90 = build_clean_room_lynx_93c66_lnx(2);
+        std::fs::write(roms_dir.join("tate_right.lnx"), &lnx_right90).unwrap();
+
+        // Pre-seed a shorter 128 B Lynx `.eep` file so P21HW-03 growth to 512 B is proven.
+        let lynx_eep_path = saves_dir.join("lynx_93c66.eep");
+        let mut short_eep = vec![0xFFu8; 128];
+        short_eep[0..2].copy_from_slice(&[0x12, 0x34]);
+        std::fs::write(&lynx_eep_path, &short_eep).unwrap();
+
+        // 1. Atari 7800 (model: "auto") + simultaneous HSC NVRAM (Slot 1) + SaveKey EEPROM (Slot 2)
+        //    via `hscSavePath`, `savePath`, and deduplicated `auxSavePaths`.
+        {
+            let media_mgr =
+                ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+            let mut session = ServerSession::new(ServerSessionConfig {
+                media_manager: media_mgr,
+                ..ServerSessionConfig::default()
+            });
+
+            let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                1,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "atari",
+                    "path": "prosystem.a78",
+                    "atariModel": "auto",
+                    "atariHsc": true,
+                    "savePath": "prosystem.eep",
+                    "hscSavePath": "atari-hsc.nv",
+                    "auxSavePaths": ["atari-hsc.nv", "prosystem.eep"],
+                }),
+            ));
+            assert!(load_resp.ok, "Atari dual-save load failed: {:?}", load_resp.error);
+            let lr = load_resp.result.unwrap();
+            assert_eq!(
+                lr["atariActiveModel"], "atari7800",
+                "P21HW-04: load_system must report atariActiveModel=atari7800 for .a78 in auto mode"
+            );
+            assert_eq!(lr["mountedSaveSlots"], serde_json::json!([2, 1]));
+
+            let (ping_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                2,
+                ControlOp::Ping,
+                serde_json::json!({}),
+            ));
+            assert_eq!(ping_resp.result.unwrap()["atariActiveModel"], "atari7800");
+
+            // Step frames so the clean-room 6502C ROM writes BOTH HSC NVRAM and SaveKey I2C EEPROM.
+            for seq in 1..=3u32 {
+                session
+                    .step_input_packet(InputPacket {
+                        input_seq: seq,
+                        client_ts_us: u64::from(seq) * 16_683,
+                        frame: InputFrame::neutral(),
+                    })
+                    .unwrap();
+            }
+
+            // Dropping ServerSession must flush both Slot 1 and Slot 2 cleanly via Drop!
+        }
+
+        let hsc_disk = std::fs::read(saves_dir.join("atari-hsc.nv")).unwrap();
+        assert_eq!(hsc_disk.len(), 4096, "HSC NVRAM must persist exact 4 KiB");
+        assert_eq!(&hsc_disk[0..4], b"HSC!", "HSC NVRAM bytes must flush to disk");
+
+        let savekey_disk = std::fs::read(saves_dir.join("prosystem.eep")).unwrap();
+        assert_eq!(
+            savekey_disk.len(),
+            32 * 1024,
+            "SaveKey EEPROM must persist exact 32 KiB"
+        );
+        assert_eq!(
+            &savekey_disk[0x0010..0x0012],
+            &[0x5A, 0xA5],
+            "SaveKey I2C EEPROM bytes must flush to disk simultaneously with HSC NVRAM"
+        );
+
+        // Reload in a fresh session via `auxSavePaths` only and verify both slots load back intact.
+        {
+            let media_mgr =
+                ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+            let mut session = ServerSession::new(ServerSessionConfig {
+                media_manager: media_mgr,
+                ..ServerSessionConfig::default()
+            });
+            let (reload_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                10,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "atari",
+                    "syntheticSmoke": true,
+                    "atariModel": "atari7800",
+                    "atariHsc": true,
+                    "auxSavePaths": ["atari-hsc.nv", "prosystem.eep"],
+                }),
+            ));
+            assert!(reload_resp.ok, "Atari auxSavePaths reload failed: {:?}", reload_resp.error);
+            let machine = session.machine.as_deref().unwrap();
+            let hsc_loaded = wasmulator_native_engine::export_atari_media_bytes(machine, 1).unwrap();
+            let sk_loaded = wasmulator_native_engine::export_atari_media_bytes(machine, 2).unwrap();
+            assert_eq!(&hsc_loaded[0..4], b"HSC!");
+            assert_eq!(&sk_loaded[0x0010..0x0012], &[0x5A, 0xA5]);
+
+            // Conflicting distinct paths targeting the same save slot must be rejected cleanly.
+            let (conflict_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                11,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "atari",
+                    "syntheticSmoke": true,
+                    "hscSavePath": "atari-hsc.nv",
+                    "auxSavePaths": ["other-hsc.nv"],
+                }),
+            ));
+            assert!(!conflict_resp.ok, "conflicting Slot 1 save paths must fail");
+
+            // Inline drag mount of `.a78` in auto mode must return atariActiveModel == "atari7800".
+            let (load_auto, _) = session.handle_control_req(&ControlReqPayload::new(
+                12,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "atari",
+                    "atariModel": "auto",
+                }),
+            ));
+            assert!(load_auto.ok);
+            let (drag_a78, _) = session.handle_control_req(&ControlReqPayload::new(
+                13,
+                ControlOp::MountDragMedia,
+                serde_json::json!({
+                    "mode": "inline",
+                    "slotId": 0,
+                    "fileName": "prosystem.a78",
+                    "dataBase64": BASE64_STD.encode(&a78_bytes),
+                }),
+            ));
+            assert!(drag_a78.ok);
+            assert_eq!(drag_a78.result.unwrap()["atariActiveModel"], "atari7800");
+        }
+
+        // 2. Atari Lynx Right-90 `"auto"` orientation parity (`P21HW-09`) + save-before-cart
+        //    93C66 non-truncating growth from 128 B -> 512 B (`P21HW-01`/`P21HW-03`).
+        {
+            let media_mgr =
+                ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+            let mut session = ServerSession::new(ServerSessionConfig {
+                media_manager: media_mgr,
+                ..ServerSessionConfig::default()
+            });
+
+            // Mount Slot 1 EEPROM save BEFORE mounting Slot 0 cart!
+            let (load_lynx, _) = session.handle_control_req(&ControlReqPayload::new(
+                20,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "lynx",
+                    "lynxOrientation": "auto",
+                    "lynxBiosMode": "hle",
+                    "savePath": "lynx_93c66.eep",
+                }),
+            ));
+            assert!(load_lynx.ok, "Lynx pre-save load failed: {:?}", load_lynx.error);
+
+            // Now mount the Right-90 93C66 `.lnx` cart into Slot 0 via inline drag media.
+            let (mount_cart, _) = session.handle_control_req(&ControlReqPayload::new(
+                21,
+                ControlOp::MountDragMedia,
+                serde_json::json!({
+                    "mode": "inline",
+                    "slotId": 0,
+                    "fileName": "tate_right.lnx",
+                    "dataBase64": BASE64_STD.encode(&lnx_right90),
+                }),
+            ));
+            assert!(mount_cart.ok, "Lynx cart mount failed: {:?}", mount_cart.error);
+            let mr = mount_cart.result.unwrap();
+            assert_eq!(mr["lynxEffectiveOrientation"], "right-90");
+            assert_eq!(mr["effectiveOrientation"], "right-90");
+
+            let (ping_lynx, _) = session.handle_control_req(&ControlReqPayload::new(
+                22,
+                ControlOp::Ping,
+                serde_json::json!({}),
+            ));
+            let pr = ping_lynx.result.unwrap();
+            assert_eq!(pr["lynxEffectiveOrientation"], "right-90");
+            assert_eq!(pr["effectiveOrientation"], "right-90");
+
+            // Step frames so the clean-room 65SC02 ROM writes 0xC0DE to 93C66 word 0xFA (offset 500..502).
+            for seq in 1..=3u32 {
+                session
+                    .step_input_packet(InputPacket {
+                        input_seq: seq,
+                        client_ts_us: u64::from(seq) * 16_667,
+                        frame: InputFrame::neutral(),
+                    })
+                    .unwrap();
+            }
+
+            // SetConfig live toggle exposes top-level lynxEffectiveOrientation & effectiveOrientation.
+            let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                23,
+                ControlOp::SetConfig,
+                serde_json::json!({ "lynxOrientation": "left-90" }),
+            ));
+            assert!(cfg_resp.ok);
+            let cr = cfg_resp.result.unwrap();
+            assert_eq!(cr["lynxEffectiveOrientation"], "left-90");
+            assert_eq!(cr["effectiveOrientation"], "left-90");
+
+            // Drop flushes the 512 B 93C66 EEPROM onto the pre-existing 128 B file without truncation!
+        }
+
+        let grown_eep = std::fs::read(&lynx_eep_path).unwrap();
+        assert_eq!(
+            grown_eep.len(),
+            512,
+            "P21HW-03: 93C66 EEPROM must grow from 128 B to 512 B without truncation"
+        );
+        assert_eq!(&grown_eep[0..2], &[0x12, 0x34], "pre-existing bytes preserved");
+        assert_eq!(
+            &grown_eep[500..502],
+            &0xC0DEu16.to_le_bytes(),
+            "93C66 write at word 0xFA (offset 500..502) must persist intact"
+        );
+
+        // Also verify load_system directly from --roms-dir reports right-90 on Right-90 `.lnx`.
+        {
+            let media_mgr =
+                ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+            let mut session = ServerSession::new(ServerSessionConfig {
+                media_manager: media_mgr,
+                ..ServerSessionConfig::default()
+            });
+            let (load_lib, _) = session.handle_control_req(&ControlReqPayload::new(
+                30,
+                ControlOp::LoadSystem,
+                serde_json::json!({
+                    "system": "lynx",
+                    "path": "tate_right.lnx",
+                    "lynxOrientation": "auto",
+                    "lynxBiosMode": "hle",
+                    "savePath": "lynx_93c66.eep",
+                }),
+            ));
+            assert!(load_lib.ok);
+            let res = load_lib.result.unwrap();
+            assert_eq!(res["lynxEffectiveOrientation"], "right-90");
+            assert_eq!(res["effectiveOrientation"], "right-90");
+            let eep_reloaded =
+                wasmulator_native_engine::export_lynx_media_bytes(session.machine.as_deref().unwrap(), 1)
+                    .unwrap();
+            assert_eq!(eep_reloaded.len(), 512);
+            assert_eq!(&eep_reloaded[500..502], &0xC0DEu16.to_le_bytes());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

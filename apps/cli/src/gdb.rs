@@ -5563,6 +5563,93 @@ mod tests {
         assert!(text.contains("BC=0x1234"));
     }
 
+    #[cfg(feature = "sys-coleco")]
+    #[test]
+    fn gdb_session_coleco_roundtrips_g_packet_and_shadow_iff_wz_regs() {
+        let mut machine = wasmulator_coleco::ColecoMachine::new();
+        let mut session = GdbSession::new();
+
+        // P21HW-07: Exercise P8..P17 (hex indices 8..=11) covering AF', BC', DE', HL',
+        // I, R, IM, IFF1, IFF2, and WZ on SystemId::Coleco.
+        let reg_cases: &[(&str, &str)] = &[
+            ("8", "2143"),  // AF' = 0x4321
+            ("9", "6587"),  // BC' = 0x8765
+            ("a", "a9cb"),  // DE' = 0xCBA9
+            ("b", "ed0f"),  // HL' = 0x0FED
+            ("c", "3a"),    // I = 0x3A
+            ("d", "5c"),    // R = 0x5C
+            ("e", "02"),    // IM = 2
+            ("f", "01"),    // IFF1 = 1
+            ("10", "01"),   // IFF2 = 1
+            ("11", "efbe"), // WZ = 0xBEEF
+        ];
+        for &(idx_hex, val_hex) in reg_cases {
+            assert_eq!(
+                session
+                    .handle_command(&mut machine, &format!("P{idx_hex}={val_hex}"))
+                    .unwrap(),
+                RspAction::Reply(String::from("OK")),
+                "Coleco GDB P{idx_hex}={val_hex} must succeed"
+            );
+            assert_eq!(
+                session
+                    .handle_command(&mut machine, &format!("p{idx_hex}"))
+                    .unwrap(),
+                RspAction::Reply(val_hex.to_string()),
+                "Coleco GDB p{idx_hex} must round-trip exact LE value"
+            );
+        }
+
+        // Capture full 18-register `g` packet (31 bytes = 62 hex chars).
+        let RspAction::Reply(saved_g) = session.handle_command(&mut machine, "g").unwrap() else {
+            panic!("expected g packet reply");
+        };
+        let expected_hex_len: usize = Z80_GDB_REGS
+            .iter()
+            .map(|(_, bits)| (*bits as usize) / 4)
+            .sum();
+        assert_eq!(saved_g.len(), expected_hex_len);
+        assert!(saved_g.ends_with("efbe"), "g packet tail must carry WZ=0xBEEF");
+
+        // Clobber AF..WZ to distinct values, then restore entire state via `G<saved_g>`.
+        for &(idx_hex, val_hex) in &[
+            ("0", "0000"),
+            ("8", "aaaa"),
+            ("9", "bbbb"),
+            ("a", "cccc"),
+            ("b", "dddd"),
+            ("f", "00"),
+            ("10", "00"),
+            ("11", "1122"),
+        ] {
+            assert_eq!(
+                session
+                    .handle_command(&mut machine, &format!("P{idx_hex}={val_hex}"))
+                    .unwrap(),
+                RspAction::Reply(String::from("OK"))
+            );
+        }
+        assert_eq!(
+            session
+                .handle_command(&mut machine, &format!("G{saved_g}"))
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "g").unwrap(),
+            RspAction::Reply(saved_g),
+            "Coleco GDB G packet must restore all 18 Z80 registers including shadows, IFF1/IFF2, and WZ"
+        );
+        for &(idx_hex, val_hex) in reg_cases {
+            assert_eq!(
+                session
+                    .handle_command(&mut machine, &format!("p{idx_hex}"))
+                    .unwrap(),
+                RspAction::Reply(val_hex.to_string())
+            );
+        }
+    }
+
     #[cfg(feature = "sys-atari")]
     #[test]
     fn gdb_session_atari_6507_and_sally_regs_memory_and_repl() {

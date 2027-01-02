@@ -4486,25 +4486,11 @@ fn filename_hints_fmtowns(path: &Path) -> bool {
         })
 }
 
-/// Probes an existing `.bin` image for Atari 7800 `.a78` (`ATARI7800`), Atari Lynx `.lnx` (`LYNX`)
-/// or BLL `.o` (`\x80\x08....BS93`), or ColecoVision (`$AA55`/`$55AA`) header signatures.
+/// Probes an existing `.bin` or `.rom` image for Phase 21 header signatures via the shared
+/// host-engine prober (`ATARI7800`, `LYNX`/BLL `BS93`, and size/header-guarded ColecoVision
+/// `$AA55`/`$55AA` excluding 2K/4K Atari 2600, Mega Drive, SMS, and NES images).
 fn probe_bin_phase21_system(path: &Path) -> Option<SystemId> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 128];
-    let n = f.read(&mut buf).ok()?;
-    if n >= 10 && &buf[1..10] == b"ATARI7800" {
-        return Some(SystemId::Atari);
-    }
-    if (n >= 4 && &buf[0..4] == b"LYNX")
-        || (n >= 10 && buf[0] == 0x80 && buf[1] == 0x08 && &buf[6..10] == b"BS93")
-    {
-        return Some(SystemId::Lynx);
-    }
-    if n >= 2 && ((buf[0] == 0xAA && buf[1] == 0x55) || (buf[0] == 0x55 && buf[1] == 0xAA)) {
-        return Some(SystemId::Coleco);
-    }
-    None
+    wasmulator_native_engine::probe_phase21_system(path)
 }
 
 /// Infers a [`SystemId`] from a media file's extension and optional disc/ELF header probe.
@@ -4709,7 +4695,7 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("o")
     {
         Some(SystemId::Lynx)
-    } else if ext.eq_ignore_ascii_case("bin") {
+    } else if ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("rom") {
         probe_bin_phase21_system(path)
     } else {
         None
@@ -5018,6 +5004,25 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if matches!(system, SystemId::Coleco | SystemId::Atari | SystemId::Lynx) {
+            let slot_id = wasmulator_native_engine::resolve_media_slot_for_path(system, &path);
+            if slot_id == 0 {
+                if slot_in_use(&primary, &extra, 0) {
+                    return Err(CliError::InvalidArgument(format!(
+                        "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
+                        path.display()
+                    )));
+                }
+                primary = Some(path);
+            } else {
+                if slot_in_use(&primary, &extra, slot_id) {
+                    return Err(CliError::InvalidArgument(format!(
+                        "media slot {slot_id} specified multiple times (conflict with '{}')",
+                        path.display()
+                    )));
+                }
+                extra.push((slot_id, path));
+            }
         } else if primary.is_none() {
             let p_slot = wasmulator_native_engine::resolve_media_slot_for_path(system, &path);
             if extra.iter().any(|&(s, _)| s == p_slot) {
@@ -5577,21 +5582,6 @@ pub fn collect_all_media_slots(
             } else {
                 resolved
             };
-            if slot_in_use(&primary, &extra, slot_id) {
-                return Err(CliError::InvalidArgument(format!(
-                    "media slot {slot_id} specified multiple times (conflict with '{}')",
-                    path.display()
-                )));
-            }
-            extra.push((slot_id, path));
-        } else if matches!(system, SystemId::Coleco | SystemId::Atari | SystemId::Lynx) {
-            let slot_id = wasmulator_native_engine::resolve_media_slot_for_path(system, &path);
-            if slot_id == 0 {
-                return Err(CliError::InvalidArgument(format!(
-                    "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
-                    path.display()
-                )));
-            }
             if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
@@ -9172,5 +9162,135 @@ mod tests {
         .unwrap();
         assert_eq!(l_prim, Some(PathBuf::from("demo.lnx")));
         assert_eq!(l_extra, vec![(1, PathBuf::from("demo.eep"))]);
+    }
+
+    #[test]
+    fn p21hw_06_and_03_bin_rom_collision_guards_and_save_before_cart_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_cli_p21hw06_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 4 KiB Atari 2600 `.bin` starting with `$AA $55` (TAX; EOR zp,X) must NOT detect as Coleco.
+        let vcs_4k = dir.join("vcs_4k.bin");
+        let mut vcs = vec![0xEAu8; 4096];
+        vcs[0..2].copy_from_slice(&[0xAA, 0x55]);
+        std::fs::write(&vcs_4k, &vcs).unwrap();
+        assert_eq!(infer_system_from_path(&vcs_4k), None);
+
+        // 2. Mega Drive `.bin` with `$AA $55` + `"SEGA"` at 0x100 must NOT detect as Coleco.
+        let md_bin = dir.join("genesis.bin");
+        let mut md = vec![0u8; 16 * 1024];
+        md[0..2].copy_from_slice(&[0xAA, 0x55]);
+        md[0x100..0x104].copy_from_slice(b"SEGA");
+        std::fs::write(&md_bin, &md).unwrap();
+        assert_eq!(infer_system_from_path(&md_bin), None);
+
+        // 3. SMS `.bin` with `$55 $AA` + `"TMR SEGA"` at 0x7FF0 must NOT detect as Coleco.
+        let sms_bin = dir.join("sms.bin");
+        let mut sms = vec![0u8; 32 * 1024];
+        sms[0..2].copy_from_slice(&[0x55, 0xAA]);
+        sms[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+        std::fs::write(&sms_bin, &sms).unwrap();
+        assert_eq!(infer_system_from_path(&sms_bin), None);
+
+        // 4. NES `.bin` with `"NES\x1A"` must NOT detect as Phase 21.
+        let nes_bin = dir.join("ines.bin");
+        let mut nes = vec![0u8; 16 * 1024];
+        nes[0..4].copy_from_slice(b"NES\x1A");
+        std::fs::write(&nes_bin, &nes).unwrap();
+        assert_eq!(infer_system_from_path(&nes_bin), None);
+
+        // 5. Valid 8 KiB+ Coleco `.bin`/`.rom`, `.col`, `.a78`, `.lnx` detect accurately.
+        let col_bin = dir.join("coleco_8k.bin");
+        let mut col = vec![0u8; 8192];
+        col[0..2].copy_from_slice(&[0xAA, 0x55]);
+        std::fs::write(&col_bin, &col).unwrap();
+        assert_eq!(infer_system_from_path(&col_bin), Some(SystemId::Coleco));
+
+        let col_rom = dir.join("coleco_fast.rom");
+        let mut col2 = vec![0u8; 16 * 1024];
+        col2[0..2].copy_from_slice(&[0x55, 0xAA]);
+        std::fs::write(&col_rom, &col2).unwrap();
+        assert_eq!(infer_system_from_path(&col_rom), Some(SystemId::Coleco));
+
+        assert_eq!(
+            infer_system_from_path(Path::new("game.col")),
+            Some(SystemId::Coleco)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("game.a78")),
+            Some(SystemId::Atari)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("game.lnx")),
+            Some(SystemId::Lynx)
+        );
+
+        // 6. Save-before-cart `--media` ordering works cleanly across Coleco, Atari 7800, and Lynx!
+        let (c_prim, c_extra) = collect_all_media_slots(
+            SystemId::Coleco,
+            &[String::from("save.eep"), String::from("game.col")],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_prim, Some(PathBuf::from("game.col")));
+        assert_eq!(c_extra, vec![(1, PathBuf::from("save.eep"))]);
+
+        let (a_prim, a_extra) = collect_all_media_slots(
+            SystemId::Atari,
+            &[
+                String::from("scores.hsc"),
+                String::from("savekey.eep"),
+                String::from("game.a78"),
+            ],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(a_prim, Some(PathBuf::from("game.a78")));
+        assert_eq!(
+            a_extra,
+            vec![
+                (1, PathBuf::from("scores.hsc")),
+                (2, PathBuf::from("savekey.eep")),
+            ]
+        );
+
+        let (l_prim, l_extra) = collect_all_media_slots(
+            SystemId::Lynx,
+            &[String::from("save.eep"), String::from("game.lnx")],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(l_prim, Some(PathBuf::from("game.lnx")));
+        assert_eq!(l_extra, vec![(1, PathBuf::from("save.eep"))]);
+
+        // Duplicate primary carts must still be rejected cleanly.
+        assert!(collect_all_media_slots(
+            SystemId::Lynx,
+            &[String::from("a.lnx"), String::from("b.lnx")],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

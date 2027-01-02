@@ -164,6 +164,38 @@ fn lynx_autodetects_lnx_and_o_runs_normal_tate_trace_audio_eeprom_and_byo_boot()
     let img_tate = read_rgba_png(&png_tate).unwrap();
     assert_eq!((img_tate.width, img_tate.height), (102, 160));
 
+    // 3. P21HW-03: Save-before-cart `--media` ordering (`--media save.eep --media cart.lnx`)
+    //    flushes cleanly without truncation when pre-existing `.eep` is shorter than cart EEPROM.
+    let eep_order_cart = dir.join("eeprom_order.lnx");
+    fs::write(
+        &eep_order_cart,
+        build_smoke_lnx(LynxSmokeScenario::LnxOEeprom93Cxx),
+    )
+    .unwrap();
+    let pre_short_eep = dir.join("order_save.eep");
+    fs::write(&pre_short_eep, vec![0xFFu8; 32]).unwrap();
+    let rep_order = execute_run(
+        &RunArgs {
+            system: Some(String::from("lynx")),
+            media: vec![
+                pre_short_eep.to_string_lossy().into_owned(),
+                eep_order_cart.to_string_lossy().into_owned(),
+            ],
+            lynx_bios_mode: Some(String::from("hle")),
+            frames: Some(20),
+            ..Default::default()
+        },
+        &factory,
+    )
+    .unwrap();
+    assert_eq!(rep_order.system, SystemId::Lynx);
+    let persisted = fs::read(&pre_short_eep).unwrap();
+    assert!(
+        persisted.len() >= 128,
+        "Lynx EEPROM save must grow beyond 32 B pre-existing stub without truncation (got {} B)",
+        persisted.len()
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

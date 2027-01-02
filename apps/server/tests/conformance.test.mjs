@@ -835,6 +835,77 @@ function buildSyntheticMcdIso(regionCode = "U               ") {
   return iso;
 }
 
+function buildSyntheticA78HscSaveKeyRom() {
+  const rom = Buffer.alloc(16 * 1024, 0xea);
+  const code = [];
+  const emitI2cByte = (byte) => {
+    for (let bit = 7; bit >= 0; bit--) {
+      const sda = ((byte >> bit) & 1) !== 0 ? 0x04 : 0x00;
+      code.push(0xa9, sda, 0x8d, 0x80, 0x02);
+      code.push(0xa9, sda | 0x08, 0x8d, 0x80, 0x02);
+      code.push(0xa9, sda, 0x8d, 0x80, 0x02);
+    }
+    code.push(0xa9, 0x04, 0x8d, 0x80, 0x02);
+    code.push(0xa9, 0x0c, 0x8d, 0x80, 0x02);
+    code.push(0xa9, 0x04, 0x8d, 0x80, 0x02);
+  };
+
+  code.push(0x78, 0xd8, 0xa2, 0xff, 0x9a); // SEI; CLD; LDX #$FF; TXS
+  code.push(0xa9, 0x07, 0x8d, 0x01, 0x00); // Unlock Atari 7800 MARIA/HSC
+  for (const [idx, b] of [0x48, 0x53, 0x43, 0x21].entries()) {
+    code.push(0xa9, b, 0x8d, idx, 0x10); // STA $1000..$1003 ("HSC!")
+  }
+  code.push(0xa9, 0x0c, 0x8d, 0x81, 0x02); // SWACNT = $0C (SDA/SCL outputs)
+  code.push(0xa9, 0x0c, 0x8d, 0x80, 0x02); // Idle
+  code.push(0xa9, 0x08, 0x8d, 0x80, 0x02); // START
+  code.push(0xa9, 0x00, 0x8d, 0x80, 0x02); // SCL=0
+  for (const byte of [0xa0, 0x00, 0x10, 0x5a, 0xa5]) {
+    emitI2cByte(byte);
+  }
+  code.push(0xa9, 0x00, 0x8d, 0x80, 0x02);
+  code.push(0xa9, 0x08, 0x8d, 0x80, 0x02);
+  code.push(0xa9, 0x0c, 0x8d, 0x80, 0x02); // STOP
+  const loopAddr = 0xc000 + code.length;
+  code.push(0x4c, loopAddr & 0xff, (loopAddr >> 8) & 0xff);
+
+  Buffer.from(code).copy(rom, 0);
+  const vecOff = 16 * 1024 - 6;
+  rom.writeUInt16LE(0xc000, vecOff);
+  rom.writeUInt16LE(0xc000, vecOff + 2);
+  rom.writeUInt16LE(0xc000, vecOff + 4);
+
+  const a78 = Buffer.alloc(128 + rom.length, 0);
+  a78[0] = 3;
+  a78.write("ATARI7800", 1, "latin1");
+  a78.write("WASMULATOR QA78 ", 17, "latin1");
+  a78.writeUInt32BE(rom.length, 49);
+  a78[57] = 0; // NTSC
+  a78[58] = 0x01; // HSC enabled
+  rom.copy(a78, 128);
+  return a78;
+}
+
+function buildSyntheticLynxRight90Lnx() {
+  const page0 = 256;
+  const bank0 = Buffer.alloc(page0 * 256, 0xff);
+  // Minimal 65SC02 idle loop at $0400: SEI; JMP $0401
+  const code = Buffer.from([0x78, 0x4c, 0x01, 0x04]);
+  bank0.write("WMLX", 0, "latin1");
+  bank0.writeUInt16LE(0x0400, 4);
+  bank0.writeUInt16LE(0x0400, 6);
+  bank0.writeUInt16LE(code.length, 8);
+  code.copy(bank0, 10);
+
+  const header = Buffer.alloc(64, 0);
+  header.write("LYNX", 0, "latin1");
+  header.writeUInt16LE(page0, 4);
+  header.writeUInt16LE(1, 8);
+  header.write("WASMULATOR R90  ", 10, "latin1");
+  header[58] = 2; // Right-90 TATE
+  header[60] = 3; // 93C66
+  return Buffer.concat([header, bank0]);
+}
+
 // ---------------------------------------------------------------------------
 // Fixture & Subprocess Harness
 // ---------------------------------------------------------------------------
@@ -2846,6 +2917,105 @@ async function runFullServerConformance({
       clear: true,
     });
     assert.equal(lynxFwClear.ok, true, `Lynx firmware clear failed: ${lynxFwClear.error}`);
+
+    // =======================================================================
+    // 21. Phase 21 QA Parity (P21HW-04, P21HW-06, P21HW-08, P21HW-09):
+    //     - Header-aware `list_library` inference & collision guards
+    //     - Atari 7800 simultaneous HSC NVRAM (Slot 1) + SaveKey EEPROM (Slot 2)
+    //       + `atariActiveModel` response parity
+    //     - Lynx Right-90 `"auto"` `lynxEffectiveOrientation` / `effectiveOrientation`
+    // =======================================================================
+    const p21A78 = buildSyntheticA78HscSaveKeyRom();
+    const p21LynxR90 = buildSyntheticLynxRight90Lnx();
+    const p21Coleco8k = Buffer.alloc(8192, 0);
+    p21Coleco8k[0] = 0xaa;
+    p21Coleco8k[1] = 0x55;
+    const p21A2600Guard = Buffer.alloc(4096, 0xea);
+    p21A2600Guard[0] = 0xaa;
+    p21A2600Guard[1] = 0x55;
+    const p21MdGuard = Buffer.alloc(16 * 1024, 0);
+    p21MdGuard[0] = 0xaa;
+    p21MdGuard[1] = 0x55;
+    p21MdGuard.write("SEGA", 0x100, "latin1");
+    const p21SmsGuard = Buffer.alloc(32 * 1024, 0);
+    p21SmsGuard[0] = 0x55;
+    p21SmsGuard[1] = 0xaa;
+    p21SmsGuard.write("TMR SEGA", 0x7ff0, "latin1");
+
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_a78_dual.a78"), p21A78);
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_lynx_right90.lnx"), p21LynxR90);
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_coleco_8k.bin"), p21Coleco8k);
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_a2600_4k.bin"), p21A2600Guard);
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_md_guard.bin"), p21MdGuard);
+    fs.writeFileSync(path.join(fixture.romsDir, "p21_sms_guard.bin"), p21SmsGuard);
+
+    const p21Lib = await callControl("list_library");
+    assert.equal(p21Lib.ok, true);
+    const p21ByPath = new Map(p21Lib.result.items.map((e) => [e.path, e.inferredSystem]));
+    assert.equal(p21ByPath.get("p21_coleco_8k.bin"), "coleco");
+    assert.equal(p21ByPath.get("p21_a78_dual.a78"), "atari");
+    assert.equal(p21ByPath.get("p21_lynx_right90.lnx"), "lynx");
+    assert.notEqual(p21ByPath.get("p21_a2600_4k.bin"), "coleco");
+    assert.notEqual(p21ByPath.get("p21_md_guard.bin"), "coleco");
+    assert.notEqual(p21ByPath.get("p21_sms_guard.bin"), "coleco");
+
+    const loadA78Dual = await callControl("load_system", {
+      system: "atari",
+      path: "p21_a78_dual.a78",
+      atariModel: "auto",
+      atariHsc: true,
+      savePath: "conf_savekey.eep",
+      hscSavePath: "conf_hsc.nv",
+      auxSavePaths: ["conf_hsc.nv", "conf_savekey.eep"],
+    });
+    assert.equal(loadA78Dual.ok, true, `Atari dual-save load failed: ${loadA78Dual.error}`);
+    assert.equal(loadA78Dual.result.atariActiveModel, "atari7800");
+    const pingA78 = await callControl("ping");
+    assert.equal(pingA78.result.atariActiveModel, "atari7800");
+
+    for (let i = 0; i < 3; i++) {
+      ws.sendBinary(encodeInputPacket(67 + i, (67 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      tierA.apply(vMsg.payload);
+    }
+
+    // Switching to Lynx flushes BOTH Atari 7800 save slots to disk AND checks Lynx Right-90 parity.
+    const loadLynxR90 = await callControl("load_system", {
+      system: "lynx",
+      path: "p21_lynx_right90.lnx",
+      lynxOrientation: "auto",
+      lynxBiosMode: "hle",
+    });
+    assert.equal(loadLynxR90.ok, true, `Lynx Right-90 load failed: ${loadLynxR90.error}`);
+    assert.equal(loadLynxR90.result.lynxEffectiveOrientation, "right-90");
+    assert.equal(loadLynxR90.result.effectiveOrientation, "right-90");
+
+    const pingLynxR90 = await callControl("ping");
+    assert.equal(pingLynxR90.result.lynxEffectiveOrientation, "right-90");
+    assert.equal(pingLynxR90.result.effectiveOrientation, "right-90");
+
+    const hscFile = fs.readFileSync(path.join(fixture.savesDir, "conf_hsc.nv"));
+    assert.equal(hscFile.length, 4096, "Atari 7800 HSC NVRAM must flush exact 4 KiB");
+    assert.equal(hscFile.subarray(0, 4).toString("latin1"), "HSC!");
+
+    const savekeyFile = fs.readFileSync(path.join(fixture.savesDir, "conf_savekey.eep"));
+    assert.equal(savekeyFile.length, 32 * 1024, "Atari 7800 SaveKey EEPROM must flush exact 32 KiB");
+    assert.deepEqual(Array.from(savekeyFile.subarray(0x10, 0x12)), [0x5a, 0xa5]);
+
+    ws.sendBinary(encodeInputPacket(70, 70 * 16667));
+    const vR90 = await ws.nextServerMsg();
+    const aR90 = await ws.nextServerMsg();
+    const mR90 = await ws.nextServerMsg();
+    assert.equal(vR90.msgType, MsgType.VideoPacket);
+    assert.equal(vR90.payload.width, 102);
+    assert.equal(vR90.payload.height, 160);
+    assert.equal(aR90.msgType, MsgType.AudioPacket);
+    assert.equal(mR90.msgType, MsgType.FrameMeta);
 
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));

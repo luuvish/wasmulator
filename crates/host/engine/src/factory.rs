@@ -3615,6 +3615,10 @@ pub struct LoadSystemParams {
     pub scanlines: Option<bool>,
     #[serde(rename = "savePath", alias = "save_path", default)]
     pub save_path: Option<String>,
+    #[serde(rename = "hscSavePath", alias = "hsc_save_path", default)]
+    pub hsc_save_path: Option<String>,
+    #[serde(rename = "auxSavePaths", alias = "aux_save_paths", default)]
+    pub aux_save_paths: Option<Vec<String>>,
     #[serde(
         rename = "expansionPak",
         alias = "expansion_pak",
