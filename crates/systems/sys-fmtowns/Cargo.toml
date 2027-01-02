@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-fmtowns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Fujitsu FM Towns system engine (80386DX @ 16/20/33 MHz + 80387 x87 FPU with Stage 1 IR / Stage 2A jit-wasm / Stage 2B Cranelift native-jit, Dual-Layer Towns CRTC + 1024-Sprite engine, YM2612 OPN2 + Ricoh RF5C68 8-ch PCM + Red Book CD-DA, uPD71071 4-ch DMAC + CDC CD-ROM + uPD765A FDD + CoW SCSI HDD + RF5C01 RTC + 8 KiB CMOS RAM, clean-room HLE Towns BIOS + embedded jis-font) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm", "jit-wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+jit-wasm = ["wasmulator-cpu-x86/jit-wasm"]
+native-jit = ["wasmulator-cpu-x86/native-jit"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"], optional = true }
+wasmulator-cpu-x86 = { path = "../../chips/cpu-x86", default-features = false, features = ["std"] }
+wasmulator-sound-rf5c68 = { workspace = true, features = ["serde"] }
+wasmulator-sound-opn = { workspace = true, features = ["serde"] }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-fdc-disk = { workspace = true }
+wasmulator-jis-font = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+miniz_oxide = { workspace = true }
