@@ -11,10 +11,15 @@
 //!   `read_z80_local`/`write_z80_local`/`peek_z80_local`, `z80_banked_68k_addr`)
 //! - `MdCartridge::read_rom8`/`read_rom16`/`read_rom32` with CoW ROM cheat overlay.
 
-use wasmulator_core_api::{CheatEntry, CheatKind, VecAudioSink};
+use wasmulator_core_api::{
+    CheatEntry, CheatKind, InterlaceField, PixelFormat, VecAudioSink, VideoSink, VideoSurface,
+};
+use wasmulator_cpu_m68k::BusM68k;
+use wasmulator_cpu_z80::BusZ80;
 use wasmulator_md::{
-    build_synthetic_smoke_rom, MdAudio, MdBus, MdCartridge, MdEffectiveRegion, MdVdp,
-    MdVideoOptions, MD_MASTER_CYCLES_PER_FM_SAMPLE,
+    build_synthetic_smoke_rom, MdAudio, MdBus, MdCartridge, MdEffectiveRegion, MdExpandedBus,
+    MdExpandedPeekBus, MdExpandedZ80BusView, MdExpandedZ80PeekBus, MdExpansionBus, MdVdp,
+    MdVideoOptions, MCD_GATE_ARRAY_END, MCD_GATE_ARRAY_START, MD_MASTER_CYCLES_PER_FM_SAMPLE,
 };
 
 #[test]
@@ -266,4 +271,350 @@ fn bus_wrapper_deferred_vdp_dma_z80_local_and_cartridge_linear_rom_helpers() {
     assert_eq!(bus.z80_banked_68k_addr(0x8042), 0x0080_0042);
     assert_eq!(bus.read_z80_local(0x8042), None);
     assert!(!bus.write_z80_local(0x8042, 0xAA));
+}
+
+#[test]
+fn mcd_expansion_bus_hooks_version_reg_gate_array_vdp_dma_and_audio_mixer() {
+    // 1. Version register `$A10001` bit 5 (`FCD` / `!DISK`): 1 when standalone, 0 when MCD attached.
+    assert_eq!(MdEffectiveRegion::NtscU.version_register(), 0xA0);
+    assert_eq!(
+        MdEffectiveRegion::NtscU.version_register_with_expansion(true),
+        0x80
+    );
+    assert_eq!(MdEffectiveRegion::NtscJ.version_register(), 0x20);
+    assert_eq!(
+        MdEffectiveRegion::NtscJ.version_register_with_expansion(true),
+        0x00
+    );
+    assert_eq!(MdEffectiveRegion::Pal.version_register(), 0xE0);
+    assert_eq!(
+        MdEffectiveRegion::Pal.version_register_with_expansion(true),
+        0xC0
+    );
+
+    assert!(MdBus::is_mcd_gate_array_addr(MCD_GATE_ARRAY_START));
+    assert!(MdBus::is_mcd_gate_array_addr(MCD_GATE_ARRAY_END));
+    assert!(!MdBus::is_mcd_gate_array_addr(0x00A1_2040));
+    assert!(MdBus::is_expansion_rom_addr(0x0000_0000));
+    assert!(MdBus::is_expansion_rom_addr(0x0023_FFFF));
+    assert!(MdBus::is_expansion_rom_addr(0x003F_FFFF));
+    assert!(!MdBus::is_expansion_rom_addr(0x0040_0000));
+
+    struct MockMcdExpansion {
+        bios: Vec<u8>,
+        prg_window: Vec<u8>,
+        word_ram: Vec<u8>,
+        gate_array: [u16; 32],
+        z80_writes: Vec<u16>,
+        audio_catchups: u32,
+        yield_flag: bool,
+    }
+
+    impl MockMcdExpansion {
+        fn new() -> Self {
+            let mut bios = vec![0u8; 0x20000];
+            bios[0x0000..0x0004].copy_from_slice(&[0x00, 0xFF, 0xFE, 0x00]); // Reset SP
+            bios[0x0004..0x0008].copy_from_slice(&[0x00, 0x00, 0x02, 0x00]); // Reset PC
+            let mut prg_window = vec![0u8; 0x20000];
+            prg_window[0x0000..0x0004].copy_from_slice(&[0x4E, 0x71, 0x4E, 0x75]);
+            let mut word_ram = vec![0u8; 0x40000];
+            // Seed Word RAM words at offset 0x0000..0x0008 for VDP DMA 1-word delay verification.
+            word_ram[0x0000..0x0008].copy_from_slice(&[
+                0xAA, 0xAA, // word 0 @ 0x200000
+                0x11, 0x22, // word 1 @ 0x200002
+                0x33, 0x44, // word 2 @ 0x200004
+                0x55, 0x66, // word 3 @ 0x200006
+            ]);
+            Self {
+                bios,
+                prg_window,
+                word_ram,
+                gate_array: [0u16; 32],
+                z80_writes: Vec::new(),
+                audio_catchups: 0,
+                yield_flag: false,
+            }
+        }
+    }
+
+    impl MdExpansionBus for MockMcdExpansion {
+        fn read_expansion8(&mut self, addr: u32) -> u8 {
+            self.peek_expansion8(addr)
+        }
+
+        fn read_expansion16(&mut self, addr: u32) -> u16 {
+            let a = addr & 0x00FF_FFFE;
+            if MdBus::is_mcd_gate_array_addr(a) {
+                return self.gate_array[((a - MCD_GATE_ARRAY_START) >> 1) as usize];
+            }
+            u16::from_be_bytes([self.peek_expansion8(a), self.peek_expansion8(a + 1)])
+        }
+
+        fn write_expansion8(&mut self, addr: u32, val: u8) {
+            let a = addr & 0x00FF_FFFF;
+            match a {
+                0x02_0000..=0x03_FFFF => self.prg_window[(a - 0x02_0000) as usize] = val,
+                0x20_0000..=0x23_FFFF => self.word_ram[(a - 0x20_0000) as usize] = val,
+                0xA1_2000..=0xA1_203F => {
+                    let idx = ((a - MCD_GATE_ARRAY_START) >> 1) as usize;
+                    if (a & 1) == 0 {
+                        self.gate_array[idx] =
+                            (self.gate_array[idx] & 0x00FF) | (u16::from(val) << 8);
+                    } else {
+                        self.gate_array[idx] = (self.gate_array[idx] & 0xFF00) | u16::from(val);
+                    }
+                    self.yield_flag = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn write_expansion16(&mut self, addr: u32, val: u16) {
+            let a = addr & 0x00FF_FFFE;
+            let [hi, lo] = val.to_be_bytes();
+            match a {
+                0x02_0000..=0x03_FFFF => {
+                    let off = (a - 0x02_0000) as usize;
+                    self.prg_window[off] = hi;
+                    self.prg_window[off + 1] = lo;
+                }
+                0x20_0000..=0x23_FFFF => {
+                    let off = (a - 0x20_0000) as usize;
+                    self.word_ram[off] = hi;
+                    self.word_ram[off + 1] = lo;
+                }
+                0xA1_2000..=0xA1_203F => {
+                    self.gate_array[((a - MCD_GATE_ARRAY_START) >> 1) as usize] = val;
+                    self.yield_flag = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn peek_expansion8(&self, addr: u32) -> u8 {
+            let a = addr & 0x00FF_FFFF;
+            match a {
+                0x00_0000..=0x01_FFFF => self.bios[a as usize],
+                0x02_0000..=0x03_FFFF => self.prg_window[(a - 0x02_0000) as usize],
+                0x20_0000..=0x23_FFFF => self.word_ram[(a - 0x20_0000) as usize],
+                0xA1_2000..=0xA1_203F => {
+                    let w = self.gate_array[((a - MCD_GATE_ARRAY_START) >> 1) as usize];
+                    if (a & 1) == 0 {
+                        (w >> 8) as u8
+                    } else {
+                        w as u8
+                    }
+                }
+                _ => 0xFF,
+            }
+        }
+
+        fn read_vdp_dma16(&self, addr: u32) -> Option<u16> {
+            let a = addr & 0x00FF_FFFE;
+            match a {
+                0x00_0000..=0x01_FFFF => {
+                    let off = a as usize;
+                    Some(u16::from_be_bytes([self.bios[off], self.bios[off + 1]]))
+                }
+                0x02_0000..=0x03_FFFF => {
+                    let off = (a - 0x02_0000) as usize;
+                    Some(u16::from_be_bytes([
+                        self.prg_window[off],
+                        self.prg_window[off + 1],
+                    ]))
+                }
+                0x20_0000..=0x23_FFFF => {
+                    let off = (a - 0x20_0000) as usize;
+                    Some(u16::from_be_bytes([
+                        self.word_ram[off],
+                        self.word_ram[off + 1],
+                    ]))
+                }
+                _ => None, // Fall back cleanly to MdBus WRAM / Z80 RAM!
+            }
+        }
+
+        fn vdp_dma_one_word_delay(&self, src_addr: u32) -> bool {
+            (0x20_0000..=0x23_FFFF).contains(&(src_addr & 0x00FF_FFFF))
+        }
+
+        fn before_md_audio_catch_up(&mut self, _audio: &mut MdAudio) {
+            self.audio_catchups += 1;
+        }
+
+        fn on_z80_ram_write(&mut self, z80_offset: u16) {
+            self.z80_writes.push(z80_offset);
+        }
+
+        fn should_yield_m68k(&self) -> bool {
+            self.yield_flag
+        }
+    }
+
+    let mut md = MdBus::new(MdEffectiveRegion::NtscU, MdVideoOptions::default());
+    md.set_expansion_attached(true);
+    assert!(md.is_expansion_attached());
+    // Hard reset must preserve `expansion_attached` (hardware unit stays plugged in).
+    md.reset(true);
+    assert!(md.is_expansion_attached());
+    assert_eq!(md.read_m68k_8(0x00A1_0001), 0x80); // OVERSEAS=1, PAL=0, FCD=0 (MCD present!)
+    assert_eq!(md.peek_m68k_8(0x00A1_0001), 0x80);
+
+    let mut mcd = MockMcdExpansion::new();
+
+    // 2. Verify `MdExpandedBus` intercepts BIOS/PRG/Word RAM & Gate Array while delegating MD bus.
+    {
+        let mut bus = MdExpandedBus::new(&mut md, &mut mcd);
+        assert!(!bus.tas_allows_write());
+        assert_eq!(bus.read16(0x0000_0004), 0x0000);
+        assert_eq!(bus.read16(0x0000_0006), 0x0200);
+        assert_eq!(bus.read16(0x0002_0000), 0x4E71);
+        assert_eq!(bus.read16(0x0020_0002), 0x1122);
+        assert_eq!(bus.read8(0x00A1_0001), 0x80);
+
+        // Gate Array write ($A12010 = COMCMD0) sets yield flag cleanly.
+        bus.write16(0x00A1_2010, 0xCAFE);
+        assert_eq!(bus.read16(0x00A1_2010), 0xCAFE);
+        assert!(bus.should_yield());
+
+        // Main 68k WRAM ($FF0000) delegates to MdBus and marks dirty pages.
+        bus.write16(0x00FF_0040, 0xBEEF);
+        assert_eq!(bus.read16(0x00FF_0040), 0xBEEF);
+
+        // Release Z80 reset and request Z80 bus, then verify Z80 RAM write callback fires.
+        bus.write16(0x00A1_1200, 0x0100);
+        bus.write16(0x00A1_1100, 0x0100);
+        bus.write8(0x00A0_0042, 0x77);
+        assert_eq!(bus.read8(0x00A0_0042), 0x77);
+
+        // Trigger VDP 68k->VRAM DMA from Word RAM ($200002, length = 3 words):
+        // With authentic 1-word Mega-CD Word RAM DMA delay, words transferred are:
+        //   src-2 ($200000 = 0xAAAA), $200002 (0x1122), $200004 (0x3344)!
+        bus.write16(0x00C0_0004, 0x8114); // R1: DMA enable
+        bus.write16(0x00C0_0004, 0x8F02); // R15: auto-inc = 2
+        bus.write16(0x00C0_0004, 0x9303); // R19: len = 3 words
+        bus.write16(0x00C0_0004, 0x9400); // R20
+        bus.write16(0x00C0_0004, 0x9501); // R21: src = 0x200002 -> word 0x100001
+        bus.write16(0x00C0_0004, 0x9600); // R22
+        bus.write16(0x00C0_0004, 0x9710); // R23: 0x10 << 17 = 0x200000
+        bus.write16(0x00C0_0004, 0x4000); // VRAM write @ 0x0000
+        bus.write16(0x00C0_0004, 0x0080); // Trigger 68k DMA!
+
+        // Trigger second VDP DMA from 68k WRAM ($FF0040, length = 1 word) -> falls back to MdBus!
+        bus.write16(0x00C0_0004, 0x9301);
+        bus.write16(0x00C0_0004, 0x9400);
+        bus.write16(0x00C0_0004, 0x9520); // word 0x7F8020 -> byte 0xFF0040
+        bus.write16(0x00C0_0004, 0x9680);
+        bus.write16(0x00C0_0004, 0x977F);
+        bus.write16(0x00C0_0004, 0x4010); // VRAM write @ 0x0010
+        bus.write16(0x00C0_0004, 0x0080);
+    }
+
+    assert!(!md.has_pending_vdp_dma());
+    assert_eq!(
+        &md.vdp().vram[0..6],
+        &[0xAA, 0xAA, 0x11, 0x22, 0x33, 0x44],
+        "Word RAM DMA must honor authentic 1-word Mega-CD pipeline latency"
+    );
+    assert_eq!(
+        &md.vdp().vram[0x10..0x12],
+        &[0xBE, 0xEF],
+        "WRAM DMA fallback must read directly from MdBus::wram without borrow conflict"
+    );
+    assert_eq!(mcd.z80_writes, vec![0x0042]);
+    assert!(mcd.audio_catchups > 0);
+
+    // 3. Verify `MdExpandedPeekBus`, `MdExpandedZ80BusView`, and `MdExpandedZ80PeekBus`.
+    {
+        let mut peek = MdExpandedPeekBus { md: &md, exp: &mcd };
+        assert_eq!(peek.read16(0x00A1_2010), 0xCAFE);
+        assert_eq!(peek.read16(0x00FF_0040), 0xBEEF);
+    }
+    // Point Z80 9-bit bank to 0x200000 (bank = 0x40 = 0b0_0100_0000; LSB-first shifts).
+    md.z80_bank = 0x0040;
+    {
+        let mut zbus = MdExpandedZ80BusView {
+            md: &mut md,
+            exp: &mut mcd,
+        };
+        assert_eq!(zbus.read_mem(0x8002), 0x11);
+        zbus.write_mem(0x8008, 0x5C);
+        assert_eq!(zbus.peek_mem(0x8008), 0x5C);
+    }
+    {
+        let zpeek = MdExpandedZ80PeekBus { md: &md, exp: &mcd };
+        assert_eq!(zpeek.peek_mem(0x8008), 0x5C);
+    }
+
+    // 4. Verify `MdBus::catch_up_audio_with_mixer` mixes external RF5C68/CD-DA stereo samples.
+    md.pending_audio_master_cycles = MD_MASTER_CYCLES_PER_FM_SAMPLE * 128;
+    let mut step_idx = 0u32;
+    md.catch_up_audio_with_mixer(|| {
+        step_idx += 1;
+        let s = if (step_idx & 4) != 0 { 0.35 } else { -0.35 };
+        (s, -s * 0.5)
+    });
+    assert_eq!(md.pending_audio_master_cycles, 0);
+    assert_eq!(step_idx, 128);
+    let mut audio_sink = VecAudioSink::with_capacity_frames(512);
+    assert!(md.audio_mut().flush_audio(&mut audio_sink, 0.5) > 50);
+
+    // 5. Verify `MdVdp::present_to_video_sink` copies framebuffer and presents display 0 cleanly.
+    struct MockVideoSink {
+        buf: Vec<u8>,
+        presented: Option<(u8, u16, u16, PixelFormat, InterlaceField)>,
+    }
+    impl VideoSink for MockVideoSink {
+        fn surface_mut(
+            &mut self,
+            display_id: u8,
+            width: u16,
+            height: u16,
+            format: PixelFormat,
+        ) -> Option<VideoSurface<'_>> {
+            let stride = u32::from(width) * 4;
+            self.buf.resize((stride as usize) * usize::from(height), 0);
+            Some(VideoSurface {
+                display_id,
+                pixels: &mut self.buf,
+                width,
+                height,
+                stride_bytes: stride,
+                format,
+                interlaced_field: InterlaceField::Progressive,
+            })
+        }
+        fn present(
+            &mut self,
+            display_id: u8,
+            width: u16,
+            height: u16,
+            format: PixelFormat,
+            field: InterlaceField,
+        ) {
+            self.presented = Some((display_id, width, height, format, field));
+        }
+    }
+
+    md.vdp_mut().regs[12] = 0x81; // H40
+    md.vdp_mut().begin_scanline(0);
+    md.vdp_mut().set_hblank(true);
+    assert!(md.vdp().in_hblank());
+    md.vdp_mut().render_scanline(0, true);
+    let mut vsink = MockVideoSink {
+        buf: Vec::new(),
+        presented: None,
+    };
+    md.vdp().present_to_video_sink(&mut vsink);
+    assert_eq!(
+        vsink.presented,
+        Some((
+            0,
+            320,
+            224,
+            PixelFormat::Rgba8888,
+            InterlaceField::Progressive
+        ))
+    );
+    assert_eq!(vsink.buf.len(), 320 * 224 * 4);
 }

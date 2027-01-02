@@ -32,7 +32,11 @@ pub mod svp;
 pub mod vdp;
 
 pub use audio::{MdAudio, MdAudioSaveState, MD_MASTER_CYCLES_PER_FM_SAMPLE};
-pub use bus::{MdBus, Z80BusView, Z80PeekBus, MD_WRAM_BYTES, MD_Z80_RAM_BYTES};
+pub use bus::{
+    MdBus, MdExpandedBus, MdExpandedPeekBus, MdExpandedZ80BusView, MdExpandedZ80PeekBus,
+    MdExpansionBus, Z80BusView, Z80PeekBus, MCD_GATE_ARRAY_END, MCD_GATE_ARRAY_START,
+    MD_WRAM_BYTES, MD_Z80_RAM_BYTES,
+};
 pub use cartridge::{
     deinterleave_smd_if_needed, detect_region_from_header, is_smd_format, CartridgeSaveState,
     EepromConfig, EepromKind, EepromWiring, MdCartHeader, MdCartridge, SerialEeprom,

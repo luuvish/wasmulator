@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Clean-room Floppy Disk Controller chip crate (`WD2793`, `TC8566AF`, and standalone
-//! `NEC uPD765A` / `Intel 8272A`) plus writable `.d88`/`.d77`, `.xdf`, and `.dim` container
-//! support for wasmulator.
+//! `NEC uPD765A` / `Intel 8272A`) plus writable `.d88`/`.d77`, `.xdf`, `.dim`, and `.fdi`
+//! container support for wasmulator.
 //!
-//! Designed for MSX1/MSX2/MSX2+, NEC PC-8801, Sharp X68000, and NEC PC-9801 disk interfaces
-//! with `#![no_std]` (`extern crate alloc`), `#![forbid(unsafe_code)]`, zero heap allocation in
-//! hot register/byte-transfer loops, raw `.dsk` and writable `.d88`/`.d77`, `.xdf`, and `.dim`
-//! images backed by `wasmulator_core_api::BlockStorage`, multi-drive mount/eject/hot-swap +
-//! dirty/flush persistence, and deterministic `serde` SaveStates.
+//! Designed for MSX1/MSX2/MSX2+, NEC PC-8801, Sharp X68000, NEC PC-9801, IBM PC/MS-DOS, and
+//! Fujitsu FM Towns disk interfaces with `#![no_std]` (`extern crate alloc`),
+//! `#![forbid(unsafe_code)]`, zero heap allocation in hot register/byte-transfer loops, raw
+//! `.dsk`/`.img`/`.ima`/`.bin` and writable `.d88`/`.d77`, `.xdf`, `.dim`, and `.fdi` images
+//! backed by `wasmulator_core_api::BlockStorage`, multi-drive mount/eject/hot-swap + dirty/flush
+//! persistence, and deterministic `serde` SaveStates.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -18,6 +19,7 @@ pub mod crc;
 pub mod d88;
 pub mod dim;
 pub mod disk;
+pub mod fdi;
 pub mod tc8566;
 pub mod upd765;
 pub mod wd2793;
@@ -41,10 +43,16 @@ pub use disk::{
     DiskError, DiskGeometry, DriveSnapshot, FloppyDisk, FloppyDrive, FloppyDriveSet, MAX_DRIVES,
     MAX_PHYSICAL_TRACK, MAX_SECTOR_SIZE, STANDARD_SECTOR_SIZE,
 };
+pub use fdi::{
+    FdiError, FdiHeader, FdiImage, FDI_HEADER_SIZE, FDI_TYPE_2DD_640K, FDI_TYPE_2DD_720K,
+    FDI_TYPE_2HD_1230K, FDI_TYPE_2HD_1440K,
+};
 pub use tc8566::{Tc8566, Tc8566BusLayout, Tc8566Snapshot};
 pub use upd765::{
     Upd765, Upd765DriveSnapshot, Upd765Error, Upd765MediaKind, Upd765Snapshot, GEOM_2HD_77X15,
-    GEOM_2HD_80X15, GEOM_PC88_2DD_640K, GEOM_PC88_2D_320K, GEOM_XDF_2HD_1250K, MAX_UPD765_DRIVES,
+    GEOM_2HD_80X15, GEOM_DOS_1200K, GEOM_DOS_1440K, GEOM_DOS_160K, GEOM_DOS_180K, GEOM_DOS_2880K,
+    GEOM_DOS_320K, GEOM_DOS_360K, GEOM_DOS_720K, GEOM_FMTOWNS_1230K, GEOM_FMTOWNS_1440K,
+    GEOM_PC88_2DD_640K, GEOM_PC88_2D_320K, GEOM_XDF_2HD_1250K, MAX_UPD765_DRIVES,
     MAX_UPD765_SECTOR_SIZE, UPD765_DEFAULT_CLOCK_HZ,
 };
 pub use wd2793::{

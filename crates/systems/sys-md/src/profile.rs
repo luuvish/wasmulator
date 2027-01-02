@@ -135,11 +135,18 @@ impl MdEffectiveRegion {
     /// Returns the `$A10001` hardware version register byte:
     /// - Bit 7: `OVERSEAS` (`0` = Japan, `1` = Export/Overseas)
     /// - Bit 6: `VMOD` (`0` = NTSC, `1` = PAL)
-    /// - Bit 5: `FCD` (`1` = no Mega-CD expansion unit attached)
+    /// - Bit 5: `FCD` (`1` = no Mega-CD expansion unit attached, `0` = Mega-CD attached)
     /// - Bits 3..0: hardware revision (`0` = Model 1 non-TMSS)
     #[inline]
     pub const fn version_register(self) -> u8 {
-        let mut v = 0x20u8; // Bit 5 = 1 (no expansion unit)
+        self.version_register_with_expansion(false)
+    }
+
+    /// Returns the `$A10001` hardware version register byte with configurable Bit 5 (`FCD` /
+    /// `!DISK`: `0` when a Mega-CD expansion unit is attached, `1` when standalone Mega Drive).
+    #[inline]
+    pub const fn version_register_with_expansion(self, expansion_attached: bool) -> u8 {
+        let mut v = if expansion_attached { 0x00u8 } else { 0x20u8 };
         if self.is_overseas() {
             v |= 0x80;
         }

@@ -513,9 +513,21 @@ impl MdIoController {
     }
 
     /// Reads an I/O register byte (`reg_idx = (addr >> 1) & 0x0F`, covering `$A10000..=$A1001F`).
+    #[inline]
     pub fn read_reg(&self, reg_idx: u8, region: MdEffectiveRegion) -> u8 {
+        self.read_reg_with_expansion(reg_idx, region, false)
+    }
+
+    /// Reads an I/O register byte (`reg_idx = (addr >> 1) & 0x0F`), reporting `FCD = 0` in
+    /// Version Register `$A10001` when `expansion_attached == true` (Sega Mega-CD attached).
+    pub fn read_reg_with_expansion(
+        &self,
+        reg_idx: u8,
+        region: MdEffectiveRegion,
+        expansion_attached: bool,
+    ) -> u8 {
         match reg_idx {
-            0x00 => region.version_register(),
+            0x00 => region.version_register_with_expansion(expansion_attached),
             0x01 => self.read_port_data(0),
             0x02 => self.read_port_data(1),
             0x03 => self.read_port_data(2),

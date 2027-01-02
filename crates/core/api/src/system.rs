@@ -17,9 +17,11 @@ use crate::storage::StorageError;
 /// `13 = X68k` activates Phase 12 (`sys-x68k`), `14 = Pc98` activates Phase 13 (`sys-pc98`),
 /// `15 = N64` activates Phase 14 (`sys-n64`), `16 = Dc` activates Phase 15 (`sys-dc`),
 /// `17 = Saturn` & `30 = Sega32x` activate Phase 16 (`sys-saturn` and independent `sys-32x`),
-/// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`), and
-/// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`).
-/// Discriminants `23..=29` and `31..=35` remain permanently reserved in `docs/PLAN.md` to
+/// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`),
+/// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`), and
+/// `23 = Dos`, `24 = FmTowns` & `31 = Mcd` activate Phase 19 (`sys-dos`, `sys-fmtowns`, and
+/// independent `sys-mcd`).
+/// Discriminants `25..=29` and `32..=35` remain permanently reserved in `docs/PLAN.md` to
 /// preserve `.wstate` / `.wmov` wire compatibility and are activated as future phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -46,7 +48,10 @@ pub enum SystemId {
     Ws = 20,
     Ngp = 21,
     Vb = 22,
+    Dos = 23,
+    FmTowns = 24,
     Sega32x = 30,
+    Mcd = 31,
 }
 
 impl SystemId {
@@ -76,7 +81,10 @@ impl SystemId {
             20 => Some(Self::Ws),
             21 => Some(Self::Ngp),
             22 => Some(Self::Vb),
+            23 => Some(Self::Dos),
+            24 => Some(Self::FmTowns),
             30 => Some(Self::Sega32x),
+            31 => Some(Self::Mcd),
             _ => None,
         }
     }
@@ -107,11 +115,14 @@ impl SystemId {
             Self::Ws => "ws",
             Self::Ngp => "ngp",
             Self::Vb => "vb",
+            Self::Dos => "dos",
+            Self::FmTowns => "fmtowns",
             Self::Sega32x => "32x",
+            Self::Mcd => "mcd",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"32x"` / `"sega32x"` / `"sega-32x"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"dos"` / `"msdos"` / `"ms-dos"` / `"pc"`, `"fmtowns"` / `"fm-towns"` / `"towns"`, `"32x"` / `"sega32x"` / `"sega-32x"`, `"mcd"` / `"megacd"` / `"mega-cd"` / `"segacd"` / `"sega-cd"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -174,11 +185,29 @@ impl SystemId {
             || slug.eq_ignore_ascii_case("virtual-boy")
         {
             Some(Self::Vb)
+        } else if slug.eq_ignore_ascii_case("dos")
+            || slug.eq_ignore_ascii_case("msdos")
+            || slug.eq_ignore_ascii_case("ms-dos")
+            || slug.eq_ignore_ascii_case("pc")
+        {
+            Some(Self::Dos)
+        } else if slug.eq_ignore_ascii_case("fmtowns")
+            || slug.eq_ignore_ascii_case("fm-towns")
+            || slug.eq_ignore_ascii_case("towns")
+        {
+            Some(Self::FmTowns)
         } else if slug.eq_ignore_ascii_case("32x")
             || slug.eq_ignore_ascii_case("sega32x")
             || slug.eq_ignore_ascii_case("sega-32x")
         {
             Some(Self::Sega32x)
+        } else if slug.eq_ignore_ascii_case("mcd")
+            || slug.eq_ignore_ascii_case("megacd")
+            || slug.eq_ignore_ascii_case("mega-cd")
+            || slug.eq_ignore_ascii_case("segacd")
+            || slug.eq_ignore_ascii_case("sega-cd")
+        {
+            Some(Self::Mcd)
         } else {
             None
         }
@@ -509,8 +538,17 @@ mod tests {
             (22, "vb", SystemId::Vb),
             (22, "VB", SystemId::Vb),
             (22, "Vb", SystemId::Vb),
+            (23, "dos", SystemId::Dos),
+            (23, "DOS", SystemId::Dos),
+            (23, "Dos", SystemId::Dos),
+            (24, "fmtowns", SystemId::FmTowns),
+            (24, "FMTOWNS", SystemId::FmTowns),
+            (24, "FmTowns", SystemId::FmTowns),
             (30, "32x", SystemId::Sega32x),
             (30, "32X", SystemId::Sega32x),
+            (31, "mcd", SystemId::Mcd),
+            (31, "MCD", SystemId::Mcd),
+            (31, "Mcd", SystemId::Mcd),
         ] {
             assert_eq!(SystemId::from_u16(raw), Some(expected));
             assert_eq!(expected as u16, raw);
@@ -566,14 +604,34 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Vb));
         }
         assert_eq!(SystemId::Vb.as_str(), "vb");
+        // IBM PC / MS-DOS slug aliases resolve cleanly to canonical `"dos"`.
+        for alias in ["msdos", "MSDOS", "ms-dos", "MS-DOS", "pc", "PC", "Pc"] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Dos));
+        }
+        assert_eq!(SystemId::Dos.as_str(), "dos");
+        // Fujitsu FM Towns slug aliases resolve cleanly to canonical `"fmtowns"`.
+        for alias in [
+            "fm-towns", "FM-TOWNS", "Fm-Towns", "towns", "TOWNS", "Towns",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::FmTowns));
+        }
+        assert_eq!(SystemId::FmTowns.as_str(), "fmtowns");
         // Sega 32X slug aliases resolve cleanly to canonical `"32x"`.
         for alias in ["sega32x", "SEGA32X", "Sega32x", "sega-32x", "SEGA-32X"] {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Sega32x));
         }
         assert_eq!(SystemId::Sega32x.as_str(), "32x");
-        // Reserved wire discriminants (`0`, `23..=29`, `31..=35`) stay inactive until future phases open.
+        // Sega Mega-CD / Sega CD slug aliases resolve cleanly to canonical `"mcd"`.
+        for alias in [
+            "megacd", "MegaCD", "MEGACD", "mega-cd", "MEGA-CD", "segacd", "SegaCD", "SEGACD",
+            "sega-cd", "SEGA-CD",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Mcd));
+        }
+        assert_eq!(SystemId::Mcd.as_str(), "mcd");
+        // Reserved wire discriminants (`0`, `25..=29`, `32..=35`) stay inactive until future phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in (23..=29).chain(31..=35) {
+        for reserved in (25..=29).chain(32..=35) {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
@@ -855,6 +913,90 @@ mod tests {
         assert!((vb_desc.native_fps() - 50.2715).abs() < 0.0005);
         assert_eq!(vb_desc.displays[0].max_width, 768);
         assert_eq!(vb_desc.displays[0].max_height, 224);
+
+        const DOS_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "VGA / VBE 2.0",
+            max_width: 800,
+            max_height: 600,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let dos_desc = SystemDescriptor {
+            id: SystemId::Dos,
+            display_name: "IBM PC / MS-DOS",
+            native_fps_num: 25_175_000,
+            native_fps_den: 359_200,
+            displays: DOS_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 4,
+        };
+        assert!((dos_desc.native_fps() - 70.0863).abs() < 0.001);
+        assert_eq!(dos_desc.displays[0].max_width, 800);
+        assert_eq!(dos_desc.displays[0].max_height, 600);
+
+        const FMTOWNS_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "Towns CRTC",
+            max_width: 640,
+            max_height: 480,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let fmtowns_desc = SystemDescriptor {
+            id: SystemId::FmTowns,
+            display_name: "Fujitsu FM Towns",
+            native_fps_num: 5994,
+            native_fps_den: 100,
+            displays: FMTOWNS_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 4,
+        };
+        assert!((fmtowns_desc.native_fps() - 59.94).abs() < 0.001);
+        assert_eq!(fmtowns_desc.displays[0].max_width, 640);
+        assert_eq!(fmtowns_desc.displays[0].max_height, 480);
+
+        const MCD_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "YM7101 VDP",
+            max_width: 320,
+            max_height: 480,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let mcd_desc = SystemDescriptor {
+            id: SystemId::Mcd,
+            display_name: "Sega Mega-CD / Sega CD",
+            native_fps_num: 53_693_175,
+            native_fps_den: 896_040,
+            displays: MCD_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 2,
+        };
+        assert!((mcd_desc.native_fps() - 59.9227).abs() < 0.001);
+        assert_eq!(mcd_desc.displays[0].max_width, 320);
+        assert_eq!(mcd_desc.displays[0].max_height, 480);
     }
 
     #[test]

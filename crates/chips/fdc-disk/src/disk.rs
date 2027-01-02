@@ -175,6 +175,51 @@ impl DiskGeometry {
         sector_size: 512,
     };
 
+    /// Standard IBM PC / MS-DOS 160 KiB 5.25" SS/DD floppy (`40 × 1 × 8 × 512`).
+    pub const DOS_160K: Self = Self::MSX_160K_SS40;
+
+    /// Standard IBM PC / MS-DOS 180 KiB 5.25" SS/DD floppy (`40 × 1 × 9 × 512`).
+    pub const DOS_180K: Self = Self::MSX_180K_SS40;
+
+    /// Standard IBM PC / MS-DOS 320 KiB 5.25" DS/DD floppy (`40 × 2 × 8 × 512`).
+    pub const DOS_320K: Self = Self::MSX_320K_DS40;
+
+    /// Standard IBM PC / MS-DOS 360 KiB 5.25" DS/DD floppy (`40 × 2 × 9 × 512`).
+    pub const DOS_360K: Self = Self::MSX_360K_DS40;
+
+    /// Standard IBM PC / MS-DOS 720 KiB 3.5" DS/DD floppy (`80 × 2 × 9 × 512`).
+    pub const DOS_720K: Self = Self::MSX_720K;
+
+    /// Standard IBM PC / MS-DOS 1.2 MiB 5.25" DS/HD floppy (`80 × 2 × 15 × 512`).
+    pub const DOS_1200K: Self = Self {
+        tracks: 80,
+        sides: 2,
+        sectors_per_track: 15,
+        sector_size: 512,
+    };
+
+    /// Standard IBM PC / MS-DOS 1.44 MiB 3.5" DS/HD floppy (`80 × 2 × 18 × 512`).
+    pub const DOS_1440K: Self = Self::MSX_1440K;
+
+    /// Standard IBM PC / MS-DOS 2.88 MiB 3.5" DS/ED floppy (`80 × 2 × 36 × 512`).
+    pub const DOS_2880K: Self = Self {
+        tracks: 80,
+        sides: 2,
+        sectors_per_track: 36,
+        sector_size: 512,
+    };
+
+    /// Standard Fujitsu FM Towns 1.23 MiB 3.5" 2HD floppy (`77 × 2 × 8 × 1024`).
+    pub const FMTOWNS_1230K: Self = Self {
+        tracks: 77,
+        sides: 2,
+        sectors_per_track: 8,
+        sector_size: 1024,
+    };
+
+    /// Standard Fujitsu FM Towns 1.44 MiB 3.5" 2HD floppy (`80 × 2 × 18 × 512`).
+    pub const FMTOWNS_1440K: Self = Self::DOS_1440K;
+
     /// Returns `true` if all geometry parameters are internally valid.
     #[inline]
     pub const fn is_valid(&self) -> bool {
@@ -323,7 +368,7 @@ impl DiskGeometry {
         Self::from_image_len(image_len)
     }
 
-    /// Infers a safe default MSX floppy geometry purely from the raw `.dsk` byte length.
+    /// Infers a safe default MSX/standard floppy geometry purely from the raw byte length.
     pub const fn from_image_len(image_len: u64) -> Option<Self> {
         match image_len {
             737_280 => Some(Self::MSX_720K),
@@ -333,7 +378,9 @@ impl DiskGeometry {
             184_320 => Some(Self::MSX_180K_SS40),
             163_840 => Some(Self::MSX_160K_SS40),
             819_200 => Some(Self::MSX_800K),
+            1_228_800 => Some(Self::DOS_1200K),
             1_474_560 => Some(Self::MSX_1440K),
+            2_949_120 => Some(Self::DOS_2880K),
             _ => {
                 if image_len < 512 || !image_len.is_multiple_of(512) {
                     return None;
@@ -357,6 +404,78 @@ impl DiskGeometry {
                 })
             }
         }
+    }
+
+    /// Infers a standard IBM PC / MS-DOS `.img`/`.ima` flat raw floppy geometry from byte length:
+    /// `160K`, `180K`, `320K` (`40×2×8×512`), `360K` (`40×2×9×512`), `720K`, `1.2M`, `1.44M`,
+    /// and `2.88M`.
+    pub const fn from_pc_image_len(image_len: u64) -> Option<Self> {
+        match image_len {
+            163_840 => Some(Self::DOS_160K),
+            184_320 => Some(Self::DOS_180K),
+            327_680 => Some(Self::DOS_320K),
+            368_640 => Some(Self::DOS_360K),
+            737_280 => Some(Self::DOS_720K),
+            1_228_800 => Some(Self::DOS_1200K),
+            1_474_560 => Some(Self::DOS_1440K),
+            2_949_120 => Some(Self::DOS_2880K),
+            _ => Self::from_image_len(image_len),
+        }
+    }
+
+    /// Detects IBM PC / MS-DOS `.img`/`.ima` geometry from Sector 0 BPB and media descriptor,
+    /// falling back to canonical PC geometries (`320K = 40×2×8×512`, `360K = 40×2×9×512`,
+    /// `1.2M = 80×2×15×512`, `1.44M = 80×2×18×512`, `2.88M = 80×2×36×512`) for headerless
+    /// booter disk images.
+    pub fn detect_pc(sector0: &[u8], fat_media_byte: Option<u8>, image_len: u64) -> Option<Self> {
+        if image_len < 128 {
+            return None;
+        }
+        // 1. Valid DOS/FAT12 BPB in Sector 0 takes highest priority.
+        if sector0.len() >= 0x1C {
+            let bps = u16::from_le_bytes([sector0[0x0B], sector0[0x0C]]);
+            let total_sectors = u16::from_le_bytes([sector0[0x13], sector0[0x14]]);
+            let spt = u16::from_le_bytes([sector0[0x18], sector0[0x19]]);
+            let heads = u16::from_le_bytes([sector0[0x1A], sector0[0x1B]]);
+            if matches!(bps, 128 | 256 | 512 | 1024)
+                && (heads == 1 || heads == 2)
+                && (1..=36).contains(&spt)
+                && total_sectors > 0
+            {
+                let per_cyl = heads * spt;
+                if total_sectors.is_multiple_of(per_cyl) {
+                    let tracks = total_sectors / per_cyl;
+                    if tracks >= 1 && tracks <= u16::from(MAX_PHYSICAL_TRACK) + 1 {
+                        let candidate = Self {
+                            tracks: tracks as u8,
+                            sides: heads as u8,
+                            sectors_per_track: spt as u8,
+                            sector_size: bps,
+                        };
+                        let expected_bytes = candidate.byte_len();
+                        let one_track_bytes = u64::from(per_cyl) * u64::from(bps);
+                        if expected_bytes <= image_len
+                            && (image_len - expected_bytes) < one_track_bytes
+                        {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            if let Some(geom) = Self::from_media_descriptor(sector0[0x15]) {
+                if geom.byte_len() == image_len {
+                    return Some(geom);
+                }
+            }
+        }
+        if let Some(media) = fat_media_byte {
+            if let Some(geom) = Self::from_media_descriptor(media) {
+                if geom.byte_len() == image_len {
+                    return Some(geom);
+                }
+            }
+        }
+        Self::from_pc_image_len(image_len)
     }
 }
 

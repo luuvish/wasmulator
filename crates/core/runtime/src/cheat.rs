@@ -7,9 +7,10 @@
 //! Sega Saturn Action Replay (`SaturnActionReplayDecoder`), Sega 32X Action Replay
 //! (`Sega32xActionReplayDecoder`), SNK Neo Geo (`NeoGeoCheatDecoder`), Capcom CPS-1 / CPS-2
 //! (`CpsCheatDecoder`), Bandai WonderSwan / Color (`WsCheatDecoder`), SNK Neo Geo Pocket / Color
-//! (`NgpCheatDecoder`), Nintendo Virtual Boy (`VbCheatDecoder`), PSP CWCheat (`CwCheatDecoder`),
-//! Raw RAM/ROM memory cheats, CoW Fastmem ROM patch coordinator, per-frame RAM applicator, and
-//! interactive RAM Searcher.
+//! (`NgpCheatDecoder`), Nintendo Virtual Boy (`VbCheatDecoder`), IBM PC / MS-DOS
+//! (`DosCheatDecoder`), Fujitsu FM Towns (`FmTownsCheatDecoder`), Sega Mega-CD / Sega CD
+//! (`McdActionReplayDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory cheats, CoW
+//! Fastmem ROM patch coordinator, per-frame RAM applicator, and interactive RAM Searcher.
 
 use wasmulator_core_api::{
     CheatCodeDecoder, CheatDecodeError, CheatEntry, CheatKind, CheatTable, CheatWidth,
@@ -1211,6 +1212,67 @@ pub const SEGA32X_SDRAM_MASK: u32 = 0x0003_FFFF;
 /// [`Sega32xActionReplayProgram`] (big-endian 16/32-bit 68k WRAM / SH-2 SDRAM writes & conditionals).
 const DYNAMIC_SEGA32X_AR_REGION_ID: u8 = u8::MAX - 5;
 
+/// Sega Mega-CD / Sega CD 64 KiB Main 68000 Work RAM (`0xFF0000..=0xFFFFFF`) cheat region
+/// (`region_id = 0`).
+pub const MCD_CHEAT_REGION_MAIN_WRAM: u8 = 0;
+
+/// Sega Mega-CD / Sega CD 512 KiB Sub 68000 PRG-RAM (`0x000000..=0x07FFFF`) cheat region
+/// (`region_id = 1`).
+pub const MCD_CHEAT_REGION_PRG_RAM: u8 = 1;
+
+/// Sega Mega-CD / Sega CD 256 KiB Shared Word RAM (`0x200000..=0x23FFFF` Main 68k /
+/// `0x080000..=0x0BFFFF` Sub 68k 2M / `0x0C0000..=0x0DFFFF` Sub 68k 1M) cheat region
+/// (`region_id = 2`).
+pub const MCD_CHEAT_REGION_WORD_RAM: u8 = 2;
+
+/// Base 24-bit Sub 68000 bus address of Mega-CD 512 KiB PRG-RAM (`0x000000..=0x07FFFF`).
+pub const MCD_PRG_RAM_BASE: u32 = 0x0000_0000;
+
+/// Upper inclusive 24-bit Sub 68000 bus address of Mega-CD 512 KiB PRG-RAM (`0x07FFFF`).
+pub const MCD_PRG_RAM_END: u32 = 0x0007_FFFF;
+
+/// Mask converting Mega-CD PRG-RAM addresses into 512 KiB offsets (`0x00000..=0x7FFFF`).
+pub const MCD_PRG_RAM_MASK: u32 = 0x0007_FFFF;
+
+/// Base 24-bit Main 68000 bus address of Mega-CD 256 KiB Word RAM (`0x200000..=0x23FFFF`).
+pub const MCD_WORD_RAM_MAIN_BASE: u32 = 0x0020_0000;
+
+/// Upper inclusive 24-bit Main 68000 bus address of Mega-CD 256 KiB Word RAM (`0x23FFFF`).
+pub const MCD_WORD_RAM_MAIN_END: u32 = 0x0023_FFFF;
+
+/// Base 24-bit Sub 68000 bus address of Mega-CD 2M Word RAM (`0x080000..=0x0BFFFF`).
+pub const MCD_WORD_RAM_SUB_BASE: u32 = 0x0008_0000;
+
+/// Upper inclusive 24-bit Sub 68000 bus address of Mega-CD 2M Word RAM (`0x0BFFFF`).
+pub const MCD_WORD_RAM_SUB_END: u32 = 0x000B_FFFF;
+
+/// Base 24-bit Sub 68000 bus address of Mega-CD 1M Word RAM window (`0x0C0000..=0x0DFFFF`).
+pub const MCD_WORD_RAM_SUB_1M_BASE: u32 = 0x000C_0000;
+
+/// Upper inclusive 24-bit Sub 68000 bus address of Mega-CD 1M Word RAM window (`0x0DFFFF`).
+pub const MCD_WORD_RAM_SUB_1M_END: u32 = 0x000D_FFFF;
+
+/// Mask converting Mega-CD Word RAM addresses into 256 KiB offsets (`0x00000..=0x3FFFF`).
+pub const MCD_WORD_RAM_MASK: u32 = 0x0003_FFFF;
+
+/// Sentinel `region_id` stored on `CheatTable` placeholder entries backed by a dynamic
+/// [`McdActionReplayProgram`] (big-endian 16/32-bit Main/PRG/Word RAM writes & conditionals).
+const DYNAMIC_MCD_AR_REGION_ID: u8 = u8::MAX - 6;
+
+/// IBM PC / MS-DOS linear Main RAM (`0x0000_0000..=0x03FF_FFFF`, up to 64 MiB) cheat region
+/// (`region_id = 0`).
+pub const DOS_CHEAT_REGION_RAM: u8 = 0;
+
+/// Upper inclusive physical linear RAM address for IBM PC / MS-DOS cheats (`64 MiB - 1`).
+pub const DOS_RAM_MAX_ADDR: u32 = 0x03FF_FFFF;
+
+/// Fujitsu FM Towns linear Main RAM (`0x0000_0000..=0x01FF_FFFF`, up to 32 MiB) cheat region
+/// (`region_id = 0`).
+pub const FMTOWNS_CHEAT_REGION_RAM: u8 = 0;
+
+/// Upper inclusive physical linear RAM address for Fujitsu FM Towns cheats (`32 MiB - 1`).
+pub const FMTOWNS_RAM_MAX_ADDR: u32 = 0x01FF_FFFF;
+
 /// Comparison predicate used by CWCheat `0xD` / `0xE` conditional opcodes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CwCheatCmp {
@@ -2370,6 +2432,7 @@ enum GameShark12HexSystem {
     N64,
     Saturn,
     Sega32x,
+    Mcd,
 }
 
 impl GameShark12HexSystem {
@@ -2379,6 +2442,7 @@ impl GameShark12HexSystem {
             Self::N64 => "N64 GameShark",
             Self::Saturn => "Saturn Action Replay",
             Self::Sega32x => "Sega 32X Action Replay",
+            Self::Mcd => "Mega-CD Action Replay",
         }
     }
 
@@ -2388,6 +2452,7 @@ impl GameShark12HexSystem {
             Self::N64 => "8 hex digits for N64 GameShark command+address word",
             Self::Saturn => "8 hex digits for Saturn Action Replay command+address word",
             Self::Sega32x => "8 hex digits for Sega 32X Action Replay command+address word",
+            Self::Mcd => "8 hex digits for Mega-CD Action Replay command+address word",
         }
     }
 
@@ -2397,6 +2462,7 @@ impl GameShark12HexSystem {
             Self::N64 => "4 hex digits for N64 GameShark value word",
             Self::Saturn => "4 hex digits for Saturn Action Replay value word",
             Self::Sega32x => "4 hex digits for Sega 32X Action Replay value word",
+            Self::Mcd => "4 hex digits for Mega-CD Action Replay value word",
         }
     }
 
@@ -2406,6 +2472,7 @@ impl GameShark12HexSystem {
             Self::N64 => "8-hex + 4-hex or 12-hex N64 GameShark code",
             Self::Saturn => "8-hex + 4-hex or 12-hex Saturn Action Replay code",
             Self::Sega32x => "8-hex + 4-hex or 12-hex Sega 32X Action Replay code",
+            Self::Mcd => "8-hex + 4-hex or 12-hex Mega-CD Action Replay code",
         }
     }
 }
@@ -6399,6 +6466,10 @@ impl CheatCodeDecoder for VbCheatDecoder {
     }
 }
 
+#[path = "cheat_p19.rs"]
+mod p19;
+pub use p19::*;
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -6423,6 +6494,9 @@ pub struct CheatEngine {
     /// Compiled dynamic Sega 32X Action Replay programs (big-endian 16/32-bit 68k WRAM / SH-2
     /// SDRAM writes & conditionals) keyed by [`CheatEntry::id`].
     sega32x_programs: Vec<(u32, Sega32xActionReplayProgram)>,
+    /// Compiled dynamic Sega Mega-CD / Sega CD Action Replay programs (big-endian 16/32-bit
+    /// Main WRAM / Sub PRG-RAM / Shared Word RAM writes & conditionals) keyed by [`CheatEntry::id`].
+    mcd_programs: Vec<(u32, McdActionReplayProgram)>,
 }
 
 impl CheatEngine {
@@ -6436,6 +6510,7 @@ impl CheatEngine {
             dc_programs: Vec::new(),
             saturn_programs: Vec::new(),
             sega32x_programs: Vec::new(),
+            mcd_programs: Vec::new(),
         }
     }
 
@@ -6459,6 +6534,7 @@ impl CheatEngine {
         self.dc_programs.clear();
         self.saturn_programs.clear();
         self.sega32x_programs.clear();
+        self.mcd_programs.clear();
         for entry in table.entries() {
             match entry.kind {
                 CheatKind::RamWrite {
@@ -6525,6 +6601,14 @@ impl CheatEngine {
                     if let Ok(program) = Sega32xActionReplayDecoder::parse_program(&entry.raw_code)
                     {
                         self.sega32x_programs.push((entry.id, program));
+                    }
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_MCD_AR_REGION_ID,
+                    ..
+                } => {
+                    if let Ok(program) = McdActionReplayDecoder::parse_program(&entry.raw_code) {
+                        self.mcd_programs.push((entry.id, program));
                     }
                 }
                 _ => {}
@@ -7037,6 +7121,44 @@ impl CheatEngine {
             self.sega32x_programs.push((id, program));
             return Ok(id);
         }
+        if system == SystemId::Mcd {
+            let label = name.into();
+            let program = McdActionReplayDecoder::parse_program(trimmed)?;
+            if program.is_pure_unconditional_u8() {
+                if let Some(kinds) = program.to_static_ram_writes() {
+                    let mut first_id = 0u32;
+                    for (i, kind) in kinds.into_iter().enumerate() {
+                        let id = self.table.add(CheatEntry {
+                            id: 0,
+                            name: label.clone(),
+                            raw_code: trimmed.to_string(),
+                            enabled: true,
+                            kind,
+                        });
+                        if i == 0 {
+                            first_id = id;
+                        }
+                    }
+                    return Ok(first_id);
+                }
+            }
+            let primary_addr = program.primary_addr();
+            let id = self.table.add(CheatEntry {
+                id: 0,
+                name: label,
+                raw_code: trimmed.to_string(),
+                enabled: true,
+                kind: CheatKind::RamWrite {
+                    region_id: DYNAMIC_MCD_AR_REGION_ID,
+                    addr: primary_addr,
+                    value: 0,
+                    width: CheatWidth::U16,
+                    compare: None,
+                },
+            });
+            self.mcd_programs.push((id, program));
+            return Ok(id);
+        }
         if system == SystemId::Md {
             if MdParDecoder::looks_like_md_par(trimmed) {
                 let kinds = MdParDecoder::decode_entries(trimmed)?;
@@ -7131,6 +7253,18 @@ impl CheatEngine {
             return VbCheatDecoder.decode(trimmed);
         }
 
+        if system == SystemId::Dos {
+            return DosCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::FmTowns {
+            return FmTownsCheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Mcd {
+            return McdActionReplayDecoder.decode(trimmed);
+        }
+
         if system == SystemId::Sega32x {
             if trimmed.contains(':')
                 || MdParDecoder::looks_like_md_par(trimmed)
@@ -7220,7 +7354,10 @@ impl CheatEngine {
             SystemId::Ws => WsCheatDecoder.decode(trimmed),
             SystemId::Ngp => NgpCheatDecoder.decode(trimmed),
             SystemId::Vb => VbCheatDecoder.decode(trimmed),
+            SystemId::Dos => DosCheatDecoder.decode(trimmed),
+            SystemId::FmTowns => FmTownsCheatDecoder.decode(trimmed),
             SystemId::Sega32x => Sega32xActionReplayDecoder.decode(trimmed),
+            SystemId::Mcd => McdActionReplayDecoder.decode(trimmed),
             SystemId::Pce => {
                 if !trimmed.contains('-')
                     && stripped.len() == 8
@@ -7327,6 +7464,14 @@ impl CheatEngine {
                 if region_id == DYNAMIC_SEGA32X_AR_REGION_ID {
                     if let Some((_, prog)) =
                         self.sega32x_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(target, &mut read, &mut write);
+                    }
+                    continue;
+                }
+                if region_id == DYNAMIC_MCD_AR_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.mcd_programs.iter().find(|(id, _)| *id == entry.id)
                     {
                         applied += prog.apply(target, &mut read, &mut write);
                     }
@@ -7452,6 +7597,14 @@ impl CheatEngine {
                     }
                     continue;
                 }
+                if region_id == DYNAMIC_MCD_AR_REGION_ID {
+                    if let Some((_, prog)) =
+                        self.mcd_programs.iter().find(|(id, _)| *id == entry.id)
+                    {
+                        applied += prog.apply(inspector, read_inspector_be, write_inspector_be);
+                    }
+                    continue;
+                }
                 let n = width.byte_len();
                 if let Some(expected) = compare {
                     let mut cur = [0u8; 4];
@@ -7542,6 +7695,15 @@ impl CheatEngine {
                     ..
                 } => {
                     hasher.update(&[8]);
+                    let raw = entry.raw_code.as_bytes();
+                    hasher.update(&(raw.len() as u32).to_le_bytes());
+                    hasher.update(raw);
+                }
+                CheatKind::RamWrite {
+                    region_id: DYNAMIC_MCD_AR_REGION_ID,
+                    ..
+                } => {
+                    hasher.update(&[9]);
                     let raw = entry.raw_code.as_bytes();
                     hasher.update(&(raw.len() as u32).to_le_bytes());
                     hasher.update(raw);

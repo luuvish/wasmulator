@@ -13,7 +13,7 @@
 //! - `HINT` (IRQ 4), `VINT` (IRQ 6), and External `TH` IRQ (IRQ 2).
 
 use serde::{Deserialize, Serialize};
-use wasmulator_core_api::InterlaceField;
+use wasmulator_core_api::{InterlaceField, PixelFormat, VideoSink};
 
 use crate::profile::{
     MdVideoOptions, MD_DISPLAY_MAX_HEIGHT, MD_DISPLAY_MAX_WIDTH, MD_MASTER_CYCLES_PER_LINE,
@@ -337,6 +337,47 @@ impl MdVdp {
     #[inline]
     pub const fn in_hblank(&self) -> bool {
         self.in_hblank
+    }
+
+    /// Sets the horizontal blanking status flag (used by composite machines stepping scanlines).
+    #[inline]
+    pub fn set_hblank(&mut self, in_hblank: bool) {
+        self.in_hblank = in_hblank;
+    }
+
+    /// Updates runtime VDP video options (`deinterlace_bob`, `composite_blend`, `sprite_limit`).
+    #[inline]
+    pub fn set_video_options(&mut self, options: MdVideoOptions) {
+        self.options = options;
+    }
+
+    /// Copies the active rendered framebuffer (`256/320 × 224/240/448/480` RGBA8888) into `video`
+    /// and presents display `0` with the active [`InterlaceField`].
+    pub fn present_to_video_sink(&self, video: &mut dyn VideoSink) {
+        let w = self.frame_width.clamp(256, 320);
+        let h = self.frame_height.clamp(224, 480);
+        let field = self.present_field();
+        if let Some(mut surface) = video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
+            let src_stride = usize::from(MD_DISPLAY_MAX_WIDTH) * 4;
+            let copy_row = usize::from(w) * 4;
+            let src = &self.framebuffer;
+            if surface.stride_bytes as usize == src_stride
+                && copy_row == src_stride
+                && surface.pixels.len() >= usize::from(h) * src_stride
+            {
+                let total = usize::from(h) * src_stride;
+                surface.pixels[..total].copy_from_slice(&src[..total]);
+            } else {
+                for y in 0..usize::from(h) {
+                    if let Some(dst_row) = surface.row_mut(y as u16) {
+                        let start = y * src_stride;
+                        let n = dst_row.len().min(copy_row);
+                        dst_row[..n].copy_from_slice(&src[start..start + n]);
+                    }
+                }
+            }
+        }
+        video.present(0, w, h, PixelFormat::Rgba8888, field);
     }
 
     /// True when the VDP VINT status flag (status bit 7) is set.

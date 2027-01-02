@@ -17,12 +17,16 @@ use crate::audio::MdAudio;
 use crate::cartridge::MdCartridge;
 use crate::input::MdIoController;
 use crate::profile::{MdEffectiveRegion, MdVideoOptions, MD_M68K_CLOCK_DIV};
-use crate::vdp::MdVdp;
+use crate::vdp::{MdVdp, Pending68kDma};
 
 /// 68000 main Work RAM size (`64 KiB`, mirrored across `0xE00000..=0xFFFFFF`).
 pub const MD_WRAM_BYTES: usize = 65_536;
 /// Z80 sound Sub-CPU RAM size (`8 KiB`, mirrored across `0x0000..=0x3FFF`).
 pub const MD_Z80_RAM_BYTES: usize = 8_192;
+/// Inclusive start of the Sega Mega-CD Gate Array register window on Main 68k (`$A12000`).
+pub const MCD_GATE_ARRAY_START: u32 = 0x00A1_2000;
+/// Inclusive end of the Sega Mega-CD Gate Array register window on Main 68k (`$A1203F`).
+pub const MCD_GATE_ARRAY_END: u32 = 0x00A1_203F;
 
 /// Concrete Sega Mega Drive 68000 & shared-peripheral system bus.
 pub struct MdBus {
@@ -40,6 +44,9 @@ pub struct MdBus {
     pub input: MdIoController,
     /// Resolved active hardware region (`NtscU` / `NtscJ` / `Pal`).
     pub effective_region: MdEffectiveRegion,
+    /// `true` when an expansion unit (such as Sega Mega-CD) is attached, clearing bit 5 (`FCD`)
+    /// of `$A10001` Version Register so BIOS/software detect the expansion unit.
+    pub expansion_attached: bool,
 
     /// 68k-controlled Z80 bus request (`$A11100`: `true` = 68k owns Z80 bus).
     pub z80_busreq: bool,
@@ -78,6 +85,7 @@ impl MdBus {
             audio: MdAudio::new(region, video_options.ym2612_ladder),
             input: MdIoController::new(),
             effective_region: region,
+            expansion_attached: false,
             z80_busreq: false,
             z80_reset: true, // Hardware boots with Z80 held in reset until 68k releases `$A11200`
             z80_reset_strobe: false,
@@ -123,6 +131,34 @@ impl MdBus {
             self.pending_audio_master_cycles = 0;
             self.audio.advance_master_cycles(pending);
         }
+    }
+
+    /// Catches up YM2612 and SN76489 audio synthesis while invoking `external_sample` once per
+    /// native FM sample (`MD_MASTER_CYCLES_PER_FM_SAMPLE`) so add-ons (such as Mega-CD RF5C68
+    /// 8-ch PCM + CD-DA or 32X PWM) mix sample-accurately into the 48 kHz DRC resampler.
+    #[inline]
+    pub fn catch_up_audio_with_mixer<F>(&mut self, external_sample: F)
+    where
+        F: FnMut() -> (f32, f32),
+    {
+        let pending = self.pending_audio_master_cycles;
+        if pending > 0 {
+            self.pending_audio_master_cycles = 0;
+            self.audio
+                .advance_master_cycles_with_mixer(pending, external_sample);
+        }
+    }
+
+    /// Configures whether a Mega-CD expansion unit is attached (clears `$A10001` bit 5 `FCD`).
+    #[inline]
+    pub fn set_expansion_attached(&mut self, attached: bool) {
+        self.expansion_attached = attached;
+    }
+
+    /// Returns `true` when an expansion unit is attached (`$A10001` bit 5 `FCD == 0`).
+    #[inline]
+    pub const fn is_expansion_attached(&self) -> bool {
+        self.expansion_attached
     }
 
     /// True when the 68000 can access Z80 address space (`$A00000..=$A0FFFF`).
@@ -245,6 +281,45 @@ impl MdBus {
     #[inline]
     pub fn peek_m68k_8(&self, addr: u32) -> u8 {
         <Self as BusM68k>::peek8(self, addr)
+    }
+
+    /// Inherent forwarding helper for current Mega Drive 68000 interrupt level (`0/2/4/6`).
+    #[inline]
+    pub fn m68k_irq_level(&self) -> u8 {
+        <Self as BusM68k>::irq_level(self)
+    }
+
+    /// Inherent forwarding helper for acknowledging a Mega Drive 68000 interrupt level.
+    #[inline]
+    pub fn m68k_ack_irq(&mut self, level: u8) -> Option<u8> {
+        <Self as BusM68k>::ack_irq(self, level)
+    }
+
+    /// Returns `true` when a deferred 68k → VDP DMA transfer is queued on [`MdVdp`].
+    #[inline]
+    pub const fn has_pending_vdp_dma(&self) -> bool {
+        self.vdp.pending_68k_dma.is_some()
+    }
+
+    /// Returns the queued 68k → VDP DMA descriptor, if any.
+    #[inline]
+    pub const fn pending_vdp_dma(&self) -> Option<Pending68kDma> {
+        self.vdp.pending_68k_dma
+    }
+
+    /// Returns `true` when 24-bit 68000 address `addr` lies in the Mega-CD Gate Array register
+    /// window (`$A12000..=$A1203F`).
+    #[inline]
+    pub const fn is_mcd_gate_array_addr(addr: u32) -> bool {
+        let a = addr & 0x00FF_FFFF;
+        a >= MCD_GATE_ARRAY_START && a <= MCD_GATE_ARRAY_END
+    }
+
+    /// Returns `true` when 24-bit 68000 address `addr` lies in the lower 4 MiB ROM/Expansion
+    /// overlay window (`$000000..=$3FFFFF`: Mega-CD BIOS / PRG-RAM / Word RAM or MD Cartridge).
+    #[inline]
+    pub const fn is_expansion_rom_addr(addr: u32) -> bool {
+        (addr & 0x00FF_FFFF) <= 0x003F_FFFF
     }
 
     /// Translates a Z80 banked address (`0x8000..=0xFFFF`) into its 24-bit 68000 bus address.
@@ -387,22 +462,89 @@ impl MdBus {
         self.dma_stall_master_cycles = self.dma_stall_master_cycles.saturating_add(stall);
     }
 
-    /// Side-effect-safe 16-bit read used as source for 68k→VDP DMA (cartridge ROM/RAM or 68k WRAM).
+    /// Pumps any queued 68k → VDP DMA transfer, consulting `read_ext16(addr)` first (e.g.
+    /// Mega-CD BIOS `$000000..=$01FFFF`, PRG-RAM `$020000..=$03FFFF`, Word RAM `$200000..=$23FFFF`,
+    /// or 32X `$840000..=$9FFFFF`) and falling back automatically to `MdBus`'s 68k WRAM, Z80 RAM,
+    /// and Cartridge ROM when `read_ext16` returns `None` (zero borrow conflicts).
     #[inline]
-    pub fn read_dma_source16(&self, addr: u32) -> u16 {
+    pub fn execute_pending_vdp_dma_with_fallback<F>(&mut self, read_ext16: F)
+    where
+        F: FnMut(u32) -> Option<u16>,
+    {
+        self.execute_pending_vdp_dma_with_delay(false, read_ext16);
+    }
+
+    /// Pumps any queued 68k → VDP DMA transfer with optional `one_word_delay` (authentic 1-word
+    /// pipeline lag for Mega-CD Word RAM `$200000..=$23FFFF` and SVP DRAM transfers), consulting
+    /// `read_ext16(addr)` first and falling back to local 68k WRAM / Z80 RAM / Cartridge ROM when
+    /// `read_ext16` returns `None`.
+    pub fn execute_pending_vdp_dma_with_delay<F>(&mut self, one_word_delay: bool, mut read_ext16: F)
+    where
+        F: FnMut(u32) -> Option<u16>,
+    {
+        let Some(dma) = self.vdp.pending_68k_dma.take() else {
+            return;
+        };
+        let src_hi = dma.src_addr & 0x00FE_0000;
+        let mut src_lo = dma.src_addr & 0x0001_FFFE;
+        let svp_dma_delay = self.cart.as_ref().is_some_and(|c| c.svp.is_some())
+            && (0x30_0000..=0x3B_FFFF).contains(&dma.src_addr);
+        let apply_delay = one_word_delay || svp_dma_delay;
+
+        let cart = self.cart.as_ref();
+        let wram = &self.wram;
+        let z80_ram = &self.z80_ram;
+        let vdp = &mut self.vdp;
+
+        for _ in 0..dma.length_words {
+            let read_addr = if apply_delay {
+                src_hi | (src_lo.wrapping_sub(2) & 0x0001_FFFE)
+            } else {
+                src_hi | src_lo
+            };
+            let word = read_ext16(read_addr)
+                .unwrap_or_else(|| Self::read_local_dma_source16(cart, wram, z80_ram, read_addr));
+            vdp.commit_data_word(word);
+            src_lo = src_lo.wrapping_add(2) & 0x0001_FFFE;
+        }
+
+        vdp.finish_68k_dma(src_hi | src_lo);
+
+        let per_word = if vdp.in_vblank || !vdp.display_enabled() {
+            18u32
+        } else {
+            180u32
+        };
+        let stall = dma.length_words.saturating_mul(per_word).min(450_000);
+        self.dma_stall_master_cycles = self.dma_stall_master_cycles.saturating_add(stall);
+    }
+
+    #[inline]
+    fn read_local_dma_source16(
+        cart: Option<&MdCartridge>,
+        wram: &[u8; MD_WRAM_BYTES],
+        z80_ram: &[u8; MD_Z80_RAM_BYTES],
+        addr: u32,
+    ) -> u16 {
         let a = addr & 0x00FF_FFFE;
         match a {
-            0x00_0000..=0x3F_FFFF => self.cart.as_ref().map_or(0xFFFF, |c| c.read16(a)),
+            0x00_0000..=0x3F_FFFF => cart.map_or(0xFFFF, |c| c.read16(a)),
             0xE0_0000..=0xFF_FFFF => {
                 let off = (a as usize) & (MD_WRAM_BYTES - 2);
-                u16::from_be_bytes([self.wram[off], self.wram[off + 1]])
+                u16::from_be_bytes([wram[off], wram[off + 1]])
             }
             0xA0_0000..=0xA0_3FFF => {
-                let b = self.z80_ram[(a as usize) & (MD_Z80_RAM_BYTES - 1)];
+                let b = z80_ram[(a as usize) & (MD_Z80_RAM_BYTES - 1)];
                 u16::from_be_bytes([b, b])
             }
             _ => 0xFFFF,
         }
+    }
+
+    /// Side-effect-safe 16-bit read used as source for 68k→VDP DMA (cartridge ROM/RAM or 68k WRAM).
+    #[inline]
+    pub fn read_dma_source16(&self, addr: u32) -> u16 {
+        Self::read_local_dma_source16(self.cart.as_ref(), &self.wram, &self.z80_ram, addr)
     }
 
     /// Applies an active 68k big-endian RAM cheat entry (`CheatKind::RamWrite`) directly into
@@ -518,7 +660,11 @@ impl MdBus {
         match addr {
             0xA1_0000..=0xA1_001F => {
                 let reg_idx = ((addr >> 1) & 0x0F) as u8;
-                let b = self.input.read_reg(reg_idx, self.effective_region);
+                let b = self.input.read_reg_with_expansion(
+                    reg_idx,
+                    self.effective_region,
+                    self.expansion_attached,
+                );
                 u16::from_be_bytes([b, b])
             }
             0xA1_1100..=0xA1_11FF => {
@@ -811,7 +957,11 @@ impl BusM68k for MdBus {
             0xA0_4000..=0xA0_5FFF => self.audio.read_ym2612_status(),
             0xA1_0000..=0xA1_001F => {
                 let reg_idx = ((a >> 1) & 0x0F) as u8;
-                self.input.read_reg(reg_idx, self.effective_region)
+                self.input.read_reg_with_expansion(
+                    reg_idx,
+                    self.effective_region,
+                    self.expansion_attached,
+                )
             }
             0xA1_1100..=0xA1_11FF => {
                 if (a & 1) == 0 {
@@ -1032,5 +1182,396 @@ impl BusZ80 for Z80PeekBus<'_> {
         0xFF
     }
 
+    fn write_io(&mut self, _port: u16, _val: u8) {}
+}
+
+// ============================================================================
+// Zero-Overhead Expansion Bus Hooks (for `sys-mcd` Sega Mega-CD Reuse)
+// ============================================================================
+
+/// Zero-overhead static expansion-port hook for Mega Drive add-ons (such as Sega Mega-CD
+/// `sys-mcd`), enabling monomorphized interception of `$000000..=$3FFFFF` (BIOS / PRG-RAM /
+/// Word RAM overlay), `$400000..=$7FFFFF` (BRAM Cart / Cart Boot), `$A12000..=$A1203F`
+/// (Gate Array registers), and 68k → VDP DMA sources without dynamic dispatch or overhead on
+/// base `MdBus` / `wasmulator-md.wasm`.
+pub trait MdExpansionBus {
+    /// Returns `true` when 24-bit masked 68000 address `addr` is handled by the expansion unit.
+    ///
+    /// Default covers `$000000..=$3FFFFF` (BIOS/PRG-RAM/Word-RAM) and `$A12000..=$A1203F`
+    /// (Mega-CD Gate Array registers). Override to also claim `$400000..=$7FFFFF` (BRAM Cart).
+    #[inline]
+    fn handles_m68k_addr(&self, addr: u32) -> bool {
+        MdBus::is_expansion_rom_addr(addr) || MdBus::is_mcd_gate_array_addr(addr)
+    }
+
+    /// 8-bit 68000 read from an expansion-owned address.
+    fn read_expansion8(&mut self, addr: u32) -> u8;
+
+    /// 16-bit big-endian 68000 read from an expansion-owned address.
+    fn read_expansion16(&mut self, addr: u32) -> u16;
+
+    /// 8-bit 68000 write to an expansion-owned address.
+    fn write_expansion8(&mut self, addr: u32, val: u8);
+
+    /// 16-bit big-endian 68000 write to an expansion-owned address.
+    fn write_expansion16(&mut self, addr: u32, val: u16);
+
+    /// Side-effect-free 8-bit peek for debugger memory inspection & disassembly.
+    fn peek_expansion8(&self, addr: u32) -> u8;
+
+    /// Side-effect-safe 16-bit read used as a 68k → VDP DMA source (e.g. Mega-CD Word RAM
+    /// `$200000..=$23FFFF`, PRG-RAM `$020000..=$03FFFF`, or BIOS `$000000..=$01FFFF`).
+    /// Return `None` to fall back to `MdBus` (68k WRAM / Z80 RAM / Cartridge).
+    #[inline]
+    fn read_vdp_dma16(&self, _addr: u32) -> Option<u16> {
+        None
+    }
+
+    /// Returns `true` when a 68k → VDP DMA starting at `src_addr` incurs a 1-word pipeline
+    /// latency (authentic Mega-CD Word RAM `$200000..=$23FFFF` VDP DMA hardware quirk).
+    #[inline]
+    fn vdp_dma_one_word_delay(&self, _src_addr: u32) -> bool {
+        false
+    }
+
+    /// Optional hook invoked right before `MdBus` catches up YM2612/PSG audio on an audio
+    /// register write/read, allowing add-ons to latch current external stereo levels.
+    #[inline]
+    fn before_md_audio_catch_up(&mut self, _audio: &mut MdAudio) {}
+
+    /// Optional callback invoked when the Main 68000 writes to Z80 Sound RAM (`$A00000..=$A03FFF`)
+    /// so composite engines can track Z80 dirty pages for Rewind.
+    #[inline]
+    fn on_z80_ram_write(&mut self, _z80_offset: u16) {}
+
+    /// Optional Main 68000 IRQ level override (default returns `md_level` unchanged).
+    #[inline]
+    fn override_m68k_irq_level(&self, md_level: u8) -> u8 {
+        md_level
+    }
+
+    /// Optional Main 68000 IRQ acknowledge hook; return `Some(vec)` to supply a custom vector,
+    /// or `None` to proceed with standard `MdBus::ack_irq`.
+    #[inline]
+    fn on_m68k_ack_irq(&mut self, _level: u8) -> Option<u8> {
+        None
+    }
+
+    /// Optional early-yield signal for tight Main↔Sub CPU synchronization (e.g. Gate Array COMM).
+    #[inline]
+    fn should_yield_m68k(&self) -> bool {
+        false
+    }
+}
+
+/// Zero-overhead monomorphized [`BusM68k`] adapter pairing [`MdBus`] with an [`MdExpansionBus`].
+pub struct MdExpandedBus<'a, E: MdExpansionBus> {
+    pub md: &'a mut MdBus,
+    pub exp: &'a mut E,
+}
+
+impl<'a, E: MdExpansionBus> MdExpandedBus<'a, E> {
+    #[inline]
+    pub fn new(md: &'a mut MdBus, exp: &'a mut E) -> Self {
+        Self { md, exp }
+    }
+
+    #[inline]
+    fn pump_pending_vdp_dma(&mut self) {
+        if let Some(dma) = self.md.pending_vdp_dma() {
+            let delay = self.exp.vdp_dma_one_word_delay(dma.src_addr);
+            let exp = &*self.exp;
+            self.md
+                .execute_pending_vdp_dma_with_delay(delay, |src| exp.read_vdp_dma16(src));
+        }
+    }
+}
+
+impl<E: MdExpansionBus> BusM68k for MdExpandedBus<'_, E> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        if self.exp.handles_m68k_addr(a) {
+            let val = self.exp.read_expansion8(a);
+            if self.md.track_mem_access {
+                self.md
+                    .step_mem_accesses
+                    .push((0, a, u32::from(val), false));
+            }
+            return val;
+        }
+        if (0xA0_4000..=0xA0_5FFF).contains(&a) {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        self.md.read_m68k_8(a)
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr & 0x00FF_FFFE;
+        if self.exp.handles_m68k_addr(a) {
+            let val = self.exp.read_expansion16(a);
+            if self.md.track_mem_access {
+                self.md
+                    .step_mem_accesses
+                    .push((0, a, u32::from(val), false));
+            }
+            return val;
+        }
+        if (0xA0_4000..=0xA0_5FFF).contains(&a) {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        self.md.read_m68k_16(a)
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, val: u8) {
+        let a = addr & 0x00FF_FFFF;
+        if self.exp.handles_m68k_addr(a) {
+            if self.md.track_mem_access {
+                self.md.step_mem_accesses.push((0, a, u32::from(val), true));
+            }
+            self.exp.write_expansion8(a, val);
+            return;
+        }
+        if MdBus::is_vdp_addr(a) {
+            if self.md.track_mem_access {
+                self.md.step_mem_accesses.push((0, a, u32::from(val), true));
+            }
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+            self.md.write_vdp8_deferred_dma(a, val);
+            self.pump_pending_vdp_dma();
+            return;
+        }
+        if (0xA0_0000..=0xA0_3FFF).contains(&a) && self.md.m68k_owns_z80_bus() {
+            self.exp
+                .on_z80_ram_write((a & ((MD_Z80_RAM_BYTES as u32) - 1)) as u16);
+        } else if (0xA0_4000..=0xA0_7FFF).contains(&a) || (0xA1_1200..=0xA1_12FF).contains(&a) {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        self.md.write_m68k_8(a, val);
+    }
+
+    #[inline]
+    fn write16(&mut self, addr: u32, val: u16) {
+        let a = addr & 0x00FF_FFFE;
+        if self.exp.handles_m68k_addr(a) {
+            if self.md.track_mem_access {
+                self.md.step_mem_accesses.push((0, a, u32::from(val), true));
+            }
+            self.exp.write_expansion16(a, val);
+            return;
+        }
+        if MdBus::is_vdp_addr(a) {
+            if self.md.track_mem_access {
+                self.md.step_mem_accesses.push((0, a, u32::from(val), true));
+            }
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+            self.md.write_vdp16_deferred_dma(a, val);
+            self.pump_pending_vdp_dma();
+            return;
+        }
+        if (0xA0_0000..=0xA0_3FFF).contains(&a) && self.md.m68k_owns_z80_bus() {
+            self.exp
+                .on_z80_ram_write((a & ((MD_Z80_RAM_BYTES as u32) - 1)) as u16);
+        } else if (0xA0_4000..=0xA0_7FFF).contains(&a) || (0xA1_1200..=0xA1_12FF).contains(&a) {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        self.md.write_m68k_16(a, val);
+    }
+
+    #[inline]
+    fn peek8(&self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        if self.exp.handles_m68k_addr(a) {
+            self.exp.peek_expansion8(a)
+        } else {
+            self.md.peek_m68k_8(a)
+        }
+    }
+
+    #[inline]
+    fn irq_level(&self) -> u8 {
+        self.exp.override_m68k_irq_level(self.md.m68k_irq_level())
+    }
+
+    #[inline]
+    fn ack_irq(&mut self, level: u8) -> Option<u8> {
+        if let Some(vec) = self.exp.on_m68k_ack_irq(level) {
+            return Some(vec);
+        }
+        self.md.m68k_ack_irq(level)
+    }
+
+    /// Authentic Mega Drive / Mega-CD Main 68000 `TAS` bus-lock write-suppress quirk.
+    #[inline]
+    fn tas_allows_write(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn should_yield(&self) -> bool {
+        self.md.dma_stall_master_cycles > 0 || self.exp.should_yield_m68k()
+    }
+
+    #[inline]
+    fn on_cycles(&mut self, cycles: u32) {
+        <MdBus as BusM68k>::on_cycles(self.md, cycles);
+    }
+}
+
+/// Side-effect-free immutable [`BusM68k`] view over [`MdBus`] + [`MdExpansionBus`] for disassembly.
+pub struct MdExpandedPeekBus<'a, E: MdExpansionBus> {
+    pub md: &'a MdBus,
+    pub exp: &'a E,
+}
+
+impl<E: MdExpansionBus> BusM68k for MdExpandedPeekBus<'_, E> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.peek8(addr)
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        let a = addr & 0x00FF_FFFE;
+        u16::from_be_bytes([self.peek8(a), self.peek8(a.wrapping_add(1))])
+    }
+
+    #[inline]
+    fn write8(&mut self, _addr: u32, _val: u8) {}
+
+    #[inline]
+    fn write16(&mut self, _addr: u32, _val: u16) {}
+
+    #[inline]
+    fn peek8(&self, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        if self.exp.handles_m68k_addr(a) {
+            self.exp.peek_expansion8(a)
+        } else {
+            self.md.peek_m68k_8(a)
+        }
+    }
+}
+
+/// Zero-overhead [`BusZ80`] adapter routing Z80 banked `$8000..=$FFFF` reads/writes through
+/// [`MdExpandedBus`] (reaching Mega-CD Word RAM, PRG-RAM, and BIOS seamlessly).
+pub struct MdExpandedZ80BusView<'a, E: MdExpansionBus> {
+    pub md: &'a mut MdBus,
+    pub exp: &'a mut E,
+}
+
+impl<E: MdExpansionBus> BusZ80 for MdExpandedZ80BusView<'_, E> {
+    #[inline]
+    fn read_mem(&mut self, addr: u16) -> u8 {
+        if (0x4000..=0x5FFF).contains(&addr) {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        let val = if let Some(local) = self.md.read_z80_local(addr) {
+            local
+        } else {
+            let m68k_addr = self.md.z80_banked_68k_addr(addr);
+            if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                0xFF
+            } else {
+                let mut view = MdExpandedBus::new(self.md, self.exp);
+                view.read8(m68k_addr)
+            }
+        };
+        if self.md.track_mem_access {
+            self.md
+                .step_mem_accesses
+                .push((1, u32::from(addr), u32::from(val), false));
+        }
+        val
+    }
+
+    #[inline]
+    fn write_mem(&mut self, addr: u16, val: u8) {
+        if self.md.track_mem_access {
+            self.md
+                .step_mem_accesses
+                .push((1, u32::from(addr), u32::from(val), true));
+        }
+        if addr <= 0x3FFF {
+            self.exp
+                .on_z80_ram_write(addr & ((MD_Z80_RAM_BYTES as u16) - 1));
+        } else if (0x4000..=0x5FFF).contains(&addr)
+            || matches!(addr, 0x7F11 | 0x7F13 | 0x7F15 | 0x7F17)
+        {
+            self.exp.before_md_audio_catch_up(&mut self.md.audio);
+        }
+        if !self.md.write_z80_local(addr, val) {
+            let m68k_addr = self.md.z80_banked_68k_addr(addr);
+            if !(0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                let mut view = MdExpandedBus::new(self.md, self.exp);
+                view.write8(m68k_addr, val);
+            }
+        }
+    }
+
+    #[inline]
+    fn peek_mem(&self, addr: u16) -> u8 {
+        if let Some(local) = self.md.peek_z80_local(addr) {
+            local
+        } else {
+            let m68k_addr = self.md.z80_banked_68k_addr(addr);
+            if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                0xFF
+            } else if self.exp.handles_m68k_addr(m68k_addr) {
+                self.exp.peek_expansion8(m68k_addr)
+            } else {
+                self.md.peek_m68k_8(m68k_addr)
+            }
+        }
+    }
+
+    #[inline]
+    fn read_io(&mut self, _port: u16) -> u8 {
+        0xFF
+    }
+
+    #[inline]
+    fn write_io(&mut self, _port: u16, _val: u8) {}
+}
+
+/// Side-effect-free immutable [`BusZ80`] view over [`MdBus`] + [`MdExpansionBus`] for disassembly.
+pub struct MdExpandedZ80PeekBus<'a, E: MdExpansionBus> {
+    pub md: &'a MdBus,
+    pub exp: &'a E,
+}
+
+impl<E: MdExpansionBus> BusZ80 for MdExpandedZ80PeekBus<'_, E> {
+    #[inline]
+    fn read_mem(&mut self, addr: u16) -> u8 {
+        self.peek_mem(addr)
+    }
+
+    #[inline]
+    fn write_mem(&mut self, _addr: u16, _val: u8) {}
+
+    #[inline]
+    fn peek_mem(&self, addr: u16) -> u8 {
+        if let Some(local) = self.md.peek_z80_local(addr) {
+            local
+        } else {
+            let m68k_addr = self.md.z80_banked_68k_addr(addr);
+            if (0xA0_0000..=0xA0_FFFF).contains(&m68k_addr) {
+                0xFF
+            } else if self.exp.handles_m68k_addr(m68k_addr) {
+                self.exp.peek_expansion8(m68k_addr)
+            } else {
+                self.md.peek_m68k_8(m68k_addr)
+            }
+        }
+    }
+
+    #[inline]
+    fn read_io(&mut self, _port: u16) -> u8 {
+        0xFF
+    }
+
+    #[inline]
     fn write_io(&mut self, _port: u16, _val: u8) {}
 }

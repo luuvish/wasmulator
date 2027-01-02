@@ -13,8 +13,8 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
     BlockStorage, Breakpoint, BreakpointKind, CheatTable, CoreError, CpuTraceRecord,
-    DebugInspector, DebugProbe, FrameContext, FrameStats, Machine, PixelFormat, ResetKind,
-    SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
+    DebugInspector, DebugProbe, FrameContext, FrameStats, Machine, ResetKind, SaveStateReader,
+    SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
 use wasmulator_cpu_m68k::{BusM68k, CpuM68k, M68kSaveState};
 use wasmulator_cpu_z80::{CpuZ80, CPU_Z80_STATE_BYTES};
@@ -25,8 +25,8 @@ use crate::cartridge::{CartridgeSaveState, MdCartridge};
 use crate::input::MdInputSaveState;
 use crate::profile::{
     media_slots, MdConfig, MdEffectiveRegion, MdPadMode, MdRegionSetting, MdVideoOptions,
-    MD_ACTIVE_MASTER_CYCLES_PER_LINE, MD_DISPLAY_MAX_WIDTH, MD_HBLANK_MASTER_CYCLES_PER_LINE,
-    MD_M68K_CLOCK_DIV, MD_Z80_CLOCK_DIV,
+    MD_ACTIVE_MASTER_CYCLES_PER_LINE, MD_HBLANK_MASTER_CYCLES_PER_LINE, MD_M68K_CLOCK_DIV,
+    MD_Z80_CLOCK_DIV,
 };
 use crate::vdp::VdpSaveState;
 
@@ -328,30 +328,7 @@ impl MdMachine {
         if !ctx.present_video {
             return;
         }
-        let w = self.bus.vdp.frame_width.clamp(256, 320);
-        let h = self.bus.vdp.frame_height.clamp(224, 480);
-        let field = self.bus.vdp.present_field();
-        if let Some(mut surface) = ctx.video.surface_mut(0, w, h, PixelFormat::Rgba8888) {
-            let src_stride = usize::from(MD_DISPLAY_MAX_WIDTH) * 4;
-            let copy_row = usize::from(w) * 4;
-            let src = &self.bus.vdp.framebuffer;
-            if surface.stride_bytes as usize == src_stride
-                && copy_row == src_stride
-                && surface.pixels.len() >= usize::from(h) * src_stride
-            {
-                let total = usize::from(h) * src_stride;
-                surface.pixels[..total].copy_from_slice(&src[..total]);
-            } else {
-                for y in 0..usize::from(h) {
-                    if let Some(dst_row) = surface.row_mut(y as u16) {
-                        let start = y * src_stride;
-                        let n = dst_row.len().min(copy_row);
-                        dst_row[..n].copy_from_slice(&src[start..start + n]);
-                    }
-                }
-            }
-        }
-        ctx.video.present(0, w, h, PixelFormat::Rgba8888, field);
+        self.bus.vdp.present_to_video_sink(ctx.video);
     }
 
     fn apply_active_ram_cheats(&mut self) {

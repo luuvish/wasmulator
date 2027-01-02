@@ -36,6 +36,7 @@ use crate::d88::{
 };
 use crate::dim::{DimError, DimImage, DimMediaType, DIM_HEADER_SIZE};
 use crate::disk::{DiskError, DiskGeometry, MAX_PHYSICAL_TRACK};
+use crate::fdi::{FdiHeader, FDI_HEADER_SIZE};
 use crate::wd2793::MotorState;
 use crate::xdf::{XdfError, XdfImage, XDF_GEOMETRY};
 use crate::SnapshotError;
@@ -55,8 +56,8 @@ pub const RECALIBRATE_MAX_STEPS: u8 = 77;
 /// Maximum number of sectors formatted in one `Format Track` command (fixed zero-alloc staging).
 const MAX_FORMAT_SECTORS: usize = 64;
 
-/// Capacity of the raw-disk deleted-DAM bitset (`64 * 64 = 4096` sectors; covers 2HD 18-sec 2880).
-const RAW_DELETED_BITSET_WORDS: usize = 64;
+/// Capacity of the raw-disk deleted-DAM bitset (`96 * 64 = 6144` sectors; covers up to 2.88M ED 5760).
+const RAW_DELETED_BITSET_WORDS: usize = 96;
 
 /// Upper size guard for auto-probing `.d88` archives via `read_all()` (32 MiB).
 const MAX_D88_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
@@ -100,6 +101,27 @@ pub const GEOM_PC88_2DD_640K: DiskGeometry = DiskGeometry {
     sectors_per_track: 16,
     sector_size: 256,
 };
+
+/// Standard IBM PC / MS-DOS 160 KiB `.img`/`.ima` geometry (`40 × 1 × 8 × 512` = 163,840 B).
+pub const GEOM_DOS_160K: DiskGeometry = DiskGeometry::DOS_160K;
+/// Standard IBM PC / MS-DOS 180 KiB `.img`/`.ima` geometry (`40 × 1 × 9 × 512` = 184,320 B).
+pub const GEOM_DOS_180K: DiskGeometry = DiskGeometry::DOS_180K;
+/// Standard IBM PC / MS-DOS 320 KiB `.img`/`.ima` geometry (`40 × 2 × 8 × 512` = 327,680 B).
+pub const GEOM_DOS_320K: DiskGeometry = DiskGeometry::DOS_320K;
+/// Standard IBM PC / MS-DOS 360 KiB `.img`/`.ima` geometry (`40 × 2 × 9 × 512` = 368,640 B).
+pub const GEOM_DOS_360K: DiskGeometry = DiskGeometry::DOS_360K;
+/// Standard IBM PC / MS-DOS 720 KiB `.img`/`.ima` geometry (`80 × 2 × 9 × 512` = 737,280 B).
+pub const GEOM_DOS_720K: DiskGeometry = DiskGeometry::DOS_720K;
+/// Standard IBM PC / MS-DOS 1.2 MiB `.img`/`.ima` geometry (`80 × 2 × 15 × 512` = 1,228,800 B).
+pub const GEOM_DOS_1200K: DiskGeometry = DiskGeometry::DOS_1200K;
+/// Standard IBM PC / MS-DOS 1.44 MiB `.img`/`.ima` geometry (`80 × 2 × 18 × 512` = 1,474,560 B).
+pub const GEOM_DOS_1440K: DiskGeometry = DiskGeometry::DOS_1440K;
+/// Standard IBM PC / MS-DOS 2.88 MiB `.img`/`.ima` geometry (`80 × 2 × 36 × 512` = 2,949,120 B).
+pub const GEOM_DOS_2880K: DiskGeometry = DiskGeometry::DOS_2880K;
+/// Standard Fujitsu FM Towns 1.23 MiB `.bin` 2HD geometry (`77 × 2 × 8 × 1024` = 1,261,568 B).
+pub const GEOM_FMTOWNS_1230K: DiskGeometry = DiskGeometry::FMTOWNS_1230K;
+/// Standard Fujitsu FM Towns 1.44 MiB `.bin` 2HD geometry (`80 × 2 × 18 × 512` = 1,474,560 B).
+pub const GEOM_FMTOWNS_1440K: DiskGeometry = DiskGeometry::FMTOWNS_1440K;
 
 /// Main Status Register (`MSR`) bitmasks.
 pub mod msr {
@@ -267,6 +289,10 @@ pub enum Upd765MediaKind {
 struct RawDriveMedia {
     storage: Box<dyn BlockStorage>,
     geometry: DiskGeometry,
+    /// Byte offset to sector 0 (`0` for flat raw `.img`/`.ima`/`.bin`/`.dsk`, `4096` for `.fdi`).
+    data_offset: u64,
+    /// Parsed Anex86 `.fdi` header when backed by an `.fdi` container.
+    fdi_header: Option<FdiHeader>,
     deleted_marks: [u64; RAW_DELETED_BITSET_WORDS],
     dirty: bool,
 }
@@ -343,6 +369,14 @@ impl Upd765Drive {
             Some(DriveMedia::Raw(raw)) => raw.geometry.byte_len() >= 1_000_000,
             None => false,
         }
+    }
+
+    #[inline]
+    fn is_extra_high_density(&self) -> bool {
+        matches!(
+            self.media.as_ref(),
+            Some(DriveMedia::Raw(raw)) if raw.geometry.byte_len() >= 2_000_000
+        )
     }
 
     #[inline]
@@ -944,6 +978,29 @@ impl Upd765 {
             }
         }
 
+        // 1b. Fast header probe for Anex86 `.fdi` containers (FM Towns / PC-9801 4096-byte header).
+        if len >= (FDI_HEADER_SIZE as u64) + 128 {
+            let mut fdi_prefix = [0u8; 32];
+            storage.read_exact_at(0, &mut fdi_prefix)?;
+            if let Some(hdr) = FdiHeader::parse(&fdi_prefix, len) {
+                let dirty = storage.is_dirty();
+                let geom = hdr.geometry;
+                let slot = &mut self.drives[drive];
+                let _ = slot.flush();
+                slot.media = Some(DriveMedia::Raw(Box::new(RawDriveMedia {
+                    storage,
+                    geometry: geom,
+                    data_offset: u64::from(hdr.header_size),
+                    fdi_header: Some(hdr),
+                    deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+                    dirty,
+                })));
+                slot.disk_changed = true;
+                slot.rotational_index = 0;
+                return Ok(Upd765MediaKind::Raw(geom));
+            }
+        }
+
         // 2. Fast header probe before deciding whether to load the whole image as a .d88 archive.
         let mut looks_d88_header = false;
         if len >= (D88_LEGACY_HEADER_SIZE as u64) && len <= MAX_D88_ARCHIVE_BYTES {
@@ -977,7 +1034,7 @@ impl Upd765 {
             }
         }
 
-        // 3. Fallback: raw .dsk / .xdf disk image with BPB / Japanese geometry auto-detection.
+        // 3. Fallback: raw .dsk / .xdf / .img / .ima / .bin disk image with geometry auto-detection.
         let geometry = detect_raw_geometry(storage.as_mut())?;
         let dirty = storage.is_dirty();
         let slot = &mut self.drives[drive];
@@ -985,6 +1042,94 @@ impl Upd765 {
         slot.media = Some(DriveMedia::Raw(Box::new(RawDriveMedia {
             storage,
             geometry,
+            data_offset: 0,
+            fdi_header: None,
+            deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+            dirty,
+        })));
+        slot.disk_changed = true;
+        slot.rotational_index = 0;
+        Ok(Upd765MediaKind::Raw(geometry))
+    }
+
+    /// Mounts an IBM PC / MS-DOS floppy image (`.img`/`.ima` flat raw geometries `160K`, `180K`,
+    /// `320K`, `360K`, `720K`, `1.2M`, `1.44M`, `2.88M`, plus `.fdi`/`.d88` if supplied),
+    /// resolving headerless 320K (`40×2×8×512`) and 360K (`40×2×9×512`) images using canonical
+    /// IBM PC geometries rather than PC-88 / MSX1 defaults.
+    pub fn mount_pc_disk(
+        &mut self,
+        drive: usize,
+        mut storage: Box<dyn BlockStorage>,
+    ) -> Result<Upd765MediaKind, Upd765Error> {
+        if drive >= MAX_UPD765_DRIVES {
+            return Err(Upd765Error::InvalidDrive(drive));
+        }
+        let len = storage.len();
+        if len < 128 {
+            return Err(Upd765Error::Disk(DiskError::InvalidImageSize(len)));
+        }
+
+        // 1. Auto-detect Anex86 `.fdi` containers.
+        if len >= (FDI_HEADER_SIZE as u64) + 128 {
+            let mut fdi_prefix = [0u8; 32];
+            storage.read_exact_at(0, &mut fdi_prefix)?;
+            if let Some(hdr) = FdiHeader::parse(&fdi_prefix, len) {
+                let dirty = storage.is_dirty();
+                let geom = hdr.geometry;
+                let slot = &mut self.drives[drive];
+                let _ = slot.flush();
+                slot.media = Some(DriveMedia::Raw(Box::new(RawDriveMedia {
+                    storage,
+                    geometry: geom,
+                    data_offset: u64::from(hdr.header_size),
+                    fdi_header: Some(hdr),
+                    deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
+                    dirty,
+                })));
+                slot.disk_changed = true;
+                slot.rotational_index = 0;
+                return Ok(Upd765MediaKind::Raw(geom));
+            }
+        }
+
+        // 2. Auto-detect `.d88` containers if provided.
+        if len >= (D88_LEGACY_HEADER_SIZE as u64) && len <= MAX_D88_ARCHIVE_BYTES {
+            let mut hdr = [0u8; 32];
+            storage.read_exact_at(0, &mut hdr)?;
+            let wp = hdr[0x1A];
+            let declared = u32::from_le_bytes([hdr[0x1C], hdr[0x1D], hdr[0x1E], hdr[0x1F]]);
+            if (wp == 0x00 || wp == D88_WRITE_PROTECT_FLAG)
+                && D88MediaType::from_byte(hdr[0x1B]).is_some()
+                && declared >= (D88_LEGACY_HEADER_SIZE as u32)
+                && u64::from(declared) <= len
+            {
+                let all_bytes = storage.read_all()?;
+                if D88Image::looks_like_d88(&all_bytes) {
+                    let image = D88Image::parse(&all_bytes)?;
+                    let media_type = image.media_type();
+                    let slot = &mut self.drives[drive];
+                    let _ = slot.flush();
+                    slot.media = Some(DriveMedia::D88 {
+                        image,
+                        storage: Some(storage),
+                    });
+                    slot.disk_changed = true;
+                    slot.rotational_index = 0;
+                    return Ok(Upd765MediaKind::D88(media_type));
+                }
+            }
+        }
+
+        // 3. Canonical IBM PC / MS-DOS flat raw geometry detection (160K..2.88M).
+        let geometry = detect_pc_raw_geometry(storage.as_mut())?;
+        let dirty = storage.is_dirty();
+        let slot = &mut self.drives[drive];
+        let _ = slot.flush();
+        slot.media = Some(DriveMedia::Raw(Box::new(RawDriveMedia {
+            storage,
+            geometry,
+            data_offset: 0,
+            fdi_header: None,
             deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
             dirty,
         })));
@@ -1077,6 +1222,8 @@ impl Upd765 {
         slot.media = Some(DriveMedia::Raw(Box::new(RawDriveMedia {
             storage,
             geometry,
+            data_offset: 0,
+            fdi_header: None,
             deleted_marks: [0u64; RAW_DELETED_BITSET_WORDS],
             dirty,
         })));
@@ -1100,6 +1247,43 @@ impl Upd765 {
     #[inline]
     pub fn media_kind(&self, drive: usize) -> Option<Upd765MediaKind> {
         self.drives.get(drive)?.media_kind()
+    }
+
+    /// Returns `true` if `drive` has experienced a media mount/eject since the last head step
+    /// (used by IBM PC/AT Digital Input Register `$3F7` bit 7).
+    #[inline]
+    pub fn disk_changed(&self, drive: usize) -> bool {
+        self.drives.get(drive).is_some_and(|d| d.disk_changed)
+    }
+
+    /// Returns the decoded Anex86 `.fdi` header if `drive` holds an `.fdi` container.
+    #[inline]
+    pub fn fdi_header(&self, drive: usize) -> Option<FdiHeader> {
+        match self.drives.get(drive)?.media.as_ref()? {
+            DriveMedia::Raw(raw) => raw.fdi_header,
+            _ => None,
+        }
+    }
+
+    /// Returns the byte offset to sector 0 for a raw/`.fdi` drive (`4096` for `.fdi`, `0` otherwise).
+    #[inline]
+    pub fn raw_data_offset(&self, drive: usize) -> u64 {
+        match self.drives.get(drive).and_then(|d| d.media.as_ref()) {
+            Some(DriveMedia::Raw(raw)) => raw.data_offset,
+            _ => 0,
+        }
+    }
+
+    /// Returns the fixed [`DiskGeometry`] of `drive` when backed by raw/`.fdi`/`.xdf`/`.dim`
+    /// media (returns `None` for unmounted drives or variable-format `.d88` containers).
+    #[inline]
+    pub fn drive_geometry(&self, drive: usize) -> Option<DiskGeometry> {
+        match self.drives.get(drive)?.media.as_ref()? {
+            DriveMedia::Raw(raw) => Some(raw.geometry),
+            DriveMedia::Xdf { .. } => Some(XDF_GEOMETRY),
+            DriveMedia::Dim { image, .. } => Some(image.media_type().geometry()),
+            DriveMedia::D88 { .. } => None,
+        }
     }
 
     /// Returns the number of disks in a mounted multi-disk `.d88` archive on `drive`.
@@ -2480,11 +2664,12 @@ impl Upd765 {
                 if !Self::validate_raw_id(geom, phys_track, ex) {
                     return Err(());
                 }
-                let Some(offset) = geom.chs_to_offset(ex.c, ex.h, ex.r) else {
+                let Some(rel_offset) = geom.chs_to_offset(ex.c, ex.h, ex.r) else {
                     ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
                     ex.st1 |= st1::ND;
                     return Err(());
                 };
+                let offset = raw.data_offset.saturating_add(rel_offset);
                 let sec_size = usize::from(geom.sector_size);
                 if raw
                     .storage
@@ -2785,12 +2970,13 @@ impl Upd765 {
                 }
 
                 let sec_size = usize::from(geom.sector_size);
-                let Some(offset) = geom.chs_to_offset(phys_track, ex.head, phys_r) else {
+                let Some(rel_offset) = geom.chs_to_offset(phys_track, ex.head, phys_r) else {
                     ex.st0 = st0::IC_ABNORMAL | (ex.head << 2) | ex.unit;
                     ex.st1 |= st1::MA;
                     self.enter_result_from_exec(ex);
                     return;
                 };
+                let offset = raw.data_offset.saturating_add(rel_offset);
                 if raw
                     .storage
                     .read_exact_at(offset, &mut self.transfer_buf[..sec_size])
@@ -3160,10 +3346,11 @@ impl Upd765 {
                 if len < sec_size {
                     self.transfer_buf[len..sec_size].fill(0);
                 }
-                let Some(offset) = geom.chs_to_offset(ex.c, ex.h, ex.r) else {
+                let Some(rel_offset) = geom.chs_to_offset(ex.c, ex.h, ex.r) else {
                     ex.st1 |= st1::ND;
                     return;
                 };
+                let offset = raw.data_offset.saturating_add(rel_offset);
                 match write_exact_raw(raw.storage.as_mut(), offset, &self.transfer_buf[..sec_size])
                 {
                     Ok(()) => {
@@ -3265,7 +3452,8 @@ impl Upd765 {
                 self.transfer_buf[..sec_size].fill(filler);
                 for id in &self.format_ids[..count] {
                     let r = id[2];
-                    if let Some(offset) = geom.chs_to_offset(phys_track, ex.head, r) {
+                    if let Some(rel_offset) = geom.chs_to_offset(phys_track, ex.head, r) {
+                        let offset = raw.data_offset.saturating_add(rel_offset);
                         match write_exact_raw(
                             raw.storage.as_mut(),
                             offset,
@@ -3381,12 +3569,15 @@ impl Upd765 {
 
     #[inline]
     fn byte_cycles(&self, unit: usize, mfm: bool) -> u32 {
+        let ed = unit < MAX_UPD765_DRIVES && self.drives[unit].is_extra_high_density();
         let hd = unit < MAX_UPD765_DRIVES && self.drives[unit].is_high_density();
-        // Bytes/sec: 2HD MFM=62500 (16us), 2HD FM / 2D-2DD MFM=31250 (32us), 2D-2DD FM=15625 (64us).
-        let bytes_per_sec = match (hd, mfm) {
-            (true, true) => 62_500,
-            (true, false) | (false, true) => 31_250,
-            (false, false) => 15_625,
+        // Bytes/sec: 2ED MFM=125000 (8us), 2HD MFM=62500 (16us), 2HD FM / 2D-2DD MFM=31250 (32us),
+        // 2D-2DD FM=15625 (64us).
+        let bytes_per_sec = match (ed, hd, mfm) {
+            (true, _, true) => 125_000,
+            (_, true, true) => 62_500,
+            (_, true, false) | (_, false, true) => 31_250,
+            (_, false, false) => 15_625,
         };
         (self.clock_hz / bytes_per_sec).max(1)
     }
@@ -3576,8 +3767,10 @@ fn detect_raw_geometry(storage: &mut dyn BlockStorage) -> Result<DiskGeometry, U
         }
     }
 
-    // 2. Japanese 2HD (.xdf / PC-98 / PC-88) and standard exact byte sizes.
+    // 2. Japanese 2HD (.xdf / FM Towns 1.23M / PC-98 / PC-88) and standard IBM PC / MS-DOS sizes.
     match len {
+        2_949_120 => return Ok(GEOM_DOS_2880K),
+        1_474_560 => return Ok(GEOM_DOS_1440K),
         1_261_568 => return Ok(GEOM_XDF_2HD_1250K),
         1_228_800 => return Ok(GEOM_2HD_80X15),
         1_182_720 => return Ok(GEOM_2HD_77X15),
@@ -3586,6 +3779,12 @@ fn detect_raw_geometry(storage: &mut dyn BlockStorage) -> Result<DiskGeometry, U
                 return Ok(DiskGeometry::MSX_640K);
             }
             return Ok(GEOM_PC88_2DD_640K);
+        }
+        368_640 => {
+            if sec0[0x15] == 0xFD || fat_media == Some(0xFD) {
+                return Ok(GEOM_DOS_360K);
+            }
+            return Ok(DiskGeometry::MSX_360K_SS80);
         }
         327_680 => {
             if sec0[0x15] == 0xFA || fat_media == Some(0xFA) {
@@ -3601,6 +3800,26 @@ fn detect_raw_geometry(storage: &mut dyn BlockStorage) -> Result<DiskGeometry, U
 
     // 3. Fallback to standard MSX/FAT12 geometry detection.
     DiskGeometry::detect(&sec0[..to_read], fat_media, len)
+        .ok_or(Upd765Error::Disk(DiskError::InvalidImageSize(len)))
+}
+
+/// Detects canonical IBM PC / MS-DOS `.img`/`.ima` flat raw geometry (`160K`, `180K`, `320K`,
+/// `360K`, `720K`, `1.2M`, `1.44M`, `2.88M`) prioritizing Sector 0 BPB and PC length defaults.
+fn detect_pc_raw_geometry(storage: &mut dyn BlockStorage) -> Result<DiskGeometry, Upd765Error> {
+    let len = storage.len();
+    let mut sec0 = [0u8; 512];
+    let to_read = (len as usize).min(sec0.len());
+    storage.read_exact_at(0, &mut sec0[..to_read])?;
+
+    let fat_media = if len >= 513 {
+        let mut b = [0u8; 1];
+        storage.read_exact_at(512, &mut b)?;
+        Some(b[0])
+    } else {
+        None
+    };
+
+    DiskGeometry::detect_pc(&sec0[..to_read], fat_media, len)
         .ok_or(Upd765Error::Disk(DiskError::InvalidImageSize(len)))
 }
 
