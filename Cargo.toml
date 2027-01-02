@@ -75,6 +75,7 @@ members = [
     "crates/systems/sys-c64",
     "crates/systems/sys-amiga",
     "crates/systems/sys-coleco",
+    "crates/systems/sys-atari",
     "crates/host/engine",
     "crates/host/renderer-wgpu",
     "crates/host/server",
@@ -172,6 +173,7 @@ wasmulator-fmtowns = { path = "crates/systems/sys-fmtowns", default-features = f
 wasmulator-c64 = { path = "crates/systems/sys-c64", default-features = false }
 wasmulator-amiga = { path = "crates/systems/sys-amiga", default-features = false }
 wasmulator-coleco = { path = "crates/systems/sys-coleco", default-features = false }
+wasmulator-atari = { path = "crates/systems/sys-atari", default-features = false }
 
 # Pre-vetted MIT / Apache-2.0 / Zlib dependencies matching deny.toml
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-atari"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room unified Atari 2600 (VCS) & Atari 7800 (ProSystem) system engine (MOS 6507 / Atari 6502C SALLY, MOS 6532 RIOT, color-clock TIA, MARIA DLL/DL 160A-320D renderer, 2600/7800 bankswitching & DPC+, cartridge POKEY, SaveKey I2C EEPROM, High Score Cart NVRAM, WasmulatorAtari) for wasmulator."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-cpu-6502 = { workspace = true, features = ["serde"] }
+wasmulator-wasm-abi = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
+miniz_oxide = { workspace = true }
