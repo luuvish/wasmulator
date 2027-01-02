@@ -65,6 +65,9 @@ pub struct LynxBus {
     // Debug memory-breakpoint tracking (off during normal `run_frame`).
     pub track_mem_access: bool,
     pub step_mem_accesses: Vec<(u16, u8, bool)>,
+    /// Transient 1-step hook used when a Mikey IRQ wakes `CPUSLEEP` at an instruction boundary
+    /// so `Cpu6502` enters the IRQ vector immediately without executing the post-`CPUSLEEP` opcode.
+    pub(crate) force_immediate_irq: bool,
 }
 
 impl LynxBus {
@@ -89,6 +92,7 @@ impl LynxBus {
             last_flip_combo: false,
             track_mem_access: false,
             step_mem_accesses: Vec::new(),
+            force_immediate_irq: false,
         }
     }
 
@@ -118,6 +122,7 @@ impl LynxBus {
         if hard {
             self.ram.fill(0);
             self.dirty_pages[0] = 0xFFFF;
+            self.cart.bank1_overlay.clear();
         }
         self.pending_periph_cycles = 0;
         self.next_periph_event = 1;
@@ -197,16 +202,69 @@ impl LynxBus {
         self.last_flip_combo = flip_combo;
     }
 
-    /// Flushes any batched CPU cycles to Mikey timers, scanline LCD DMA, and 4-channel audio.
+    /// Flushes any batched CPU cycles to Mikey timers, scanline LCD DMA, 4-channel audio, and
+    /// `93Cxx` self-timed EEPROM busy timers.
     #[inline]
     pub fn flush_peripherals(&mut self) {
         let cyc = self.pending_periph_cycles;
         if cyc > 0 {
             self.pending_periph_cycles = 0;
+            self.cart.eeprom.step_cpu_cycles(cyc);
             self.mikey
                 .step_cpu_cycles(cyc, &self.ram, self.config, self.present_video);
+            if self.mikey.cpu_sleep && self.mikey.irq_asserted() {
+                // Any enabled Mikey IRQ immediately wakes the CPU out of `CPUSLEEP` mid-blit.
+                self.mikey.cpu_sleep = false;
+                self.mikey.cpu_sleep_saved = true;
+                self.mikey.irq_wakeup_pending = true;
+                self.mikey.irq_wakeup_in_isr = false;
+            }
             self.next_periph_event = self.mikey.cycles_until_next_event();
         }
+    }
+
+    /// Writes a Mikey register (`$FD00 + off`) and synchronizes cart GPIO / `SYSCTL1` / `CPUSLEEP`
+    /// bus arbitration (shared by `Bus6502::write` and `DebugInspector::write_memory`).
+    pub fn write_mikey_reg(&mut self, off: u8, val: u8) {
+        self.mikey.write_reg(off, val);
+        match off {
+            mikey_reg::IODIR | mikey_reg::IODAT => {
+                self.cart.update_gpio(self.mikey.iodir, self.mikey.iodat);
+            }
+            mikey_reg::SYSCTL1 => {
+                self.cart.write_addr_strobe((val & 0x01) != 0);
+            }
+            mikey_reg::CPUSLEEP
+                // Authentic Suzy<->Mikey bus arbitration: Suzy only takes the bus when `CPUSLEEP`
+                // (`$FD91`) is written while `SPRGO` is active, `SUZYBUSEN=1`, `!SPRITESTOP`, and
+                // no unacknowledged `SDONE` latch (`SDONEACK`) is set.
+                if !self.mikey.suzy_done && self.suzy.wants_bus() =>
+            {
+                if (self.suzy.scbnext & 0xFF00) == 0 && self.suzy.halt_cycles_remaining == 0 {
+                    // Empty SCB chain completes immediately and latches SDONE.
+                    self.suzy
+                        .step_dma_cycle(&mut self.ram, &mut self.dirty_pages);
+                    self.mikey.suzy_done = true;
+                    self.mikey.cpu_sleep = false;
+                    self.mikey.cpu_sleep_saved = false;
+                    self.mikey.irq_wakeup_pending = false;
+                    self.mikey.irq_wakeup_in_isr = false;
+                } else if self.mikey.irq_asserted() {
+                    // Pending enabled Mikey IRQ wakes/defers sleep until ISR completes.
+                    self.mikey.cpu_sleep = false;
+                    self.mikey.cpu_sleep_saved = true;
+                    self.mikey.irq_wakeup_pending = true;
+                    self.mikey.irq_wakeup_in_isr = false;
+                } else {
+                    self.mikey.cpu_sleep = true;
+                    self.mikey.cpu_sleep_saved = false;
+                    self.mikey.irq_wakeup_pending = false;
+                    self.mikey.irq_wakeup_in_isr = false;
+                }
+            }
+            _ => {}
+        }
+        self.next_periph_event = self.mikey.cycles_until_next_event();
     }
 
     #[inline]
@@ -253,12 +311,33 @@ impl Bus6502 for LynxBus {
 
     #[inline]
     fn halt_low(&self) -> bool {
-        self.suzy.is_halting_cpu()
+        self.mikey.cpu_sleep
+            && !self.mikey.suzy_done
+            && !self.mikey.irq_asserted()
+            && self.suzy.wants_bus()
     }
 
     #[inline]
     fn on_halt_cycle(&mut self) {
-        self.suzy.on_halt_cycle();
+        if self
+            .suzy
+            .step_dma_cycle(&mut self.ram, &mut self.dirty_pages)
+        {
+            self.mikey.suzy_done = true;
+            self.mikey.cpu_sleep = false;
+            self.mikey.cpu_sleep_saved = false;
+            self.mikey.irq_wakeup_pending = false;
+            self.mikey.irq_wakeup_in_isr = false;
+        }
+    }
+
+    #[inline]
+    fn poll_irq_line(&self) -> Option<bool> {
+        if self.force_immediate_irq {
+            None
+        } else {
+            Some(self.mikey.irq_asserted())
+        }
     }
 
     #[inline]
@@ -287,14 +366,16 @@ impl Bus6502 for LynxBus {
                     self.ram[usize::from(addr)]
                 }
             }
-            0xFE00..=0xFFF8 => {
+            // Real Lynx MAPCTL bit 2 controls Boot ROM over `$FE00..=$FFF7` only; `$FFF8` is ALWAYS RAM.
+            0xFE00..=0xFFF7 => {
                 if (self.mapctl & 0x04) == 0 {
                     self.active_boot_rom()[usize::from(addr - 0xFE00)]
                 } else {
                     self.ram[usize::from(addr)]
                 }
             }
-            0xFFF9 => self.mapctl,
+            0xFFF8 => self.ram[0xFFF8],
+            0xFFF9 => self.mapctl & 0x8F,
             0xFFFA..=0xFFFF => {
                 if (self.mapctl & 0x08) == 0 {
                     self.active_boot_rom()[usize::from(addr - 0xFE00)]
@@ -325,16 +406,10 @@ impl Bus6502 for LynxBus {
                         suzy_reg::RCART0 => self.cart.write_bank0(val),
                         suzy_reg::RCART1 => self.cart.write_bank1(val),
                         _ => {
-                            let started = self.suzy.write_reg(
-                                off,
-                                val,
-                                &mut self.ram,
-                                &mut self.dirty_pages,
-                            );
-                            if started {
-                                // Flush timers right before Suzy bus-halt begins.
+                            if off == suzy_reg::SPRGO {
                                 self.flush_peripherals();
                             }
+                            self.suzy.write_reg(off, val);
                         }
                     }
                 } else {
@@ -345,17 +420,7 @@ impl Bus6502 for LynxBus {
                 if (self.mapctl & 0x02) == 0 {
                     self.flush_peripherals();
                     let off = (addr & 0xFF) as u8;
-                    self.mikey.write_reg(off, val);
-                    self.next_periph_event = self.mikey.cycles_until_next_event();
-                    match off {
-                        mikey_reg::IODIR | mikey_reg::IODAT => {
-                            self.cart.update_gpio(self.mikey.iodir, self.mikey.iodat);
-                        }
-                        mikey_reg::SYSCTL1 => {
-                            self.cart.write_addr_strobe((val & 0x01) != 0);
-                        }
-                        _ => {}
-                    }
+                    self.write_mikey_reg(off, val);
                 } else {
                     self.write_ram_byte(addr, val);
                 }
@@ -365,7 +430,7 @@ impl Bus6502 for LynxBus {
                 self.write_ram_byte(addr, val);
             }
             0xFFF9 => {
-                self.mapctl = val;
+                self.mapctl = val & 0x8F;
             }
             0xFFFA..=0xFFFF => {
                 // Vector space writes always write through to underlying Main RAM.
@@ -398,14 +463,15 @@ impl Bus6502 for LynxBus {
                     self.ram[usize::from(addr)]
                 }
             }
-            0xFE00..=0xFFF8 => {
+            0xFE00..=0xFFF7 => {
                 if (self.mapctl & 0x04) == 0 {
                     self.active_boot_rom()[usize::from(addr - 0xFE00)]
                 } else {
                     self.ram[usize::from(addr)]
                 }
             }
-            0xFFF9 => self.mapctl,
+            0xFFF8 => self.ram[0xFFF8],
+            0xFFF9 => self.mapctl & 0x8F,
             0xFFFA..=0xFFFF => {
                 if (self.mapctl & 0x08) == 0 {
                     self.active_boot_rom()[usize::from(addr - 0xFE00)]

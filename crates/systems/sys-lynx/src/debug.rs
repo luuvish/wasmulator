@@ -115,7 +115,7 @@ impl DebugInspector for LynxMachine {
             self.cpu.set_p((value & 0xFF) as u8);
             true
         } else if name.eq_ignore_ascii_case("MAPCTL") {
-            self.bus.mapctl = (value & 0xFF) as u8;
+            self.bus.mapctl = (value & 0x8F) as u8;
             true
         } else {
             false
@@ -174,7 +174,12 @@ impl DebugInspector for LynxMachine {
                 }
                 let n = out.len().min(0x100 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.suzy.read_reg((off + i) as u8);
+                    let reg_off = (off + i) as u8;
+                    *slot = match reg_off {
+                        crate::suzy::reg::RCART0 => self.bus.cart.peek_bank0(),
+                        crate::suzy::reg::RCART1 => self.bus.cart.peek_bank1(),
+                        _ => self.bus.suzy.read_reg(reg_off),
+                    };
                 }
                 n
             }
@@ -247,12 +252,17 @@ impl DebugInspector for LynxMachine {
                 }
                 let n = data.len().min(0x100 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
-                    self.bus.suzy.write_reg(
-                        (off + i) as u8,
-                        b,
-                        &mut self.bus.ram,
-                        &mut self.bus.dirty_pages,
-                    );
+                    let reg_off = (off + i) as u8;
+                    match reg_off {
+                        crate::suzy::reg::RCART0 => self.bus.cart.write_bank0(b),
+                        crate::suzy::reg::RCART1 => self.bus.cart.write_bank1(b),
+                        _ => {
+                            if reg_off == crate::suzy::reg::SPRGO {
+                                self.bus.flush_peripherals();
+                            }
+                            self.bus.suzy.write_reg(reg_off, b);
+                        }
+                    }
                 }
                 n
             }
@@ -263,9 +273,8 @@ impl DebugInspector for LynxMachine {
                 self.bus.flush_peripherals();
                 let n = data.len().min(0x100 - off);
                 for (i, &b) in data.iter().take(n).enumerate() {
-                    self.bus.mikey.write_reg((off + i) as u8, b);
+                    self.bus.write_mikey_reg((off + i) as u8, b);
                 }
-                self.bus.next_periph_event = self.bus.mikey.cycles_until_next_event();
                 n
             }
             5 => {
@@ -363,7 +372,7 @@ impl DebugInspector for LynxMachine {
                 VideoLayerInfo {
                     id: 0,
                     name: String::from("Mikey 12-Bit RGB444 LCD"),
-                    enabled: (mikey.dispctl & 0x04) != 0,
+                    enabled: (mikey.dispctl & 0x01) != 0,
                     width: w,
                     height: h,
                 },

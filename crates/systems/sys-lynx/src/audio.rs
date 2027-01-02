@@ -172,14 +172,21 @@ impl MikeyAudioChannel {
             self.count -= 1;
             self.borrow_out = false;
             false
-        } else {
+        } else if self.reload_enabled() {
+            self.count = self.backup;
             self.borrow_out = true;
             self.timer_done = true;
-            if self.reload_enabled() {
-                self.count = self.backup;
-            }
             self.step_lfsr_and_output();
             true
+        } else if !self.timer_done {
+            // One-shot audio channel borrows once and stops until reloaded or timer_done cleared.
+            self.borrow_out = true;
+            self.timer_done = true;
+            self.step_lfsr_and_output();
+            true
+        } else {
+            self.borrow_out = false;
+            false
         }
     }
 }
@@ -229,7 +236,7 @@ impl LynxAudio {
         ));
         Self {
             channels: [MikeyAudioChannel::default(); 4],
-            atten: [0xFF; 4],
+            atten: [0x00; 4],
             mpan: 0x00,
             mstereo: 0x00,
             model,
@@ -241,7 +248,7 @@ impl LynxAudio {
 
     pub fn reset(&mut self) {
         self.channels = [MikeyAudioChannel::default(); 4];
-        self.atten = [0xFF; 4];
+        self.atten = [0x00; 4];
         self.mpan = 0x00;
         self.mstereo = 0x00;
         self.sample_accum = 0;
@@ -255,6 +262,9 @@ impl LynxAudio {
     }
 
     /// Reads Mikey audio registers (`$FD20..=$FD3F`, `$FD40..=$FD44`, `$FD50`).
+    ///
+    /// On Atari Lynx I (`!model.is_stereo()`), Lynx II stereo registers `$FD40..=$FD44` and
+    /// `$FD50` are absent in silicon and return `0xFF` (enabling Lynx I vs Lynx II detection).
     #[inline]
     pub fn read_reg(&self, reg: u8) -> u8 {
         match reg {
@@ -262,14 +272,16 @@ impl LynxAudio {
                 let ch = usize::from((reg - 0x20) >> 3);
                 self.channels[ch].read_reg(reg & 7)
             }
-            0x40..=0x43 => self.atten[usize::from(reg - 0x40)],
-            0x44 => self.mpan,
-            0x50 => self.mstereo,
+            0x40..=0x43 if self.model.is_stereo() => self.atten[usize::from(reg - 0x40)],
+            0x44 if self.model.is_stereo() => self.mpan,
+            0x50 if self.model.is_stereo() => self.mstereo,
             _ => 0xFF,
         }
     }
 
     /// Writes Mikey audio registers (`$FD20..=$FD3F`, `$FD40..=$FD44`, `$FD50`).
+    ///
+    /// Writes to Lynx II stereo registers `$FD40..=$FD44` and `$FD50` are ignored on Lynx I.
     #[inline]
     pub fn write_reg(&mut self, reg: u8, val: u8) {
         match reg {
@@ -277,9 +289,15 @@ impl LynxAudio {
                 let ch = usize::from((reg - 0x20) >> 3);
                 self.channels[ch].write_reg(reg & 7, val);
             }
-            0x40..=0x43 => self.atten[usize::from(reg - 0x40)] = val,
-            0x44 => self.mpan = val,
-            0x50 => self.mstereo = val,
+            0x40..=0x43 if self.model.is_stereo() => {
+                self.atten[usize::from(reg - 0x40)] = val;
+            }
+            0x44 if self.model.is_stereo() => {
+                self.mpan = val;
+            }
+            0x50 if self.model.is_stereo() => {
+                self.mstereo = val;
+            }
             _ => {}
         }
     }
@@ -304,14 +322,8 @@ impl LynxAudio {
         borrow
     }
 
-    /// Steps all 4 audio channel timers by `cpu_cycles` (`4 MHz`) and captures stereo mix samples
-    /// at `62,500 Hz`. Returns the number of `AUD3` borrow pulses generated (to cascade to `TIM1`).
     #[inline]
-    pub fn step_cpu_cycles(&mut self, cpu_cycles: u32) -> u32 {
-        if cpu_cycles == 0 {
-            return 0;
-        }
-
+    fn step_channels_chunk(&mut self, cpu_cycles: u32) -> u32 {
         let mut aud3_borrows = 0u32;
 
         // Tick independent prescaled channels (`clock_source 0..=6`) and cascade linked borrows.
@@ -345,18 +357,47 @@ impl LynxAudio {
             }
         }
 
-        // Capture mixed stereo samples every 64 CPU cycles (`62,500 Hz`).
-        self.sample_accum = self.sample_accum.wrapping_add(cpu_cycles);
-        while self.sample_accum >= LYNX_AUDIO_SAMPLE_DIVIDER {
-            self.sample_accum -= LYNX_AUDIO_SAMPLE_DIVIDER;
-            let (l, r) = self.mix_stereo_sample();
-            if self.pending_stereo.len() + 2 <= 8192 {
-                self.pending_stereo.push(l);
-                self.pending_stereo.push(r);
+        aud3_borrows
+    }
+
+    /// Steps all 4 audio channel timers by `cpu_cycles` (`4 MHz`), interleaving channel ticks
+    /// with every `64`-cycle (`62,500 Hz`) stereo sample boundary so multi-sample chunks never
+    /// duplicate the final mixed sample. Returns the number of `AUD3` borrow pulses generated.
+    #[inline]
+    pub fn step_cpu_cycles(&mut self, cpu_cycles: u32) -> u32 {
+        if cpu_cycles == 0 {
+            return 0;
+        }
+
+        let mut remaining = cpu_cycles;
+        let mut aud3_borrows = 0u32;
+
+        while remaining > 0 {
+            let to_sample = LYNX_AUDIO_SAMPLE_DIVIDER
+                .saturating_sub(self.sample_accum)
+                .max(1);
+            let chunk = remaining.min(to_sample);
+            aud3_borrows = aud3_borrows.saturating_add(self.step_channels_chunk(chunk));
+            remaining -= chunk;
+            self.sample_accum = self.sample_accum.wrapping_add(chunk);
+
+            if self.sample_accum >= LYNX_AUDIO_SAMPLE_DIVIDER {
+                self.sample_accum -= LYNX_AUDIO_SAMPLE_DIVIDER;
+                let (l, r) = self.mix_stereo_sample();
+                if self.pending_stereo.len() + 2 <= 8192 {
+                    self.pending_stereo.push(l);
+                    self.pending_stereo.push(r);
+                }
             }
         }
 
         aud3_borrows
+    }
+
+    /// Returns a slice of pending interleaved `62.5 kHz` stereo samples (for unit tests).
+    #[cfg(test)]
+    pub fn pending_stereo_samples(&self) -> &[f32] {
+        &self.pending_stereo
     }
 
     /// Computes instantaneous normalized stereo `(left, right)` in `[-1.0, +1.0]` honoring Lynx I

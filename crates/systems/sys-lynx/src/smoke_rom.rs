@@ -395,7 +395,7 @@ fn append_common_data(buf: &mut Vec<u8>, base_addr: u16) -> SmokeLayout {
     }
     buf.push(0x00); // end of sprite
 
-    // 3. Player 8×8 Literal 2bpp sprite (2 bytes per scanline = 8 pixels × 2bpp)
+    // 3. Player 8×8 Literal 2bpp sprite (2 bytes + 0x00 Suzy leftover-bit pad per scanline)
     let data_player = base_addr + buf.len() as u16;
     let player_rows: [[u8; 2]; 8] = [
         [0x05, 0x50], // ..1111..
@@ -408,27 +408,28 @@ fn append_common_data(buf: &mut Vec<u8>, base_addr: u16) -> SmokeLayout {
         [0x05, 0x50], // ..1111..
     ];
     for row in &player_rows {
-        buf.push(0x03); // offset = 3 (1 len + 2 data bytes)
+        buf.push(0x04); // offset = 4 (1 len + 2 data bytes + 0x00 pad byte)
         buf.extend_from_slice(row);
+        buf.push(0x00);
     }
     buf.push(0x00);
 
-    // 4. Small 4×4 literal 4bpp sprite for XOR (`Type 6`), Shadow (`Type 7`), Boundary (`Type 3`)
+    // 4. Small 4×4 literal 4bpp sprites (+ 0x00 pad byte) for XOR (Type 6), Shadow (Type 7), Boundary (Type 3)
     let data_xor = base_addr + buf.len() as u16;
     for _ in 0..4 {
-        buf.extend_from_slice(&[0x03, 0x77, 0x77]); // 4 pixels of pen 7
+        buf.extend_from_slice(&[0x04, 0x77, 0x77, 0x00]); // 4 pixels of pen 7 + pad
     }
     buf.push(0x00);
 
     let data_shadow = base_addr + buf.len() as u16;
     for _ in 0..4 {
-        buf.extend_from_slice(&[0x03, 0xEE, 0xEE]); // pen 0x0E = Shadow (draws video, no coll)
+        buf.extend_from_slice(&[0x04, 0xEE, 0xEE, 0x00]); // pen 0x0E = Shadow (draws video, no coll)
     }
     buf.push(0x00);
 
     let data_boundary = base_addr + buf.len() as u16;
     for _ in 0..4 {
-        buf.extend_from_slice(&[0x03, 0xFF, 0xFF]); // pen 0x0F = Boundary (coll only, no video)
+        buf.extend_from_slice(&[0x04, 0xFF, 0xFF, 0x00]); // pen 0x0F = Boundary (coll only, no video)
     }
     buf.push(0x00);
 
@@ -753,7 +754,20 @@ fn emit_eeprom_93c46_exercise(a: &mut Asm65SC02) {
     for b in (0..16).rev() {
         emit_send_bit(a, ((word >> b) & 1) != 0);
     }
-    // Drop CS to complete WRITE.
+    // Drop CS to initiate self-timed 93C46 WRITE programming cycle.
+    a.lda_imm(0x03);
+    a.sta_abs(0xFD87);
+    a.lda_imm(0x02);
+    a.sta_abs(0xFD87);
+
+    // Poll 93C46 BUSY -> READY (`DO = 0 -> 1`) via `$FD86` (`AUDIN` bit 7 -> N flag) with CS high.
+    a.lda_imm(0x0A); // AUDIN = input
+    a.sta_abs(0xFD8A);
+    emit_raise_cs(a);
+    let busy_loop = a.pc();
+    a.bit_abs(0xFD86); // bit 7 -> N flag
+    a.branch_back(0x10, busy_loop); // BPL busy_loop (wait while DO == 0)
+    // Drop CS cleanly before issuing READ.
     a.lda_imm(0x03);
     a.sta_abs(0xFD87);
     a.lda_imm(0x02);
@@ -1127,25 +1141,30 @@ pub fn build_smoke_payload(scenario: LynxSmokeScenario) -> Vec<u8> {
     a.adc_imm(0x38);
     a.sta_abs(0xFD24);
 
-    // Launch Suzy SCB linked-list blitter (`SCBNEXT = scb_bg`, `SPRGO = 0x05` with EVERON).
+    // Launch Suzy SCB linked-list blitter via authentic SPRGO -> SDONEACK -> CPUSLEEP handshake.
     emit_store16(&mut a, 0xFC10, layout.scb_bg);
     a.lda_imm(0x05);
-    a.sta_abs(0xFC91);
+    a.sta_abs(0xFC91); // SPRGO = 0x05 (GO + EVERON)
+    a.stz_abs(0xFD90); // SDONEACK
+    a.stz_abs(0xFD91); // CPUSLEEP
+    a.emit(&[0xEA]);   // NOP guard after CPUSLEEP
 
     // On Lynx1 Right-90 heavy DMA scenario, fire a second burst to exercise Suzy bus-halt arbitration.
     if scenario == LynxSmokeScenario::TateRight90Lynx1 {
         emit_store16(&mut a, 0xFC10, layout.scb_road);
         a.lda_imm(0x01);
         a.sta_abs(0xFC91);
+        a.stz_abs(0xFD90);
+        a.stz_abs(0xFD91);
+        a.emit(&[0xEA]);
     }
 
     // Copy Player SCB collision depository result into `$0210`.
     a.lda_abs(layout.player_coll_dep);
     a.sta_abs(smoke_addrs::COLL_HIT);
 
-    // Wait for next VBlank IRQ using WDC 65SC02 `WAI` (`$CB`) for crisp frame sync & high speed.
+    // Wait for next VBlank IRQ using authentic GTE/CMD 65SC02 spin loop (zero WAI/STP dependency).
     let wait_vb = a.pc();
-    a.wai();
     a.lda_zp(0x20);
     a.branch_back(0xF0, wait_vb); // BEQ wait_vb
     a.stz_zp(0x20);

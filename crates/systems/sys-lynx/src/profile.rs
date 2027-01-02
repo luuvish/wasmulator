@@ -367,16 +367,28 @@ impl Default for LynxConfig {
 }
 
 impl LynxConfig {
-    /// Serializes runtime video/hardware options JSON for Web/CLI inspection.
-    pub fn video_options_json(&self) -> String {
+    /// Serializes runtime video/hardware options JSON including the resolved
+    /// `"effective_orientation"` (`"normal"` | `"left-90"` | `"right-90"`).
+    pub fn video_options_json_with_effective(
+        &self,
+        effective_orientation: LynxEffectiveOrientation,
+    ) -> String {
         format!(
-            "{{\"model\":\"{}\",\"orientation\":\"{}\",\"auto_rotate_controls\":{},\"lcd_color_correction\":{},\"lcd_grid\":{},\"bios_mode\":\"{}\"}}",
+            "{{\"model\":\"{}\",\"orientation\":\"{}\",\"effective_orientation\":\"{}\",\"auto_rotate_controls\":{},\"lcd_color_correction\":{},\"lcd_grid\":{},\"bios_mode\":\"{}\"}}",
             self.model.as_str(),
             self.orientation.as_str(),
+            effective_orientation.as_str(),
             self.auto_rotate_controls,
             self.lcd_color_correction,
             self.lcd_grid,
             self.bios_mode.as_str(),
+        )
+    }
+
+    /// Serializes runtime video/hardware options JSON for Web/CLI inspection.
+    pub fn video_options_json(&self) -> String {
+        self.video_options_json_with_effective(
+            self.orientation.resolve(LynxEffectiveOrientation::Normal),
         )
     }
 }

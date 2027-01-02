@@ -4,6 +4,8 @@
 //! `RCART0` / `RCART1` / `AUDIN` banking), CoW ROM cheat patches, `93Cxx` serial EEPROM
 //! persistence (`Slot 1`), and Clean-Room HLE Boot loader (zero proprietary ROMs or keys).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, CheatEntry, CheatKind, CoreError};
 use wasmulator_runtime::sha256;
@@ -67,6 +69,8 @@ pub struct LynxCartState {
     pub cart_addr_data: bool,
     pub audin_bank_bit: bool,
     pub eeprom: LynxEepromState,
+    /// Sparse guest-only write overlay for writable Cartridge Bank 1 (`RCART1`) mutations.
+    pub bank1_overlay: Vec<(u32, u8)>,
 }
 
 /// Result of Clean-Room HLE Boot loading a cartridge/executable into 64 KiB RAM.
@@ -141,6 +145,9 @@ pub struct LynxCartridge {
     pub eeprom: LynxEeprom,
     /// Optional host-mounted writable storage backing Slot 1 (`EEPROM`).
     pub eeprom_storage: Option<Box<dyn BlockStorage>>,
+    /// Sparse write overlay for writable Bank 1 (`RCART1`) mutations so ROM bytes remain immutable
+    /// and SaveState/Rewind stay 100% deterministic without serializing Bank 1 ROM bytes.
+    pub bank1_overlay: BTreeMap<u32, u8>,
     /// Active CoW ROM cheat patches (read-only overlay; never mutates `bank0`/`bank1`).
     rom_cheats: Vec<LynxRomCheat>,
 }
@@ -167,6 +174,7 @@ impl LynxCartridge {
             audin_bank_bit: false,
             eeprom: LynxEeprom::default(),
             eeprom_storage: None,
+            bank1_overlay: BTreeMap::new(),
             rom_cheats: Vec::new(),
         }
     }
@@ -245,44 +253,53 @@ impl LynxCartridge {
                 audin_bank_bit: false,
                 eeprom: LynxEeprom::new(eeprom_type, eeprom_8bit),
                 eeprom_storage: None,
+                bank1_overlay: BTreeMap::new(),
                 rom_cheats: Vec::new(),
             });
         }
 
         // 2. BLL `.o` homebrew executable (`0x80 0x08` + BE load_addr + BE len + `"BS93"`).
-        if bytes.len() >= 10
-            && (bytes[0..2] == BLL_MAGIC_PREFIX || (bytes[0] == 0x80 && bytes[1] == 0x09))
-            && bytes[6..10] == BLL_SIGNATURE
-        {
-            let load_addr = u16::from_be_bytes([bytes[2], bytes[3]]);
-            let header = LynxCartHeader {
-                format: LynxMediaFormat::BllExecutable,
-                page_size_bank0: 0,
-                page_size_bank1: 0,
-                version: 1,
-                name: String::from("Lynx BLL Homebrew"),
-                manufacturer: String::from("Homebrew"),
-                rotation: LynxEffectiveOrientation::Normal,
-                audin_used: false,
-                eeprom_type: LynxEepromType::None,
-                eeprom_8bit: false,
-                bll_load_addr: load_addr,
-            };
-            return Ok(Self {
-                header,
-                raw_bytes: bytes.to_vec(),
-                bank0: bytes[10..].to_vec(),
-                bank1: Vec::new(),
-                fingerprint,
-                shifter: 0,
-                counter: 0,
-                last_strobe: false,
-                cart_addr_data: false,
-                audin_bank_bit: false,
-                eeprom: LynxEeprom::default(),
-                eeprom_storage: None,
-                rom_cheats: Vec::new(),
-            });
+        if bytes.len() >= 10 && bytes[6..10] == BLL_SIGNATURE {
+            if bytes[0] == 0x80 && bytes[1] == 0x09 {
+                return Err(CoreError::InvalidMedia(String::from(
+                    "compressed Atari Lynx BLL (0x80 0x09) executables are not supported",
+                )));
+            }
+            if bytes[0..2] == BLL_MAGIC_PREFIX {
+                let load_addr = u16::from_be_bytes([bytes[2], bytes[3]]);
+                let total_len = u16::from_be_bytes([bytes[4], bytes[5]]);
+                let payload_len = usize::from(total_len.saturating_sub(10))
+                    .min(bytes.len().saturating_sub(10));
+                let header = LynxCartHeader {
+                    format: LynxMediaFormat::BllExecutable,
+                    page_size_bank0: 0,
+                    page_size_bank1: 0,
+                    version: 1,
+                    name: String::from("Lynx BLL Homebrew"),
+                    manufacturer: String::from("Homebrew"),
+                    rotation: LynxEffectiveOrientation::Normal,
+                    audin_used: false,
+                    eeprom_type: LynxEepromType::None,
+                    eeprom_8bit: false,
+                    bll_load_addr: load_addr,
+                };
+                return Ok(Self {
+                    header,
+                    raw_bytes: bytes.to_vec(),
+                    bank0: bytes[10..10 + payload_len].to_vec(),
+                    bank1: Vec::new(),
+                    fingerprint,
+                    shifter: 0,
+                    counter: 0,
+                    last_strobe: false,
+                    cart_addr_data: false,
+                    audin_bank_bit: false,
+                    eeprom: LynxEeprom::default(),
+                    eeprom_storage: None,
+                    bank1_overlay: BTreeMap::new(),
+                    rom_cheats: Vec::new(),
+                });
+            }
         }
 
         // 3. Raw `.lyx` ROM dump (headerless power-of-2 or arbitrary bank0 ROM).
@@ -319,6 +336,7 @@ impl LynxCartridge {
             audin_bank_bit: false,
             eeprom: LynxEeprom::default(),
             eeprom_storage: None,
+            bank1_overlay: BTreeMap::new(),
             rom_cheats: Vec::new(),
         })
     }
@@ -336,15 +354,22 @@ impl LynxCartridge {
 
     /// Updates the cartridge address data bit (`IODAT` bit 1) and optional `AUDIN` bank bit
     /// (`IODAT` bit 4 when `IODIR` bit 4 = output), plus drives EEPROM `DI`.
+    ///
+    /// When `IODIR` configures bit 1 or bit 4 as input (`0`), the undriven Lynx GPIO pin floats
+    /// high (`true` pull-up) rather than retaining stale previous output levels.
     pub fn update_gpio(&mut self, iodir: u8, iodat: u8) {
-        if (iodir & 0x02) != 0 {
-            self.cart_addr_data = (iodat & 0x02) != 0;
-        }
-        if (iodir & 0x10) != 0 {
-            let audin = (iodat & 0x10) != 0;
-            self.audin_bank_bit = audin;
-            self.eeprom.set_data_in(audin);
-        }
+        self.cart_addr_data = if (iodir & 0x02) != 0 {
+            (iodat & 0x02) != 0
+        } else {
+            true
+        };
+        let audin = if (iodir & 0x10) != 0 {
+            (iodat & 0x10) != 0
+        } else {
+            true
+        };
+        self.audin_bank_bit = audin;
+        self.eeprom.set_data_in(audin);
     }
 
     /// Clocks the cartridge address shifter on `SYSCTL1` (`$FD87`) bit 0 (`CartAddrStrobe`).
@@ -368,12 +393,9 @@ impl LynxCartridge {
     fn current_bank0_offset(&self) -> usize {
         let page = usize::from(self.header.page_size_bank0.max(256));
         let mask = usize::from(compute_page_mask(page as u16));
-        let block = usize::from(self.shifter)
-            | if self.header.audin_used && self.audin_bank_bit {
-                256
-            } else {
-                0
-            };
+        let use_audin_hi =
+            self.header.audin_used && self.audin_bank_bit && self.bank0.len() > page * 256;
+        let block = usize::from(self.shifter) | if use_audin_hi { 256 } else { 0 };
         block * page + (usize::from(self.counter) & mask)
     }
 
@@ -382,12 +404,9 @@ impl LynxCartridge {
     fn current_bank1_offset(&self) -> usize {
         let page = usize::from(self.header.page_size_bank1.max(256));
         let mask = usize::from(compute_page_mask(page as u16));
-        let block = usize::from(self.shifter)
-            | if self.header.audin_used && self.audin_bank_bit {
-                256
-            } else {
-                0
-            };
+        let use_audin_hi =
+            self.header.audin_used && self.audin_bank_bit && self.bank1.len() > page * 256;
+        let block = usize::from(self.shifter) | if use_audin_hi { 256 } else { 0 };
         block * page + (usize::from(self.counter) & mask)
     }
 
@@ -427,7 +446,14 @@ impl LynxCartridge {
             return 0xFF;
         }
         let off = self.current_bank1_offset();
-        let raw = self.bank1.get(off).copied().unwrap_or(0xFF);
+        let raw = if !self.bank1_overlay.is_empty() {
+            self.bank1_overlay
+                .get(&(off as u32))
+                .copied()
+                .unwrap_or_else(|| self.bank1.get(off).copied().unwrap_or(0xFF))
+        } else {
+            self.bank1.get(off).copied().unwrap_or(0xFF)
+        };
         let linear = self.bank0.len().saturating_add(off);
         self.apply_rom_cheats(linear, raw)
     }
@@ -459,12 +485,17 @@ impl LynxCartridge {
         self.advance_counter();
     }
 
-    /// Writes Suzy `RCART1` (`$FCB3`): writes writable Bank 1 if present and clocks counter.
+    /// Writes Suzy `RCART1` (`$FCB3`): records writable Bank 1 mutations in `bank1_overlay`
+    /// (preserving immutable ROM bytes for deterministic SaveState/Rewind) and clocks counter.
     pub fn write_bank1(&mut self, val: u8) {
         if !self.bank1.is_empty() {
             let off = self.current_bank1_offset();
-            if let Some(slot) = self.bank1.get_mut(off) {
-                *slot = val;
+            if let Some(&orig) = self.bank1.get(off) {
+                if orig == val {
+                    self.bank1_overlay.remove(&(off as u32));
+                } else {
+                    self.bank1_overlay.insert(off as u32, val);
+                }
             }
         }
         self.advance_counter();
@@ -523,12 +554,14 @@ impl LynxCartridge {
 
         // Case 3: Unencrypted BLL `.o` payload embedded at Bank 0 offset 0.
         if self.bank0.len() >= 10
-            && (self.bank0[0..2] == BLL_MAGIC_PREFIX
-                || (self.bank0[0] == 0x80 && self.bank0[1] == 0x09))
+            && self.bank0[0..2] == BLL_MAGIC_PREFIX
             && self.bank0[6..10] == BLL_SIGNATURE
         {
             let load_addr = u16::from_be_bytes([self.bank0[2], self.bank0[3]]);
-            let n = copy_into_ram_wrapped(ram, load_addr, &self.bank0[10..]);
+            let total_len = u16::from_be_bytes([self.bank0[4], self.bank0[5]]);
+            let payload_len = usize::from(total_len.saturating_sub(10))
+                .min(self.bank0.len().saturating_sub(10));
+            let n = copy_into_ram_wrapped(ram, load_addr, &self.bank0[10..10 + payload_len]);
             return HleBootResult {
                 entry_pc: load_addr,
                 load_addr,
@@ -601,24 +634,22 @@ impl LynxCartridge {
         Ok(())
     }
 
-    /// Flushes dirty `93Cxx` EEPROM bytes back to Slot 1 storage.
+    /// Flushes dirty `93Cxx` EEPROM bytes back to Slot 1 storage (writing the complete EEPROM
+    /// image unconditionally so growable host saves never truncate `93C66`/`93C86`), and clears
+    /// the dirty flag unconditionally so WASM without host `BlockStorage` never loops.
     pub fn flush_eeprom_storage(&mut self) -> Result<(), CoreError> {
-        if !self.eeprom.dirty || self.eeprom.data.is_empty() {
+        if !self.eeprom.dirty {
             return Ok(());
         }
-        if let Some(storage) = self.eeprom_storage.as_mut() {
-            if storage.is_writable() {
-                let len = storage.len().min(self.eeprom.data.len() as u64) as usize;
-                let write_len = if len == 0 {
-                    self.eeprom.data.len()
-                } else {
-                    len
-                };
-                storage.write_at(0, &self.eeprom.data[..write_len])?;
-                storage.flush()?;
-                self.eeprom.dirty = false;
+        if !self.eeprom.data.is_empty() {
+            if let Some(storage) = self.eeprom_storage.as_mut() {
+                if storage.is_writable() {
+                    storage.write_at(0, &self.eeprom.data[..])?;
+                    storage.flush()?;
+                }
             }
         }
+        self.eeprom.dirty = false;
         Ok(())
     }
 
@@ -645,6 +676,7 @@ impl LynxCartridge {
             cart_addr_data: self.cart_addr_data,
             audin_bank_bit: self.audin_bank_bit,
             eeprom: self.eeprom.save_state(),
+            bank1_overlay: self.bank1_overlay.iter().map(|(&k, &v)| (k, v)).collect(),
         }
     }
 
@@ -655,6 +687,10 @@ impl LynxCartridge {
         self.cart_addr_data = st.cart_addr_data;
         self.audin_bank_bit = st.audin_bank_bit;
         self.eeprom.load_state(&st.eeprom);
+        self.bank1_overlay.clear();
+        for &(k, v) in &st.bank1_overlay {
+            self.bank1_overlay.insert(k, v);
+        }
     }
 }
 

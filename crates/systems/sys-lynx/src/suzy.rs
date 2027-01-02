@@ -99,7 +99,7 @@ pub mod reg {
     pub const MATHK: u8 = 0x6E;
     pub const MATHJ: u8 = 0x6F;
 
-    // Sprite control, status, pen palette, inputs & cartridge ports
+    // Sprite control, status, inputs & cartridge ports
     pub const SPRCTL0: u8 = 0x80;
     pub const SPRCTL1: u8 = 0x81;
     pub const SPRCOLL: u8 = 0x82;
@@ -109,12 +109,14 @@ pub mod reg {
     pub const SUZYBUSEN: u8 = 0x90;
     pub const SPRGO: u8 = 0x91;
     pub const SPRSYS: u8 = 0x92;
-    pub const PEN_BASE: u8 = 0xA0; // $FCA0..=$FCA7 (8 bytes = 16 × 4-bit pens)
     pub const JOYSTICK: u8 = 0xB0;
     pub const SWITCHES: u8 = 0xB1;
     pub const RCART0: u8 = 0xB2;
     pub const RCART1: u8 = 0xB3;
 }
+
+/// Real Suzy counter-clockwise 4-quadrant progression (`0=DR -> 2=UR -> 3=UL -> 1=DL -> 0=DR`).
+const NEXT_QUAD: [u8; 4] = [2, 0, 3, 1];
 
 /// Atari Lynx Suzy 8 hardware sprite types (`SPRCTL0` bits `2..0`).
 #[repr(u8)]
@@ -167,7 +169,7 @@ pub struct SuzyLastBurstStats {
 /// Complete serializable Atari Lynx Suzy state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suzy {
-    // Geometry & address registers
+    // Geometry & address registers (`$FC00..=$FC2F`, physically aliased at `$FC40..=$FC6F`)
     pub tmpadr: u16,
     pub tiltacum: u16,
     pub hoff: i16,
@@ -177,43 +179,37 @@ pub struct Suzy {
     pub vidadr: u16,
     pub colladr: u16,
     pub scbnext: u16,
+    /// `$FC12/$FC13` (`SPRDLINE`) — aliased with `$FC52/$FC53` (`MATHD`/`MATHC`).
     pub sprdline: u16,
+    /// `$FC14/$FC15` (`HPOSSTRT`) — aliased with `$FC54/$FC55` (`MATHB`/`MATHA`).
     pub hposstrt: i16,
+    /// `$FC16/$FC17` (`VPOSSTRT`) — aliased with `$FC56/$FC57` (`MATHP`/`MATHN`).
     pub vposstrt: i16,
     pub sprhsiz: u16,
     pub sprvsiz: u16,
     pub stretch: i16,
     pub tilt: i16,
+    /// `$FC20/$FC21` (`SPRDOFF`) — aliased with `$FC60/$FC61` (`MATHH`/`MATHG`).
     pub sprdoff: u16,
+    /// `$FC22/$FC23` (`SPRVPOS`) — aliased with `$FC62/$FC63` (`MATHF`/`MATHE`).
     pub sprvpos: i16,
     pub colloff: u16,
     pub vsizacum: u16,
     pub hsizoff: u16,
     pub vsizoff: u16,
+    /// `$FC2C/$FC2D` (`SCBADR`) — aliased with `$FC6C/$FC6D` (`MATHM`/`MATHL`).
     pub scbadr: u16,
+    /// `$FC2E/$FC2F` (`PROCADR`) — aliased with `$FC6E/$FC6F` (`MATHK`/`MATHJ`).
     pub procadr: u16,
 
-    // Hardware Math registers (`AB`, `CD`, `NP`, `EFGH`, `JKLM`)
-    pub math_a: u8,
-    pub math_b: u8,
-    pub math_c: u8,
-    pub math_d: u8,
-    pub math_p: u8,
-    pub math_n: u8,
-    pub math_e: u8,
-    pub math_f: u8,
-    pub math_g: u8,
-    pub math_h: u8,
-    pub math_j: u8,
-    pub math_k: u8,
-    pub math_l: u8,
-    pub math_m: u8,
-
-    // Math status flags (mirrored in `SPRSYS` read)
+    // Math status flags & sign latches (mirrored in `SPRSYS` read)
     pub math_signed: bool,
     pub math_accumulate: bool,
+    pub math_working: bool,
     pub math_warning: bool,
     pub math_last_carry: bool,
+    pub math_sign_ab: bool,
+    pub math_sign_cd: bool,
 
     // Sprite control / system flags
     pub sprctl0: u8,
@@ -228,19 +224,28 @@ pub struct Suzy {
     pub unsafe_access: bool,
     pub sprite_stopped: bool,
     pub everon_enabled: bool,
+    /// Latched on `SPRGO` bit 0 write; cleared when SCB list completes or is stopped.
+    pub sprite_working: bool,
 
-    /// 16-entry 4-bit pen index table (`$FCA0..=$FCA7`, packed 2 nibbles/byte).
+    /// Internal 16-entry 4-bit pen index table (loaded exclusively from SCB headers).
     pub pen_index: [u8; 16],
 
     /// Latched active-HIGH `$FCB0` (`JOYSTICK`) and `$FCB1` (`SWITCHES`) inputs.
     pub joystick_reg: u8,
     pub switches_reg: u8,
 
-    /// Remaining 65SC02 bus-halt DMA cycles owed for the active `SPRGO` burst.
+    /// Remaining 65SC02 bus-halt DMA cycles owed for the active SCB.
     pub halt_cycles_remaining: u32,
     /// Total bus-halt cycles consumed since reset (telemetry).
     pub total_halt_cycles: u64,
-    /// Telemetry from the most recent `SPRGO` execution.
+    /// Incremental SCB burst accumulators (finalized into `last_burst` on completion).
+    sprite_burst_active: bool,
+    burst_scbs: u32,
+    burst_pixels: u32,
+    burst_dma: u32,
+    burst_last_scb: u16,
+    burst_last_coll: u8,
+    /// Telemetry from the most recent completed `SPRGO` execution.
     pub last_burst: SuzyLastBurstStats,
 }
 
@@ -277,24 +282,13 @@ impl Suzy {
             vsizoff: 0x007F,
             scbadr: 0,
             procadr: 0,
-            math_a: 0,
-            math_b: 0,
-            math_c: 0,
-            math_d: 0,
-            math_p: 0,
-            math_n: 0,
-            math_e: 0,
-            math_f: 0,
-            math_g: 0,
-            math_h: 0,
-            math_j: 0,
-            math_k: 0,
-            math_l: 0,
-            math_m: 0,
             math_signed: false,
             math_accumulate: false,
+            math_working: false,
             math_warning: false,
             math_last_carry: false,
+            math_sign_ab: false,
+            math_sign_cd: false,
             sprctl0: 0,
             sprctl1: 0,
             sprcoll: 0,
@@ -307,11 +301,18 @@ impl Suzy {
             unsafe_access: false,
             sprite_stopped: false,
             everon_enabled: false,
+            sprite_working: false,
             pen_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
             joystick_reg: 0,
             switches_reg: 0,
             halt_cycles_remaining: 0,
             total_halt_cycles: 0,
+            sprite_burst_active: false,
+            burst_scbs: 0,
+            burst_pixels: 0,
+            burst_dma: 0,
+            burst_last_scb: 0,
+            burst_last_coll: 0,
             last_burst: SuzyLastBurstStats::default(),
         };
         s.reset(true);
@@ -344,24 +345,13 @@ impl Suzy {
         self.scbadr = 0;
         self.procadr = 0;
 
-        self.math_a = 0;
-        self.math_b = 0;
-        self.math_c = 0;
-        self.math_d = 0;
-        self.math_p = 0;
-        self.math_n = 0;
-        self.math_e = 0;
-        self.math_f = 0;
-        self.math_g = 0;
-        self.math_h = 0;
-        self.math_j = 0;
-        self.math_k = 0;
-        self.math_l = 0;
-        self.math_m = 0;
         self.math_signed = false;
         self.math_accumulate = false;
+        self.math_working = false;
         self.math_warning = false;
         self.math_last_carry = false;
+        self.math_sign_ab = false;
+        self.math_sign_cd = false;
 
         self.sprctl0 = 0;
         self.sprctl1 = 0;
@@ -375,30 +365,35 @@ impl Suzy {
         self.unsafe_access = false;
         self.sprite_stopped = false;
         self.everon_enabled = false;
+        self.sprite_working = false;
         for (i, slot) in self.pen_index.iter_mut().enumerate() {
             *slot = i as u8;
         }
         self.halt_cycles_remaining = 0;
         self.total_halt_cycles = 0;
+        self.sprite_burst_active = false;
+        self.burst_scbs = 0;
+        self.burst_pixels = 0;
+        self.burst_dma = 0;
+        self.burst_last_scb = 0;
+        self.burst_last_coll = 0;
         self.last_burst = SuzyLastBurstStats::default();
+    }
+
+    /// Returns `true` when Suzy has pending sprite work and is permitted to request the bus.
+    #[inline]
+    pub const fn wants_bus(&self) -> bool {
+        self.sprite_working && self.suzy_bus_en && !self.sprite_stopped
     }
 
     #[inline]
     pub const fn is_halting_cpu(&self) -> bool {
-        self.halt_cycles_remaining > 0
+        self.wants_bus()
     }
 
-    /// Consumes one yielded CPU bus cycle while Suzy DMA holds `HALT` low.
+    /// Reads one of the 24 16-bit Suzy working registers (`0x00..=0x2F`).
     #[inline]
-    pub fn on_halt_cycle(&mut self) {
-        if self.halt_cycles_remaining > 0 {
-            self.halt_cycles_remaining -= 1;
-            self.total_halt_cycles = self.total_halt_cycles.wrapping_add(1);
-        }
-    }
-
-    /// Reads a Suzy register (`offset = addr & 0xFF`, excluding `RCART0`/`RCART1` handled by Bus).
-    pub fn read_reg(&self, offset: u8) -> u8 {
+    fn read_working_reg(&self, offset: u8) -> u8 {
         match offset {
             reg::TMPADRL => self.tmpadr as u8,
             reg::TMPADRH => (self.tmpadr >> 8) as u8,
@@ -448,174 +443,173 @@ impl Suzy {
             reg::SCBADRH => (self.scbadr >> 8) as u8,
             reg::PROCADRL => self.procadr as u8,
             reg::PROCADRH => (self.procadr >> 8) as u8,
+            _ => 0xFF,
+        }
+    }
 
-            // Hardware Math registers
-            reg::MATHD => self.math_d,
-            reg::MATHC => self.math_c,
-            reg::MATHB => self.math_b,
-            reg::MATHA => self.math_a,
-            reg::MATHP => self.math_p,
-            reg::MATHN => self.math_n,
-            reg::MATHH => self.math_h,
-            reg::MATHG => self.math_g,
-            reg::MATHF => self.math_f,
-            reg::MATHE => self.math_e,
-            reg::MATHM => self.math_m,
-            reg::MATHL => self.math_l,
-            reg::MATHK => self.math_k,
-            reg::MATHJ => self.math_j,
+    /// Writes one of the 24 16-bit Suzy working registers (`0x00..=0x2F`).
+    ///
+    /// On real Suzy silicon, every CPU write to an even (low-byte) register in `$FC00..=$FC2E`
+    /// automatically clears its paired high (odd) byte to `0x00`.
+    #[inline]
+    fn write_working_reg(&mut self, offset: u8, val: u8) {
+        match offset {
+            reg::TMPADRL => self.tmpadr = u16::from(val),
+            reg::TMPADRH => self.tmpadr = (self.tmpadr & 0x00FF) | (u16::from(val) << 8),
+            reg::TILTACUML => self.tiltacum = u16::from(val),
+            reg::TILTACUMH => self.tiltacum = (self.tiltacum & 0x00FF) | (u16::from(val) << 8),
+            reg::HOFFL => self.hoff = u16::from(val) as i16,
+            reg::HOFFH => {
+                self.hoff = ((self.hoff as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::VOFFL => self.voff = u16::from(val) as i16,
+            reg::VOFFH => {
+                self.voff = ((self.voff as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::VIDBASL => self.vidbas = u16::from(val),
+            reg::VIDBASH => self.vidbas = (self.vidbas & 0x00FF) | (u16::from(val) << 8),
+            reg::COLLBASL => self.collbas = u16::from(val),
+            reg::COLLBASH => self.collbas = (self.collbas & 0x00FF) | (u16::from(val) << 8),
+            reg::VIDADRL => self.vidadr = u16::from(val),
+            reg::VIDADRH => self.vidadr = (self.vidadr & 0x00FF) | (u16::from(val) << 8),
+            reg::COLLADRL => self.colladr = u16::from(val),
+            reg::COLLADRH => self.colladr = (self.colladr & 0x00FF) | (u16::from(val) << 8),
+            reg::SCBNEXTL => self.scbnext = u16::from(val),
+            reg::SCBNEXTH => self.scbnext = (self.scbnext & 0x00FF) | (u16::from(val) << 8),
+            reg::SPRDLINEL => self.sprdline = u16::from(val),
+            reg::SPRDLINEH => self.sprdline = (self.sprdline & 0x00FF) | (u16::from(val) << 8),
+            reg::HPOSSTRTL => self.hposstrt = u16::from(val) as i16,
+            reg::HPOSSTRTH => {
+                self.hposstrt = ((self.hposstrt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::VPOSSTRTL => self.vposstrt = u16::from(val) as i16,
+            reg::VPOSSTRTH => {
+                self.vposstrt = ((self.vposstrt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::SPRHSIZL => self.sprhsiz = u16::from(val),
+            reg::SPRHSIZH => self.sprhsiz = (self.sprhsiz & 0x00FF) | (u16::from(val) << 8),
+            reg::SPRVSIZL => self.sprvsiz = u16::from(val),
+            reg::SPRVSIZH => self.sprvsiz = (self.sprvsiz & 0x00FF) | (u16::from(val) << 8),
+            reg::STRETCHL => self.stretch = u16::from(val) as i16,
+            reg::STRETCHH => {
+                self.stretch = ((self.stretch as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::TILTL => self.tilt = u16::from(val) as i16,
+            reg::TILTH => self.tilt = ((self.tilt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16,
+            reg::SPRDOFFL => self.sprdoff = u16::from(val),
+            reg::SPRDOFFH => self.sprdoff = (self.sprdoff & 0x00FF) | (u16::from(val) << 8),
+            reg::SPRVPOSL => self.sprvpos = u16::from(val) as i16,
+            reg::SPRVPOSH => {
+                self.sprvpos = ((self.sprvpos as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
+            }
+            reg::COLLOFFL => self.colloff = u16::from(val),
+            reg::COLLOFFH => self.colloff = (self.colloff & 0x00FF) | (u16::from(val) << 8),
+            reg::VSIZACUML => self.vsizacum = u16::from(val),
+            reg::VSIZACUMH => self.vsizacum = (self.vsizacum & 0x00FF) | (u16::from(val) << 8),
+            reg::HSIZOFFL => self.hsizoff = u16::from(val),
+            reg::HSIZOFFH => self.hsizoff = (self.hsizoff & 0x00FF) | (u16::from(val) << 8),
+            reg::VSIZOFFL => self.vsizoff = u16::from(val),
+            reg::VSIZOFFH => self.vsizoff = (self.vsizoff & 0x00FF) | (u16::from(val) << 8),
+            reg::SCBADRL => self.scbadr = u16::from(val),
+            reg::SCBADRH => self.scbadr = (self.scbadr & 0x00FF) | (u16::from(val) << 8),
+            reg::PROCADRL => self.procadr = u16::from(val),
+            reg::PROCADRH => self.procadr = (self.procadr & 0x00FF) | (u16::from(val) << 8),
+            _ => {}
+        }
+    }
 
-            // Control & Status
-            reg::SPRCTL0 => self.sprctl0,
-            reg::SPRCTL1 => self.sprctl1,
-            reg::SPRCOLL => self.sprcoll,
-            reg::SPRINIT => self.sprinit,
+    /// Reads a Suzy register (`offset = addr & 0xFF`, excluding `RCART0`/`RCART1` handled by Bus).
+    pub fn read_reg(&self, offset: u8) -> u8 {
+        match offset {
+            0x00..=0x2F => self.read_working_reg(offset),
+            // `$FC40..=$FC6F` physically mirrors the 48-byte working register file `$FC00..=$FC2F`.
+            0x40..=0x6F => self.read_working_reg(offset - 0x40),
             reg::SUZYHREV => SUZY_HW_REV,
             reg::SUZYSREV => SUZY_SW_REV,
-            reg::SUZYBUSEN => u8::from(self.suzy_bus_en),
-            reg::SPRGO => self.sprgo_flags,
             reg::SPRSYS => {
-                let busy = self.halt_cycles_remaining > 0;
-                (u8::from(self.math_warning) << 6)
+                (u8::from(self.math_working) << 7)
+                    | (u8::from(self.math_warning) << 6)
                     | (u8::from(self.math_last_carry) << 5)
-                    | (u8::from(self.lefthand) << 4)
-                    | (u8::from(self.unsafe_access) << 3)
-                    | (u8::from(self.sprite_stopped) << 2)
-                    | (u8::from(busy) << 1)
-                    | u8::from(busy)
+                    | (u8::from(self.vstretch) << 4)
+                    | (u8::from(self.lefthand) << 3)
+                    | (u8::from(self.unsafe_access) << 2)
+                    | (u8::from(self.sprite_stopped) << 1)
+                    | u8::from(self.sprite_working)
             }
-            0xA0..=0xA7 => {
-                let idx = usize::from(offset - reg::PEN_BASE) * 2;
-                ((self.pen_index[idx] & 0x0F) << 4) | (self.pen_index[idx + 1] & 0x0F)
+            reg::JOYSTICK => {
+                let j = self.joystick_reg;
+                if self.lefthand {
+                    // SPRSYS bit 3 (`LEFTHAND`) swaps D-Pad Up<->Down (7<->6) and Left<->Right (5<->4).
+                    let up = (j >> 7) & 1;
+                    let dn = (j >> 6) & 1;
+                    let lf = (j >> 5) & 1;
+                    let rt = (j >> 4) & 1;
+                    (j & 0x0F) | (dn << 7) | (up << 6) | (rt << 5) | (lf << 4)
+                } else {
+                    j
+                }
             }
-            reg::JOYSTICK => self.joystick_reg,
-            reg::SWITCHES => self.switches_reg,
+            // Bit 0 = PAUSE; bits 1..2 = CART0_IO_INACTIVE / CART1_IO_INACTIVE (1 when idle).
+            reg::SWITCHES => (self.switches_reg & 0x01) | 0x06,
+            // Write-only control registers (`$FC80..=$FC83`, `$FC90`, `$FC91`) and unmapped ranges
+            // (`$FC93..=$FCAF`, etc.) return `$FF` on real Suzy silicon.
             _ => 0xFF,
         }
     }
 
     /// Writes a Suzy register (`offset = addr & 0xFF`, excluding `RCART0`/`RCART1`).
-    ///
-    /// Returns `true` if `SPRGO` (`$FC91`) triggered a sprite DMA execution burst.
-    pub fn write_reg(
-        &mut self,
-        offset: u8,
-        val: u8,
-        ram: &mut [u8; LYNX_RAM_BYTES],
-        dirty_pages: &mut [u64; 1],
-    ) -> bool {
+    pub fn write_reg(&mut self, offset: u8, val: u8) {
         match offset {
-            reg::TMPADRL => self.tmpadr = (self.tmpadr & 0xFF00) | u16::from(val),
-            reg::TMPADRH => self.tmpadr = (self.tmpadr & 0x00FF) | (u16::from(val) << 8),
-            reg::TILTACUML => self.tiltacum = (self.tiltacum & 0xFF00) | u16::from(val),
-            reg::TILTACUMH => self.tiltacum = (self.tiltacum & 0x00FF) | (u16::from(val) << 8),
-            reg::HOFFL => self.hoff = ((self.hoff as u16 & 0xFF00) | u16::from(val)) as i16,
-            reg::HOFFH => {
-                self.hoff = ((self.hoff as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::VOFFL => self.voff = ((self.voff as u16 & 0xFF00) | u16::from(val)) as i16,
-            reg::VOFFH => {
-                self.voff = ((self.voff as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::VIDBASL => self.vidbas = (self.vidbas & 0xFF00) | u16::from(val),
-            reg::VIDBASH => self.vidbas = (self.vidbas & 0x00FF) | (u16::from(val) << 8),
-            reg::COLLBASL => self.collbas = (self.collbas & 0xFF00) | u16::from(val),
-            reg::COLLBASH => self.collbas = (self.collbas & 0x00FF) | (u16::from(val) << 8),
-            reg::VIDADRL => self.vidadr = (self.vidadr & 0xFF00) | u16::from(val),
-            reg::VIDADRH => self.vidadr = (self.vidadr & 0x00FF) | (u16::from(val) << 8),
-            reg::COLLADRL => self.colladr = (self.colladr & 0xFF00) | u16::from(val),
-            reg::COLLADRH => self.colladr = (self.colladr & 0x00FF) | (u16::from(val) << 8),
-            reg::SCBNEXTL => self.scbnext = (self.scbnext & 0xFF00) | u16::from(val),
-            reg::SCBNEXTH => self.scbnext = (self.scbnext & 0x00FF) | (u16::from(val) << 8),
-            reg::SPRDLINEL => self.sprdline = (self.sprdline & 0xFF00) | u16::from(val),
-            reg::SPRDLINEH => self.sprdline = (self.sprdline & 0x00FF) | (u16::from(val) << 8),
-            reg::HPOSSTRTL => {
-                self.hposstrt = ((self.hposstrt as u16 & 0xFF00) | u16::from(val)) as i16;
-            }
-            reg::HPOSSTRTH => {
-                self.hposstrt = ((self.hposstrt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::VPOSSTRTL => {
-                self.vposstrt = ((self.vposstrt as u16 & 0xFF00) | u16::from(val)) as i16;
-            }
-            reg::VPOSSTRTH => {
-                self.vposstrt = ((self.vposstrt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::SPRHSIZL => self.sprhsiz = (self.sprhsiz & 0xFF00) | u16::from(val),
-            reg::SPRHSIZH => self.sprhsiz = (self.sprhsiz & 0x00FF) | (u16::from(val) << 8),
-            reg::SPRVSIZL => self.sprvsiz = (self.sprvsiz & 0xFF00) | u16::from(val),
-            reg::SPRVSIZH => self.sprvsiz = (self.sprvsiz & 0x00FF) | (u16::from(val) << 8),
-            reg::STRETCHL => {
-                self.stretch = ((self.stretch as u16 & 0xFF00) | u16::from(val)) as i16;
-            }
-            reg::STRETCHH => {
-                self.stretch = ((self.stretch as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::TILTL => self.tilt = ((self.tilt as u16 & 0xFF00) | u16::from(val)) as i16,
-            reg::TILTH => self.tilt = ((self.tilt as u16 & 0x00FF) | (u16::from(val) << 8)) as i16,
-            reg::SPRDOFFL => self.sprdoff = (self.sprdoff & 0xFF00) | u16::from(val),
-            reg::SPRDOFFH => self.sprdoff = (self.sprdoff & 0x00FF) | (u16::from(val) << 8),
-            reg::SPRVPOSL => {
-                self.sprvpos = ((self.sprvpos as u16 & 0xFF00) | u16::from(val)) as i16;
-            }
-            reg::SPRVPOSH => {
-                self.sprvpos = ((self.sprvpos as u16 & 0x00FF) | (u16::from(val) << 8)) as i16;
-            }
-            reg::COLLOFFL => self.colloff = (self.colloff & 0xFF00) | u16::from(val),
-            reg::COLLOFFH => self.colloff = (self.colloff & 0x00FF) | (u16::from(val) << 8),
-            reg::VSIZACUML => self.vsizacum = (self.vsizacum & 0xFF00) | u16::from(val),
-            reg::VSIZACUMH => self.vsizacum = (self.vsizacum & 0x00FF) | (u16::from(val) << 8),
-            reg::HSIZOFFL => self.hsizoff = (self.hsizoff & 0xFF00) | u16::from(val),
-            reg::HSIZOFFH => self.hsizoff = (self.hsizoff & 0x00FF) | (u16::from(val) << 8),
-            reg::VSIZOFFL => self.vsizoff = (self.vsizoff & 0xFF00) | u16::from(val),
-            reg::VSIZOFFH => self.vsizoff = (self.vsizoff & 0x00FF) | (u16::from(val) << 8),
-            reg::SCBADRL => self.scbadr = (self.scbadr & 0xFF00) | u16::from(val),
-            reg::SCBADRH => self.scbadr = (self.scbadr & 0x00FF) | (u16::from(val) << 8),
-            reg::PROCADRL => self.procadr = (self.procadr & 0xFF00) | u16::from(val),
-            reg::PROCADRH => self.procadr = (self.procadr & 0x00FF) | (u16::from(val) << 8),
+            0x00..=0x2F => self.write_working_reg(offset, val),
 
-            // Hardware Math Unit writes (low-byte clear semantics per Atari Lynx Suzy manual)
-            reg::MATHD => {
-                self.math_d = val;
-                self.math_c = 0;
+            // Hardware Math Unit (`$FC40..=$FC6F`, physically aliased onto `$FC00..=$FC2F`)
+            0x40..=0x6F => {
+                self.write_working_reg(offset - 0x40, val);
+                match offset {
+                    reg::MATHD => {
+                        self.math_sign_cd = false;
+                    }
+                    reg::MATHC => {
+                        if self.math_signed {
+                            let cd = self.sprdline;
+                            // Real Suzy signed quirk: `0x8000` is treated as positive (+32768).
+                            if (cd & 0x8000) != 0 && cd != 0x8000 {
+                                self.math_sign_cd = true;
+                                self.sprdline = 0u16.wrapping_sub(cd);
+                            } else {
+                                self.math_sign_cd = false;
+                            }
+                        } else {
+                            self.math_sign_cd = false;
+                        }
+                    }
+                    reg::MATHB => {
+                        self.math_sign_ab = false;
+                    }
+                    reg::MATHA => {
+                        if self.math_signed {
+                            let ab = self.hposstrt as u16;
+                            if (ab & 0x8000) != 0 && ab != 0x8000 {
+                                self.math_sign_ab = true;
+                                self.hposstrt = 0u16.wrapping_sub(ab) as i16;
+                            } else {
+                                self.math_sign_ab = false;
+                            }
+                        } else {
+                            self.math_sign_ab = false;
+                        }
+                        self.execute_multiply();
+                    }
+                    reg::MATHE => {
+                        self.execute_divide();
+                    }
+                    reg::MATHM => {
+                        // Writing MATHM clears the sticky math overflow warning flag.
+                        self.math_warning = false;
+                    }
+                    _ => {}
+                }
             }
-            reg::MATHC => self.math_c = val,
-            reg::MATHB => {
-                self.math_b = val;
-                self.math_a = 0;
-            }
-            reg::MATHA => {
-                self.math_a = val;
-                self.execute_multiply();
-            }
-            reg::MATHP => {
-                self.math_p = val;
-                self.math_n = 0;
-            }
-            reg::MATHN => self.math_n = val,
-            reg::MATHH => {
-                self.math_h = val;
-                self.math_g = 0;
-            }
-            reg::MATHG => self.math_g = val,
-            reg::MATHF => {
-                self.math_f = val;
-                self.math_e = 0;
-            }
-            reg::MATHE => {
-                self.math_e = val;
-                self.execute_divide();
-            }
-            reg::MATHM => {
-                self.math_m = val;
-                self.math_l = 0;
-            }
-            reg::MATHL => self.math_l = val,
-            reg::MATHK => {
-                self.math_k = val;
-                self.math_j = 0;
-            }
-            reg::MATHJ => self.math_j = val,
 
             // Sprite Engine control registers
             reg::SPRCTL0 => self.sprctl0 = val,
@@ -626,10 +620,16 @@ impl Suzy {
             reg::SPRGO => {
                 self.sprgo_flags = val;
                 self.everon_enabled = (val & 0x04) != 0;
-                if (val & 0x01) != 0 && self.suzy_bus_en {
-                    self.sprite_stopped = false;
-                    self.execute_sprite_list(ram, dirty_pages);
-                    return true;
+                if (val & 0x01) != 0 {
+                    // Latch pending sprite work regardless of current `SUZYBUSEN`; execution begins
+                    // once Mikey grants the bus via `CPUSLEEP` (`$FD91`).
+                    self.sprite_working = true;
+                    self.sprite_burst_active = false;
+                    self.halt_cycles_remaining = 0;
+                } else {
+                    self.sprite_working = false;
+                    self.sprite_burst_active = false;
+                    self.halt_cycles_remaining = 0;
                 }
             }
             reg::SPRSYS => {
@@ -641,81 +641,62 @@ impl Suzy {
                 if (val & 0x04) != 0 {
                     self.unsafe_access = false;
                 }
-                if (val & 0x02) != 0 {
-                    self.sprite_stopped = true;
-                }
-            }
-            0xA0..=0xA7 => {
-                let idx = usize::from(offset - reg::PEN_BASE) * 2;
-                self.pen_index[idx] = (val >> 4) & 0x0F;
-                self.pen_index[idx + 1] = val & 0x0F;
+                self.sprite_stopped = (val & 0x02) != 0;
             }
             _ => {}
         }
-        false
     }
 
     // ---- Hardware Math Unit (`16×16 → 32` Multiply + Accumulate, `32÷16 → 32` Divide) ----
 
     fn execute_multiply(&mut self) {
-        let ab = u16::from_le_bytes([self.math_b, self.math_a]);
-        let cd = u16::from_le_bytes([self.math_d, self.math_c]);
-
-        let product: u32 = if self.math_signed {
-            let a_s = i32::from(ab as i16);
-            let c_s = i32::from(cd as i16);
-            a_s.wrapping_mul(c_s) as u32
+        let ab = u32::from(self.hposstrt as u16);
+        let cd = u32::from(self.sprdline);
+        let mag = ab.wrapping_mul(cd);
+        let product = if self.math_signed && (self.math_sign_ab ^ self.math_sign_cd) {
+            0u32.wrapping_sub(mag)
         } else {
-            u32::from(ab).wrapping_mul(u32::from(cd))
+            mag
         };
 
         let [h, g, f, e] = product.to_le_bytes();
-        self.math_h = h;
-        self.math_g = g;
-        self.math_f = f;
-        self.math_e = e;
+        self.sprdoff = u16::from_le_bytes([h, g]);
+        self.sprvpos = u16::from_le_bytes([f, e]) as i16;
 
-        self.math_warning = false;
+        // `MATH_WARNING` is sticky across multiplies and cleared only by `MATHM` write or divide.
         self.math_last_carry = false;
 
         if self.math_accumulate {
-            let accum = u32::from_le_bytes([self.math_m, self.math_l, self.math_k, self.math_j]);
+            let [m, l] = self.scbadr.to_le_bytes();
+            let [k, j] = self.procadr.to_le_bytes();
+            let accum = u32::from_le_bytes([m, l, k, j]);
+            let (sum, carry) = accum.overflowing_add(product);
+            self.math_last_carry = carry;
             if self.math_signed {
-                let (sum_i32, signed_ovf) = (accum as i32).overflowing_add(product as i32);
-                let (_, carry) = accum.overflowing_add(product);
-                self.math_warning = signed_ovf;
-                self.math_last_carry = carry;
-                let [m, l, k, j] = (sum_i32 as u32).to_le_bytes();
-                self.math_m = m;
-                self.math_l = l;
-                self.math_k = k;
-                self.math_j = j;
-            } else {
-                let (sum, carry) = accum.overflowing_add(product);
-                self.math_warning = carry;
-                self.math_last_carry = carry;
-                let [m, l, k, j] = sum.to_le_bytes();
-                self.math_m = m;
-                self.math_l = l;
-                self.math_k = k;
-                self.math_j = j;
+                let (_, signed_ovf) = (accum as i32).overflowing_add(product as i32);
+                if signed_ovf {
+                    self.math_warning = true;
+                }
+            } else if carry {
+                self.math_warning = true;
             }
+            let [sm, sl, sk, sj] = sum.to_le_bytes();
+            self.scbadr = u16::from_le_bytes([sm, sl]);
+            self.procadr = u16::from_le_bytes([sk, sj]);
         }
     }
 
     fn execute_divide(&mut self) {
-        let dividend = u32::from_le_bytes([self.math_h, self.math_g, self.math_f, self.math_e]);
-        let divisor = u16::from_le_bytes([self.math_p, self.math_n]);
+        let [h, g] = self.sprdoff.to_le_bytes();
+        let [f, e] = (self.sprvpos as u16).to_le_bytes();
+        let dividend = u32::from_le_bytes([h, g, f, e]);
+        let divisor = self.vposstrt as u16;
 
         if divisor == 0 {
-            self.math_d = 0xFF;
-            self.math_c = 0xFF;
-            self.math_b = 0xFF;
-            self.math_a = 0xFF;
-            self.math_m = 0x00;
-            self.math_l = 0x00;
-            self.math_k = 0x00;
-            self.math_j = 0x00;
+            self.sprdline = 0xFFFF; // D, C
+            self.hposstrt = -1; // B, A (0xFFFF)
+            self.scbadr = 0x0000; // M, L
+            self.procadr = 0x0000; // K, J
             self.math_warning = true;
             self.math_last_carry = true;
             return;
@@ -726,16 +707,12 @@ impl Suzy {
         let remainder = dividend % d;
 
         let [qd, qc, qb, qa] = quotient.to_le_bytes();
-        self.math_d = qd;
-        self.math_c = qc;
-        self.math_b = qb;
-        self.math_a = qa;
+        self.sprdline = u16::from_le_bytes([qd, qc]);
+        self.hposstrt = u16::from_le_bytes([qb, qa]) as i16;
 
         let [rm, rl, rk, rj] = remainder.to_le_bytes();
-        self.math_m = rm;
-        self.math_l = rl;
-        self.math_k = rk;
-        self.math_j = rj;
+        self.scbadr = u16::from_le_bytes([rm, rl]);
+        self.procadr = u16::from_le_bytes([rk, rj]);
 
         self.math_warning = false;
         self.math_last_carry = false;
@@ -764,96 +741,174 @@ impl Suzy {
         }
     }
 
-    /// Executes the entire SCB linked list beginning at `self.scbnext` directly into 64 KiB RAM
-    /// and sets `self.halt_cycles_remaining` for accurate 65SC02 bus-halt DMA arbitration.
-    fn execute_sprite_list(
+    #[inline]
+    fn finalize_sprite_burst(&mut self) {
+        if self.burst_scbs > 0 && self.burst_dma < 16 {
+            self.burst_dma = 16;
+        }
+        self.last_burst = SuzyLastBurstStats {
+            scbs_processed: self.burst_scbs,
+            pixels_drawn: self.burst_pixels,
+            dma_cycles: self.burst_dma,
+            last_scb_addr: self.burst_last_scb,
+            last_coll_hit: self.burst_last_coll,
+        };
+        self.sprite_working = false;
+        self.sprite_burst_active = false;
+        self.halt_cycles_remaining = 0;
+    }
+
+    /// Executes the next single SCB from `self.scbnext` and loads `self.halt_cycles_remaining`
+    /// with its DMA cost. Returns `true` if a sprite was executed, or `false` if the chain ended.
+    fn execute_next_scb(
+        &mut self,
+        ram: &mut [u8; LYNX_RAM_BYTES],
+        dirty_pages: &mut [u64; 1],
+    ) -> bool {
+        if !self.sprite_burst_active {
+            self.sprite_burst_active = true;
+            self.burst_scbs = 0;
+            self.burst_pixels = 0;
+            self.burst_dma = 0;
+            self.burst_last_scb = self.scbnext;
+            self.burst_last_coll = 0;
+        }
+
+        // Real Suzy SCB linked-list terminator: `SCBNEXTH == 0x00` (any zero-page pointer `$00xx`).
+        if (self.scbnext & 0xFF00) == 0
+            || self.sprite_stopped
+            || self.burst_scbs >= MAX_SCBS_PER_GO
+            || self.burst_pixels >= MAX_PIXELS_PER_GO
+        {
+            return false;
+        }
+
+        let scb_addr = self.scbnext;
+        self.scbadr = scb_addr;
+        self.burst_last_scb = scb_addr;
+        self.burst_scbs += 1;
+        let mut scb_dma_cycles = 15u32;
+
+        self.sprctl0 = ram[usize::from(scb_addr)];
+        self.sprctl1 = ram[usize::from(scb_addr.wrapping_add(1))];
+        self.sprcoll = ram[usize::from(scb_addr.wrapping_add(2))];
+        self.scbnext = Self::read_ram_u16(ram, scb_addr.wrapping_add(3));
+
+        // Skip sprite bit (`SPRCTL1` bit 2) advances straight to next SCB.
+        if (self.sprctl1 & 0x04) != 0 {
+            self.burst_dma = self.burst_dma.saturating_add(scb_dma_cycles);
+            self.halt_cycles_remaining = scb_dma_cycles;
+            return true;
+        }
+
+        self.sprdline = Self::read_ram_u16(ram, scb_addr.wrapping_add(5));
+        self.hposstrt = Self::read_ram_u16(ram, scb_addr.wrapping_add(7)) as i16;
+        self.vposstrt = Self::read_ram_u16(ram, scb_addr.wrapping_add(9)) as i16;
+
+        let reload_depth = (self.sprctl1 >> 4) & 0x03;
+        let mut cursor = scb_addr.wrapping_add(11);
+        if reload_depth >= 1 {
+            self.sprhsiz = Self::read_ram_u16(ram, cursor);
+            self.sprvsiz = Self::read_ram_u16(ram, cursor.wrapping_add(2));
+            cursor = cursor.wrapping_add(4);
+            scb_dma_cycles = scb_dma_cycles.saturating_add(4);
+        }
+        if reload_depth >= 2 {
+            self.stretch = Self::read_ram_u16(ram, cursor) as i16;
+            cursor = cursor.wrapping_add(2);
+            scb_dma_cycles = scb_dma_cycles.saturating_add(2);
+        } else {
+            // Real Suzy clears `STRETCH` on reload depths 0 (`RENONE`) and 1 (`REHV`).
+            self.stretch = 0;
+        }
+        if reload_depth >= 3 {
+            self.tilt = Self::read_ram_u16(ram, cursor) as i16;
+            cursor = cursor.wrapping_add(2);
+            scb_dma_cycles = scb_dma_cycles.saturating_add(2);
+        } else {
+            // Real Suzy clears `TILT` on reload depths 0, 1, and 2 (`REHVS`).
+            self.tilt = 0;
+        }
+
+        let bpp = ((self.sprctl0 >> 6) & 0x03) + 1;
+        let reuse_palette = (self.sprctl1 & 0x08) != 0;
+        if !reuse_palette {
+            let pal_bytes: u16 = match bpp {
+                1 => 1,
+                2 => 2,
+                3 => 4,
+                _ => 8,
+            };
+            for i in 0..pal_bytes {
+                let b = ram[usize::from(cursor.wrapping_add(i))];
+                let p = usize::from(i) * 2;
+                self.pen_index[p] = (b >> 4) & 0x0F;
+                self.pen_index[p + 1] = b & 0x0F;
+            }
+            scb_dma_cycles = scb_dma_cycles.saturating_add(u32::from(pal_bytes));
+        }
+
+        let budget = MAX_PIXELS_PER_GO.saturating_sub(self.burst_pixels);
+        let (px, cyc, coll) =
+            self.render_single_sprite(ram, dirty_pages, scb_addr, bpp, budget);
+        self.burst_pixels = self.burst_pixels.saturating_add(px);
+        scb_dma_cycles = scb_dma_cycles.saturating_add(cyc).max(16);
+        self.burst_dma = self.burst_dma.saturating_add(scb_dma_cycles);
+        self.burst_last_coll = coll;
+        self.halt_cycles_remaining = scb_dma_cycles;
+        true
+    }
+
+    /// Consumes one yielded CPU bus cycle while Suzy DMA owns the bus via `CPUSLEEP`.
+    ///
+    /// Returns `true` when the entire SCB burst completes (signaling `SDONE` to Mikey).
+    #[inline]
+    pub fn step_dma_cycle(
+        &mut self,
+        ram: &mut [u8; LYNX_RAM_BYTES],
+        dirty_pages: &mut [u64; 1],
+    ) -> bool {
+        if !self.wants_bus() {
+            if self.sprite_working && self.sprite_stopped {
+                self.finalize_sprite_burst();
+                return true;
+            }
+            return false;
+        }
+
+        if self.halt_cycles_remaining == 0 && !self.execute_next_scb(ram, dirty_pages) {
+            self.finalize_sprite_burst();
+            return true;
+        }
+
+        if self.halt_cycles_remaining > 0 {
+            self.halt_cycles_remaining -= 1;
+            self.total_halt_cycles = self.total_halt_cycles.wrapping_add(1);
+            if self.halt_cycles_remaining == 0
+                && ((self.scbnext & 0xFF00) == 0
+                    || self.sprite_stopped
+                    || self.burst_scbs >= MAX_SCBS_PER_GO
+                    || self.burst_pixels >= MAX_PIXELS_PER_GO)
+            {
+                self.finalize_sprite_burst();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs the currently pending `SPRGO` burst to completion (simulating an uninterrupted
+    /// Mikey `CPUSLEEP` bus grant; useful for standalone Suzy unit tests).
+    pub fn run_to_completion(
         &mut self,
         ram: &mut [u8; LYNX_RAM_BYTES],
         dirty_pages: &mut [u64; 1],
     ) {
-        let mut scbs_processed = 0u32;
-        let mut total_pixels = 0u32;
-        let mut dma_cycles = 0u32;
-        let mut last_scb = self.scbnext;
-        let mut last_coll = 0u8;
-
-        while self.scbnext != 0 && scbs_processed < MAX_SCBS_PER_GO && total_pixels < MAX_PIXELS_PER_GO {
-            let scb_addr = self.scbnext;
-            self.scbadr = scb_addr;
-            last_scb = scb_addr;
-            scbs_processed += 1;
-            dma_cycles = dma_cycles.saturating_add(15);
-
-            self.sprctl0 = ram[usize::from(scb_addr)];
-            self.sprctl1 = ram[usize::from(scb_addr.wrapping_add(1))];
-            self.sprcoll = ram[usize::from(scb_addr.wrapping_add(2))];
-            self.scbnext = Self::read_ram_u16(ram, scb_addr.wrapping_add(3));
-
-            // Skip sprite bit (`SPRCTL1` bit 2) advances straight to next SCB.
-            if (self.sprctl1 & 0x04) != 0 {
-                continue;
+        while self.wants_bus() {
+            if self.step_dma_cycle(ram, dirty_pages) {
+                break;
             }
-
-            self.sprdline = Self::read_ram_u16(ram, scb_addr.wrapping_add(5));
-            self.hposstrt = Self::read_ram_u16(ram, scb_addr.wrapping_add(7)) as i16;
-            self.vposstrt = Self::read_ram_u16(ram, scb_addr.wrapping_add(9)) as i16;
-
-            let reload_depth = (self.sprctl1 >> 4) & 0x03;
-            let mut cursor = scb_addr.wrapping_add(11);
-            if reload_depth >= 1 {
-                self.sprhsiz = Self::read_ram_u16(ram, cursor);
-                self.sprvsiz = Self::read_ram_u16(ram, cursor.wrapping_add(2));
-                cursor = cursor.wrapping_add(4);
-                dma_cycles = dma_cycles.saturating_add(4);
-            }
-            if reload_depth >= 2 {
-                self.stretch = Self::read_ram_u16(ram, cursor) as i16;
-                cursor = cursor.wrapping_add(2);
-                dma_cycles = dma_cycles.saturating_add(2);
-            }
-            if reload_depth >= 3 {
-                self.tilt = Self::read_ram_u16(ram, cursor) as i16;
-                cursor = cursor.wrapping_add(2);
-                dma_cycles = dma_cycles.saturating_add(2);
-            }
-
-            let bpp = ((self.sprctl0 >> 6) & 0x03) + 1;
-            let reuse_palette = (self.sprctl1 & 0x08) != 0;
-            if !reuse_palette {
-                let pal_bytes: u16 = match bpp {
-                    1 => 1,
-                    2 => 2,
-                    3 => 4,
-                    _ => 8,
-                };
-                for i in 0..pal_bytes {
-                    let b = ram[usize::from(cursor.wrapping_add(i))];
-                    let p = usize::from(i) * 2;
-                    self.pen_index[p] = (b >> 4) & 0x0F;
-                    self.pen_index[p + 1] = b & 0x0F;
-                }
-                dma_cycles = dma_cycles.saturating_add(u32::from(pal_bytes));
-            }
-
-            let (px, cyc, coll) =
-                self.render_single_sprite(ram, dirty_pages, scb_addr, bpp, MAX_PIXELS_PER_GO - total_pixels);
-            total_pixels = total_pixels.saturating_add(px);
-            dma_cycles = dma_cycles.saturating_add(cyc);
-            last_coll = coll;
         }
-
-        // Minimum non-zero halt when any SCB was processed so bus-halt timing is always observable.
-        if scbs_processed > 0 {
-            dma_cycles = dma_cycles.max(16);
-        }
-        self.halt_cycles_remaining = self.halt_cycles_remaining.saturating_add(dma_cycles);
-        self.last_burst = SuzyLastBurstStats {
-            scbs_processed,
-            pixels_drawn: total_pixels,
-            dma_cycles,
-            last_scb_addr: last_scb,
-            last_coll_hit: last_coll,
-        };
     }
 
     fn render_single_sprite(
@@ -871,26 +926,27 @@ impl Suzy {
         let coll_id = self.sprcoll & 0x0F;
         let coll_enabled = !self.no_collide_global && (self.sprcoll & 0x20) == 0;
 
-        let init_hsiz = self.sprhsiz;
-        let init_vsiz = self.sprvsiz;
         let base_x = i32::from(self.hposstrt) - i32::from(self.hoff);
         let base_y = i32::from(self.vposstrt) - i32::from(self.voff);
 
         let mut quad = self.sprctl1 & 0x03;
+        let mut h_dir: i32 = if ((quad & 0x01) != 0) ^ hflip { -1 } else { 1 };
+        let mut v_dir: i32 = if ((quad & 0x02) != 0) ^ vflip { -1 } else { 1 };
+        let first_h_dir = h_dir;
+        let first_v_dir = v_dir;
+
         let mut cur_x_start = base_x;
         let mut cur_y = base_y;
-        let mut cur_hsiz = i32::from(init_hsiz);
-        let mut cur_vsiz = i32::from(init_vsiz);
-        let mut vsiz_acum = i32::from(self.vsizoff);
+        let mut cur_hsiz = i32::from(self.sprhsiz);
+        let mut cur_vsiz = i32::from(self.sprvsiz);
+        // Real Suzy seeds `0` when stepping up (`v_dir < 0`) for symmetric action-point rounding.
+        let mut vsiz_acum = if v_dir < 0 { 0 } else { i32::from(self.vsizoff) };
         let mut tilt_acum: i32 = 0;
 
         let mut pixels_drawn = 0u32;
         let mut dma_cycles = 0u32;
         let mut max_coll_hit = 0u8;
         let mut everon = false;
-
-        // Reusable stack buffer for one decoded scanline of raw pen indices (zero heap alloc!).
-        let mut line_pens = [0u8; 512];
 
         let mut line_addr = self.sprdline;
         let mut quadrants_visited = 0u8;
@@ -911,37 +967,34 @@ impl Suzy {
                 break;
             }
             if offset == 1 {
-                // Advance to next quadrant (max 4 quadrants per sprite).
+                // Advance counter-clockwise to next quadrant (`DR -> UR -> UL -> DL`), applying
+                // ±1 action-point exclusion and carrying size/tilt state forward.
                 line_addr = line_addr.wrapping_add(1);
                 quadrants_visited += 1;
                 if quadrants_visited >= 4 {
                     break;
                 }
-                quad = (quad + 1) & 0x03;
-                cur_x_start = base_x;
-                cur_y = base_y;
-                cur_hsiz = i32::from(init_hsiz);
-                cur_vsiz = i32::from(init_vsiz);
-                vsiz_acum = i32::from(self.vsizoff);
-                tilt_acum = 0;
+                quad = NEXT_QUAD[usize::from(quad & 0x03)];
+                h_dir = if ((quad & 0x01) != 0) ^ hflip { -1 } else { 1 };
+                v_dir = if ((quad & 0x02) != 0) ^ vflip { -1 } else { 1 };
+                cur_x_start = if h_dir != first_h_dir {
+                    base_x + h_dir
+                } else {
+                    base_x
+                };
+                cur_y = if v_dir != first_v_dir {
+                    base_y + v_dir
+                } else {
+                    base_y
+                };
+                vsiz_acum = if v_dir < 0 { 0 } else { i32::from(self.vsizoff) };
                 continue;
             }
 
+            let data_start = line_addr.wrapping_add(1);
             let data_bytes = usize::from(offset - 1);
             dma_cycles = dma_cycles.saturating_add(u32::from(offset) * 2);
-
-            let line_len = decode_sprite_line(
-                ram,
-                line_addr.wrapping_add(1),
-                data_bytes,
-                bpp,
-                is_literal,
-                &mut line_pens,
-            );
             line_addr = line_addr.wrapping_add(u16::from(offset));
-
-            let h_dir: i32 = if ((quad & 0x01) != 0) ^ hflip { -1 } else { 1 };
-            let v_dir: i32 = if ((quad & 0x02) != 0) ^ vflip { -1 } else { 1 };
 
             vsiz_acum += cur_vsiz.max(0);
             let repeat_rows = (vsiz_acum >> 8).min(256);
@@ -952,11 +1005,9 @@ impl Suzy {
                     break;
                 }
 
-                let screen_y = if self.lefthand {
-                    i32::from(LYNX_DISPLAY_HEIGHT) - 1 - cur_y
-                } else {
-                    cur_y
-                };
+                // Real Suzy blitter does NOT flip coordinates on `SPRSYS.LEFTHAND` (180° display
+                // flip is handled exclusively by Mikey `DISPCTL` bit 1).
+                let screen_y = cur_y;
 
                 if (0..i32::from(LYNX_DISPLAY_HEIGHT)).contains(&screen_y) {
                     let row_offset = (screen_y as u16) * 80;
@@ -965,25 +1016,27 @@ impl Suzy {
                     self.vidadr = vid_row_base;
                     self.colladr = coll_row_base;
 
-                    let mut hsiz_acum = i32::from(self.hsizoff);
+                    // Seed `0` when stepping left (`h_dir < 0`) for symmetric action-point rounding.
+                    let mut hsiz_acum = if h_dir < 0 { 0 } else { i32::from(self.hsizoff) };
                     let mut cur_x = cur_x_start;
                     let eff_hsiz = cur_hsiz.max(0);
 
-                    for &raw_idx in &line_pens[..line_len] {
+                    // Stream pixels directly from `BitReader` without any 512-px truncation cap!
+                    let mut reader = BitReader::new(data_start, data_bytes);
+                    let mut emit_raw_pixel = |raw_idx: u8,
+                                              ram: &mut [u8; LYNX_RAM_BYTES],
+                                              dirty_pages: &mut [u64; 1]|
+                     -> bool {
                         hsiz_acum += eff_hsiz;
                         let repeat_cols = (hsiz_acum >> 8).min(320);
                         hsiz_acum &= 0xFF;
                         if repeat_cols <= 0 {
-                            continue;
+                            return true;
                         }
                         let pen = self.pen_index[usize::from(raw_idx & 0x0F)] & 0x0F;
 
                         for _ in 0..repeat_cols {
-                            let screen_x = if self.lefthand {
-                                i32::from(LYNX_DISPLAY_WIDTH) - 1 - cur_x
-                            } else {
-                                cur_x
-                            };
+                            let screen_x = cur_x;
                             if (0..i32::from(LYNX_DISPLAY_WIDTH)).contains(&screen_x) {
                                 everon = true;
                                 let sx = screen_x as u16;
@@ -1006,10 +1059,45 @@ impl Suzy {
                                 pixels_drawn += 1;
                                 dma_cycles = dma_cycles.saturating_add(1);
                                 if pixels_drawn >= pixel_budget {
-                                    break;
+                                    return false;
                                 }
                             }
                             cur_x += h_dir;
+                        }
+                        true
+                    };
+
+                    if is_literal {
+                        while let Some(px) = reader.read_bits(ram, bpp) {
+                            if !emit_raw_pixel(px, ram, dirty_pages) {
+                                break;
+                            }
+                        }
+                    } else {
+                        'packed: while let Some(hdr) = reader.read_bits(ram, 5) {
+                            if hdr == 0 {
+                                break;
+                            }
+                            let run_len = usize::from(hdr & 0x0F) + 1;
+                            if (hdr & 0x10) != 0 {
+                                for _ in 0..run_len {
+                                    let Some(px) = reader.read_bits(ram, bpp) else {
+                                        break 'packed;
+                                    };
+                                    if !emit_raw_pixel(px, ram, dirty_pages) {
+                                        break 'packed;
+                                    }
+                                }
+                            } else {
+                                let Some(px) = reader.read_bits(ram, bpp) else {
+                                    break;
+                                };
+                                for _ in 0..run_len {
+                                    if !emit_raw_pixel(px, ram, dirty_pages) {
+                                        break 'packed;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1063,20 +1151,18 @@ impl Suzy {
     }
 }
 
-/// MSB-first bitstream reader over wrapped 64 KiB Main RAM (zero heap allocation).
-struct BitReader<'a> {
-    ram: &'a [u8; LYNX_RAM_BYTES],
+/// MSB-first bitstream reader over wrapped 64 KiB Main RAM (zero heap allocation, zero fixed cap).
+struct BitReader {
     addr: u16,
     bytes_left: usize,
     cur_byte: u8,
     bits_in_byte: u8,
 }
 
-impl<'a> BitReader<'a> {
+impl BitReader {
     #[inline]
-    fn new(ram: &'a [u8; LYNX_RAM_BYTES], start_addr: u16, byte_len: usize) -> Self {
+    fn new(start_addr: u16, byte_len: usize) -> Self {
         Self {
-            ram,
             addr: start_addr,
             bytes_left: byte_len,
             cur_byte: 0,
@@ -1089,15 +1175,17 @@ impl<'a> BitReader<'a> {
         self.bytes_left * 8 + usize::from(self.bits_in_byte)
     }
 
+    /// Reads `n` MSB-first bits, stopping when `remaining_bits <= n` (matching real Suzy silicon's
+    /// leftover-bit requirement of at least 1 trailing bit per line).
     #[inline]
-    fn read_bits(&mut self, n: u8) -> Option<u8> {
-        if usize::from(n) > self.remaining_bits() {
+    fn read_bits(&mut self, ram: &[u8; LYNX_RAM_BYTES], n: u8) -> Option<u8> {
+        if usize::from(n) >= self.remaining_bits() {
             return None;
         }
         let mut out = 0u8;
         for _ in 0..n {
             if self.bits_in_byte == 0 {
-                self.cur_byte = self.ram[usize::from(self.addr)];
+                self.cur_byte = ram[usize::from(self.addr)];
                 self.addr = self.addr.wrapping_add(1);
                 self.bytes_left -= 1;
                 self.bits_in_byte = 8;
@@ -1108,68 +1196,6 @@ impl<'a> BitReader<'a> {
         }
         Some(out)
     }
-}
-
-/// Decodes one Atari Lynx sprite scanline (either totally literal or RLE/literal packed) into
-/// `out_pens`, returning the number of raw pixel indices decoded.
-fn decode_sprite_line(
-    ram: &[u8; LYNX_RAM_BYTES],
-    start_addr: u16,
-    byte_len: usize,
-    bpp: u8,
-    is_literal: bool,
-    out_pens: &mut [u8; 512],
-) -> usize {
-    let mut reader = BitReader::new(ram, start_addr, byte_len);
-    let mut count = 0usize;
-
-    if is_literal {
-        while count < out_pens.len() {
-            let Some(px) = reader.read_bits(bpp) else {
-                break;
-            };
-            out_pens[count] = px;
-            count += 1;
-        }
-    } else {
-        // RLE / Literal packed bitstream:
-        // - 5-bit header `0b00000`: end of scanline.
-        // - `bit 4 == 1`: literal run of `(header & 0x0F) + 1` pixels (`1..=16`).
-        // - `bit 4 == 0`: RLE packed run of `(header & 0x0F) + 1` pixels (`2..=16`) repeating 1 value.
-        while count < out_pens.len() {
-            let Some(hdr) = reader.read_bits(5) else {
-                break;
-            };
-            if hdr == 0 {
-                break;
-            }
-            let run_len = usize::from(hdr & 0x0F) + 1;
-            if (hdr & 0x10) != 0 {
-                for _ in 0..run_len {
-                    if count >= out_pens.len() {
-                        break;
-                    }
-                    let Some(px) = reader.read_bits(bpp) else {
-                        return count;
-                    };
-                    out_pens[count] = px;
-                    count += 1;
-                }
-            } else {
-                let Some(px) = reader.read_bits(bpp) else {
-                    break;
-                };
-                for _ in 0..run_len {
-                    if count >= out_pens.len() {
-                        break;
-                    }
-                    out_pens[count] = px;
-                    count += 1;
-                }
-            }
-        }
-    }
-    count
 }
 
 #[inline]
@@ -1214,13 +1240,12 @@ fn plot_suzy_pixel(
                 (true, false, false, false)
             }
         }
-        SpriteType::Xor => {
-            if pen == 0x00 {
-                (false, false, false, false)
-            } else {
-                (true, true, coll_enabled, coll_enabled)
-            }
-        }
+        // Real Suzy Type 6 (`XOR-Shadow`): pen `0x0E` XORs video without reading/writing collision.
+        SpriteType::Xor => match pen {
+            0x00 => (false, false, false, false),
+            0x0E => (true, true, false, false),
+            _ => (true, true, coll_enabled, coll_enabled),
+        },
         SpriteType::Shadow => match pen {
             0x00 => (false, false, false, false),
             0x0E => (true, false, false, false),

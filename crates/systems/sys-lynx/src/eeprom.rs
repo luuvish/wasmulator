@@ -97,12 +97,19 @@ impl LynxEepromType {
 enum EepromPhase {
     #[default]
     Idle,
+    Busy,
     WaitStart,
     ShiftCmd,
     ShiftOut,
     ShiftIn,
     Done,
 }
+
+/// Number of `CS`/`CLK` status polls returning `DO = 0` (busy) after a write/erase programming
+/// cycle starts when `CS` drops.
+const EEPROM_BUSY_POLLS: u8 = 3;
+/// Self-timed internal programming duration in `4 MHz` CPU cycles before `DO` rises to `1` (ready).
+const EEPROM_BUSY_CPU_CYCLES: u16 = 256;
 
 /// Serializable guest-only snapshot of [`LynxEeprom`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +128,9 @@ pub struct LynxEepromState {
     bits_left: u8,
     current_addr: u16,
     write_all: bool,
+    write_pending_busy: bool,
+    busy_polls: u8,
+    busy_cycles: u16,
 }
 
 /// Clean-room Atari Lynx `93C46`–`93C86` Microwire serial EEPROM controller.
@@ -140,6 +150,9 @@ pub struct LynxEeprom {
     bits_left: u8,
     current_addr: u16,
     write_all: bool,
+    write_pending_busy: bool,
+    busy_polls: u8,
+    busy_cycles: u16,
 }
 
 impl Default for LynxEeprom {
@@ -166,6 +179,9 @@ impl LynxEeprom {
             bits_left: 0,
             current_addr: 0,
             write_all: false,
+            write_pending_busy: false,
+            busy_polls: 0,
+            busy_cycles: 0,
         }
     }
 
@@ -195,6 +211,33 @@ impl LynxEeprom {
         self.bits_left = 0;
         self.current_addr = 0;
         self.write_all = false;
+        self.write_pending_busy = false;
+        self.busy_polls = 0;
+        self.busy_cycles = 0;
+    }
+
+    /// Returns `true` while an internal `93Cxx` self-timed write/erase cycle is in progress.
+    #[inline]
+    pub const fn is_busy(&self) -> bool {
+        self.busy_polls > 0 && self.busy_cycles > 0
+    }
+
+    /// Advances the self-timed internal programming timer by `cpu_cycles` (`4 MHz`), transitioning
+    /// `DO` from `0` (busy) to `1` (ready) once programming finishes.
+    #[inline]
+    pub fn step_cpu_cycles(&mut self, cpu_cycles: u32) {
+        if self.busy_cycles == 0 {
+            return;
+        }
+        let dec = cpu_cycles.min(u32::from(u16::MAX)) as u16;
+        self.busy_cycles = self.busy_cycles.saturating_sub(dec);
+        if self.busy_cycles == 0 {
+            self.busy_polls = 0;
+            if self.phase == EepromPhase::Busy {
+                self.data_out = true;
+                self.phase = EepromPhase::WaitStart;
+            }
+        }
     }
 
     /// Returns the current `DO` output logic level (`true` = high / ready, `false` = low).
@@ -231,6 +274,12 @@ impl LynxEeprom {
         // Chip-select edge detection.
         if !cs {
             if self.last_cs {
+                if self.write_pending_busy {
+                    // Self-timed internal programming begins on CS falling edge.
+                    self.write_pending_busy = false;
+                    self.busy_polls = EEPROM_BUSY_POLLS;
+                    self.busy_cycles = EEPROM_BUSY_CPU_CYCLES;
+                }
                 self.phase = EepromPhase::Idle;
                 self.data_out = true;
                 self.shift_reg = 0;
@@ -242,11 +291,22 @@ impl LynxEeprom {
         }
 
         if !self.last_cs {
-            // CS rising edge starts a new Microwire command sequence.
-            self.phase = EepromPhase::WaitStart;
-            self.data_out = true;
+            // CS rising edge starts status polling (if programming is active) or a new command.
             self.shift_reg = 0;
             self.bits_left = 0;
+            if self.is_busy() {
+                self.phase = EepromPhase::Busy;
+                self.data_out = false; // DO = 0 signals BUSY on 93Cxx!
+                self.busy_polls = self.busy_polls.saturating_sub(1);
+                if self.busy_polls == 0 {
+                    self.busy_cycles = 0;
+                }
+            } else {
+                self.busy_polls = 0;
+                self.busy_cycles = 0;
+                self.phase = EepromPhase::WaitStart;
+                self.data_out = true; // DO = 1 signals READY!
+            }
         }
         self.last_cs = true;
 
@@ -262,6 +322,20 @@ impl LynxEeprom {
 
         match self.phase {
             EepromPhase::Idle => {}
+            EepromPhase::Busy => {
+                if self.is_busy() {
+                    self.busy_polls = self.busy_polls.saturating_sub(1);
+                    if self.busy_polls == 0 {
+                        self.busy_cycles = 0;
+                    }
+                    self.data_out = false;
+                } else {
+                    self.busy_polls = 0;
+                    self.busy_cycles = 0;
+                    self.data_out = true;
+                    self.phase = EepromPhase::WaitStart;
+                }
+            }
             EepromPhase::WaitStart => {
                 if di {
                     self.phase = EepromPhase::ShiftCmd;
@@ -299,6 +373,7 @@ impl LynxEeprom {
                             // ERASE single cell (to 0xFF / 0xFFFF).
                             if self.write_enabled {
                                 self.write_cell(addr, if self.is_8bit { 0xFF } else { 0xFFFF });
+                                self.write_pending_busy = true;
                             }
                             self.data_out = true;
                             self.phase = EepromPhase::Done;
@@ -327,6 +402,7 @@ impl LynxEeprom {
                                                 self.dirty = true;
                                             }
                                         }
+                                        self.write_pending_busy = true;
                                     }
                                     self.data_out = true;
                                     self.phase = EepromPhase::Done;
@@ -375,6 +451,7 @@ impl LynxEeprom {
                         } else {
                             self.write_cell(self.current_addr, val);
                         }
+                        self.write_pending_busy = true;
                     }
                     self.data_out = true;
                     self.phase = EepromPhase::Done;
@@ -463,6 +540,9 @@ impl LynxEeprom {
             bits_left: self.bits_left,
             current_addr: self.current_addr,
             write_all: self.write_all,
+            write_pending_busy: self.write_pending_busy,
+            busy_polls: self.busy_polls,
+            busy_cycles: self.busy_cycles,
         }
     }
 
@@ -481,5 +561,8 @@ impl LynxEeprom {
         self.bits_left = st.bits_left;
         self.current_addr = st.current_addr;
         self.write_all = st.write_all;
+        self.write_pending_busy = st.write_pending_busy;
+        self.busy_polls = st.busy_polls;
+        self.busy_cycles = st.busy_cycles;
     }
 }

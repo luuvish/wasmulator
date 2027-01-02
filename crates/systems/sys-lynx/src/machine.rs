@@ -22,7 +22,7 @@ use wasmulator_core_api::{
     CoreError, CpuTraceRecord, DebugInspector, DebugProbe, FrameContext, FrameStats, Machine,
     ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
 };
-use wasmulator_cpu_6502::{Bus6502, Cpu6502};
+use wasmulator_cpu_6502::{flags, Bus6502, Cpu6502};
 use wasmulator_runtime::LYNX_CHEAT_REGION_RAM;
 
 use crate::bus::{LynxBus, LynxBusState};
@@ -154,7 +154,11 @@ impl LynxMachine {
         if !self.user_media_mounted {
             let sc = scenario.unwrap_or_else(|| scenario_for_config(self.config));
             let smoke = build_smoke_lnx(sc);
-            if let Ok(cart) = LynxCartridge::from_bytes(&smoke) {
+            if let Ok(mut cart) = LynxCartridge::from_bytes(&smoke) {
+                let _ = self.bus.cart.flush_eeprom_storage();
+                if let Some(storage) = self.bus.cart.eeprom_storage.take() {
+                    let _ = cart.mount_eeprom_storage(storage);
+                }
                 self.bus.cart = cart;
                 self.bus.cart.sync_rom_cheats(&self.active_cheats);
             }
@@ -215,15 +219,17 @@ impl LynxMachine {
         self.set_config(next)
     }
 
-    /// Returns JSON video/runtime options consumed by Web/CLI tooling.
+    /// Returns JSON video/runtime options consumed by Web/CLI tooling, including live
+    /// `"effective_orientation"` (`"normal"` | `"left-90"` | `"right-90"`).
     pub fn video_options_json(&self) -> String {
-        self.config.video_options_json()
+        self.config
+            .video_options_json_with_effective(self.effective_orientation())
     }
 
     /// Loads raw `.lnx`, `.o`, or `.lyx` cartridge bytes (or reverts to built-in smoke cartridge
-    /// if `bytes` is empty).
+    /// if `bytes` is empty), flushing and preserving any already-mounted Slot 1 EEPROM storage.
     pub fn load_rom_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        let cart = if bytes.is_empty() {
+        let mut cart = if bytes.is_empty() {
             self.user_media_mounted = false;
             let sc = self
                 .override_scenario
@@ -234,6 +240,10 @@ impl LynxMachine {
             self.user_media_mounted = true;
             LynxCartridge::from_bytes(bytes)?
         };
+        let _ = self.bus.cart.flush_eeprom_storage();
+        if let Some(storage) = self.bus.cart.eeprom_storage.take() {
+            cart.mount_eeprom_storage(storage)?;
+        }
         self.bus.cart = cart;
         self.bus.cart.sync_rom_cheats(&self.active_cheats);
         self.reset(ResetKind::Hard);
@@ -327,6 +337,67 @@ impl LynxMachine {
         }
     }
 
+    /// Steps one 65SC02 instruction or Suzy `CPUSLEEP` DMA halt slice (bounded by `max_halt`
+    /// cycles) and coordinates Mikey IRQ-wakeup suspend/resume cleanly across ISRs.
+    #[inline]
+    fn step_cpu_one(&mut self, max_halt: u32) -> u32 {
+        // When `CPUSLEEP` is holding the bus for Suzy DMA at an instruction boundary, run halted
+        // cycles directly so any Mikey IRQ wakeup immediately enters the ISR without leaking the
+        // instruction following `CPUSLEEP`.
+        if self.bus.halt_low() {
+            let mut halted = 0u32;
+            let limit = max_halt.max(1);
+            while halted < limit && self.bus.halt_low() {
+                self.bus.on_cycle();
+                self.cpu.cycles = self.cpu.cycles.wrapping_add(1);
+                halted = halted.saturating_add(1);
+                if self.bus.halt_low() {
+                    self.bus.on_halt_cycle();
+                }
+                if self.bus.mikey.frame_complete {
+                    break;
+                }
+            }
+            return halted;
+        }
+
+        // If a Mikey IRQ woke `CPUSLEEP` (or was already asserted when `CPUSLEEP` was written),
+        // enter the hardware IRQ vector immediately when `I == 0` so the post-`CPUSLEEP` opcode
+        // does not execute prematurely before Suzy finishes.
+        if self.bus.mikey.cpu_sleep_saved && self.bus.mikey.irq_wakeup_pending {
+            if self.bus.mikey.irq_asserted() && !self.cpu.get_flag(flags::I) {
+                self.bus.mikey.irq_wakeup_pending = false;
+                self.bus.mikey.irq_wakeup_in_isr = true;
+                self.bus.force_immediate_irq = true;
+                self.cpu.set_irq_line(true);
+                let c = self.cpu.step_exact(&mut self.bus);
+                self.bus.force_immediate_irq = false;
+                return c;
+            }
+            // IRQs masked (`I == 1`) or already cleared: stay awake.
+            self.bus.mikey.irq_wakeup_pending = false;
+            self.bus.mikey.cpu_sleep_saved = false;
+        }
+
+        let i_before = self.cpu.get_flag(flags::I);
+        let c = self.cpu.step_exact(&mut self.bus);
+        let i_after = self.cpu.get_flag(flags::I);
+
+        if self.bus.mikey.cpu_sleep_saved
+            && self.bus.mikey.irq_wakeup_in_isr
+            && i_before
+            && !i_after
+        {
+            // ISR returned (`RTI` / `CLI`, I: 1 -> 0): resume Suzy `CPUSLEEP` if work remains.
+            self.bus.mikey.irq_wakeup_in_isr = false;
+            self.bus.mikey.cpu_sleep_saved = false;
+            if !self.bus.mikey.suzy_done && self.bus.suzy.wants_bus() {
+                self.bus.mikey.cpu_sleep = true;
+            }
+        }
+        c
+    }
+
     fn check_exec_breakpoint(&self) -> Option<u32> {
         let pc = u32::from(self.cpu.pc);
         self.breakpoints
@@ -376,16 +447,22 @@ impl Machine for LynxMachine {
         }
         if let Some(entry_pc) = hle_entry {
             // Clean-Room HLE Boot post-boot WDC 65SC02 register state.
+            let prev_cycles = self.cpu.cycles;
             self.cpu = Cpu6502::new_65sc02();
+            if !hard {
+                self.cpu.cycles = prev_cycles;
+            }
             self.cpu.pc = entry_pc;
             self.cpu.sp = 0xFF;
             self.cpu.p = 0x24; // I=1, U=1, D=0
-        } else {
-            // Optional BYO Boot ROM runs full hardware 7-cycle RESET vector fetch from `$FFFC/$FFFD`.
+        } else if hard {
+            // Hard reset in BYO Boot ROM mode runs power-on + 7-cycle RESET vector fetch.
             self.cpu.power_on(&mut self.bus);
+        } else {
+            // Soft reset in BYO Boot ROM mode preserves A/X/Y/cycles & runs hardware RESET.
+            self.cpu.reset(&mut self.bus);
         }
         self.bus.flush_peripherals();
-        self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
     }
 
     fn run_frame(&mut self, ctx: &mut FrameContext<'_>) -> Result<FrameStats, CoreError> {
@@ -403,8 +480,8 @@ impl Machine for LynxMachine {
         let mut instructions_executed = 0u64;
 
         while cycles_executed < u64::from(max_cycles) {
-            self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
-            let c = self.cpu.step_exact(&mut self.bus);
+            let rem = (u64::from(max_cycles) - cycles_executed).min(u64::from(u32::MAX)) as u32;
+            let c = self.step_cpu_one(rem);
             cycles_executed = cycles_executed.saturating_add(u64::from(c));
             instructions_executed = instructions_executed.saturating_add(1);
 
@@ -418,7 +495,6 @@ impl Machine for LynxMachine {
         }
 
         self.bus.flush_peripherals();
-        self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
 
         if ctx.present_video {
             if !self.bus.mikey.frame_complete {
@@ -472,10 +548,9 @@ impl Machine for LynxMachine {
 
         while cycles < max_cycles {
             self.bus.step_mem_accesses.clear();
-            self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
-            let c = self.cpu.step_exact(&mut self.bus);
+            let rem = max_cycles - cycles;
+            let c = self.step_cpu_one(rem);
             self.bus.flush_peripherals();
-            self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
 
             cycles = cycles.saturating_add(c);
             instrs = instrs.saturating_add(1);
@@ -556,10 +631,8 @@ impl Machine for LynxMachine {
         self.bus.track_mem_access = has_mem_bp;
         self.bus.step_mem_accesses.clear();
 
-        self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
-        let cycles = self.cpu.step_exact(&mut self.bus);
+        let cycles = self.step_cpu_one(u32::MAX);
         self.bus.flush_peripherals();
-        self.cpu.set_irq_line(self.bus.mikey.irq_asserted());
         self.bus.track_mem_access = false;
 
         if let Some(p) = probe {
