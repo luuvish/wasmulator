@@ -532,8 +532,8 @@ impl ColecoCartridge {
 
     /// Resets volatile banking registers and I²C bus lines while preserving persistent EEPROM/SRAM.
     pub fn reset(&mut self) {
-        self.upper_bank = if self.mapper == ColecoMapperKind::Standard
-            || (self.fixed_bank == 0 && self.num_16k_banks > 1)
+        self.upper_bank = if (self.mapper == ColecoMapperKind::Standard || self.fixed_bank == 0)
+            && self.num_16k_banks > 1
         {
             1
         } else {

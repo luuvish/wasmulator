@@ -34,7 +34,8 @@ use wasmulator_coleco::{
     ColecoMachine, ColecoMapperKind, ColecoRegion, ColecoSmokeScenario, Tms9918a, TmsMode,
     COLECO_BANK_BYTES, COLECO_BIOS_BYTES, COLECO_CART_SRAM_BYTES, COLECO_NTSC_CYCLES_PER_FRAME,
     COLECO_OVERSCAN_HEIGHT, COLECO_OVERSCAN_WIDTH, COLECO_PAL_CYCLES_PER_FRAME,
-    COLECO_SCHEMA_VERSION, EEPROM_24C08_BYTES, EEPROM_24C256_BYTES, TMS9918A_PALETTE,
+    COLECO_SCHEMA_VERSION, COLECO_STANDARD_ROM_BYTES, EEPROM_24C08_BYTES, EEPROM_24C256_BYTES,
+    TMS9918A_PALETTE,
 };
 
 fn run_frames_collect(
@@ -526,6 +527,211 @@ fn savestate_split_run_and_dirty_page_rewind_bit_exact_determinism() {
         fb_hash(&fb_rw),
         full_fb_hash,
         "Rewind round-trip framebuffer must be bit-exact"
+    );
+}
+
+#[test]
+fn single_bank_16k_standard_cartridge_savestate_and_rewind_state_hash_determinism() {
+    // Regression test for <= 16 KiB (num_16k_banks == 1) Standard cartridges:
+    // ColecoCartridge::reset() must clamp upper_bank to 0 (matching load_state()'s modulo clamp)
+    // so SaveState split-run and Rewind round-trip produce bit-exact WMLT state bytes & hashes.
+    let rom_8k = build_smoke_rom(ColecoSmokeScenario::NtscTms9918aModes);
+    assert!(
+        rom_8k.len() <= COLECO_BANK_BYTES,
+        "smoke ROM must be <= 16 KiB (single 16 KiB bank), got {} bytes",
+        rom_8k.len()
+    );
+
+    // 1. Direct cartridge banking invariant checks across 8 KiB, 16 KiB, and 32 KiB Standard ROMs.
+    let mut cart_8k = ColecoCartridge::from_bytes(&rom_8k).expect("load 8 KiB ROM");
+    assert_eq!(cart_8k.mapper, ColecoMapperKind::Standard);
+    assert_eq!(cart_8k.num_16k_banks, 1);
+    assert_eq!(cart_8k.fixed_bank, 0);
+    assert_eq!(
+        cart_8k.upper_bank, 0,
+        "single-bank Standard ROM must initialize upper_bank to 0"
+    );
+    let saved_8k = cart_8k.save_state();
+    cart_8k.load_state(&saved_8k);
+    assert_eq!(
+        cart_8k.save_state(),
+        saved_8k,
+        "single-bank cartridge SaveState must round-trip without mutating upper_bank"
+    );
+
+    // Exact 16 KiB (still 1 bank) and alternate mappers on single-bank ROMs also stay clamped.
+    let mut rom_16k = rom_8k.clone();
+    rom_16k.resize(COLECO_BANK_BYTES, 0xFF);
+    let mut cart_16k = ColecoCartridge::from_bytes(&rom_16k).expect("load 16 KiB ROM");
+    assert_eq!(cart_16k.num_16k_banks, 1);
+    assert_eq!(cart_16k.upper_bank, 0);
+    cart_16k.set_mapper(ColecoMapperKind::CartSram);
+    assert_eq!(cart_16k.upper_bank, 0);
+    cart_16k.set_mapper(ColecoMapperKind::ActivisionEeprom);
+    assert_eq!(cart_16k.upper_bank, 0);
+    let saved_16k = cart_16k.save_state();
+    cart_16k.load_state(&saved_16k);
+    assert_eq!(cart_16k.save_state(), saved_16k);
+
+    // 32 KiB Standard ROM (2 x 16 KiB banks) keeps upper_bank = 1 and round-trips identically.
+    let mut rom_32k = rom_8k.clone();
+    rom_32k.resize(COLECO_STANDARD_ROM_BYTES, 0xFF);
+    let mut cart_32k = ColecoCartridge::from_bytes(&rom_32k).expect("load 32 KiB ROM");
+    assert_eq!(cart_32k.mapper, ColecoMapperKind::Standard);
+    assert_eq!(cart_32k.num_16k_banks, 2);
+    assert_eq!(cart_32k.fixed_bank, 0);
+    assert_eq!(cart_32k.upper_bank, 1);
+    let saved_32k = cart_32k.save_state();
+    cart_32k.load_state(&saved_32k);
+    assert_eq!(cart_32k.save_state(), saved_32k);
+
+    // 2. Full ColecoMachine SaveState split-run bit-exact WMLT bytes + state hash on <= 16 KiB ROM.
+    let inputs = load_smoke_movie_inputs();
+    let new_machine_with_8k = || {
+        let mut m = ColecoMachine::new();
+        m.load_rom_bytes(&rom_8k).expect("mount 8 KiB Standard ROM");
+        let cart = m.bus().cart.as_ref().expect("mounted cartridge");
+        assert_eq!(cart.mapper, ColecoMapperKind::Standard);
+        assert_eq!(cart.num_16k_banks, 1);
+        assert_eq!(cart.upper_bank, 0);
+        m
+    };
+
+    let mut full = new_machine_with_8k();
+    let mut fb_full = OwnedFramebuffer::new_single(COLECO_OVERSCAN_WIDTH, COLECO_OVERSCAN_HEIGHT);
+    let mut audio_full = VecAudioSink::with_capacity_frames(120 * 1024);
+    for inp in &inputs {
+        let mut ctx = FrameContext::new(inp, &mut fb_full, &mut audio_full);
+        ctx.drc_fill_ratio = 0.5;
+        full.run_frame(&mut ctx).expect("full run_frame");
+    }
+    let full_fb_hash = fb_hash(&fb_full);
+    let full_audio_hash = audio_hash(&audio_full);
+    let full_wmlt =
+        save_machine_state(&full, COLECO_SCHEMA_VERSION, false).expect("save full WMLT");
+    let full_state_hash = xxhash64(&full_wmlt, 0);
+
+    let mut split_a = new_machine_with_8k();
+    let mut fb_split = OwnedFramebuffer::new_single(COLECO_OVERSCAN_WIDTH, COLECO_OVERSCAN_HEIGHT);
+    let mut audio_split = VecAudioSink::with_capacity_frames(120 * 1024);
+    for inp in &inputs[..60] {
+        let mut ctx = FrameContext::new(inp, &mut fb_split, &mut audio_split);
+        ctx.drc_fill_ratio = 0.5;
+        split_a.run_frame(&mut ctx).expect("split half 1 run_frame");
+    }
+    let mid_wmlt =
+        save_machine_state(&split_a, COLECO_SCHEMA_VERSION, true).expect("save midpoint WMLT");
+
+    let mut split_b = new_machine_with_8k();
+    load_machine_state(
+        &mut split_b,
+        &mid_wmlt,
+        COLECO_SCHEMA_VERSION,
+        SchemaPolicy::StrictExact,
+        true,
+    )
+    .expect("load midpoint WMLT");
+    for inp in &inputs[60..] {
+        let mut ctx = FrameContext::new(inp, &mut fb_split, &mut audio_split);
+        ctx.drc_fill_ratio = 0.5;
+        split_b.run_frame(&mut ctx).expect("split half 2 run_frame");
+    }
+    let split_wmlt =
+        save_machine_state(&split_b, COLECO_SCHEMA_VERSION, false).expect("save split WMLT");
+    let split_state_hash = xxhash64(&split_wmlt, 0);
+
+    assert_eq!(
+        fb_hash(&fb_split),
+        full_fb_hash,
+        "<= 16 KiB SaveState split-run framebuffer must be bit-exact"
+    );
+    assert_eq!(
+        audio_hash(&audio_split),
+        full_audio_hash,
+        "<= 16 KiB SaveState split-run audio must be bit-exact"
+    );
+    assert_eq!(
+        split_state_hash, full_state_hash,
+        "<= 16 KiB SaveState split-run WMLT state hash must be bit-exact"
+    );
+    assert_eq!(
+        split_wmlt, full_wmlt,
+        "<= 16 KiB SaveState split-run serialized WMLT bytes must be bit-exact"
+    );
+
+    // 3. Rewind round-trip bit-exact WMLT bytes + state hash on <= 16 KiB Standard ROM.
+    let mut rw_machine = new_machine_with_8k();
+    let mut rewind = RewindBuffer::new(RewindConfig {
+        enabled: true,
+        stride: 1,
+        max_bytes: 16 * 1024 * 1024,
+        schema_version: COLECO_SCHEMA_VERSION,
+    });
+    let mut fb_rw = OwnedFramebuffer::new_single(COLECO_OVERSCAN_WIDTH, COLECO_OVERSCAN_HEIGHT);
+    let mut null_audio = NullAudioSink::new();
+    let mut audio_ref_tail = VecAudioSink::with_capacity_frames(30 * 1024);
+
+    rewind
+        .record_machine_frame(&mut rw_machine, 0, InputFrame::neutral())
+        .expect("record frame 0");
+    for (i, inp) in inputs.iter().enumerate() {
+        let st = if i >= 90 {
+            let mut ctx = FrameContext::new(inp, &mut fb_rw, &mut audio_ref_tail);
+            ctx.drc_fill_ratio = 0.5;
+            rw_machine
+                .run_frame(&mut ctx)
+                .expect("rw ref tail run_frame")
+        } else {
+            let mut ctx = FrameContext::new(inp, &mut fb_rw, &mut null_audio);
+            ctx.drc_fill_ratio = 0.5;
+            rw_machine.run_frame(&mut ctx).expect("rw ref run_frame")
+        };
+        rewind
+            .record_machine_frame(&mut rw_machine, st.frame_number, *inp)
+            .expect("record rewind frame");
+    }
+    let ref_rw_fb_hash = fb_hash(&fb_rw);
+    let ref_rw_audio_hash = audio_hash(&audio_ref_tail);
+    let ref_rw_wmlt =
+        save_machine_state(&rw_machine, COLECO_SCHEMA_VERSION, false).expect("save ref rw WMLT");
+    let ref_rw_state_hash = xxhash64(&ref_rw_wmlt, 0);
+
+    let landed = rewind
+        .rewind_frames(30, &mut rw_machine, &mut fb_rw)
+        .expect("rewind 30 frames");
+    assert_eq!(landed, 90);
+
+    let mut audio_replay_tail = VecAudioSink::with_capacity_frames(30 * 1024);
+    for inp in &inputs[90..] {
+        let mut ctx = FrameContext::new(inp, &mut fb_rw, &mut audio_replay_tail);
+        ctx.drc_fill_ratio = 0.5;
+        rw_machine.run_frame(&mut ctx).expect("rw replay run_frame");
+    }
+    let rep_rw_wmlt =
+        save_machine_state(&rw_machine, COLECO_SCHEMA_VERSION, false).expect("save replay rw WMLT");
+    let rep_rw_state_hash = xxhash64(&rep_rw_wmlt, 0);
+
+    assert_eq!(
+        fb_hash(&fb_rw),
+        ref_rw_fb_hash,
+        "<= 16 KiB Rewind round-trip framebuffer must be bit-exact"
+    );
+    assert_eq!(
+        audio_hash(&audio_replay_tail),
+        ref_rw_audio_hash,
+        "<= 16 KiB Rewind round-trip audio must be bit-exact"
+    );
+    assert_eq!(
+        rep_rw_state_hash, ref_rw_state_hash,
+        "<= 16 KiB Rewind round-trip WMLT state hash must be bit-exact"
+    );
+    assert_eq!(
+        rep_rw_wmlt, ref_rw_wmlt,
+        "<= 16 KiB Rewind round-trip serialized WMLT bytes must be bit-exact"
+    );
+    assert_eq!(
+        rep_rw_state_hash, full_state_hash,
+        "<= 16 KiB Rewind round-trip WMLT state hash must match continuous run"
     );
 }
 
