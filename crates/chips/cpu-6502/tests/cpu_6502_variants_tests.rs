@@ -8,7 +8,7 @@
 
 use wasmulator_cpu_6502::{
     disassemble_at_variant, flags, opcode_table_for, vectors, AddressingMode, Bus6502, Cpu6502,
-    Cpu6502Config, Cpu6502Variant, OPCODE_TABLE_65SC02,
+    Cpu6502Config, Cpu6502Variant, OPCODE_TABLE_65SC02, OPCODE_TABLE_GTE_65SC02,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1014,4 +1014,672 @@ fn nmos_2a03_and_6510_snapshot_binary_compatibility() {
     // Also verify default config compatibility.
     let cfg = Cpu6502Config::default();
     assert_eq!(cfg, Cpu6502Config::ricoh_2a03());
+}
+
+// =========================================================================
+// 4. Phase 21 Real-Hardware QA Regression Tests (P21C-01, P21C-02, P21C-03, LYX-16)
+// =========================================================================
+
+#[test]
+fn cmos_65sc02_indexed_addressing_dummy_reads_pc_minus_1_never_wrong_page() {
+    for variant in [Cpu6502Variant::Wdc65SC02, Cpu6502Variant::Gte65SC02] {
+        let mut bus = VariantTestBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+
+        // Pointer at $0010..=$0011 -> $FCFF (crossing into $FDxx when Y >= 1).
+        bus.ram[0x0010] = 0xFF;
+        bus.ram[0x0011] = 0xFC;
+        // Pointer at $00F5..=$00F6 -> $2345 (used by LDA ($F0,X) with X = $05).
+        bus.ram[0x00F5] = 0x45;
+        bus.ram[0x00F6] = 0x23;
+        bus.ram[0x2345] = 0x7E;
+        bus.ram[0xFDB2] = 0x5A;
+        bus.ram[0xFDB3] = 0xA5;
+        bus.ram[0xFD01] = 0x11;
+
+        let mut cpu = Cpu6502::new(if variant == Cpu6502Variant::Wdc65SC02 {
+            Cpu6502Config::wdc_65sc02()
+        } else {
+            Cpu6502Config::gte_65sc02()
+        });
+        cpu.power_on(&mut bus);
+
+        // 1. LDA $FCFF,X ($BD $FF $FC) with X = $B3 -> $FDB2 (NMOS partial = $FCB2 = Lynx RCART0!)
+        bus.load(0x1000, &[0xBD, 0xFF, 0xFC]);
+        cpu.pc = 0x1000;
+        cpu.x = 0xB3;
+        bus.events.clear();
+        bus.record = true;
+        assert_eq!(cpu.step(&mut bus), 5);
+        assert_eq!(cpu.a, 0x5A);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1000, 0xBD),
+                BusEvent::Read(0x1001, 0xFF),
+                BusEvent::Read(0x1002, 0xFC),
+                BusEvent::Read(0x1002, 0xFC), // CMOS PC-1 dummy read (NOT $FCB2!)
+                BusEvent::Read(0xFDB2, 0x5A),
+            ],
+            "variant {variant:?}: LDA $FCFF,X must dummy-read PC-1"
+        );
+
+        // 2. LDA $FCFF,Y ($B9 $FF $FC) with Y = $B4 -> $FDB3 (NMOS partial = $FCB3 = Lynx RCART1!)
+        bus.load(0x1010, &[0xB9, 0xFF, 0xFC]);
+        cpu.pc = 0x1010;
+        cpu.y = 0xB4;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 5);
+        assert_eq!(cpu.a, 0xA5);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1010, 0xB9),
+                BusEvent::Read(0x1011, 0xFF),
+                BusEvent::Read(0x1012, 0xFC),
+                BusEvent::Read(0x1012, 0xFC), // CMOS PC-1 dummy read (NOT $FCB3!)
+                BusEvent::Read(0xFDB3, 0xA5),
+            ]
+        );
+
+        // 3. STA $FCFF,X ($9D $FF $FC) with X = $02 -> $FD01 (NMOS partial = $FC01!)
+        //    and with X = $B3 -> $FDB2 (NMOS partial = $FCB2!)
+        for (x_idx, target) in [(0x02u8, 0xFD01u16), (0xB3u8, 0xFDB2u16)] {
+            bus.load(0x1020, &[0x9D, 0xFF, 0xFC]);
+            cpu.pc = 0x1020;
+            cpu.a = 0x3C;
+            cpu.x = x_idx;
+            bus.events.clear();
+            assert_eq!(cpu.step(&mut bus), 5);
+            assert_eq!(bus.ram[usize::from(target)], 0x3C);
+            assert_eq!(
+                bus.events,
+                vec![
+                    BusEvent::Read(0x1020, 0x9D),
+                    BusEvent::Read(0x1021, 0xFF),
+                    BusEvent::Read(0x1022, 0xFC),
+                    BusEvent::Read(0x1022, 0xFC), // CMOS PC-1 dummy read (zero $FCxx reads!)
+                    BusEvent::Write(target, 0x3C),
+                ]
+            );
+        }
+
+        // 4. STA $FCFF,Y ($99 $FF $FC) & STZ $FCFF,X ($9E $FF $FC)
+        bus.load(0x1030, &[0x99, 0xFF, 0xFC, 0x9E, 0xFF, 0xFC]);
+        cpu.pc = 0x1030;
+        cpu.a = 0x66;
+        cpu.y = 0x02;
+        cpu.x = 0x02;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 5);
+        assert_eq!(bus.events[3], BusEvent::Read(0x1032, 0xFC));
+        assert!(bus
+            .events
+            .iter()
+            .all(|e| !matches!(e, BusEvent::Read(0xFC00..=0xFCFF, _))));
+
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 5);
+        assert_eq!(bus.events[3], BusEvent::Read(0x1035, 0xFC));
+        assert_eq!(bus.ram[0xFD01], 0x00);
+        assert!(bus
+            .events
+            .iter()
+            .all(|e| !matches!(e, BusEvent::Read(0xFC00..=0xFCFF, _))));
+
+        // 5. LDA ($10),Y ($B1 $10) page-cross ($FCFF + $B3 = $FDB2): dummy read = PC-1 ($1041)
+        bus.ram[0xFDB2] = 0x81;
+        bus.load(0x1040, &[0xB1, 0x10]);
+        cpu.pc = 0x1040;
+        cpu.y = 0xB3;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(cpu.a, 0x81);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1040, 0xB1),
+                BusEvent::Read(0x1041, 0x10),
+                BusEvent::Read(0x0010, 0xFF),
+                BusEvent::Read(0x0011, 0xFC),
+                BusEvent::Read(0x1041, 0x10), // CMOS PC-1 dummy read (NOT $FCB2!)
+                BusEvent::Read(0xFDB2, 0x81),
+            ]
+        );
+
+        // 6. STA ($10),Y ($91 $10) page-cross ($FCFF + $02 = $FD01): dummy read = PC-1 ($1051)
+        bus.load(0x1050, &[0x91, 0x10]);
+        cpu.pc = 0x1050;
+        cpu.a = 0x4D;
+        cpu.y = 0x02;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(bus.ram[0xFD01], 0x4D);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1050, 0x91),
+                BusEvent::Read(0x1051, 0x10),
+                BusEvent::Read(0x0010, 0xFF),
+                BusEvent::Read(0x0011, 0xFC),
+                BusEvent::Read(0x1051, 0x10), // CMOS PC-1 dummy read (NOT $FC01!)
+                BusEvent::Write(0xFD01, 0x4D),
+            ]
+        );
+
+        // 7. LDA $F0,X ($B5 $F0) with X = $05: dummy read = PC-1 ($1061), NOT $00F0
+        bus.ram[0x00F5] = 0x45;
+        bus.load(0x1060, &[0xB5, 0xF0]);
+        cpu.pc = 0x1060;
+        cpu.x = 0x05;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 4);
+        assert_eq!(cpu.a, 0x45);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1060, 0xB5),
+                BusEvent::Read(0x1061, 0xF0),
+                BusEvent::Read(0x1061, 0xF0), // CMOS PC-1 dummy read (NOT $00F0!)
+                BusEvent::Read(0x00F5, 0x45),
+            ]
+        );
+
+        // 8. LDA ($F0,X) ($A1 $F0) with X = $05: dummy read = PC-1 ($1071), NOT $00F0
+        bus.load(0x1070, &[0xA1, 0xF0]);
+        cpu.pc = 0x1070;
+        cpu.x = 0x05;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 6);
+        assert_eq!(cpu.a, 0x7E);
+        assert_eq!(
+            bus.events,
+            vec![
+                BusEvent::Read(0x1070, 0xA1),
+                BusEvent::Read(0x1071, 0xF0),
+                BusEvent::Read(0x1071, 0xF0), // CMOS PC-1 dummy read (NOT $00F0!)
+                BusEvent::Read(0x00F5, 0x45),
+                BusEvent::Read(0x00F6, 0x23),
+                BusEvent::Read(0x2345, 0x7E),
+            ]
+        );
+
+        // 9. INC $FCFF,X ($FE $FF $FC) & ASL $FCFF,X ($1E $FF $FC) crossing $FCFF -> $FD01
+        bus.ram[0xFD01] = 0x10;
+        bus.load(0x1080, &[0xFE, 0xFF, 0xFC, 0x1E, 0xFF, 0xFC]);
+        cpu.pc = 0x1080;
+        cpu.x = 0x02;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(bus.ram[0xFD01], 0x11);
+        assert_eq!(bus.events[3], BusEvent::Read(0x1082, 0xFC));
+        assert!(bus
+            .events
+            .iter()
+            .all(|e| !matches!(e, BusEvent::Read(0xFC00..=0xFCFF, _))));
+
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(bus.ram[0xFD01], 0x22);
+        assert_eq!(bus.events[3], BusEvent::Read(0x1085, 0xFC));
+        assert!(bus
+            .events
+            .iter()
+            .all(|e| !matches!(e, BusEvent::Read(0xFC00..=0xFCFF, _))));
+
+        // 10. Page-crossing BRA ($80) at $FCFC (PC after fetch = $FCFE -> $FD02) never dummy-reads
+        //     NMOS partial $FC02!
+        bus.load(0xFCFC, &[0x80, 0x04]);
+        cpu.pc = 0xFCFC;
+        bus.events.clear();
+        assert_eq!(cpu.step(&mut bus), 4);
+        assert_eq!(cpu.pc, 0xFD02);
+        assert_eq!(bus.events[3], BusEvent::Read(0xFCFE, bus.ram[0xFCFE]));
+        assert!(bus
+            .events
+            .iter()
+            .all(|e| !matches!(e, BusEvent::Read(0xFC02, _))));
+        bus.record = false;
+    }
+
+    // Contrast check: NMOS 6502 preserves authentic NMOS partial-address dummy read ($FCB2).
+    let mut nmos_bus = VariantTestBus::new();
+    nmos_bus.load(0x1000, &[0x9D, 0xFF, 0xFC]);
+    let mut nmos = Cpu6502::new_6502();
+    nmos.pc = 0x1000;
+    nmos.a = 0x3C;
+    nmos.x = 0xB3;
+    nmos_bus.record = true;
+    assert_eq!(nmos.step(&mut nmos_bus), 5);
+    assert_eq!(nmos_bus.events[3], BusEvent::Read(0xFCB2, 0x00));
+}
+
+/// Cycle-polled test bus with programmable IRQ/NMI cycle windows and HALT DMA budget.
+struct PolledInterruptDmaBus {
+    ram: [u8; 65536],
+    cycle: u64,
+    halt_ticks: u64,
+    halt_budget: u32,
+    irq_window: Option<(u64, u64)>,
+    nmi_window: Option<(u64, u64)>,
+}
+
+impl PolledInterruptDmaBus {
+    fn new() -> Self {
+        Self {
+            ram: [0u8; 65536],
+            cycle: 0,
+            halt_ticks: 0,
+            halt_budget: 0,
+            irq_window: None,
+            nmi_window: None,
+        }
+    }
+
+    fn load(&mut self, addr: u16, code: &[u8]) {
+        for (i, &b) in code.iter().enumerate() {
+            self.ram[addr.wrapping_add(i as u16) as usize] = b;
+        }
+    }
+
+    fn set_vector(&mut self, vec_addr: u16, target: u16) {
+        let [lo, hi] = target.to_le_bytes();
+        self.ram[vec_addr as usize] = lo;
+        self.ram[vec_addr.wrapping_add(1) as usize] = hi;
+    }
+}
+
+impl Bus6502 for PolledInterruptDmaBus {
+    fn read(&mut self, addr: u16) -> u8 {
+        self.ram[addr as usize]
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        self.ram[addr as usize] = val;
+    }
+
+    fn peek(&self, addr: u16) -> u8 {
+        self.ram[addr as usize]
+    }
+
+    fn on_cycle(&mut self) {
+        self.cycle += 1;
+    }
+
+    fn halt_low(&self) -> bool {
+        self.halt_budget > 0
+    }
+
+    fn on_halt_cycle(&mut self) {
+        self.halt_ticks += 1;
+        if self.halt_budget > 0 {
+            self.halt_budget -= 1;
+        }
+    }
+
+    fn poll_irq_line(&self) -> Option<bool> {
+        Some(
+            self.irq_window
+                .is_some_and(|(s, e)| self.cycle >= s && self.cycle <= e),
+        )
+    }
+
+    fn poll_nmi_line(&self) -> Option<bool> {
+        Some(
+            self.nmi_window
+                .is_some_and(|(s, e)| self.cycle >= s && self.cycle <= e),
+        )
+    }
+}
+
+#[test]
+fn wdc_65sc02_wai_stp_honors_halt_low_and_cycle3_polled_irq_nmi() {
+    // 1. WAI & STP must yield `on_halt_cycle()` (alongside `on_cycle()`) when `halt_low()` is true.
+    {
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.load(0x1000, &[0xCB, 0xEA]); // WAI; NOP
+        bus.load(0x1010, &[0xDB, 0xEA]); // STP; NOP
+
+        let mut cpu = Cpu6502::new_65sc02();
+        cpu.power_on(&mut bus);
+        assert_eq!(cpu.step_exact(&mut bus), 3); // WAI enters waiting
+        assert!(cpu.is_waiting());
+
+        bus.halt_budget = 6;
+        let start_cyc = bus.cycle;
+        for _ in 0..6 {
+            assert_eq!(cpu.step_exact(&mut bus), 1);
+            assert!(cpu.is_waiting());
+        }
+        assert_eq!(bus.cycle - start_cyc, 6);
+        assert_eq!(
+            bus.halt_ticks, 6,
+            "WAI must yield DMA cycles via on_halt_cycle"
+        );
+        assert_eq!(bus.halt_budget, 0);
+
+        // Verify STP also yields `on_halt_cycle()` when `halt_low()` is asserted.
+        cpu.reset(&mut bus);
+        cpu.pc = 0x1010;
+        bus.halt_ticks = 0;
+        assert_eq!(cpu.step_exact(&mut bus), 3); // STP enters stopped
+        assert!(cpu.is_stopped());
+
+        bus.halt_budget = 4;
+        let stop_start = bus.cycle;
+        for _ in 0..4 {
+            assert_eq!(cpu.step_exact(&mut bus), 1);
+            assert!(cpu.is_stopped());
+        }
+        assert_eq!(bus.cycle - stop_start, 4);
+        assert_eq!(
+            bus.halt_ticks, 4,
+            "STP must yield DMA cycles via on_halt_cycle"
+        );
+        assert_eq!(bus.halt_budget, 0);
+    }
+
+    // 2. WAI cycle-3 polled IRQ (I=0) wakes immediately AND services IRQ before next opcode!
+    {
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.set_vector(vectors::IRQ, 0x2000);
+        // CLI; WAI; LDA #$99 (sentinel must NOT run before IRQ!)
+        bus.load(0x1000, &[0x58, 0xCB, 0xA9, 0x99]);
+        bus.load(0x2000, &[0xA9, 0x42, 0x40]); // IRQ handler: LDA #$42; RTI
+
+        let mut cpu = Cpu6502::new_65sc02();
+        cpu.power_on(&mut bus);
+        assert_eq!(cpu.step_exact(&mut bus), 2); // CLI (cycles 8..=9)
+        assert!(!cpu.get_flag(flags::I));
+
+        // WAI runs on cycles 10, 11, 12; assert IRQ specifically on cycle 12 (cycle 3 of WAI).
+        let wai_cycle3 = bus.cycle + 3;
+        bus.irq_window = Some((wai_cycle3, wai_cycle3 + 20));
+        assert_eq!(cpu.step_exact(&mut bus), 3);
+        assert!(!cpu.is_waiting(), "cycle-3 IRQ must wake WAI immediately");
+        assert_eq!(cpu.pc, 0x1002);
+
+        // Next step MUST enter IRQ vector immediately (7 cycles), never executing LDA #$99!
+        assert_eq!(cpu.step_exact(&mut bus), 7);
+        assert_eq!(cpu.pc, 0x2000);
+        assert_ne!(cpu.a, 0x99);
+        assert_eq!(cpu.step_exact(&mut bus), 2);
+        assert_eq!(cpu.a, 0x42);
+    }
+
+    // 3. WAI cycle-3 polled IRQ (I=1) wakes immediately and resumes at the following opcode.
+    {
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.set_vector(vectors::IRQ, 0x2000);
+        bus.load(0x1000, &[0xCB, 0xA9, 0x99]); // WAI (with I=1 from reset); LDA #$99
+
+        let mut cpu = Cpu6502::new_65sc02();
+        cpu.power_on(&mut bus);
+        assert!(cpu.get_flag(flags::I));
+
+        let wai_cycle3 = bus.cycle + 3;
+        bus.irq_window = Some((wai_cycle3, wai_cycle3 + 20));
+        assert_eq!(cpu.step_exact(&mut bus), 3);
+        assert!(!cpu.is_waiting());
+
+        // With I=1, next step executes LDA #$99 rather than jumping to IRQ vector.
+        assert_eq!(cpu.step_exact(&mut bus), 2);
+        assert_eq!(cpu.a, 0x99);
+        assert_eq!(cpu.pc, 0x1003);
+    }
+
+    // 4. WAI cycle-3 polled NMI (even with I=1) wakes immediately AND services NMI before next opcode!
+    {
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.set_vector(vectors::NMI, 0x2100);
+        bus.load(0x1000, &[0xCB, 0xA9, 0x99]); // WAI; LDA #$99 (sentinel)
+        bus.load(0x2100, &[0xA9, 0x77, 0x40]); // NMI handler: LDA #$77; RTI
+
+        let mut cpu = Cpu6502::new_65sc02();
+        cpu.power_on(&mut bus);
+        let wai_cycle3 = bus.cycle + 3;
+        // 1-cycle NMI pulse strictly on cycle 3 of WAI!
+        bus.nmi_window = Some((wai_cycle3, wai_cycle3));
+        assert_eq!(cpu.step_exact(&mut bus), 3);
+        assert!(!cpu.is_waiting(), "cycle-3 NMI must wake WAI immediately");
+
+        assert_eq!(cpu.step_exact(&mut bus), 7);
+        assert_eq!(cpu.pc, 0x2100);
+        assert_ne!(cpu.a, 0x99);
+        assert_eq!(cpu.step_exact(&mut bus), 2);
+        assert_eq!(cpu.a, 0x77);
+    }
+
+    // 5. 1-cycle NMI pulse arriving during a WAI idle cycle is captured and wakes immediately.
+    {
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.set_vector(vectors::NMI, 0x2100);
+        bus.load(0x1000, &[0xCB, 0xA9, 0x99]);
+        bus.load(0x2100, &[0xA9, 0x55, 0x40]);
+
+        let mut cpu = Cpu6502::new_65sc02();
+        cpu.power_on(&mut bus);
+        assert_eq!(cpu.step_exact(&mut bus), 3); // WAI enters waiting
+        assert!(cpu.is_waiting());
+
+        let pulse_cycle = bus.cycle + 2;
+        bus.nmi_window = Some((pulse_cycle, pulse_cycle));
+        assert_eq!(cpu.step_exact(&mut bus), 1); // idle cycle 1 (no NMI yet)
+        assert!(cpu.is_waiting());
+        assert_eq!(cpu.step_exact(&mut bus), 1); // idle cycle 2 (NMI pulses & is latched)
+        assert_eq!(cpu.step_exact(&mut bus), 7); // wakes and enters NMI handler!
+        assert!(!cpu.is_waiting());
+        assert_eq!(cpu.pc, 0x2100);
+        assert_eq!(cpu.step_exact(&mut bus), 2);
+        assert_eq!(cpu.a, 0x55);
+    }
+}
+
+#[test]
+fn stall_cycles_polls_nmi_and_irq_lines_during_dma() {
+    for cfg in [
+        Cpu6502Config::sally_6502c(),
+        Cpu6502Config::wdc_65sc02(),
+        Cpu6502Config::gte_65sc02(),
+    ] {
+        // 1. NMI pulse asserted and cleared strictly inside `stall_cycles(bus, 10)` is captured
+        //    and serviced on the very next `step_exact()`.
+        let mut bus = PolledInterruptDmaBus::new();
+        bus.set_vector(vectors::RESET, 0x1000);
+        bus.set_vector(vectors::NMI, 0x3000);
+        bus.load(0x1000, &[0xA9, 0x99]); // LDA #$99 (must NOT run before NMI!)
+        bus.load(0x3000, &[0xA9, 0x42, 0x40]);
+
+        let mut cpu = Cpu6502::new(cfg);
+        cpu.power_on(&mut bus);
+        let stall_start = bus.cycle;
+        // Pulse NMI only on stall cycles 4..=5 (already deasserted before stall finishes at 10).
+        bus.nmi_window = Some((stall_start + 4, stall_start + 5));
+        cpu.stall_cycles(&mut bus, 10);
+
+        assert_eq!(cpu.cycles, stall_start + 10);
+        assert!(cpu.nmi_pending(), "NMI edge during stall_cycles must latch");
+        assert!(!cpu.nmi_line(), "NMI line already deasserted by cycle 10");
+
+        assert_eq!(cpu.step_exact(&mut bus), 7);
+        assert_eq!(cpu.pc, 0x3000);
+        assert_ne!(cpu.a, 0x99);
+        assert_eq!(cpu.step_exact(&mut bus), 2);
+        assert_eq!(cpu.a, 0x42);
+
+        // 2. IRQ asserted during `stall_cycles(bus, 10)` with I=0 is latched into
+        //    `irq_pending_next` and serviced immediately on the next `step_exact()`.
+        let mut irq_bus = PolledInterruptDmaBus::new();
+        irq_bus.set_vector(vectors::RESET, 0x1000);
+        irq_bus.set_vector(vectors::IRQ, 0x3100);
+        irq_bus.load(0x1000, &[0x58, 0xA9, 0x99]); // CLI; LDA #$99
+        irq_bus.load(0x3100, &[0xA9, 0x66, 0x40]);
+
+        let mut irq_cpu = Cpu6502::new(cfg);
+        irq_cpu.power_on(&mut irq_bus);
+        assert_eq!(irq_cpu.step_exact(&mut irq_bus), 2); // CLI (I=0)
+
+        let irq_stall_start = irq_bus.cycle;
+        irq_bus.irq_window = Some((irq_stall_start + 6, irq_stall_start + 50));
+        irq_cpu.stall_cycles(&mut irq_bus, 10);
+        assert!(irq_cpu.irq_line());
+
+        assert_eq!(irq_cpu.step_exact(&mut irq_bus), 7);
+        assert_eq!(irq_cpu.pc, 0x3100);
+        assert_ne!(irq_cpu.a, 0x99);
+        assert_eq!(irq_cpu.step_exact(&mut irq_bus), 2);
+        assert_eq!(irq_cpu.a, 0x66);
+    }
+
+    // 3. MOS 6507 (`interrupts_enabled == false`) ignores NMI/IRQ during `stall_cycles`.
+    let mut bus_6507 = PolledInterruptDmaBus::new();
+    bus_6507.set_vector(0x1FFC, 0xF000);
+    bus_6507.set_vector(0x1FFA, 0xF200);
+    bus_6507.load(0x1000, &[0xA9, 0x33]);
+    let mut cpu_6507 = Cpu6502::new_6507();
+    cpu_6507.power_on(&mut bus_6507);
+    let s = bus_6507.cycle;
+    bus_6507.nmi_window = Some((s + 1, s + 10));
+    bus_6507.irq_window = Some((s + 1, s + 10));
+    cpu_6507.stall_cycles(&mut bus_6507, 10);
+    assert!(!cpu_6507.nmi_pending());
+    assert_eq!(cpu_6507.step_exact(&mut bus_6507), 2);
+    assert_eq!(cpu_6507.a, 0x33);
+}
+
+#[test]
+fn gte_65sc02_variant_treats_rockwell_and_wdc_ops_as_1c_nops() {
+    // 1. Opcode table & disassembler metadata: 178 official + 78 CMOS NOPs.
+    let official_count = OPCODE_TABLE_GTE_65SC02
+        .iter()
+        .filter(|o| o.official)
+        .count();
+    let nop_count = OPCODE_TABLE_GTE_65SC02
+        .iter()
+        .filter(|o| !o.official)
+        .count();
+    assert_eq!(official_count, 178);
+    assert_eq!(nop_count, 78);
+    assert_eq!(
+        opcode_table_for(Cpu6502Variant::Gte65SC02)[0xCB].mnemonic,
+        "NOP"
+    );
+    assert_eq!(
+        opcode_table_for(Cpu6502Variant::Gte65SC02)[0xDB].mnemonic,
+        "NOP"
+    );
+    assert_eq!(
+        opcode_table_for(Cpu6502Variant::Gte65SC02)[0x07].mnemonic,
+        "NOP"
+    );
+    assert_eq!(
+        opcode_table_for(Cpu6502Variant::Gte65SC02)[0x0F].mnemonic,
+        "NOP"
+    );
+    assert!(!Cpu6502Variant::Gte65SC02.has_rockwell_wdc_extensions());
+    assert!(Cpu6502Variant::Gte65SC02.is_cmos());
+    assert!(Cpu6502Variant::Wdc65SC02.has_rockwell_wdc_extensions());
+
+    let mut bus = VariantTestBus::new();
+    bus.load(0x2000, &[0xCB, 0xDB, 0x07, 0x87, 0x0F, 0x8F]);
+    for off in 0u16..6 {
+        let d = disassemble_at_variant(&bus, 0x2000 + off, Cpu6502Variant::Gte65SC02);
+        assert_eq!(d.len, 1);
+        assert!(!d.official);
+        assert_eq!(d.format_text(), "*NOP");
+    }
+
+    // 2. All 34 Rockwell/WDC opcodes execute as 1-byte, 1-cycle NOPs without modifying ZP,
+    //    registers, flags, `waiting`, or `stopped`.
+    let mut cpu = Cpu6502::new_gte_65sc02();
+    assert_eq!(cpu.variant(), Cpu6502Variant::Gte65SC02);
+    assert_eq!(cpu.address_mask(), 0xFFFF);
+    assert!(cpu.interrupts_enabled());
+
+    let mut rockwell_wdc_ops = Vec::new();
+    for hi in 0u8..16 {
+        rockwell_wdc_ops.push((hi << 4) | 0x07); // RMB0..7, SMB0..7
+        rockwell_wdc_ops.push((hi << 4) | 0x0F); // BBR0..7, BBS0..7
+    }
+    rockwell_wdc_ops.push(0xCB); // WAI
+    rockwell_wdc_ops.push(0xDB); // STP
+    assert_eq!(rockwell_wdc_ops.len(), 34);
+
+    for &op in &rockwell_wdc_ops {
+        bus.ram[0x0040] = 0x5A;
+        bus.load(0x1000, &[op, 0x40, 0x05]);
+        cpu.pc = 0x1000;
+        cpu.a = 0x12;
+        cpu.x = 0x34;
+        cpu.y = 0x56;
+        cpu.p = flags::C | flags::V | flags::U;
+
+        let cyc = cpu.step_exact(&mut bus);
+        assert_eq!(cyc, 1, "Gte65SC02 opcode {op:#04X} must take 1 cycle");
+        assert_eq!(
+            cpu.pc, 0x1001,
+            "Gte65SC02 opcode {op:#04X} must advance PC by 1 byte"
+        );
+        assert_eq!(
+            bus.ram[0x0040], 0x5A,
+            "Gte65SC02 {op:#04X} must not modify ZP"
+        );
+        assert_eq!(cpu.a, 0x12);
+        assert_eq!(cpu.x, 0x34);
+        assert_eq!(cpu.y, 0x56);
+        assert_eq!(cpu.p, flags::C | flags::V | flags::U);
+        assert!(
+            !cpu.is_waiting(),
+            "Gte65SC02 {op:#04X} must never enter WAI"
+        );
+        assert!(
+            !cpu.is_stopped(),
+            "Gte65SC02 {op:#04X} must never enter STP"
+        );
+    }
+
+    // 3. Core CMOS 65SC02 opcodes (BRA, STZ, PHX/PLX, INC A, (zp), decimal +1c, HALT write stall)
+    //    work identically on Gte65SC02, and 20-byte snapshot round-trips `Gte65SC02`.
+    bus.set_vector(vectors::RESET, 0x1200);
+    bus.ram[0x0030] = 0xFF;
+    bus.load(
+        0x1200,
+        &[
+            0x80, 0x02, 0xEA, 0xEA, // BRA +2 -> $1204 (3c)
+            0x64, 0x30, // STZ $30 (3c)
+            0xA9, 0x09, // LDA #$09
+            0xF8, // SED
+            0x18, // CLC
+            0x69, 0x01, // ADC #$01 -> $10 (3c CMOS decimal)
+            0x85, 0x31, // STA $31 (write stalls on HALT)
+        ],
+    );
+    cpu.power_on(&mut bus);
+    assert_eq!(cpu.step(&mut bus), 3); // BRA
+    assert_eq!(cpu.pc, 0x1204);
+    assert_eq!(cpu.step(&mut bus), 3); // STZ $30
+    assert_eq!(bus.ram[0x0030], 0x00);
+    assert_eq!(cpu.step(&mut bus), 2); // LDA #$09
+    assert_eq!(cpu.step(&mut bus), 2); // SED
+    assert_eq!(cpu.step(&mut bus), 2); // CLC
+    assert_eq!(cpu.step(&mut bus), 3); // CMOS decimal ADC (+1c)
+    assert_eq!(cpu.a, 0x10);
+
+    let start = bus.cycle_ticks;
+    bus.halt_ticks = 0;
+    bus.halt_window = Some((start + 3, start + 5)); // stall STA $31 write cycle for 3 cycles
+    assert_eq!(cpu.step_exact(&mut bus), 6);
+    assert_eq!(bus.halt_ticks, 3);
+    assert_eq!(bus.ram[0x0031], 0x10);
+
+    let snap = cpu.to_bytes();
+    let restored = Cpu6502::from_bytes(&snap);
+    assert_eq!(restored, cpu);
+    assert_eq!(restored.variant(), Cpu6502Variant::Gte65SC02);
+    assert_eq!(Cpu6502Variant::from_u8(4), Some(Cpu6502Variant::Gte65SC02));
 }

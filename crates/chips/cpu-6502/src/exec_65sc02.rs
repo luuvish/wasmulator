@@ -28,6 +28,111 @@ impl Cpu6502 {
         u16::from_le_bytes([lo, hi])
     }
 
+    /// CMOS zero-page indexed (`zp,X` / `zp,Y`): dummy-reads `PC - 1` (the operand byte)
+    /// instead of NMOS `0x0000 | base`.
+    #[inline]
+    fn addr_zp_indexed_cmos<B: Bus6502>(&mut self, bus: &mut B, idx: u8, cyc: &mut StepCtx) -> u16 {
+        let base = self.fetch_pc(bus, cyc);
+        let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        u16::from(base.wrapping_add(idx))
+    }
+
+    /// CMOS absolute indexed READ (`abs,X` / `abs,Y`): on page cross, dummy-reads `PC - 1`
+    /// (the high operand byte) instead of NMOS wrong-page `partial`.
+    #[inline]
+    fn addr_abs_indexed_read_cmos<B: Bus6502>(
+        &mut self,
+        bus: &mut B,
+        idx: u8,
+        cyc: &mut StepCtx,
+    ) -> u16 {
+        let lo = self.fetch_pc(bus, cyc);
+        let hi = self.fetch_pc(bus, cyc);
+        let base = u16::from_le_bytes([lo, hi]);
+        let addr = base.wrapping_add(u16::from(idx));
+        let partial = (base & 0xFF00) | (addr & 0x00FF);
+        if partial != addr {
+            let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        }
+        addr
+    }
+
+    /// CMOS absolute indexed WRITE / 7-cycle RMW (`STA abs,X`, `STA abs,Y`, `STZ abs,X`,
+    /// `INC abs,X`, `DEC abs,X`): unconditionally dummy-reads `PC - 1` (the high operand byte)
+    /// instead of NMOS `partial`, preventing spurious MMIO reads across page boundaries.
+    #[inline]
+    fn addr_abs_indexed_write_cmos<B: Bus6502>(
+        &mut self,
+        bus: &mut B,
+        idx: u8,
+        cyc: &mut StepCtx,
+    ) -> u16 {
+        let lo = self.fetch_pc(bus, cyc);
+        let hi = self.fetch_pc(bus, cyc);
+        let base = u16::from_le_bytes([lo, hi]);
+        let addr = base.wrapping_add(u16::from(idx));
+        let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        addr
+    }
+
+    /// CMOS indexed indirect `(zp,X)`: dummy-reads `PC - 1` (the zp operand byte) instead of
+    /// NMOS `0x0000 | zp`.
+    #[inline]
+    fn addr_ind_x_cmos<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
+        let zp = self.fetch_pc(bus, cyc);
+        let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        let ptr = zp.wrapping_add(self.x);
+        let lo = self.bus_read(bus, u16::from(ptr), cyc);
+        let hi = self.bus_read(bus, u16::from(ptr.wrapping_add(1)), cyc);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    /// CMOS indirect indexed `(zp),Y` READ: on page cross, dummy-reads `PC - 1` (the zp operand
+    /// byte) instead of NMOS wrong-page `partial`.
+    #[inline]
+    fn addr_ind_y_read_cmos<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
+        let zp = self.fetch_pc(bus, cyc);
+        let lo = self.bus_read(bus, u16::from(zp), cyc);
+        let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
+        let base = u16::from_le_bytes([lo, hi]);
+        let addr = base.wrapping_add(u16::from(self.y));
+        let partial = (base & 0xFF00) | (addr & 0x00FF);
+        if partial != addr {
+            let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        }
+        addr
+    }
+
+    /// CMOS indirect indexed `(zp),Y` WRITE (`STA (zp),Y`): unconditionally dummy-reads `PC - 1`
+    /// (the zp operand byte) instead of NMOS wrong-page `partial`.
+    #[inline]
+    fn addr_ind_y_write_cmos<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut StepCtx) -> u16 {
+        let zp = self.fetch_pc(bus, cyc);
+        let lo = self.bus_read(bus, u16::from(zp), cyc);
+        let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
+        let base = u16::from_le_bytes([lo, hi]);
+        let addr = base.wrapping_add(u16::from(self.y));
+        let _ = self.bus_read(bus, self.pc.wrapping_sub(1), cyc);
+        addr
+    }
+
+    /// CMOS relative branch: avoids NMOS wrong-page `partial` dummy read on page-crossing taken
+    /// branches by re-reading `self.pc` on cycle 4 instead.
+    #[inline]
+    fn op_branch_cmos<B: Bus6502>(&mut self, bus: &mut B, cond: bool, cyc: &mut StepCtx) {
+        let offset = self.fetch_pc(bus, cyc) as i8;
+        if cond {
+            let target = self.pc.wrapping_add(i16::from(offset) as u16);
+            let partial = (self.pc & 0xFF00) | (target & 0x00FF);
+            let page_crossed = partial != target;
+            let _ = self.bus_read_inner(bus, self.pc, cyc, !page_crossed);
+            if page_crossed {
+                let _ = self.bus_read(bus, self.pc, cyc);
+            }
+            self.pc = target;
+        }
+    }
+
     /// CMOS Read-Modify-Write cycle sequence: read -> dummy read -> write new value.
     #[inline]
     fn op_rmw_cmos<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut StepCtx, f: F)
@@ -101,10 +206,13 @@ impl Cpu6502 {
         }
     }
 
-    /// Execute one WDC 65SC02 CMOS instruction (or handle `STP`/`WAI`/hardware interrupt).
+    /// Execute one WDC / GTE 65SC02 CMOS instruction (or handle `STP`/`WAI`/hardware interrupt).
     pub(crate) fn step_65sc02<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
         if self.stopped {
             bus.on_cycle();
+            if bus.halt_low() {
+                bus.on_halt_cycle();
+            }
             self.cycles = self.cycles.wrapping_add(1);
             return 1;
         }
@@ -139,11 +247,18 @@ impl Cpu6502 {
                     // WDC 65C02: IRQ wakes WAI even when I=1, resuming at the next instruction.
                 } else {
                     bus.on_cycle();
+                    if bus.halt_low() {
+                        bus.on_halt_cycle();
+                    }
+                    self.sample_bus_interrupts(bus, &mut wait_ctx, false);
                     self.cycles = self.cycles.wrapping_add(1);
                     return 1;
                 }
             } else {
                 bus.on_cycle();
+                if bus.halt_low() {
+                    bus.on_halt_cycle();
+                }
                 self.cycles = self.cycles.wrapping_add(1);
                 return 1;
             }
@@ -174,6 +289,7 @@ impl Cpu6502 {
 
         let mut cyc = StepCtx::default();
         let mut suppress_interrupt_poll = false;
+        let mut use_curr_interrupt_poll = false;
         let opcode = self.fetch_pc(bus, &mut cyc);
 
         match opcode {
@@ -205,7 +321,7 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x15 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.a |= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -215,22 +331,22 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x1D => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.a |= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x19 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 self.a |= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x01 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 self.a |= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x11 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 self.a |= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -252,7 +368,7 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x35 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.a &= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -262,22 +378,22 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x3D => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.a &= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x39 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 self.a &= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x21 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 self.a &= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x31 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 self.a &= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -299,7 +415,7 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x55 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.a ^= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -309,22 +425,22 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0x5D => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.a ^= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x59 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 self.a ^= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x41 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 self.a ^= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0x51 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 self.a ^= self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -345,7 +461,7 @@ impl Cpu6502 {
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
             0x75 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
@@ -355,22 +471,22 @@ impl Cpu6502 {
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
             0x7D => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
             0x79 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
             0x61 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
             0x71 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_adc_cmos(bus, v, &mut cyc);
             }
@@ -391,7 +507,7 @@ impl Cpu6502 {
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
             0xF5 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
@@ -401,22 +517,22 @@ impl Cpu6502 {
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
             0xFD => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
             0xF9 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
             0xE1 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
             0xF1 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_sbc_cmos(bus, v, &mut cyc);
             }
@@ -437,7 +553,7 @@ impl Cpu6502 {
                 self.op_compare(self.a, v);
             }
             0xD5 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_compare(self.a, v);
             }
@@ -447,22 +563,22 @@ impl Cpu6502 {
                 self.op_compare(self.a, v);
             }
             0xDD => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_compare(self.a, v);
             }
             0xD9 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_compare(self.a, v);
             }
             0xC1 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_compare(self.a, v);
             }
             0xD1 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_compare(self.a, v);
             }
@@ -516,7 +632,7 @@ impl Cpu6502 {
                 self.op_bit(v);
             }
             0x34 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_bit(v);
             }
@@ -526,7 +642,7 @@ impl Cpu6502 {
                 self.op_bit(v);
             }
             0x3C => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 let v = self.bus_read(bus, a, &mut cyc);
                 self.op_bit(v);
             }
@@ -572,7 +688,7 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0xB5 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.a = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -582,22 +698,22 @@ impl Cpu6502 {
                 self.set_nz(self.a);
             }
             0xBD => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.a = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0xB9 => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 self.a = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0xA1 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 self.a = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
             0xB1 => {
-                let a = self.addr_ind_y_read(bus, &mut cyc);
+                let a = self.addr_ind_y_read_cmos(bus, &mut cyc);
                 self.a = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.a);
             }
@@ -618,7 +734,7 @@ impl Cpu6502 {
                 self.set_nz(self.x);
             }
             0xB6 => {
-                let a = self.addr_zp_indexed(bus, self.y, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.y, &mut cyc);
                 self.x = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.x);
             }
@@ -628,7 +744,7 @@ impl Cpu6502 {
                 self.set_nz(self.x);
             }
             0xBE => {
-                let a = self.addr_abs_indexed_read(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.y, &mut cyc);
                 self.x = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.x);
             }
@@ -644,7 +760,7 @@ impl Cpu6502 {
                 self.set_nz(self.y);
             }
             0xB4 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.y = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.y);
             }
@@ -654,7 +770,7 @@ impl Cpu6502 {
                 self.set_nz(self.y);
             }
             0xBC => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.y = self.bus_read(bus, a, &mut cyc);
                 self.set_nz(self.y);
             }
@@ -665,7 +781,7 @@ impl Cpu6502 {
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x95 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x8D => {
@@ -673,19 +789,19 @@ impl Cpu6502 {
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x9D => {
-                let (a, _, _) = self.addr_abs_indexed_write(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_write_cmos(bus, self.x, &mut cyc);
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x99 => {
-                let (a, _, _) = self.addr_abs_indexed_write(bus, self.y, &mut cyc);
+                let a = self.addr_abs_indexed_write_cmos(bus, self.y, &mut cyc);
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x81 => {
-                let a = self.addr_ind_x(bus, &mut cyc);
+                let a = self.addr_ind_x_cmos(bus, &mut cyc);
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x91 => {
-                let (a, _, _) = self.addr_ind_y_write(bus, &mut cyc);
+                let a = self.addr_ind_y_write_cmos(bus, &mut cyc);
                 self.bus_write(bus, a, self.a, &mut cyc);
             }
             0x92 => {
@@ -699,7 +815,7 @@ impl Cpu6502 {
                 self.bus_write(bus, a, self.x, &mut cyc);
             }
             0x96 => {
-                let a = self.addr_zp_indexed(bus, self.y, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.y, &mut cyc);
                 self.bus_write(bus, a, self.x, &mut cyc);
             }
             0x8E => {
@@ -713,7 +829,7 @@ impl Cpu6502 {
                 self.bus_write(bus, a, self.y, &mut cyc);
             }
             0x94 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.bus_write(bus, a, self.y, &mut cyc);
             }
             0x8C => {
@@ -727,7 +843,7 @@ impl Cpu6502 {
                 self.bus_write(bus, a, 0, &mut cyc);
             }
             0x74 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.bus_write(bus, a, 0, &mut cyc);
             }
             0x9C => {
@@ -735,7 +851,7 @@ impl Cpu6502 {
                 self.bus_write(bus, a, 0, &mut cyc);
             }
             0x9E => {
-                let (a, _, _) = self.addr_abs_indexed_write(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_write_cmos(bus, self.x, &mut cyc);
                 self.bus_write(bus, a, 0, &mut cyc);
             }
 
@@ -831,7 +947,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_asl_val);
             }
             0x16 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_asl_val);
             }
             0x0E => {
@@ -839,7 +955,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_asl_val);
             }
             0x1E => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_asl_val);
             }
 
@@ -852,7 +968,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_lsr_val);
             }
             0x56 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_lsr_val);
             }
             0x4E => {
@@ -860,7 +976,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_lsr_val);
             }
             0x5E => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_lsr_val);
             }
 
@@ -873,7 +989,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_rol_val);
             }
             0x36 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_rol_val);
             }
             0x2E => {
@@ -881,7 +997,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_rol_val);
             }
             0x3E => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_rol_val);
             }
 
@@ -894,7 +1010,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_ror_val);
             }
             0x76 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_ror_val);
             }
             0x6E => {
@@ -902,7 +1018,7 @@ impl Cpu6502 {
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_ror_val);
             }
             0x7E => {
-                let a = self.addr_abs_indexed_read(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_read_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, Self::op_ror_val);
             }
 
@@ -926,7 +1042,7 @@ impl Cpu6502 {
                 });
             }
             0xF6 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, |cpu, v| {
                     let r = v.wrapping_add(1);
                     cpu.set_nz(r);
@@ -942,7 +1058,7 @@ impl Cpu6502 {
                 });
             }
             0xFE => {
-                let (a, _, _) = self.addr_abs_indexed_write(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_write_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, |cpu, v| {
                     let r = v.wrapping_add(1);
                     cpu.set_nz(r);
@@ -958,7 +1074,7 @@ impl Cpu6502 {
                 });
             }
             0xD6 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, |cpu, v| {
                     let r = v.wrapping_sub(1);
                     cpu.set_nz(r);
@@ -974,7 +1090,7 @@ impl Cpu6502 {
                 });
             }
             0xDE => {
-                let (a, _, _) = self.addr_abs_indexed_write(bus, self.x, &mut cyc);
+                let a = self.addr_abs_indexed_write_cmos(bus, self.x, &mut cyc);
                 self.op_rmw_cmos(bus, a, &mut cyc, |cpu, v| {
                     let r = v.wrapping_sub(1);
                     cpu.set_nz(r);
@@ -1052,15 +1168,15 @@ impl Cpu6502 {
             }
 
             // ---- Branches (including CMOS BRA $80) ----
-            0x80 => self.op_branch(bus, true, &mut cyc),
-            0x10 => self.op_branch(bus, !self.get_flag(flags::N), &mut cyc),
-            0x30 => self.op_branch(bus, self.get_flag(flags::N), &mut cyc),
-            0x50 => self.op_branch(bus, !self.get_flag(flags::V), &mut cyc),
-            0x70 => self.op_branch(bus, self.get_flag(flags::V), &mut cyc),
-            0x90 => self.op_branch(bus, !self.get_flag(flags::C), &mut cyc),
-            0xB0 => self.op_branch(bus, self.get_flag(flags::C), &mut cyc),
-            0xD0 => self.op_branch(bus, !self.get_flag(flags::Z), &mut cyc),
-            0xF0 => self.op_branch(bus, self.get_flag(flags::Z), &mut cyc),
+            0x80 => self.op_branch_cmos(bus, true, &mut cyc),
+            0x10 => self.op_branch_cmos(bus, !self.get_flag(flags::N), &mut cyc),
+            0x30 => self.op_branch_cmos(bus, self.get_flag(flags::N), &mut cyc),
+            0x50 => self.op_branch_cmos(bus, !self.get_flag(flags::V), &mut cyc),
+            0x70 => self.op_branch_cmos(bus, self.get_flag(flags::V), &mut cyc),
+            0x90 => self.op_branch_cmos(bus, !self.get_flag(flags::C), &mut cyc),
+            0xB0 => self.op_branch_cmos(bus, self.get_flag(flags::C), &mut cyc),
+            0xD0 => self.op_branch_cmos(bus, !self.get_flag(flags::Z), &mut cyc),
+            0xF0 => self.op_branch_cmos(bus, self.get_flag(flags::Z), &mut cyc),
 
             // ---- Flag Instructions ----
             0x18 => {
@@ -1101,49 +1217,66 @@ impl Cpu6502 {
             }
 
             // ---- Rockwell / WDC Zero-Page Bit Operations ----
+            // On GTE/CMD 65SC02 (`Gte65SC02`, Atari Lynx Mikey), all 32 opcodes + WAI/STP are
+            // 1-byte, 1-cycle CMOS NOPs (fetch_pc already consumed 1 cycle).
             // RMB0..RMB7 ($07, $17, $27, $37, $47, $57, $67, $77): 2B, 5c, no flags
             0x07 | 0x17 | 0x27 | 0x37 | 0x47 | 0x57 | 0x67 | 0x77 => {
-                let bit = 1u8 << ((opcode >> 4) & 7);
-                let a = self.addr_zp(bus, &mut cyc);
-                self.op_rmw_cmos(bus, a, &mut cyc, |_, v| v & !bit);
+                if self.variant.has_rockwell_wdc_extensions() {
+                    let bit = 1u8 << ((opcode >> 4) & 7);
+                    let a = self.addr_zp(bus, &mut cyc);
+                    self.op_rmw_cmos(bus, a, &mut cyc, |_, v| v & !bit);
+                }
             }
             // SMB0..SMB7 ($87, $97, $A7, $B7, $C7, $D7, $E7, $F7): 2B, 5c, no flags
             0x87 | 0x97 | 0xA7 | 0xB7 | 0xC7 | 0xD7 | 0xE7 | 0xF7 => {
-                let bit = 1u8 << ((opcode >> 4) & 7);
-                let a = self.addr_zp(bus, &mut cyc);
-                self.op_rmw_cmos(bus, a, &mut cyc, |_, v| v | bit);
+                if self.variant.has_rockwell_wdc_extensions() {
+                    let bit = 1u8 << ((opcode >> 4) & 7);
+                    let a = self.addr_zp(bus, &mut cyc);
+                    self.op_rmw_cmos(bus, a, &mut cyc, |_, v| v | bit);
+                }
             }
             // BBR0..BBR7 ($0F, $1F, $2F, $3F, $4F, $5F, $6F, $7F): 3B, 5c (6c taken, 7c cross)
             0x0F | 0x1F | 0x2F | 0x3F | 0x4F | 0x5F | 0x6F | 0x7F => {
-                let bit = 1u8 << ((opcode >> 4) & 7);
-                let a = self.addr_zp(bus, &mut cyc);
-                let v = self.bus_read(bus, a, &mut cyc);
-                let _ = self.bus_read(bus, a, &mut cyc);
-                self.op_branch(bus, (v & bit) == 0, &mut cyc);
+                if self.variant.has_rockwell_wdc_extensions() {
+                    let bit = 1u8 << ((opcode >> 4) & 7);
+                    let a = self.addr_zp(bus, &mut cyc);
+                    let v = self.bus_read(bus, a, &mut cyc);
+                    let _ = self.bus_read(bus, a, &mut cyc);
+                    self.op_branch_cmos(bus, (v & bit) == 0, &mut cyc);
+                }
             }
             // BBS0..BBS7 ($8F, $9F, $AF, $BF, $CF, $DF, $EF, $FF): 3B, 5c (6c taken, 7c cross)
             0x8F | 0x9F | 0xAF | 0xBF | 0xCF | 0xDF | 0xEF | 0xFF => {
-                let bit = 1u8 << ((opcode >> 4) & 7);
-                let a = self.addr_zp(bus, &mut cyc);
-                let v = self.bus_read(bus, a, &mut cyc);
-                let _ = self.bus_read(bus, a, &mut cyc);
-                self.op_branch(bus, (v & bit) != 0, &mut cyc);
+                if self.variant.has_rockwell_wdc_extensions() {
+                    let bit = 1u8 << ((opcode >> 4) & 7);
+                    let a = self.addr_zp(bus, &mut cyc);
+                    let v = self.bus_read(bus, a, &mut cyc);
+                    let _ = self.bus_read(bus, a, &mut cyc);
+                    self.op_branch_cmos(bus, (v & bit) != 0, &mut cyc);
+                }
             }
 
             // ---- WDC Wait / Stop ($CB WAI, $DB STP) ----
             0xCB => {
-                // WAI: 3 cycles; sleeps until IRQ, NMI, or RESET.
-                let _ = self.bus_read(bus, self.pc, &mut cyc);
-                let _ = self.bus_read(bus, self.pc, &mut cyc);
-                if !(self.interrupts_enabled && (self.nmi_pending || self.irq_line)) {
-                    self.waiting = true;
+                if self.variant.has_rockwell_wdc_extensions() {
+                    // WAI: 3 cycles; sleeps until IRQ, NMI, or RESET.
+                    let _ = self.bus_read(bus, self.pc, &mut cyc);
+                    let _ = self.bus_read(bus, self.pc, &mut cyc);
+                    if !(self.interrupts_enabled && (self.nmi_pending || self.irq_line)) {
+                        self.waiting = true;
+                    }
+                    // On immediate cycle-3 wakeup, latch cycle-3 interrupt state directly so
+                    // IRQ/NMI services immediately before the following opcode.
+                    use_curr_interrupt_poll = true;
                 }
             }
             0xDB => {
-                // STP: 3 cycles; halts until hardware RESET.
-                let _ = self.bus_read(bus, self.pc, &mut cyc);
-                let _ = self.bus_read(bus, self.pc, &mut cyc);
-                self.stopped = true;
+                if self.variant.has_rockwell_wdc_extensions() {
+                    // STP: 3 cycles; halts until hardware RESET.
+                    let _ = self.bus_read(bus, self.pc, &mut cyc);
+                    let _ = self.bus_read(bus, self.pc, &mut cyc);
+                    self.stopped = true;
+                }
             }
 
             // ---- Official NOP ($EA): 1 byte, 2 cycles ----
@@ -1170,7 +1303,7 @@ impl Cpu6502 {
 
             // 2-byte, 4-cycle NOPs ($54, $D4, $F4)
             0x54 | 0xD4 | 0xF4 => {
-                let a = self.addr_zp_indexed(bus, self.x, &mut cyc);
+                let a = self.addr_zp_indexed_cmos(bus, self.x, &mut cyc);
                 let _ = self.bus_read(bus, a, &mut cyc);
             }
 
@@ -1196,7 +1329,7 @@ impl Cpu6502 {
             self.delayed_irq_i = None;
         } else {
             if cyc.saw_irq_poll {
-                self.irq_pending_next = if cyc.cycles <= 1 {
+                self.irq_pending_next = if cyc.cycles <= 1 || use_curr_interrupt_poll {
                     cyc.curr_irq_take
                 } else {
                     cyc.prev_irq_take
@@ -1204,7 +1337,7 @@ impl Cpu6502 {
                 self.delayed_irq_i = None;
             }
             if cyc.saw_nmi_poll {
-                self.nmi_pending_next = if cyc.cycles <= 1 {
+                self.nmi_pending_next = if cyc.cycles <= 1 || use_curr_interrupt_poll {
                     cyc.curr_nmi_take
                 } else {
                     cyc.prev_nmi_take

@@ -68,7 +68,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn bus_read_inner<B: Bus6502>(
+    pub(crate) fn bus_read_inner<B: Bus6502>(
         &mut self,
         bus: &mut B,
         addr: u16,
@@ -79,10 +79,8 @@ impl Cpu6502 {
         loop {
             bus.on_cycle();
             cyc.cycles = cyc.cycles.saturating_add(1);
-            if matches!(
-                self.variant,
-                Cpu6502Variant::Sally6502C | Cpu6502Variant::Wdc65SC02
-            ) && bus.halt_low()
+            if (self.variant == Cpu6502Variant::Sally6502C || self.variant.is_cmos())
+                && bus.halt_low()
             {
                 bus.on_halt_cycle();
                 self.sample_bus_interrupts(bus, cyc, skip_shift);
@@ -116,7 +114,7 @@ impl Cpu6502 {
         cyc: &mut StepCtx,
     ) {
         let masked = addr & self.address_mask;
-        if self.variant == Cpu6502Variant::Wdc65SC02 {
+        if self.variant.is_cmos() {
             loop {
                 bus.on_cycle();
                 cyc.cycles = cyc.cycles.saturating_add(1);
@@ -479,7 +477,7 @@ impl Cpu6502 {
     }
 
     pub(crate) fn step_internal<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
-        if self.variant == Cpu6502Variant::Wdc65SC02 {
+        if self.variant.is_cmos() {
             return self.step_65sc02(bus);
         }
 

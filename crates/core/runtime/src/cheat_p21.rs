@@ -4,7 +4,8 @@
 //!   32 KiB RAM `$0000..=$7FFF` on `region_id = 0`, `RAM:`/`SGM:`/`0:`, Raw RAM, 6-hex `AAAAVV`,
 //!   8-hex `AAAAAAVV`, and `ROM:ADDR:VAL[=CMP]` CoW MegaCart ROM compare-and-replace patches)
 //! - Atari 2600 (VCS) / Atari 7800 (ProSystem) (`AtariCheatDecoder`: Console Work RAM `region_id = 0`
-//!   covering 2600 RIOT `$0080..=$00FF` and 7800 4 KiB Work RAM `$0000..=$27FF`, Cartridge Expansion
+//!   covering 2600 RIOT `$0080..=$00FF` and 7800 4 KiB Work RAM `$0000..=$2FFF` including the
+//!   `$2800..=$2FFF` upper-2 KiB mirror, Cartridge Expansion
 //!   RAM `region_id = 1` covering 7800 16 KiB SuperGame EXRAM `$4000..=$7FFF` and 2600 Superchip /
 //!   CBS / E7 / DPC+ RAM, `RIOT:`/`RAM:`/`CART:`/`EXRAM:`/`0:`/`1:`, 4-hex `AAVV` 2600 RIOT
 //!   shorthand, 6-hex `AAAAVV`, 8-hex `AAAAAAVV`, Raw RAM, and `ROM:ADDR:VAL[=CMP]` patches)
@@ -38,8 +39,8 @@ pub const COLECO_ROM_BASE: u32 = 0x8000;
 /// Upper inclusive Cartridge ROM offset for ColecoVision CoW `ROM:` cheats (`1 MiB - 1` MegaCart).
 pub const COLECO_ROM_MAX_ADDR: u32 = 0x000F_FFFF;
 
-/// Atari 2600 RIOT (`$0080..=$00FF`) & Atari 7800 Console Work RAM (`$0000..=$27FF`) cheat region
-/// (`region_id = 0`).
+/// Atari 2600 RIOT (`$0080..=$00FF`) & Atari 7800 Console Work RAM (`$0000..=$2FFF`, including
+/// `$2800..=$2FFF` upper-2 KiB Work RAM mirror) cheat region (`region_id = 0`).
 pub const ATARI_CHEAT_REGION_RAM: u8 = 0;
 
 /// Atari Cartridge Expansion RAM cheat region (`region_id = 1`: 7800 16 KiB SuperGame EXRAM
@@ -61,8 +62,9 @@ pub const ATARI_7800_WORK_RAM_BASE: u32 = 0x1800;
 /// Upper inclusive 6502C SALLY address of Atari 7800 4 KiB Work RAM (`$27FF`).
 pub const ATARI_7800_WORK_RAM_END: u32 = 0x27FF;
 
-/// Upper inclusive Console Work RAM address for Atari 2600 / 7800 (`region_id = 0`).
-pub const ATARI_WORK_RAM_MAX_ADDR: u32 = 0x27FF;
+/// Upper inclusive Console Work RAM address for Atari 2600 / 7800 (`region_id = 0`),
+/// covering the Atari 7800 `$2800..=$2FFF` upper-2 KiB Work RAM mirror.
+pub const ATARI_WORK_RAM_MAX_ADDR: u32 = 0x2FFF;
 
 /// Base 6502C SALLY address of Atari 7800 16 KiB SuperGame / EXRAM (`$4000..=$7FFF`).
 pub const ATARI_CART_RAM_BASE: u32 = 0x4000;
@@ -403,7 +405,7 @@ impl CheatCodeDecoder for ColecoCheatDecoder {
 /// Clean-room Atari 2600 (VCS) & Atari 7800 (ProSystem) cheat decoder supporting:
 /// - **Console Work RAM** (`region_id = 0 = ATARI_CHEAT_REGION_RAM`):
 ///   - Atari 2600 MOS 6532 RIOT 128-byte RAM (`$0080..=$00FF`, stack mirror `$0180..=$01FF`)
-///   - Atari 7800 4 KiB Work RAM (`$1800..=$27FF`, zero-page/stack mirrors `$0040..=$01FF`)
+///   - Atari 7800 4 KiB Work RAM (`$1800..=$27FF`, upper mirror `$2800..=$2FFF`, zero-page/stack mirrors `$0040..=$01FF`)
 /// - **Cartridge Expansion RAM** (`region_id = 1 = ATARI_CHEAT_REGION_CART_RAM`):
 ///   - Atari 7800 16 KiB SuperGame EXRAM (`$4000..=$7FFF`, normalized to `0x0000..=0x3FFF`)
 ///   - Atari 2600 Superchip / CBS FA / E7 / DPC+ Cart RAM (`0x0000..=0x3FFF` via `CART:`/`EXRAM:`/`1:`)
@@ -419,7 +421,7 @@ pub struct AtariCheatDecoder;
 
 impl AtariCheatDecoder {
     /// Routes a 6507 / 6502C physical bus address into `(region_id, addr)`:
-    /// - `0x0000..=0x27FF` -> `(ATARI_CHEAT_REGION_RAM, raw_addr)`
+    /// - `0x0000..=0x2FFF` -> `(ATARI_CHEAT_REGION_RAM, raw_addr)`
     /// - `0x4000..=0x7FFF` -> `(ATARI_CHEAT_REGION_CART_RAM, raw_addr - 0x4000)`
     #[inline]
     pub const fn resolve_bus_address(raw_addr: u32) -> Option<(u8, u32)> {
@@ -467,7 +469,7 @@ impl AtariCheatDecoder {
                     Ok((ATARI_CHEAT_REGION_RAM, raw_addr))
                 } else {
                     Err(CheatDecodeError::InvalidSyntax(format!(
-                        "Atari Work RAM address 0x{raw_addr:04X} out of range (0x0000..=0x27FF)"
+                        "Atari Work RAM address 0x{raw_addr:04X} out of range (0x0000..=0x2FFF)"
                     )))
                 }
             }
@@ -505,7 +507,7 @@ impl AtariCheatDecoder {
         } else if tag.eq_ignore_ascii_case("ram") {
             Self::resolve_bus_address(raw_addr).ok_or_else(|| {
                 CheatDecodeError::InvalidSyntax(format!(
-                    "Atari RAM address 0x{raw_addr:04X} out of Work RAM (0x0000..=0x27FF) and Cart EXRAM (0x4000..=0x7FFF) ranges"
+                    "Atari RAM address 0x{raw_addr:04X} out of Work RAM (0x0000..=0x2FFF) and Cart EXRAM (0x4000..=0x7FFF) ranges"
                 ))
             })
         } else {
@@ -538,7 +540,7 @@ impl CheatCodeDecoder for AtariCheatDecoder {
         let resolve_bus = |raw_addr: u32| -> Result<(u8, u32), CheatDecodeError> {
             Self::resolve_bus_address(raw_addr).ok_or_else(|| {
                 CheatDecodeError::InvalidSyntax(format!(
-                    "Atari bus address 0x{raw_addr:04X} out of Work RAM (0x0000..=0x27FF) and Cart EXRAM (0x4000..=0x7FFF) ranges (use ROM:ADDR:VAL for cartridge ROM)"
+                    "Atari bus address 0x{raw_addr:04X} out of Work RAM (0x0000..=0x2FFF) and Cart EXRAM (0x4000..=0x7FFF) ranges (use ROM:ADDR:VAL for cartridge ROM)"
                 ))
             })
         };
@@ -1247,7 +1249,16 @@ mod tests {
             AtariCheatDecoder::resolve_bus_address(0x27FF),
             Some((ATARI_CHEAT_REGION_RAM, 0x27FF))
         );
-        assert_eq!(AtariCheatDecoder::resolve_bus_address(0x2800), None);
+        // P21C-06: Atari 7800 upper Work RAM mirror `$2800..=$2FFF` is valid in Region 0.
+        assert_eq!(
+            AtariCheatDecoder::resolve_bus_address(0x2800),
+            Some((ATARI_CHEAT_REGION_RAM, 0x2800))
+        );
+        assert_eq!(
+            AtariCheatDecoder::resolve_bus_address(0x2FFF),
+            Some((ATARI_CHEAT_REGION_RAM, 0x2FFF))
+        );
+        assert_eq!(AtariCheatDecoder::resolve_bus_address(0x3000), None);
         assert_eq!(AtariCheatDecoder::resolve_bus_address(0x3FFF), None);
         assert_eq!(
             AtariCheatDecoder::resolve_bus_address(0x4000),
@@ -1362,8 +1373,59 @@ mod tests {
                 compare: Some(0xC6),
             }
         );
+        // P21C-06: Atari 7800 Work RAM mirror `$2800..=$2FFF` accepted across all syntaxes.
+        assert_eq!(
+            AtariCheatDecoder.decode("2800:42").unwrap(),
+            CheatKind::RamWrite {
+                region_id: ATARI_CHEAT_REGION_RAM,
+                addr: 0x2800,
+                value: 0x42,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            AtariCheatDecoder.decode("2FFF:AA=55").unwrap(),
+            CheatKind::RamWrite {
+                region_id: ATARI_CHEAT_REGION_RAM,
+                addr: 0x2FFF,
+                value: 0xAA,
+                width: CheatWidth::U8,
+                compare: Some(0x55),
+            }
+        );
+        assert_eq!(
+            AtariCheatDecoder.decode("281042").unwrap(),
+            CheatKind::RamWrite {
+                region_id: ATARI_CHEAT_REGION_RAM,
+                addr: 0x2810,
+                value: 0x42,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            AtariCheatDecoder.decode("RAM:2800:16:1234").unwrap(),
+            CheatKind::RamWrite {
+                region_id: ATARI_CHEAT_REGION_RAM,
+                addr: 0x2800,
+                value: 0x1234,
+                width: CheatWidth::U16,
+                compare: None,
+            }
+        );
+        assert_eq!(
+            AtariCheatDecoder.decode("0:2FFF:8:7F").unwrap(),
+            CheatKind::RamWrite {
+                region_id: ATARI_CHEAT_REGION_RAM,
+                addr: 0x2FFF,
+                value: 0x7F,
+                width: CheatWidth::U8,
+                compare: None,
+            }
+        );
 
-        // 2. CheatEngine integration across Work/RIOT RAM + Cart EXRAM (little-endian 6502).
+        // 2. CheatEngine integration across Work/RIOT RAM (incl. $2800..=$2FFF mirror) + Cart EXRAM.
         let mut engine = CheatEngine::new();
         engine
             .parse_and_add(SystemId::Atari, "2600 Lives", "8005")
@@ -1372,11 +1434,14 @@ mod tests {
             .parse_and_add(SystemId::Atari, "7800 Work", "1804:16:03E7=0002")
             .unwrap();
         engine
+            .parse_and_add(SystemId::Atari, "7800 Work Mirror", "2800:42")
+            .unwrap();
+        engine
             .parse_and_add(SystemId::Atari, "7800 EXRAM", "4020:AA")
             .unwrap();
         assert_ne!(engine.active_table_hash(), [0u8; 32]);
 
-        let mut mem = (vec![0u8; 0x2800], vec![0u8; 0x4000]);
+        let mut mem = (vec![0u8; 0x3000], vec![0u8; 0x4000]);
         mem.0[0x1804..0x1806].copy_from_slice(&2u16.to_le_bytes());
         let applied = engine.apply_frame_ram_cheats(
             &mut mem,
@@ -1405,9 +1470,10 @@ mod tests {
                 }
             },
         );
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
         assert_eq!(mem.0[0x0080], 5);
         assert_eq!(&mem.0[0x1804..0x1806], &0x03E7u16.to_le_bytes());
+        assert_eq!(mem.0[0x2800], 0x42);
         assert_eq!(mem.1[0x0020], 0xAA);
 
         // 3. Error & boundary checks.
@@ -1417,6 +1483,8 @@ mod tests {
         );
         assert!(CheatEngine::decode_for_system(SystemId::Atari, "0005").is_err());
         assert!(CheatEngine::decode_for_system(SystemId::Atari, "3000:FF").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Atari, "RAM:3000:42").is_err());
+        assert!(CheatEngine::decode_for_system(SystemId::Atari, "0:3000:8:42").is_err());
         assert!(CheatEngine::decode_for_system(SystemId::Atari, "8000:FF").is_err());
         assert!(CheatEngine::decode_for_system(SystemId::Atari, "RIOT:0200:FF").is_err());
         assert!(CheatEngine::decode_for_system(SystemId::Atari, "CART:8000:FF").is_err());

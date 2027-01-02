@@ -20,6 +20,7 @@ pub mod opcodes;
 pub use disasm::{disassemble_at, disassemble_at_variant, DisassembledInstruction};
 pub use opcodes::{
     opcode_table_for, AddressingMode, OpcodeInfo, OPCODE_TABLE, OPCODE_TABLE_65SC02,
+    OPCODE_TABLE_GTE_65SC02,
 };
 
 /// Processor status (`P`) flag bit masks (`NV-BDIZC`).
@@ -68,13 +69,22 @@ pub enum Cpu6502Variant {
     /// via [`Bus6502::halt_low`] / [`Bus6502::on_halt_cycle`], completing in-flight writes
     /// before relinquishing the bus to MARIA on the next read cycle).
     Sally6502C = 2,
-    /// WDC 65C02 / 65SC02 CMOS core (Atari Lynx Mikey): full CMOS instruction set (`BRA`,
-    /// `PHX/PHY/PLX/PLY`, `STZ`, `TRB/TSB`, `(zp)`, `INC A`/`DEC A`, `JMP (abs,X)`,
-    /// `BIT #imm`/`zp,X`/`abs,X`, `RMB0-7`/`SMB0-7`/`BBR0-7`/`BBS0-7`, `WAI`/`STP`), fixed
-    /// `JMP ($xxFF)` page boundary (+1 cycle), CMOS decimal mode (`D` cleared on reset/BRK/
-    /// IRQ/NMI, +1 cycle and valid `N`/`Z`/`V`/`C` on `ADC`/`SBC`), CMOS RMW dummy-read cycles,
-    /// exact CMOS NOP lengths/cycles, and `RDY`/`HALT` stalling both read and write cycles.
+    /// WDC 65C02 / 65SC02 CMOS core (with Rockwell/WDC extensions): full CMOS instruction set
+    /// (`BRA`, `PHX/PHY/PLX/PLY`, `STZ`, `TRB/TSB`, `(zp)`, `INC A`/`DEC A`, `JMP (abs,X)`,
+    /// `BIT #imm`/`zp,X`/`abs,X`, `RMB0-7`/`SMB0-7`/`BBR0-7`/`BBS0-7`, `WAI`/`STP`), CMOS `PC - 1`
+    /// indexed dummy reads, fixed `JMP ($xxFF)` page boundary (+1 cycle), CMOS decimal mode (`D`
+    /// cleared on reset/BRK/IRQ/NMI, +1 cycle and valid `N`/`Z`/`V`/`C` on `ADC`/`SBC`), CMOS RMW
+    /// dummy-read cycles, exact CMOS NOP lengths/cycles, and `RDY`/`HALT` stalling both read and
+    /// write cycles.
     Wdc65SC02 = 3,
+    /// GTE / CMD 65SC02 CMOS core (exact Atari Lynx Mikey silicon): all 178 core CMOS 65SC02
+    /// opcodes (`BRA`, `PHX/PHY/PLX/PLY`, `STZ`, `TRB/TSB`, `(zp)`, `INC A`/`DEC A`,
+    /// `JMP (abs,X)`, `BIT #imm`/`zp,X`/`abs,X`), WITHOUT Rockwell `RMB0-7`/`SMB0-7`/`BBR0-7`/
+    /// `BBS0-7` or WDC `WAI`/`STP` (all 34 execute as 1-byte, 1-cycle CMOS NOPs). Retains all
+    /// CMOS fixes: `PC - 1` indexed dummy reads, fixed `JMP ($xxFF)` (+1 cycle), CMOS decimal mode
+    /// (`D` cleared on reset/BRK/IRQ/NMI, +1 cycle and valid `N`/`Z`/`V`/`C`), CMOS RMW dummy
+    /// reads, and `RDY`/`HALT` stalling both read and write cycles.
+    Gte65SC02 = 4,
 }
 
 impl Cpu6502Variant {
@@ -86,13 +96,22 @@ impl Cpu6502Variant {
             1 => Some(Self::Mos6507),
             2 => Some(Self::Sally6502C),
             3 => Some(Self::Wdc65SC02),
+            4 => Some(Self::Gte65SC02),
             _ => None,
         }
     }
 
-    /// Returns `true` for CMOS 65C02/65SC02 silicon.
+    /// Returns `true` for CMOS 65C02/65SC02 silicon (`Wdc65SC02` or `Gte65SC02`).
     #[inline]
     pub const fn is_cmos(self) -> bool {
+        matches!(self, Self::Wdc65SC02 | Self::Gte65SC02)
+    }
+
+    /// Returns `true` when Rockwell zero-page bit ops (`RMB`/`SMB`/`BBR`/`BBS`) and WDC
+    /// power-control opcodes (`WAI`/`STP`) are implemented (`Wdc65SC02`); `false` on
+    /// GTE/CMD 65SC02 (`Gte65SC02`) where all 34 opcodes are 1-byte, 1-cycle NOPs.
+    #[inline]
+    pub const fn has_rockwell_wdc_extensions(self) -> bool {
         matches!(self, Self::Wdc65SC02)
     }
 
@@ -101,7 +120,7 @@ impl Cpu6502Variant {
     pub const fn default_address_mask(self) -> u16 {
         match self {
             Self::Mos6507 => 0x1FFF,
-            Self::Nmos6502 | Self::Sally6502C | Self::Wdc65SC02 => 0xFFFF,
+            Self::Nmos6502 | Self::Sally6502C | Self::Wdc65SC02 | Self::Gte65SC02 => 0xFFFF,
         }
     }
 
@@ -155,8 +174,8 @@ pub trait Bus6502 {
     ///
     /// - On NMOS variants (`Nmos6502`, `Mos6507`, `Sally6502C`), `RDY` stalls only **read**
     ///   cycles (never write cycles).
-    /// - On CMOS [`Cpu6502Variant::Wdc65SC02`], `RDY` stalls **both read and write** cycles
-    ///   per WDC 65C02 hardware.
+    /// - On CMOS [`Cpu6502Variant::Wdc65SC02`] and [`Cpu6502Variant::Gte65SC02`], `RDY` stalls
+    ///   **both read and write** cycles per 65C02/65SC02 hardware.
     ///
     /// Default `false`: compiles completely away via static dispatch when unused.
     #[inline]
@@ -170,8 +189,9 @@ pub trait Bus6502 {
     /// - On [`Cpu6502Variant::Sally6502C`], `HALT` completes any in-flight write cycle(s) and
     ///   relinquishes the bus on the next read cycle, invoking [`Bus6502::on_halt_cycle`]
     ///   alongside [`Bus6502::on_cycle`] for each yielded DMA cycle.
-    /// - On [`Cpu6502Variant::Wdc65SC02`], `HALT` stalls both read and write cycles, invoking
-    ///   [`Bus6502::on_halt_cycle`] alongside [`Bus6502::on_cycle`] for each yielded DMA cycle.
+    /// - On [`Cpu6502Variant::Wdc65SC02`] and [`Cpu6502Variant::Gte65SC02`], `HALT` stalls both
+    ///   read and write cycles, invoking [`Bus6502::on_halt_cycle`] alongside
+    ///   [`Bus6502::on_cycle`] for each yielded DMA cycle.
     /// - Ignored on [`Cpu6502Variant::Nmos6502`] and [`Cpu6502Variant::Mos6507`].
     ///
     /// Default `false`: compiles completely away via static dispatch when unused.
@@ -311,12 +331,26 @@ impl Cpu6502Config {
         }
     }
 
-    /// Configuration for the Atari Lynx Mikey WDC 65SC02 CMOS core (full 65C02/65SC02 ISA,
-    /// CMOS decimal mode & `JMP ($xxFF)` fixes, `WAI`/`STP`, and `RDY`/`HALT` read+write stalls).
+    /// Configuration for the WDC 65SC02 / W65C02S CMOS core (full 65C02/65SC02 ISA including
+    /// Rockwell bit ops & `WAI`/`STP`, CMOS `PC - 1` dummy reads, CMOS decimal mode & `JMP ($xxFF)`
+    /// fixes, and `RDY`/`HALT` read+write stalls).
     pub const fn wdc_65sc02() -> Self {
         Self {
             decimal_mode: true,
             variant: Cpu6502Variant::Wdc65SC02,
+            address_mask: 0xFFFF,
+            interrupts_enabled: true,
+        }
+    }
+
+    /// Configuration for the GTE / CMD 65SC02 CMOS core (exact Atari Lynx Mikey silicon: core
+    /// 178-opcode CMOS 65SC02 ISA where `RMB`/`SMB`/`BBR`/`BBS`/`WAI`/`STP` are 1-byte 1-cycle
+    /// NOPs, CMOS `PC - 1` dummy reads, CMOS decimal mode & `JMP ($xxFF)` fixes, and `RDY`/`HALT`
+    /// read+write stalls).
+    pub const fn gte_65sc02() -> Self {
+        Self {
+            decimal_mode: true,
+            variant: Cpu6502Variant::Gte65SC02,
             address_mask: 0xFFFF,
             interrupts_enabled: true,
         }
@@ -471,9 +505,15 @@ impl Cpu6502 {
         Self::new(Cpu6502Config::sally_6502c())
     }
 
-    /// Construct an Atari Lynx Mikey WDC 65SC02 CMOS CPU.
+    /// Construct a WDC 65SC02 / W65C02S CMOS CPU (with Rockwell bit ops and `WAI`/`STP`).
     pub const fn new_65sc02() -> Self {
         Self::new(Cpu6502Config::wdc_65sc02())
+    }
+
+    /// Construct a GTE / CMD 65SC02 CMOS CPU (exact Atari Lynx Mikey silicon without Rockwell
+    /// `RMB`/`SMB`/`BBR`/`BBS` or WDC `WAI`/`STP`).
+    pub const fn new_gte_65sc02() -> Self {
+        Self::new(Cpu6502Config::gte_65sc02())
     }
 
     /// Active silicon variant for this CPU instance.
@@ -629,12 +669,22 @@ impl Cpu6502 {
     }
 
     /// Charge `count` bus-stolen DMA stall cycles (e.g., Atari 7800 MARIA DMA or Atari Lynx
-    /// Suzy blitter bursts accounted at an instruction boundary), advancing `self.cycles` and
-    /// ticking [`Bus6502::on_cycle`] once per stolen cycle.
+    /// Suzy blitter bursts accounted at an instruction boundary), advancing `self.cycles`,
+    /// ticking [`Bus6502::on_cycle`], and polling bus interrupt lines (`poll_nmi_line` /
+    /// `poll_irq_line`) once per stolen cycle so edges asserted during DMA are never lost.
     #[inline]
     pub fn stall_cycles<B: Bus6502>(&mut self, bus: &mut B, count: u32) {
+        let mut cyc = exec::StepCtx::default();
         for _ in 0..count {
             bus.on_cycle();
+            self.sample_bus_interrupts(bus, &mut cyc, false);
+        }
+        if cyc.saw_irq_poll {
+            self.irq_pending_next = cyc.curr_irq_take;
+            self.delayed_irq_i = None;
+        }
+        if cyc.saw_nmi_poll {
+            self.nmi_pending_next = cyc.curr_nmi_take;
         }
         self.cycles = self.cycles.wrapping_add(u64::from(count));
     }

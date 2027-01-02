@@ -161,7 +161,9 @@ impl Psg {
         Self {
             variant,
             addr_latch: 0,
-            regs: [0, 0, 0, 0, 0, 0, 0, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0],
+            // Real GI AY-3-8910 / YM2149 /RESET clears all 16 registers (R0..=R15) to 0x00;
+            // channels remain silent because R8..=R10 amplitude registers reset to 0x00.
+            regs: [0; 16],
             prescaler: 0,
             tone_counter: [0; 3],
             tone_output: [false; 3],

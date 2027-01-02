@@ -242,3 +242,66 @@ fn register_masking_and_envelope_driven_channel_output() {
     psg.step_cycles(31 * 16);
     assert!((psg.channel_outputs()[0] - VOLUME_LUT_32[31]).abs() < 1e-6);
 }
+
+#[test]
+fn reset_clears_all_registers_including_r7_to_zero() {
+    // COL-14: Real GI AY-3-8910 / YM2149 /RESET clears all 16 registers (R0..=R15) to 0x00,
+    // including mixer register R7 (channels remain silent because R8..=R10 are 0x00).
+    for variant in [
+        PsgVariant::Ay38910,
+        PsgVariant::Ym2149,
+        PsgVariant::Sunsoft5B,
+    ] {
+        let mut psg = Psg::new(variant);
+
+        // Power-on state: all R0..=R15 register latches are 0x00, R0..=R13 read back 0x00,
+        // R14/R15 read 0xFF (input mode since R7 bits 6..7 == 0), and audio output is silent.
+        for r in 0..16 {
+            assert_eq!(
+                psg.register(r),
+                0x00,
+                "variant {variant:?} power-on R{r} must be 0x00"
+            );
+        }
+        for r in 0u8..=13 {
+            psg.write_address(r);
+            assert_eq!(
+                psg.read_data(),
+                0x00,
+                "variant {variant:?} power-on readback R{r} must be 0x00"
+            );
+        }
+        psg.write_address(14);
+        assert_eq!(psg.read_data(), 0xFF);
+        psg.write_address(15);
+        assert_eq!(psg.read_data(), 0xFF);
+        assert_eq!(psg.channel_outputs(), [0.0, 0.0, 0.0]);
+        assert_eq!(psg.sample_i16(), 0);
+
+        // Dirty all registers including R7 = 0xFF and max channel volumes, step, then reset.
+        for r in 0u8..16 {
+            psg.write_register(r, 0xFF);
+        }
+        psg.step_cycles(128);
+        assert_eq!(psg.register(7), 0xFF);
+
+        psg.reset();
+        for r in 0..16 {
+            assert_eq!(
+                psg.register(r),
+                0x00,
+                "variant {variant:?} post-reset R{r} must be 0x00"
+            );
+        }
+        for r in 0u8..=13 {
+            psg.write_address(r);
+            assert_eq!(
+                psg.read_data(),
+                0x00,
+                "variant {variant:?} post-reset readback R{r} must be 0x00"
+            );
+        }
+        assert_eq!(psg.channel_outputs(), [0.0, 0.0, 0.0]);
+        assert_eq!(psg.sample_i16(), 0);
+    }
+}

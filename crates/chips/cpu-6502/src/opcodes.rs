@@ -109,6 +109,7 @@ use AddressingMode::{
 pub const fn opcode_table_for(variant: Cpu6502Variant) -> &'static [OpcodeInfo; 256] {
     match variant {
         Cpu6502Variant::Wdc65SC02 => &OPCODE_TABLE_65SC02,
+        Cpu6502Variant::Gte65SC02 => &OPCODE_TABLE_GTE_65SC02,
         Cpu6502Variant::Nmos6502 | Cpu6502Variant::Mos6507 | Cpu6502Variant::Sally6502C => {
             &OPCODE_TABLE
         }
@@ -669,3 +670,23 @@ pub const OPCODE_TABLE_65SC02: [OpcodeInfo; 256] = [
     op("INC", AbsX, 7),
     op("BBS7", ZpRel, 5),
 ];
+
+const fn build_gte_65sc02_table() -> [OpcodeInfo; 256] {
+    let mut table = OPCODE_TABLE_65SC02;
+    let mut op_idx = 0usize;
+    while op_idx < 256 {
+        let lo = op_idx & 0x0F;
+        if lo == 0x07 || lo == 0x0F || op_idx == 0xCB || op_idx == 0xDB {
+            table[op_idx] = ill("NOP", Imp, 1);
+        }
+        op_idx += 1;
+    }
+    table
+}
+
+/// Complete 256-entry GTE / CMD 65SC02 CMOS opcode metadata table (exact Atari Lynx Mikey silicon).
+///
+/// Contains all 178 documented GTE/CMD 65SC02 opcodes (`official: true`) and all 78 defined CMOS
+/// NOPs (`official: false`), treating Rockwell `RMB0-7`/`SMB0-7`/`BBR0-7`/`BBS0-7` and WDC
+/// `WAI`/`STP` as 1-byte, 1-cycle NOPs.
+pub const OPCODE_TABLE_GTE_65SC02: [OpcodeInfo; 256] = build_gte_65sc02_table();
