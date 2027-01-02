@@ -9,7 +9,7 @@ authors.workspace = true
 description = "Local Native Server transport (LocalServerProtocol v1, loopback WebSocket/HTTP server, defense-in-depth security, adaptive video encoder, and session orchestration) for wasmulator."
 
 [features]
-default = ["all-systems"]
+default = ["all-systems", "native-jit"]
 native-jit = ["wasmulator-native-engine/native-jit"]
 sys-nes = ["wasmulator-native-engine/sys-nes"]
 sys-msx = ["wasmulator-native-engine/sys-msx"]
@@ -34,6 +34,9 @@ sys-cps = ["wasmulator-native-engine/sys-cps"]
 sys-ws = ["wasmulator-native-engine/sys-ws"]
 sys-ngp = ["wasmulator-native-engine/sys-ngp"]
 sys-vb = ["wasmulator-native-engine/sys-vb"]
+sys-dos = ["wasmulator-native-engine/sys-dos"]
+sys-fmtowns = ["wasmulator-native-engine/sys-fmtowns"]
+sys-mcd = ["wasmulator-native-engine/sys-mcd"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -58,6 +61,9 @@ all-systems = [
     "sys-ws",
     "sys-ngp",
     "sys-vb",
+    "sys-dos",
+    "sys-fmtowns",
+    "sys-mcd",
     "wasmulator-native-engine/all-systems",
 ]
 

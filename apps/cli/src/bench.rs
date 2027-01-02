@@ -54,10 +54,11 @@ use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
 use crate::factory::{
-    cps_media_slots, dc_media_slots, flush_x68k_persistent_save, md_media_slots,
-    mount_launch_assets, n64_media_slots, neogeo_media_slots, ngp_media_slots, psp_media_slots,
-    psx_media_slots, saturn_media_slots, sega32x_media_slots, sms_media_slots, vb_media_slots,
-    ws_media_slots, MachineFactory, MachineLaunchConfig,
+    cps_media_slots, dc_media_slots, dos_media_slots, flush_dos_persistent_media,
+    flush_fmtowns_persistent_media, flush_x68k_persistent_save, fmtowns_media_slots,
+    mcd_media_slots, md_media_slots, mount_launch_assets, n64_media_slots, neogeo_media_slots,
+    ngp_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
+    sms_media_slots, vb_media_slots, ws_media_slots, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
@@ -96,8 +97,8 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 /// Resolves whether `wasmulator bench` enables Stage 2B Cranelift native JIT for `system`.
 ///
 /// Honors explicit `--no-native-jit` override to benchmark Stage 1 IR across all JIT-capable
-/// systems (PSP, N64, Dreamcast, Saturn, and 32X) while preserving default auto-enable behavior
-/// when neither `--no-native-jit` nor a `--*-wasm-jit` override is specified.
+/// systems (PSP, N64, Dreamcast, Saturn, 32X, DOS, and FM Towns) while preserving default
+/// auto-enable behavior when neither `--no-native-jit` nor a `--*-wasm-jit` override is specified.
 pub(crate) fn resolve_bench_native_jit(system: SystemId, args: &BenchArgs) -> bool {
     if args.no_native_jit {
         return false;
@@ -117,6 +118,14 @@ pub(crate) fn resolve_bench_native_jit(system: SystemId, args: &BenchArgs) -> bo
             && wasmulator_native_engine::native_jit_supported())
         || (system == SystemId::Sega32x
             && !args.sega32x_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+        || (system == SystemId::Dos
+            && !args.dos_wasm_jit
+            && cfg!(feature = "native-jit")
+            && wasmulator_native_engine::native_jit_supported())
+        || (system == SystemId::FmTowns
+            && !args.fmtowns_wasm_jit
             && cfg!(feature = "native-jit")
             && wasmulator_native_engine::native_jit_supported())
 }
@@ -165,19 +174,23 @@ pub fn execute_bench(
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
-        if !matches!(system, SystemId::X68k | SystemId::Pc98) {
+        let hdd_slot = match system {
+            SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
+            SystemId::FmTowns => 3,
+            _ => {
+                return Err(CliError::InvalidArgument(format!(
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    hdd.display()
+                )));
+            }
+        };
+        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
             return Err(CliError::InvalidArgument(format!(
-                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
                 hdd.display()
             )));
         }
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((2, hdd.clone()));
+        extra_media_slots.push((hdd_slot, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -330,7 +343,34 @@ pub fn execute_bench(
         vb_eye_select: args.vb_eye_select.clone(),
         vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
         vb_parallax_scale: args.vb_parallax_scale,
-        writable_file_backing: system != SystemId::Pc98,
+        dos_ram_mb: args.dos_ram_mb,
+        dos_cga_composite: resolve_bool_override(args.dos_cga_composite, args.no_dos_cga_composite),
+        dos_wasm_jit: args.dos_wasm_jit,
+        dos_save_path: if system == SystemId::Dos {
+            args.save.clone()
+        } else {
+            None
+        },
+        fmtowns_ram_mb: args.fmtowns_ram_mb,
+        fmtowns_scanlines: args.fmtowns_scanlines.clone(),
+        fmtowns_wasm_jit: args.fmtowns_wasm_jit,
+        fmtowns_save_path: if system == SystemId::FmTowns {
+            args.save.clone()
+        } else {
+            None
+        },
+        mcd_pad_mode: args.mcd_pad_mode.clone(),
+        mcd_deinterlace: args.mcd_deinterlace.clone(),
+        mcd_composite_blend: resolve_bool_override(
+            args.mcd_composite_blend,
+            args.no_mcd_composite_blend,
+        ),
+        mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        smoke_case: None,
+        writable_file_backing: !matches!(
+            system,
+            SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns
+        ),
     };
     let mut machine = factory.create(&config)?;
 
@@ -693,6 +733,39 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == vb_media_slots::CART)
         {
             String::from("vb-synthetic-smoke.vb")
+        } else if system == SystemId::Dos
+            && config.media_path.is_none()
+            && !config.extra_media_slots.iter().any(|&(slot, _)| {
+                matches!(
+                    slot,
+                    dos_media_slots::FDD_A
+                        | dos_media_slots::HDD_C
+                        | dos_media_slots::CDROM
+                        | dos_media_slots::EXEC
+                )
+            })
+        {
+            String::from("dos-synthetic-smoke.com")
+        } else if system == SystemId::FmTowns
+            && config.media_path.is_none()
+            && !config.extra_media_slots.iter().any(|&(slot, _)| {
+                matches!(
+                    slot,
+                    fmtowns_media_slots::CDROM
+                        | fmtowns_media_slots::FDD0
+                        | fmtowns_media_slots::HDD0
+                )
+            })
+        {
+            String::from("fmtowns-synthetic-smoke.iso")
+        } else if system == SystemId::Mcd
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == mcd_media_slots::DISC)
+        {
+            String::from("mcd-synthetic-smoke.cue")
         } else {
             config.media_display_label()
         }
@@ -700,6 +773,8 @@ pub fn execute_bench(
 
     let report = bench_machine(&mut *machine, &media_label, args.frames, args.warmup)?;
     flush_x68k_persistent_save(&mut *machine, &config)?;
+    flush_dos_persistent_media(&mut *machine, &config)?;
+    flush_fmtowns_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
 
     if let Some(json_path) = &args.json_out {
@@ -814,7 +889,10 @@ mod tests {
         feature = "sys-cps",
         feature = "sys-ws",
         feature = "sys-ngp",
-        feature = "sys-vb"
+        feature = "sys-vb",
+        feature = "sys-dos",
+        feature = "sys-fmtowns",
+        feature = "sys-mcd"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1206,6 +1284,8 @@ mod tests {
             SystemId::Dc,
             SystemId::Saturn,
             SystemId::Sega32x,
+            SystemId::Dos,
+            SystemId::FmTowns,
         ];
         let no_jit_args = BenchArgs {
             no_native_jit: true,
@@ -1237,6 +1317,8 @@ mod tests {
             SystemId::Dc,
             SystemId::Saturn,
             SystemId::Sega32x,
+            SystemId::Dos,
+            SystemId::FmTowns,
         ] {
             assert_eq!(resolve_bench_native_jit(sys, &default_args), expected_auto);
         }
@@ -1380,6 +1462,72 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "vb");
         assert_eq!(report.media, "vb-synthetic-smoke.vb");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-dos")]
+    #[test]
+    fn execute_bench_dos_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("dos")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "dos");
+        assert_eq!(report.media, "dos-synthetic-smoke.com");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn execute_bench_fmtowns_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("fmtowns")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "fmtowns");
+        assert_eq!(report.media, "fmtowns-synthetic-smoke.iso");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn execute_bench_mcd_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("mcd")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "mcd");
+        assert_eq!(report.media, "mcd-synthetic-smoke.cue");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

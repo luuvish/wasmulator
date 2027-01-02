@@ -115,6 +115,9 @@ const EXPECTED_SYSTEMS_SUBSET = [
   "ws",
   "ngp",
   "vb",
+  "dos",
+  "fmtowns",
+  "mcd",
 ];
 
 function encodeEnvelope(msgType, flags, channel, payloadBuf) {
@@ -998,6 +1001,18 @@ async function runFullServerConformance({
     vbAnaglyphRgbaSha256: "",
     vbSbsDimensions: null,
     vbSbsRgbaSha256: "",
+    dos386Dimensions: null,
+    dos386RgbaSha256: "",
+    dosXtCompDimensions: null,
+    dosXtCompRgbaSha256: "",
+    fmtowns33Dimensions: null,
+    fmtowns33RgbaSha256: "",
+    fmtowns16ScanDimensions: null,
+    fmtowns16ScanRgbaSha256: "",
+    mcdUsDimensions: null,
+    mcdUsRgbaSha256: "",
+    mcdEuPalDimensions: null,
+    mcdEuPalRgbaSha256: "",
   };
 
   // =========================================================================
@@ -1992,6 +2007,247 @@ async function runFullServerConformance({
       .update(vbSbsFb.rgba)
       .digest("hex");
 
+    // =======================================================================
+    // 13. IBM PC / MS-DOS Live Emulation (Pc386Dx -> PcXt8086 CGA Composite)
+    // =======================================================================
+    const loadDos = await callControl("load_system", {
+      system: "dos",
+      syntheticSmoke: true,
+      dosProfile: "pc386dx",
+      dosRamMb: 16,
+      dosCgaComposite: false,
+      useWasmJit: false,
+    });
+    assert.equal(loadDos.ok, true, `DOS load_system failed: ${loadDos.error}`);
+    assert.equal(loadDos.result.system, "dos");
+
+    let dos386Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(33 + i, (33 + i) * 14268));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "DOS initial frame must be keyframe");
+      }
+      dos386Fb = tierA.apply(vMsg.payload);
+      assert.ok(dos386Fb.width >= 320 && dos386Fb.height >= 200);
+      assert.equal(dos386Fb.rgba.length, dos386Fb.width * dos386Fb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.dos386Dimensions = `${dos386Fb.width}x${dos386Fb.height}`;
+    summary.dos386RgbaSha256 = crypto
+      .createHash("sha256")
+      .update(dos386Fb.rgba)
+      .digest("hex");
+
+    const dosDbg = await callControl("debug_rpc", { method: "status" });
+    assert.equal(dosDbg.ok, true, `DOS debug_rpc failed: ${dosDbg.error}`);
+    assert.equal(dosDbg.result.cpuCount, 1);
+
+    const dosXtResp = await callControl("set_config", {
+      dosProfile: "pcxt8086",
+      dosRamMb: 1,
+      dosCgaComposite: true,
+      useWasmJit: false,
+    });
+    assert.equal(dosXtResp.ok, true, `DOS set_config failed: ${dosXtResp.error}`);
+    assert.equal(dosXtResp.result.dosConfig.profile, "pcxt8086");
+    assert.equal(dosXtResp.result.dosConfig.ramMb, 1);
+    assert.equal(dosXtResp.result.dosConfig.cgaComposite, true);
+    assert.equal(dosXtResp.result.dosConfig.useWasmJit, false);
+
+    let dosXtFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(35 + i, (35 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "DOS profile switch must emit keyframe");
+      }
+      dosXtFb = tierA.apply(vMsg.payload);
+      assert.equal(dosXtFb.rgba.length, dosXtFb.width * dosXtFb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.dosXtCompDimensions = `${dosXtFb.width}x${dosXtFb.height}`;
+    summary.dosXtCompRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(dosXtFb.rgba)
+      .digest("hex");
+
+    // =======================================================================
+    // 14. Fujitsu FM Towns Live Emulation (FmTowns33 -> FmTowns16 15kHz)
+    // =======================================================================
+    const loadFmtowns = await callControl("load_system", {
+      system: "fmtowns",
+      syntheticSmoke: true,
+      fmtownsProfile: "fmtowns33",
+      fmtownsRamMb: 16,
+      fmtownsScanlineMode: "off",
+      useWasmJit: false,
+    });
+    assert.equal(loadFmtowns.ok, true, `FM Towns load_system failed: ${loadFmtowns.error}`);
+    assert.equal(loadFmtowns.result.system, "fmtowns");
+
+    let ft33Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(37 + i, (37 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "FM Towns initial frame must be keyframe");
+      }
+      ft33Fb = tierA.apply(vMsg.payload);
+      assert.ok(ft33Fb.width >= 256 && ft33Fb.height >= 200);
+      assert.equal(ft33Fb.rgba.length, ft33Fb.width * ft33Fb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.fmtowns33Dimensions = `${ft33Fb.width}x${ft33Fb.height}`;
+    summary.fmtowns33RgbaSha256 = crypto
+      .createHash("sha256")
+      .update(ft33Fb.rgba)
+      .digest("hex");
+
+    const ftDbg = await callControl("debug_rpc", { method: "status" });
+    assert.equal(ftDbg.ok, true, `FM Towns debug_rpc failed: ${ftDbg.error}`);
+    assert.equal(ftDbg.result.cpuCount, 1);
+
+    const ft16Resp = await callControl("set_config", {
+      fmtownsProfile: "fmtowns16",
+      fmtownsRamMb: 4,
+      fmtownsScanlineMode: "15khz",
+      useWasmJit: false,
+    });
+    assert.equal(ft16Resp.ok, true, `FM Towns set_config failed: ${ft16Resp.error}`);
+    assert.equal(ft16Resp.result.fmtownsConfig.profile, "fmtowns16");
+    assert.equal(ft16Resp.result.fmtownsConfig.ramMb, 4);
+    assert.equal(ft16Resp.result.fmtownsConfig.scanlineMode, "15khz");
+    assert.equal(ft16Resp.result.fmtownsConfig.useWasmJit, false);
+
+    let ft16Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(39 + i, (39 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "FM Towns profile switch must emit keyframe");
+      }
+      ft16Fb = tierA.apply(vMsg.payload);
+      assert.equal(ft16Fb.rgba.length, ft16Fb.width * ft16Fb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.fmtowns16ScanDimensions = `${ft16Fb.width}x${ft16Fb.height}`;
+    summary.fmtowns16ScanRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(ft16Fb.rgba)
+      .digest("hex");
+
+    // =======================================================================
+    // 15. Sega Mega-CD / Sega CD Live Emulation (US NTSC 6-btn -> EU PAL Bob)
+    // =======================================================================
+    const loadMcd = await callControl("load_system", {
+      system: "mcd",
+      syntheticSmoke: true,
+      mcdRegion: "us",
+      mcdPadMode: "6button",
+      mcdDeinterlace: "weave",
+      mcdCompositeBlend: false,
+      mcdBramCartEnabled: true,
+    });
+    assert.equal(loadMcd.ok, true, `MCD load_system failed: ${loadMcd.error}`);
+    assert.equal(loadMcd.result.system, "mcd");
+
+    let mcdUsFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(41 + i, (41 + i) * 16688));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "MCD initial frame must be keyframe");
+      }
+      mcdUsFb = tierA.apply(vMsg.payload);
+      assert.ok(mcdUsFb.width >= 256 && mcdUsFb.height >= 224);
+      assert.equal(mcdUsFb.rgba.length, mcdUsFb.width * mcdUsFb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.mcdUsDimensions = `${mcdUsFb.width}x${mcdUsFb.height}`;
+    summary.mcdUsRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(mcdUsFb.rgba)
+      .digest("hex");
+
+    const mcdDbg = await callControl("debug_rpc", { method: "status" });
+    assert.equal(mcdDbg.ok, true, `MCD debug_rpc failed: ${mcdDbg.error}`);
+    assert.equal(mcdDbg.result.cpuCount, 3);
+
+    const mcdEuResp = await callControl("set_config", {
+      mcdRegion: "eu",
+      mcdPadMode: "3button",
+      mcdDeinterlace: "bob",
+      mcdCompositeBlend: true,
+      mcdBramCartEnabled: false,
+    });
+    assert.equal(mcdEuResp.ok, true, `MCD set_config failed: ${mcdEuResp.error}`);
+    assert.equal(mcdEuResp.result.mcdConfig.region, "eu");
+    assert.equal(mcdEuResp.result.mcdConfig.effectiveRegion, "eu");
+    assert.equal(mcdEuResp.result.mcdConfig.padMode, "3button");
+    assert.equal(mcdEuResp.result.mcdConfig.deinterlace, "bob");
+    assert.equal(mcdEuResp.result.mcdConfig.compositeBlend, true);
+    assert.equal(mcdEuResp.result.mcdConfig.bramCartEnabled, false);
+
+    let mcdEuFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(43 + i, (43 + i) * 20120));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "MCD region switch must emit keyframe");
+      }
+      mcdEuFb = tierA.apply(vMsg.payload);
+      assert.equal(mcdEuFb.rgba.length, mcdEuFb.width * mcdEuFb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.mcdEuPalDimensions = `${mcdEuFb.width}x${mcdEuFb.height}`;
+    summary.mcdEuPalRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(mcdEuFb.rgba)
+      .digest("hex");
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -2015,7 +2271,7 @@ describe("@wasmulator/server native API & CLI flag parser", () => {
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
 
     const systems = availableSystems();
-    assert.equal(systems.length, 23);
+    assert.equal(systems.length, 26);
     for (const s of EXPECTED_SYSTEMS_SUBSET) {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }
@@ -2363,6 +2619,48 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.vbSbsRgbaSha256,
           napiSummary.vbSbsRgbaSha256,
           "VB 768x224 SBS 3D RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.dos386Dimensions);
+        assert.equal(rustSummary.dos386Dimensions, napiSummary.dos386Dimensions);
+        assert.equal(
+          rustSummary.dos386RgbaSha256,
+          napiSummary.dos386RgbaSha256,
+          "DOS 386DX RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.dosXtCompDimensions);
+        assert.equal(rustSummary.dosXtCompDimensions, napiSummary.dosXtCompDimensions);
+        assert.equal(
+          rustSummary.dosXtCompRgbaSha256,
+          napiSummary.dosXtCompRgbaSha256,
+          "DOS XT CGA composite RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.fmtowns33Dimensions);
+        assert.equal(rustSummary.fmtowns33Dimensions, napiSummary.fmtowns33Dimensions);
+        assert.equal(
+          rustSummary.fmtowns33RgbaSha256,
+          napiSummary.fmtowns33RgbaSha256,
+          "FM Towns 33 MHz RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.fmtowns16ScanDimensions);
+        assert.equal(rustSummary.fmtowns16ScanDimensions, napiSummary.fmtowns16ScanDimensions);
+        assert.equal(
+          rustSummary.fmtowns16ScanRgbaSha256,
+          napiSummary.fmtowns16ScanRgbaSha256,
+          "FM Towns 16 MHz 15kHz scanlines RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.mcdUsDimensions);
+        assert.equal(rustSummary.mcdUsDimensions, napiSummary.mcdUsDimensions);
+        assert.equal(
+          rustSummary.mcdUsRgbaSha256,
+          napiSummary.mcdUsRgbaSha256,
+          "Mega-CD US NTSC RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.mcdEuPalDimensions);
+        assert.equal(rustSummary.mcdEuPalDimensions, napiSummary.mcdEuPalDimensions);
+        assert.equal(
+          rustSummary.mcdEuPalRgbaSha256,
+          napiSummary.mcdEuPalRgbaSha256,
+          "Mega-CD EU PAL Bob RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

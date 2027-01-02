@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! Shared 23-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 26-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
 
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
-    BlockStorage, Machine, MemoryBlockStorage, OwnedFramebuffer, SystemDescriptor, SystemId,
+    BlockStorage, DebugInspector, Machine, MemoryBlockStorage, OwnedFramebuffer, SystemDescriptor,
+    SystemId,
 };
 
 #[cfg(feature = "sys-32x")]
@@ -18,10 +19,18 @@ use wasmulator_32x::{
 use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
 #[cfg(feature = "sys-dc")]
 use wasmulator_dc::{DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions};
+#[cfg(feature = "sys-dos")]
+use wasmulator_dos::{DosConfig, DosMachine, DosProfile};
+#[cfg(feature = "sys-fmtowns")]
+use wasmulator_fmtowns::{FmTownsConfig, FmTownsMachine, FmTownsProfile, FmTownsScanlineMode};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-mcd")]
+use wasmulator_mcd::{
+    parse_mcd_pad_mode, McdConfig, McdDeinterlaceMode, McdMachine, McdRegion, McdVideoOptions,
+};
 #[cfg(feature = "sys-md")]
 use wasmulator_md::{MdConfig, MdMachine};
 #[cfg(feature = "sys-msx")]
@@ -1677,9 +1686,643 @@ pub fn apply_vb_runtime_config(
     Ok(None)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::Dos` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DosRuntimeConfigUpdate {
+    pub profile: Option<String>,
+    pub ram_mb: Option<u8>,
+    pub cga_composite: Option<bool>,
+    pub use_wasm_jit: Option<bool>,
+}
+
+impl DosRuntimeConfigUpdate {
+    /// Returns `true` when no MS-DOS runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.ram_mb.is_none()
+            && self.cga_composite.is_none()
+            && self.use_wasm_jit.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Dos` runtime configuration returned by
+/// [`apply_dos_runtime_config`] and [`inspect_dos_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DosRuntimeConfigSnapshot {
+    pub profile: String,
+    pub ram_mb: u8,
+    pub cga_composite: bool,
+    pub use_wasm_jit: bool,
+    pub native_jit_enabled: bool,
+    pub recommended_rewind_stride: u8,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-dos")]
+fn snapshot_dos_machine(dos: &DosMachine, clear_rewind: bool) -> DosRuntimeConfigSnapshot {
+    let cfg = dos.config();
+    DosRuntimeConfigSnapshot {
+        profile: String::from(cfg.profile.slug()),
+        ram_mb: cfg.ram_mb,
+        cga_composite: cfg.cga_composite,
+        use_wasm_jit: cfg.use_wasm_jit,
+        native_jit_enabled: dos.native_jit_enabled(),
+        recommended_rewind_stride: cfg.recommended_rewind_stride(),
+        clear_rewind,
+    }
+}
+
+/// Inspects the active IBM PC / MS-DOS runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_dos_runtime_config(machine: &dyn NativeMachine) -> Option<DosRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        return Some(snapshot_dos_machine(dos, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`DosRuntimeConfigUpdate`] to a live [`DosMachine`].
+pub fn apply_dos_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &DosRuntimeConfigUpdate,
+) -> Result<Option<DosRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        let parsed_profile = match update.profile.as_deref() {
+            None => None,
+            Some(raw) => Some(DosProfile::from_slug(raw).ok_or_else(|| {
+                NativeEngineError::Config(format!(
+                    "unknown DOS profile '{raw}' (expected 'pcxt8086', 'pcat286', or 'pc386dx')"
+                ))
+            })?),
+        };
+        if let Some(ram) = update.ram_mb {
+            if ram == 0 || ram > wasmulator_dos::DOS_RAM_MAX_MB {
+                return Err(NativeEngineError::Config(format!(
+                    "invalid DOS RAM size '{ram}' MiB (expected 1..={})",
+                    wasmulator_dos::DOS_RAM_MAX_MB
+                )));
+            }
+        }
+
+        let prev = dos.config();
+        let next_profile = parsed_profile.unwrap_or(prev.profile);
+        let next_ram = next_profile.clamp_ram_mb(update.ram_mb.unwrap_or(prev.ram_mb));
+        let next_wasm_jit = update.use_wasm_jit.unwrap_or(prev.use_wasm_jit);
+        let next = DosConfig {
+            profile: next_profile,
+            ram_mb: next_ram,
+            cga_composite: update.cga_composite.unwrap_or(prev.cga_composite),
+            use_wasm_jit: next_wasm_jit,
+        };
+        if next_wasm_jit {
+            dos.set_native_jit_enabled(false);
+        }
+        let clear_rewind = dos.set_config(next);
+        return Ok(Some(snapshot_dos_machine(dos, clear_rewind)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO `"dos-bios"` / `"dos-vgabios"` on a live [`DosMachine`].
+pub fn clear_dos_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        dos.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Imports sparse `WCOV` Copy-on-Write HDD overlay bytes into a live [`DosMachine`] (`HDD_C`).
+pub fn import_dos_cow_overlay(
+    machine: &mut dyn NativeMachine,
+    slot_id: u8,
+    overlay_bytes: &[u8],
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        dos.import_cow_overlay(slot_id, overlay_bytes)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id, overlay_bytes);
+    Ok(false)
+}
+
+/// Exports sparse `WCOV` Copy-on-Write HDD overlay bytes from a live [`DosMachine`] (`HDD_C`).
+#[must_use]
+pub fn export_dos_cow_overlay(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        return Some(dos.export_cow_overlay(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Exports writable media bytes (FDD A/B or HDD_C CoW overlay) from a live [`DosMachine`].
+#[must_use]
+pub fn export_dos_media_bytes(machine: &mut dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        return Some(dos.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether a DOS media slot (`0=FDD_A`, `1=FDD_B`, `2=HDD_C`) has unflushed writes.
+#[must_use]
+pub fn dos_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        return dos.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Returns locked JSON CoW telemetry (`#12`) from a live [`DosMachine`].
+#[must_use]
+pub fn dos_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        return Some(dos.cow_stats_json());
+    }
+    let _ = machine;
+    None
+}
+
+/// Runtime configuration patch applied to a live `SystemId::FmTowns` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FmTownsRuntimeConfigUpdate {
+    pub profile: Option<String>,
+    pub ram_mb: Option<u8>,
+    pub scanline_mode: Option<String>,
+    pub use_wasm_jit: Option<bool>,
+}
+
+impl FmTownsRuntimeConfigUpdate {
+    /// Returns `true` when no FM Towns runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.ram_mb.is_none()
+            && self.scanline_mode.is_none()
+            && self.use_wasm_jit.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::FmTowns` runtime configuration returned by
+/// [`apply_fmtowns_runtime_config`] and [`inspect_fmtowns_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FmTownsRuntimeConfigSnapshot {
+    pub profile: String,
+    pub ram_mb: u8,
+    pub scanline_mode: String,
+    pub use_wasm_jit: bool,
+    pub native_jit_enabled: bool,
+    pub recommended_rewind_stride: u8,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-fmtowns")]
+fn parse_fmtowns_scanline_strict(raw: &str) -> Result<FmTownsScanlineMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" => Ok(FmTownsScanlineMode::Off),
+        "15khz" | "15k" => Ok(FmTownsScanlineMode::Khz15),
+        "31khz" | "31k" => Ok(FmTownsScanlineMode::Khz31),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown FM Towns scanline mode '{raw}' (expected 'off', '15khz', or '31khz')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-fmtowns")]
+fn snapshot_fmtowns_machine(
+    ft: &FmTownsMachine,
+    clear_rewind: bool,
+) -> FmTownsRuntimeConfigSnapshot {
+    let cfg = ft.config();
+    #[cfg(feature = "native-jit")]
+    let native_jit_enabled = ft.native_jit_enabled();
+    #[cfg(not(feature = "native-jit"))]
+    let native_jit_enabled = false;
+    FmTownsRuntimeConfigSnapshot {
+        profile: String::from(cfg.profile.slug()),
+        ram_mb: cfg.ram_mb,
+        scanline_mode: String::from(cfg.scanline_mode.slug()),
+        use_wasm_jit: cfg.use_wasm_jit,
+        native_jit_enabled,
+        recommended_rewind_stride: cfg.recommended_rewind_stride(),
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Fujitsu FM Towns runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_fmtowns_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<FmTownsRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        return Some(snapshot_fmtowns_machine(ft, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`FmTownsRuntimeConfigUpdate`] to a live [`FmTownsMachine`].
+pub fn apply_fmtowns_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &FmTownsRuntimeConfigUpdate,
+) -> Result<Option<FmTownsRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        let parsed_profile = match update.profile.as_deref() {
+            None => None,
+            Some(raw) => Some(FmTownsProfile::from_slug(raw).ok_or_else(|| {
+                NativeEngineError::Config(format!(
+                    "unknown FM Towns profile '{raw}' (expected 'fmtowns16', 'fmtowns20', or 'fmtowns33')"
+                ))
+            })?),
+        };
+        if let Some(ram) = update.ram_mb {
+            if ram == 0 || ram > wasmulator_fmtowns::FMTOWNS_RAM_MAX_MB {
+                return Err(NativeEngineError::Config(format!(
+                    "invalid FM Towns RAM size '{ram}' MiB (expected 2..={})",
+                    wasmulator_fmtowns::FMTOWNS_RAM_MAX_MB
+                )));
+            }
+        }
+        let parsed_scanlines = match update.scanline_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_fmtowns_scanline_strict(raw)?),
+        };
+
+        let prev = ft.config();
+        let next_profile = parsed_profile.unwrap_or(prev.profile);
+        let next_ram = next_profile.clamp_ram_mb(update.ram_mb.unwrap_or(prev.ram_mb));
+        let next_wasm_jit = update.use_wasm_jit.unwrap_or(prev.use_wasm_jit);
+        let next = FmTownsConfig {
+            profile: next_profile,
+            ram_mb: next_ram,
+            scanline_mode: parsed_scanlines.unwrap_or(prev.scanline_mode),
+            use_wasm_jit: next_wasm_jit,
+        };
+        #[cfg(feature = "native-jit")]
+        if next_wasm_jit {
+            ft.set_native_jit_enabled(false);
+        }
+        let clear_rewind = ft.set_config(next);
+        return Ok(Some(snapshot_fmtowns_machine(ft, clear_rewind)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO FM Towns firmware (`fmtowns-{sys,dos,f20,fnt}`) on a live [`FmTownsMachine`].
+pub fn clear_fmtowns_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        ft.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Imports sparse `WCOV` Copy-on-Write SCSI HDD overlay bytes into a live [`FmTownsMachine`] (`HDD0`).
+pub fn import_fmtowns_cow_overlay(
+    machine: &mut dyn NativeMachine,
+    slot_id: u8,
+    overlay_bytes: &[u8],
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        ft.import_cow_overlay(slot_id, overlay_bytes)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id, overlay_bytes);
+    Ok(false)
+}
+
+/// Exports sparse `WCOV` Copy-on-Write SCSI HDD overlay bytes from a live [`FmTownsMachine`] (`HDD0`).
+#[must_use]
+pub fn export_fmtowns_cow_overlay(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        return Some(ft.export_cow_overlay(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Exports writable media bytes (FDD0/1, HDD0 CoW overlay, or 8 KiB CMOS) from a live [`FmTownsMachine`].
+#[must_use]
+pub fn export_fmtowns_media_bytes(machine: &mut dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        return Some(ft.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether an FM Towns media slot (`1=FDD0`, `2=FDD1`, `3=HDD0`, `4=CMOS`) has unflushed writes.
+#[must_use]
+pub fn fmtowns_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        return ft.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Returns locked JSON CoW telemetry (`#12`) from a live [`FmTownsMachine`].
+#[must_use]
+pub fn fmtowns_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        return Some(ft.cow_stats_json());
+    }
+    let _ = machine;
+    None
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Mcd` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McdRuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub pad_mode: Option<String>,
+    pub deinterlace: Option<String>,
+    pub deinterlace_bob: Option<bool>,
+    pub composite_blend: Option<bool>,
+    pub bram_cart_enabled: Option<bool>,
+}
+
+impl McdRuntimeConfigUpdate {
+    /// Returns `true` when no Sega Mega-CD runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.pad_mode.is_none()
+            && self.deinterlace.is_none()
+            && self.deinterlace_bob.is_none()
+            && self.composite_blend.is_none()
+            && self.bram_cart_enabled.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Mcd` runtime configuration returned by
+/// [`apply_mcd_runtime_config`] and [`inspect_mcd_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McdRuntimeConfigSnapshot {
+    pub region: String,
+    pub effective_region: String,
+    pub pad_mode: String,
+    pub deinterlace: String,
+    pub deinterlace_bob: bool,
+    pub composite_blend: bool,
+    pub bram_cart_enabled: bool,
+    pub using_byo_bios: bool,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-mcd")]
+fn parse_mcd_region_strict(raw: &str) -> Result<McdRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(McdRegion::Auto),
+        "us" | "usa" | "ntsc-u" | "1" => Ok(McdRegion::Us),
+        "jp" | "jpn" | "ntsc-j" | "2" => Ok(McdRegion::Jp),
+        "eu" | "eur" | "pal" | "3" => Ok(McdRegion::Eu),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Mega-CD region '{raw}' (expected 'auto', 'us', 'jp', or 'eu')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-mcd")]
+fn parse_mcd_pad_mode_strict(raw: &str) -> Result<wasmulator_mcd::McdPadMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "3-button" | "3button" | "3btn" | "3" => Ok(wasmulator_mcd::McdPadMode::ThreeButton),
+        "6-button" | "6button" | "6btn" | "6" => Ok(wasmulator_mcd::McdPadMode::SixButton),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Mega-CD pad mode '{raw}' (expected '3-button', '6-button', '3button', or '6button')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-mcd")]
+fn parse_mcd_deinterlace_strict(raw: &str) -> Result<McdDeinterlaceMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "weave" | "0" => Ok(McdDeinterlaceMode::Weave),
+        "bob" | "1" => Ok(McdDeinterlaceMode::Bob),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Mega-CD deinterlace mode '{raw}' (expected 'weave' or 'bob')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-mcd")]
+fn snapshot_mcd_machine(mcd: &McdMachine, clear_rewind: bool) -> McdRuntimeConfigSnapshot {
+    let cfg = mcd.config();
+    let eff = match mcd.effective_region() {
+        wasmulator_mcd::McdEffectiveRegion::NtscU => "us",
+        wasmulator_mcd::McdEffectiveRegion::NtscJ => "jp",
+        wasmulator_mcd::McdEffectiveRegion::Pal => "eu",
+    };
+    let deinterlace = if cfg.video_options.deinterlace_bob {
+        "bob"
+    } else {
+        "weave"
+    };
+    let pad_mode = if cfg.pad_mode.is_six_button() {
+        "6button"
+    } else {
+        "3button"
+    };
+    McdRuntimeConfigSnapshot {
+        region: String::from(cfg.region.as_str()),
+        effective_region: String::from(eff),
+        pad_mode: String::from(pad_mode),
+        deinterlace: String::from(deinterlace),
+        deinterlace_bob: cfg.video_options.deinterlace_bob,
+        composite_blend: cfg.video_options.composite_blend,
+        bram_cart_enabled: cfg.bram_cart_enabled,
+        using_byo_bios: mcd.using_byo_bios(),
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Sega Mega-CD runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_mcd_runtime_config(machine: &dyn NativeMachine) -> Option<McdRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-mcd")]
+    if let Some(mcd) = machine.as_any().downcast_ref::<McdMachine>() {
+        return Some(snapshot_mcd_machine(mcd, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`McdRuntimeConfigUpdate`] to a live [`McdMachine`].
+pub fn apply_mcd_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &McdRuntimeConfigUpdate,
+) -> Result<Option<McdRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-mcd")]
+    if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_mcd_region_strict(raw)?),
+        };
+        let parsed_pad = match update.pad_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_mcd_pad_mode_strict(raw)?),
+        };
+        let parsed_deinterlace = match update.deinterlace.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_mcd_deinterlace_strict(raw)?.is_bob()),
+        };
+
+        let prev = mcd.config();
+        let deinterlace_bob = parsed_deinterlace
+            .or(update.deinterlace_bob)
+            .unwrap_or(prev.video_options.deinterlace_bob);
+        let next = McdConfig {
+            region: parsed_region.unwrap_or(prev.region),
+            pad_mode: parsed_pad.unwrap_or(prev.pad_mode),
+            video_options: McdVideoOptions {
+                deinterlace_bob,
+                composite_blend: update
+                    .composite_blend
+                    .unwrap_or(prev.video_options.composite_blend),
+            },
+            bram_cart_enabled: update.bram_cart_enabled.unwrap_or(prev.bram_cart_enabled),
+        };
+        let clear_rewind = mcd.set_config(next);
+        return Ok(Some(snapshot_mcd_machine(mcd, clear_rewind)));
+    }
+
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO Mega-CD BIOS (`mcd-bios-{jp,us,eu}`) on a live [`McdMachine`].
+pub fn clear_mcd_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-mcd")]
+    if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+        mcd.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Stages a companion `.cue` track file (`name`, `bytes`) on a live DOS, FM Towns, or Mega-CD machine.
+pub fn stage_cue_track(machine: &mut dyn NativeMachine, name: &str, bytes: Vec<u8>) -> bool {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        dos.mount_cue_track(name, bytes);
+        return true;
+    }
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        ft.mount_cue_track(name.to_string(), bytes);
+        return true;
+    }
+    #[cfg(feature = "sys-mcd")]
+    if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+        mcd.mount_cue_track(name, bytes);
+        return true;
+    }
+    let _ = (machine, name, bytes);
+    false
+}
+
+/// Finalizes a previously staged `.cue` manifest on a live DOS, FM Towns, or Mega-CD machine.
+pub fn load_staged_cue_manifest(
+    machine: &mut dyn NativeMachine,
+    cue_text: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+        dos.load_cue_manifest(cue_text)?;
+        return Ok(true);
+    }
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+        ft.load_cue_manifest(cue_text)?;
+        return Ok(true);
+    }
+    #[cfg(feature = "sys-mcd")]
+    if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+        mcd.load_cue_manifest(cue_text)?;
+        return Ok(true);
+    }
+    let _ = (machine, cue_text);
+    Ok(false)
+}
+
+/// Returns the [`DebugInspector`] interface for a live [`NativeMachine`], including concrete
+/// engines (`DosMachine`, `FmTownsMachine`) whose `DebugInspector` impl is exposed by downcast.
+pub fn machine_inspector(machine: &mut dyn NativeMachine) -> Option<&mut dyn DebugInspector> {
+    #[cfg(feature = "sys-dos")]
+    if machine.as_any().is::<DosMachine>() {
+        return machine
+            .as_any_mut()
+            .downcast_mut::<DosMachine>()
+            .map(|m| m as &mut dyn DebugInspector);
+    }
+    #[cfg(feature = "sys-fmtowns")]
+    if machine.as_any().is::<FmTownsMachine>() {
+        return machine
+            .as_any_mut()
+            .downcast_mut::<FmTownsMachine>()
+            .map(|m| m as &mut dyn DebugInspector);
+    }
+    machine.inspector()
+}
+
+#[cfg(all(feature = "sys-dos", feature = "native-jit"))]
+fn extract_json_u64_field(json: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let Some(pos) = json.find(&needle) else {
+        return 0;
+    };
+    let rest = &json[pos + needle.len()..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap_or(0)
+}
+
 /// Inspects live Stage 2B Cranelift native JIT telemetry on a concrete [`NativeMachine`],
 /// returning `Some(...)` for systems that wire a native Cranelift JIT (PSP, N64, Dreamcast,
-/// Sega Saturn, and Sega 32X).
+/// Sega Saturn, Sega 32X, MS-DOS, and FM Towns).
 #[must_use]
 pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJitRuntimeStats> {
     #[cfg(feature = "sys-psp")]
@@ -1731,6 +2374,28 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
             jit_hits: m32x.master_native_jit().jit_hits() + m32x.slave_native_jit().jit_hits(),
         });
     }
+    #[cfg(all(feature = "sys-dos", feature = "native-jit"))]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        let enabled = dos.native_jit_enabled();
+        let json = dos.jit_stats_json();
+        return Some(NativeJitRuntimeStats {
+            enabled,
+            active: enabled && native_jit_supported(),
+            compilations: extract_json_u64_field(&json, "blocksCompiled"),
+            jit_hits: extract_json_u64_field(&json, "blocksExecuted"),
+        });
+    }
+    #[cfg(all(feature = "sys-fmtowns", feature = "native-jit"))]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        let enabled = ft.native_jit_enabled();
+        let st = ft.native_jit().stats();
+        return Some(NativeJitRuntimeStats {
+            enabled,
+            active: enabled && native_jit_supported(),
+            compilations: st.native_cache.blocks_compiled,
+            jit_hits: st.jit_hits,
+        });
+    }
     let _ = machine;
     None
 }
@@ -1739,7 +2404,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(23);
+    let mut out = Vec::with_capacity(26);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -1786,6 +2451,12 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::Ngp);
     #[cfg(feature = "sys-vb")]
     out.push(SystemId::Vb);
+    #[cfg(feature = "sys-dos")]
+    out.push(SystemId::Dos);
+    #[cfg(feature = "sys-fmtowns")]
+    out.push(SystemId::FmTowns);
+    #[cfg(feature = "sys-mcd")]
+    out.push(SystemId::Mcd);
     out
 }
 
@@ -1825,6 +2496,8 @@ pub struct LoadSystemParams {
         alias = "neogeo_region",
         alias = "cpsRegion",
         alias = "cps_region",
+        alias = "mcdRegion",
+        alias = "mcd_region",
         default
     )]
     pub region: Option<String>,
@@ -2065,6 +2738,44 @@ pub struct LoadSystemParams {
     pub vb_anaglyph_ghosting: Option<u8>,
     #[serde(rename = "vbParallaxScale", alias = "vb_parallax_scale", default)]
     pub vb_parallax_scale: Option<u16>,
+    #[serde(rename = "dosProfile", alias = "dos_profile", default)]
+    pub dos_profile: Option<String>,
+    #[serde(rename = "dosRamMb", alias = "dos_ram_mb", default)]
+    pub dos_ram_mb: Option<u8>,
+    #[serde(rename = "dosCgaComposite", alias = "dos_cga_composite", default)]
+    pub dos_cga_composite: Option<bool>,
+    #[serde(rename = "dosWasmJit", alias = "dos_wasm_jit", default)]
+    pub dos_wasm_jit: Option<bool>,
+    #[serde(rename = "fmtownsProfile", alias = "fmtowns_profile", default)]
+    pub fmtowns_profile: Option<String>,
+    #[serde(rename = "fmtownsRamMb", alias = "fmtowns_ram_mb", default)]
+    pub fmtowns_ram_mb: Option<u8>,
+    #[serde(
+        rename = "fmtownsScanlineMode",
+        alias = "fmtowns_scanline_mode",
+        alias = "fmtownsScanlines",
+        alias = "fmtowns_scanlines",
+        default
+    )]
+    pub fmtowns_scanline_mode: Option<String>,
+    #[serde(rename = "fmtownsWasmJit", alias = "fmtowns_wasm_jit", default)]
+    pub fmtowns_wasm_jit: Option<bool>,
+    #[serde(rename = "mcdPadMode", alias = "mcd_pad_mode", default)]
+    pub mcd_pad_mode: Option<String>,
+    #[serde(rename = "mcdDeinterlace", alias = "mcd_deinterlace", default)]
+    pub mcd_deinterlace: Option<String>,
+    #[serde(rename = "mcdDeinterlaceBob", alias = "mcd_deinterlace_bob", default)]
+    pub mcd_deinterlace_bob: Option<bool>,
+    #[serde(rename = "mcdCompositeBlend", alias = "mcd_composite_blend", default)]
+    pub mcd_composite_blend: Option<bool>,
+    #[serde(
+        rename = "mcdBramCartEnabled",
+        alias = "mcd_bram_cart_enabled",
+        alias = "mcdBramCart",
+        alias = "mcd_bram_cart",
+        default
+    )]
+    pub mcd_bram_cart_enabled: Option<bool>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -2704,24 +3415,157 @@ pub fn create_native_machine_with_jit(
                 "sys-vb feature disabled",
             )))
         }
+        SystemId::Dos => {
+            #[cfg(feature = "sys-dos")]
+            {
+                let profile = params
+                    .dos_profile
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .and_then(DosProfile::from_slug)
+                    .unwrap_or(DosProfile::Pc386Dx);
+                let ram_mb = profile.clamp_ram_mb(
+                    params
+                        .dos_ram_mb
+                        .unwrap_or_else(|| profile.default_ram_mb()),
+                );
+                let use_wasm_jit = params.dos_wasm_jit.or(params.use_wasm_jit).unwrap_or(false);
+                let cfg = DosConfig {
+                    profile,
+                    ram_mb,
+                    cga_composite: params.dos_cga_composite.unwrap_or(false),
+                    use_wasm_jit,
+                };
+                #[allow(unused_mut)]
+                let mut machine = DosMachine::with_config(cfg);
+                #[cfg(feature = "native-jit")]
+                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                    machine.set_native_jit_enabled(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-dos"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-dos feature disabled",
+            )))
+        }
+        SystemId::FmTowns => {
+            #[cfg(feature = "sys-fmtowns")]
+            {
+                let profile = params
+                    .fmtowns_profile
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .and_then(FmTownsProfile::from_slug)
+                    .unwrap_or(FmTownsProfile::FmTowns33);
+                let ram_mb = profile.clamp_ram_mb(
+                    params
+                        .fmtowns_ram_mb
+                        .unwrap_or_else(|| profile.default_ram_mb()),
+                );
+                let scanline_mode = params
+                    .fmtowns_scanline_mode
+                    .as_deref()
+                    .map(FmTownsScanlineMode::from_slug)
+                    .unwrap_or(FmTownsScanlineMode::Off);
+                let use_wasm_jit = params
+                    .fmtowns_wasm_jit
+                    .or(params.use_wasm_jit)
+                    .unwrap_or(false);
+                let cfg = FmTownsConfig {
+                    profile,
+                    ram_mb,
+                    scanline_mode,
+                    use_wasm_jit,
+                };
+                #[allow(unused_mut)]
+                let mut machine = FmTownsMachine::with_config(cfg);
+                #[cfg(feature = "native-jit")]
+                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                    machine.set_native_jit_enabled(true);
+                }
+                Ok(Box::new(machine))
+            }
+            #[cfg(not(feature = "sys-fmtowns"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-fmtowns feature disabled",
+            )))
+        }
+        SystemId::Mcd => {
+            #[cfg(feature = "sys-mcd")]
+            {
+                let region = params
+                    .region
+                    .as_deref()
+                    .map(McdRegion::parse_str)
+                    .unwrap_or(McdRegion::Auto);
+                let pad_mode = params
+                    .mcd_pad_mode
+                    .as_deref()
+                    .map(parse_mcd_pad_mode)
+                    .unwrap_or(wasmulator_mcd::McdPadMode::SixButton);
+                let deinterlace_bob = params.mcd_deinterlace_bob.unwrap_or_else(|| {
+                    params
+                        .mcd_deinterlace
+                        .as_deref()
+                        .map(McdDeinterlaceMode::parse_str)
+                        .is_some_and(McdDeinterlaceMode::is_bob)
+                });
+                let cfg = McdConfig {
+                    region,
+                    pad_mode,
+                    video_options: McdVideoOptions {
+                        deinterlace_bob,
+                        composite_blend: params.mcd_composite_blend.unwrap_or(false),
+                    },
+                    bram_cart_enabled: params.mcd_bram_cart_enabled.unwrap_or(true),
+                };
+                Ok(Box::new(McdMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-mcd"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-mcd feature disabled",
+            )))
+        }
     }
 }
 
 /// Default silent Red Book CD-DA track length (`4s` = `300` sectors @ 75 Hz) substituted when a
 /// `.cue` sheet references optional missing `AUDIO` track files alongside a valid Track 01 data
 /// track.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 const SILENT_AUDIO_FALLBACK_SECTORS: u64 = 300;
 
 /// Zero-allocation silent Red Book CD-DA audio backing storage used when a `.cue` sheet
 /// references optional missing `AUDIO`-only track files (e.g. omitted `.wav` tracks) while
 /// Track 01 data exists cleanly.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 struct SilentAudioBlockStorage {
     len: u64,
 }
 
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 impl SilentAudioBlockStorage {
     fn for_cue_file(cf: &wasmulator_cdrom_drive::CueFile) -> Self {
         let max_index_lba = cf
@@ -2736,7 +3580,14 @@ impl SilentAudioBlockStorage {
     }
 }
 
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 impl BlockStorage for SilentAudioBlockStorage {
     fn len(&self) -> u64 {
         self.len
@@ -2765,7 +3616,14 @@ impl BlockStorage for SilentAudioBlockStorage {
 /// Red Book audio storage when an optional `AUDIO`-only track file (track number `> 1`) is missing
 /// and Track 01 is a valid `MODE1`/`MODE2` data track. Always hard-fails if Track 01 or any data
 /// track file is missing or unreadable.
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 pub fn open_cue_track_files<F, E>(
     sheet: &wasmulator_cdrom_drive::CueSheet,
     mut open_track: F,
@@ -2851,6 +3709,50 @@ where
         }
     }
 
+    #[cfg(feature = "sys-dos")]
+    if system == SystemId::Dos {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid DOS .cue: {e}")))?;
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
+        if let Some(dos) = machine.as_any_mut().downcast_mut::<DosMachine>() {
+            let disc = wasmulator_cdrom_drive::OpenedDisc::open_cue(cue_text, files)
+                .map_err(|e| NativeEngineError::Media(format!("failed to open DOS .cue: {e}")))?;
+            dos.bus_mut().storage.cdrom =
+                wasmulator_cdrom_drive::DiscTray::with_disc(Box::new(disc));
+            dos.bus_mut().storage.atapi.reset();
+            return Ok(true);
+        }
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    if system == SystemId::FmTowns {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid FM Towns .cue: {e}")))?;
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
+        if let Some(ft) = machine.as_any_mut().downcast_mut::<FmTownsMachine>() {
+            let disc =
+                wasmulator_cdrom_drive::OpenedDisc::open_cue(cue_text, files).map_err(|e| {
+                    NativeEngineError::Media(format!("failed to open FM Towns .cue: {e}"))
+                })?;
+            ft.bus_mut().storage.cdc.tray =
+                wasmulator_cdrom_drive::DiscTray::with_disc(Box::new(disc));
+            ft.bus_mut().storage.cdc.cdda_playing = false;
+            ft.bus_mut().storage.cdc.cdda_sector_valid = false;
+            return Ok(true);
+        }
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    if system == SystemId::Mcd {
+        let sheet = wasmulator_cdrom_drive::parse_cue(cue_text)
+            .map_err(|e| NativeEngineError::Media(format!("invalid Mega-CD .cue: {e}")))?;
+        let files = open_cue_track_files(&sheet, &mut open_track)?;
+        if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+            mcd.mount_cue_files(cue_text, files)?;
+            return Ok(true);
+        }
+    }
+
     let _ = (machine, system, cue_text, &mut open_track);
     Ok(false)
 }
@@ -2925,7 +3827,8 @@ pub fn mount_synthetic_smoke(
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
         // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, `CpsMachine`, `WsMachine`,
-        // `NgpMachine`, and `VbMachine` preload their clean-room built-in smoke workloads.
+        // `NgpMachine`, `VbMachine`, `DosMachine`, `FmTownsMachine`, and `McdMachine` preload their
+        // clean-room built-in smoke workloads.
         SystemId::Dc
         | SystemId::Saturn
         | SystemId::Sega32x
@@ -2933,7 +3836,10 @@ pub fn mount_synthetic_smoke(
         | SystemId::Cps
         | SystemId::Ws
         | SystemId::Ngp
-        | SystemId::Vb => {}
+        | SystemId::Vb
+        | SystemId::Dos
+        | SystemId::FmTowns
+        | SystemId::Mcd => {}
         _ => {}
     }
     Ok(())
@@ -3047,12 +3953,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_23_systems() {
+    fn native_factory_instantiates_all_26_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            23,
-            "all-systems default feature must compile all 23 systems"
+            26,
+            "all-systems default feature must compile all 26 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -4357,5 +5263,303 @@ mod tests {
         fb.begin_frame();
         let mut ctx2 = FrameContext::new(&input, &mut fb, &mut audio);
         assert!(machine.run_frame(&mut ctx2).unwrap().cycles_executed > 0);
+    }
+
+    #[cfg(feature = "sys-dos")]
+    #[test]
+    fn dos_factory_runs_smoke_config_cow_cue_firmware_and_inspector() {
+        use wasmulator_dos::{
+            build_hle_bios_rom, build_synthetic_smoke_cdrom_cue_and_bin,
+            build_synthetic_smoke_hdd_image, firmware_ids, media_slots,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("dos"),
+            dos_profile: Some(String::from("pc386dx")),
+            dos_ram_mb: Some(16),
+            dos_cga_composite: Some(false),
+            use_wasm_jit: Some(false),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine_with_jit(SystemId::Dos, &params, false).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Dos);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Dos).unwrap();
+
+        let snap0 = inspect_dos_runtime_config(machine.as_ref()).expect("DOS config");
+        assert_eq!(snap0.profile, "pc386dx");
+        assert_eq!(snap0.ram_mb, 16);
+        assert!(!snap0.cga_composite);
+        assert!(!snap0.use_wasm_jit);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        assert!(fb.meta(0).expect("DOS display 0").presented);
+
+        let insp = machine_inspector(machine.as_mut()).expect("DOS DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "EAX"));
+
+        // Runtime config update (clamps pcxt8086 RAM to 1 MiB) + strict invalid rejection
+        let snap1 = apply_dos_runtime_config(
+            machine.as_mut(),
+            &DosRuntimeConfigUpdate {
+                profile: Some(String::from("pcxt8086")),
+                ram_mb: Some(16),
+                cga_composite: Some(true),
+                use_wasm_jit: Some(false),
+            },
+        )
+        .unwrap()
+        .expect("DOS updated");
+        assert_eq!(snap1.profile, "pcxt8086");
+        assert_eq!(snap1.ram_mb, 1);
+        assert!(snap1.cga_composite);
+        assert!(snap1.clear_rewind);
+
+        assert!(apply_dos_runtime_config(
+            machine.as_mut(),
+            &DosRuntimeConfigUpdate {
+                profile: Some(String::from("pentium99")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount CoW HDD C: + verify stats JSON & overlay import/export round-trip
+        let hdd = build_synthetic_smoke_hdd_image();
+        machine
+            .mount_media(
+                media_slots::HDD_C,
+                Box::new(MemoryBlockStorage::new_read_only(hdd)),
+            )
+            .unwrap();
+        let cow_json = dos_cow_stats_json(machine.as_ref()).expect("DOS CoW stats");
+        assert!(cow_json.contains("\"mounted\":true"));
+        assert!(import_dos_cow_overlay(machine.as_mut(), media_slots::HDD_C, &[]).unwrap());
+        let _ = export_dos_cow_overlay(machine.as_ref(), media_slots::HDD_C).unwrap();
+
+        // Mount 0-copy .cue CD-ROM
+        let (cue, bin) = build_synthetic_smoke_cdrom_cue_and_bin();
+        assert!(
+            mount_cue_disc(machine.as_mut(), SystemId::Dos, &cue, |_| Ok::<
+                Box<dyn BlockStorage>,
+                String,
+            >(
+                Box::new(MemoryBlockStorage::new_read_only(bin.clone()))
+            ))
+            .unwrap()
+        );
+
+        // Mount & clear optional BYO BIOS
+        machine
+            .mount_firmware(firmware_ids::BIOS, build_hle_bios_rom())
+            .unwrap();
+        assert!(clear_dos_firmware(machine.as_mut(), firmware_ids::BIOS).unwrap());
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn fmtowns_factory_runs_smoke_config_cow_cue_firmware_and_inspector() {
+        use wasmulator_fmtowns::{
+            build_hle_bios_rom, build_synthetic_cue_and_bin, build_synthetic_scsi_hdi,
+            firmware_ids, media_slots,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("fmtowns"),
+            fmtowns_profile: Some(String::from("fmtowns33")),
+            fmtowns_ram_mb: Some(16),
+            fmtowns_scanline_mode: Some(String::from("15khz")),
+            use_wasm_jit: Some(false),
+            ..Default::default()
+        };
+        let mut machine =
+            create_native_machine_with_jit(SystemId::FmTowns, &params, false).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::FmTowns);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::FmTowns).unwrap();
+
+        let snap0 = inspect_fmtowns_runtime_config(machine.as_ref()).expect("FM Towns config");
+        assert_eq!(snap0.profile, "fmtowns33");
+        assert_eq!(snap0.ram_mb, 16);
+        assert_eq!(snap0.scanline_mode, "15khz");
+        assert!(!snap0.use_wasm_jit);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        assert!(fb.meta(0).expect("FM Towns display 0").presented);
+
+        let insp = machine_inspector(machine.as_mut()).expect("FM Towns DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "EIP"));
+
+        // Profile update clamps fmtowns16 RAM to 6 MiB + invalid scanline rejected atomically
+        let snap1 = apply_fmtowns_runtime_config(
+            machine.as_mut(),
+            &FmTownsRuntimeConfigUpdate {
+                profile: Some(String::from("fmtowns16")),
+                ram_mb: Some(32),
+                scanline_mode: Some(String::from("31khz")),
+                use_wasm_jit: Some(false),
+            },
+        )
+        .unwrap()
+        .expect("FM Towns updated");
+        assert_eq!(snap1.profile, "fmtowns16");
+        assert_eq!(snap1.ram_mb, 6);
+        assert_eq!(snap1.scanline_mode, "31khz");
+        assert!(snap1.clear_rewind);
+
+        assert!(apply_fmtowns_runtime_config(
+            machine.as_mut(),
+            &FmTownsRuntimeConfigUpdate {
+                scanline_mode: Some(String::from("99khz")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount CoW SCSI HDD0 + verify stats JSON & overlay import/export
+        let hdi = build_synthetic_scsi_hdi();
+        machine
+            .mount_media(
+                media_slots::HDD0,
+                Box::new(MemoryBlockStorage::new_read_only(hdi)),
+            )
+            .unwrap();
+        let cow_json = fmtowns_cow_stats_json(machine.as_ref()).expect("FM Towns CoW stats");
+        assert!(cow_json.contains("\"mounted\":true"));
+        assert!(import_fmtowns_cow_overlay(machine.as_mut(), media_slots::HDD0, &[]).unwrap());
+        let _ = export_fmtowns_cow_overlay(machine.as_ref(), media_slots::HDD0).unwrap();
+
+        // Mount 0-copy .cue CD-ROM
+        let (cue, _bin_name, bin) = build_synthetic_cue_and_bin();
+        assert!(
+            mount_cue_disc(machine.as_mut(), SystemId::FmTowns, &cue, |_| Ok::<
+                Box<dyn BlockStorage>,
+                String,
+            >(
+                Box::new(MemoryBlockStorage::new_read_only(bin.clone()))
+            ))
+            .unwrap()
+        );
+
+        // Mount & clear optional BYO SYS ROM
+        machine
+            .mount_firmware(firmware_ids::SYS, build_hle_bios_rom())
+            .unwrap();
+        assert!(clear_fmtowns_firmware(machine.as_mut(), firmware_ids::SYS).unwrap());
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn mcd_factory_runs_smoke_config_bram_firmware_and_triple_cpu_inspector() {
+        use wasmulator_mcd::{firmware_ids, media_slots, MCD_BIOS_BYTES};
+
+        let params = LoadSystemParams {
+            system: String::from("mcd"),
+            region: Some(String::from("us")),
+            mcd_pad_mode: Some(String::from("6button")),
+            mcd_deinterlace: Some(String::from("weave")),
+            mcd_composite_blend: Some(false),
+            mcd_bram_cart_enabled: Some(true),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Mcd, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Mcd);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Mcd).unwrap();
+
+        let snap0 = inspect_mcd_runtime_config(machine.as_ref()).expect("MCD config");
+        assert_eq!(snap0.region, "us");
+        assert_eq!(snap0.effective_region, "us");
+        assert_eq!(snap0.pad_mode, "6button");
+        assert_eq!(snap0.deinterlace, "weave");
+        assert!(!snap0.composite_blend);
+        assert!(snap0.bram_cart_enabled);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        assert!(fb.meta(0).expect("MCD display 0").presented);
+
+        // Triple-CPU DebugInspector (0=Main 68k, 1=Sub 68k, 2=Z80)
+        let insp = machine_inspector(machine.as_mut()).expect("MCD DebugInspector");
+        assert_eq!(insp.cpu_count(), 3);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "D0"));
+        assert!(insp.read_registers(1).iter().any(|r| r.name == "PC"));
+        assert!(insp.read_registers(2).iter().any(|r| r.name == "AF"));
+
+        // Runtime config update -> EU PAL + 3-button + bob + composite + cart disabled
+        let snap1 = apply_mcd_runtime_config(
+            machine.as_mut(),
+            &McdRuntimeConfigUpdate {
+                region: Some(String::from("eu")),
+                pad_mode: Some(String::from("3-button")),
+                deinterlace: Some(String::from("bob")),
+                deinterlace_bob: None,
+                composite_blend: Some(true),
+                bram_cart_enabled: Some(false),
+            },
+        )
+        .unwrap()
+        .expect("MCD updated");
+        assert_eq!(snap1.region, "eu");
+        assert_eq!(snap1.effective_region, "eu");
+        assert_eq!(snap1.pad_mode, "3button");
+        assert_eq!(snap1.deinterlace, "bob");
+        assert!(snap1.deinterlace_bob);
+        assert!(snap1.composite_blend);
+        assert!(!snap1.bram_cart_enabled);
+        assert!(snap1.clear_rewind);
+
+        assert!(apply_mcd_runtime_config(
+            machine.as_mut(),
+            &McdRuntimeConfigUpdate {
+                region: Some(String::from("mars")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount Internal 8 KiB + Cart 128 KiB BRAM
+        machine
+            .mount_media(
+                media_slots::BRAM_INTERNAL,
+                Box::new(MemoryBlockStorage::new_writable(vec![0u8; 8 * 1024])),
+            )
+            .unwrap();
+        machine
+            .mount_media(
+                media_slots::BRAM_CART,
+                Box::new(MemoryBlockStorage::new_writable(vec![0u8; 128 * 1024])),
+            )
+            .unwrap();
+
+        // Mount & clear optional BYO BIOS
+        let mut fake_bios = vec![0u8; MCD_BIOS_BYTES];
+        fake_bios[0..4].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
+        fake_bios[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+        fake_bios[0x200..0x202].copy_from_slice(&0x4E71u16.to_be_bytes()); // NOP
+        fake_bios[0x202..0x204].copy_from_slice(&0x60FEu16.to_be_bytes()); // BRA.S .
+        machine
+            .mount_firmware(firmware_ids::BIOS_EU, fake_bios)
+            .unwrap();
+        assert!(clear_mcd_firmware(machine.as_mut(), firmware_ids::BIOS_EU).unwrap());
     }
 }

@@ -19,10 +19,14 @@ use wasmulator_core_api::{
 use wasmulator_cps::{CpsEffectiveBoard, CpsMachine, CpsRotation};
 #[cfg(feature = "sys-dc")]
 use wasmulator_dc::{DcMachine, DcMapleSlotKind};
+#[cfg(feature = "sys-fmtowns")]
+use wasmulator_fmtowns::FmTownsScanlineMode;
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::GbaMachine;
+#[cfg(feature = "sys-mcd")]
+use wasmulator_mcd::{McdEffectiveRegion, McdMachine, McdPadMode, McdVideoOptions};
 #[cfg(feature = "sys-md")]
 use wasmulator_md::{MdEffectiveRegion, MdMachine, MdPadMode};
 #[cfg(feature = "sys-msx")]
@@ -67,10 +71,18 @@ use wasmulator_ws::{WsMachine, WsMonoPalette, WsOrientation};
 use wasmulator_x68k::{X68kMachine, X68kProfile};
 
 use crate::error::CliError;
+#[cfg(feature = "sys-dos")]
+use crate::factory::downcast_dos;
+#[cfg(feature = "sys-dos")]
+use crate::factory::downcast_dos_mut;
+#[cfg(feature = "sys-fmtowns")]
+use crate::factory::downcast_fmtowns;
+#[cfg(feature = "sys-fmtowns")]
+use crate::factory::downcast_fmtowns_mut;
 use crate::factory::{
-    add_cli_cheat, msx_media_slots, open_media_storage, open_media_storage_for_slot,
-    open_pc88_disk_storage, open_x68k_disk_storage, pc88_media_slots, pc98_media_slots,
-    x68k_media_slots, CliMachine,
+    add_cli_cheat, dos_media_slots, fmtowns_media_slots, msx_media_slots, open_media_storage,
+    open_media_storage_for_slot, open_pc88_disk_storage, open_x68k_disk_storage, pc88_media_slots,
+    pc98_media_slots, x68k_media_slots, CliMachine,
 };
 use crate::media_io::{framebuffer_to_rgba, surface_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
@@ -184,6 +196,8 @@ pub struct InspectorCache {
     pub neogeo_z80_registers: Vec<RegisterEntry>,
     pub cps_z80_registers: Vec<RegisterEntry>,
     pub ngp_z80_registers: Vec<RegisterEntry>,
+    pub mcd_sub68k_registers: Vec<RegisterEntry>,
+    pub mcd_z80_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -245,6 +259,18 @@ pub struct InspectorCache {
     pub vb_cpu_summary: Option<String>,
     pub vb_vip_summary: Option<String>,
     pub vb_vsu_summary: Option<String>,
+    pub dos_cpu_summary: Option<String>,
+    pub dos_video_summary: Option<String>,
+    pub dos_audio_summary: Option<String>,
+    pub dos_storage_summary: Option<String>,
+    pub fmtowns_cpu_summary: Option<String>,
+    pub fmtowns_video_summary: Option<String>,
+    pub fmtowns_audio_summary: Option<String>,
+    pub fmtowns_storage_summary: Option<String>,
+    pub mcd_cpu_summary: Option<String>,
+    pub mcd_asic_summary: Option<String>,
+    pub mcd_audio_summary: Option<String>,
+    pub mcd_storage_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -515,6 +541,26 @@ pub struct TuiApp {
     pub vb_eye_label: String,
     pub vb_anaglyph_ghosting: u8,
     pub vb_parallax_scale: u16,
+
+    /// IBM PC / MS-DOS live hardware configuration badges & toggles (`F6`/`F8`/`F12`).
+    pub dos_profile_label: String,
+    pub dos_ram_mb: u8,
+    pub dos_cga_composite: bool,
+    pub dos_jit_label: String,
+
+    /// Fujitsu FM Towns live hardware configuration badges & toggles (`F6`/`F8`/`F11`/`F12`).
+    pub fmtowns_profile_label: String,
+    pub fmtowns_ram_mb: u8,
+    pub fmtowns_scanlines_label: String,
+    pub fmtowns_jit_label: String,
+
+    /// Sega Mega-CD live hardware configuration badges & toggles (`F3`/`F6`/`F11`/`F12`).
+    pub mcd_region_label: String,
+    pub mcd_six_button: bool,
+    pub mcd_deinterlace_bob: bool,
+    pub mcd_composite_blend: bool,
+    pub mcd_bram_cart: bool,
+    pub mcd_byo_bios: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -1125,6 +1171,128 @@ impl TuiApp {
             0,
             100,
         );
+        #[cfg(feature = "sys-dos")]
+        let (dos_profile_label, dos_ram_mb, dos_cga_composite, dos_jit_label) =
+            downcast_dos(&*machine)
+                .map(|dos| {
+                    let c = dos.config();
+                    let jit = {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            if dos.native_jit_enabled() {
+                                "NJIT"
+                            } else if c.use_wasm_jit {
+                                "WJIT"
+                            } else {
+                                "IR"
+                            }
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            if c.use_wasm_jit {
+                                "WJIT"
+                            } else {
+                                "IR"
+                            }
+                        }
+                    };
+                    (
+                        c.profile.slug().to_ascii_uppercase(),
+                        c.ram_mb,
+                        c.cga_composite,
+                        jit.to_string(),
+                    )
+                })
+                .unwrap_or_else(|| (String::from("PC386DX"), 16, false, String::from("IR")));
+        #[cfg(not(feature = "sys-dos"))]
+        let (dos_profile_label, dos_ram_mb, dos_cga_composite, dos_jit_label) =
+            (String::from("PC386DX"), 16, false, String::from("IR"));
+
+        #[cfg(feature = "sys-fmtowns")]
+        let (fmtowns_profile_label, fmtowns_ram_mb, fmtowns_scanlines_label, fmtowns_jit_label) =
+            downcast_fmtowns(&*machine)
+                .map(|ft| {
+                    let c = ft.config();
+                    let jit = {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            if ft.native_jit().enabled() {
+                                "NJIT"
+                            } else if c.use_wasm_jit {
+                                "WJIT"
+                            } else {
+                                "IR"
+                            }
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            if c.use_wasm_jit {
+                                "WJIT"
+                            } else {
+                                "IR"
+                            }
+                        }
+                    };
+                    (
+                        c.profile.slug().to_ascii_uppercase(),
+                        c.ram_mb,
+                        c.scanline_mode.slug().to_string(),
+                        jit.to_string(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        String::from("FMTOWNS33"),
+                        16,
+                        String::from("off"),
+                        String::from("IR"),
+                    )
+                });
+        #[cfg(not(feature = "sys-fmtowns"))]
+        let (fmtowns_profile_label, fmtowns_ram_mb, fmtowns_scanlines_label, fmtowns_jit_label) = (
+            String::from("FMTOWNS33"),
+            16,
+            String::from("off"),
+            String::from("IR"),
+        );
+
+        #[cfg(feature = "sys-mcd")]
+        let (
+            mcd_region_label,
+            mcd_six_button,
+            mcd_deinterlace_bob,
+            mcd_composite_blend,
+            mcd_bram_cart,
+            mcd_byo_bios,
+        ) = machine
+            .as_any()
+            .downcast_ref::<McdMachine>()
+            .map(|mcd| {
+                let c = mcd.config();
+                let reg = match mcd.effective_region() {
+                    McdEffectiveRegion::NtscU => "US",
+                    McdEffectiveRegion::NtscJ => "JP",
+                    McdEffectiveRegion::Pal => "EU",
+                };
+                (
+                    reg.to_string(),
+                    c.pad_mode == McdPadMode::SixButton,
+                    c.video_options.deinterlace_bob,
+                    c.video_options.composite_blend,
+                    c.bram_cart_enabled,
+                    mcd.using_byo_bios(),
+                )
+            })
+            .unwrap_or_else(|| (String::from("US"), true, false, false, true, false));
+        #[cfg(not(feature = "sys-mcd"))]
+        let (
+            mcd_region_label,
+            mcd_six_button,
+            mcd_deinterlace_bob,
+            mcd_composite_blend,
+            mcd_bram_cart,
+            mcd_byo_bios,
+        ) = (String::from("US"), true, false, false, true, false);
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -1303,6 +1471,20 @@ impl TuiApp {
             vb_eye_label,
             vb_anaglyph_ghosting,
             vb_parallax_scale,
+            dos_profile_label,
+            dos_ram_mb,
+            dos_cga_composite,
+            dos_jit_label,
+            fmtowns_profile_label,
+            fmtowns_ram_mb,
+            fmtowns_scanlines_label,
+            fmtowns_jit_label,
+            mcd_region_label,
+            mcd_six_button,
+            mcd_deinterlace_bob,
+            mcd_composite_blend,
+            mcd_bram_cart,
+            mcd_byo_bios,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -4093,6 +4275,241 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None);
 
+        #[cfg(feature = "sys-dos")]
+        let (dos_cpu_summary, dos_video_summary, dos_audio_summary, dos_storage_summary) =
+            downcast_dos(&*self.machine)
+                .map(|dos| {
+                    let c = dos.config();
+                    self.dos_profile_label = c.profile.slug().to_ascii_uppercase();
+                    self.dos_ram_mb = c.ram_mb;
+                    self.dos_cga_composite = c.cga_composite;
+                    self.dos_jit_label = {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            if dos.native_jit_enabled() {
+                                String::from("NJIT")
+                            } else if c.use_wasm_jit {
+                                String::from("WJIT")
+                            } else {
+                                String::from("IR")
+                            }
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            if c.use_wasm_jit {
+                                String::from("WJIT")
+                            } else {
+                                String::from("IR")
+                            }
+                        }
+                    };
+                    let st = dos.cpu_state();
+                    let vid = &dos.bus().video;
+                    let cow = dos.cow_stats();
+                    let cpu_sum = format!(
+                        "{} {}MiB {} | CS:{:04X} EIP:{:08X} CR0:{:08X}",
+                        self.dos_profile_label,
+                        c.ram_mb,
+                        self.dos_jit_label,
+                        st.segs[1].selector,
+                        st.eip,
+                        st.cr0,
+                    );
+                    let vid_sum = format!(
+                        "{:?} {}x{} | CGA-Comp:{} VBE:{}",
+                        vid.resolved_mode(),
+                        vid.active_width,
+                        vid.active_height,
+                        if c.cga_composite { "ON" } else { "OFF" },
+                        if vid.is_vbe_enabled() { "ON" } else { "OFF" },
+                    );
+                    let aud_sum = format!(
+                        "OPL2/OPL3 + SB16 DMA + PIT Spk | MixVol:{:02X}",
+                        dos.bus().audio.opl.read_status(),
+                    );
+                    let sto_sum = format!(
+                        "HDD CoW:{} blk ({}B) | FDD_A:{} CD:{}",
+                        cow.dirty_blocks,
+                        cow.total_overlay_bytes,
+                        if dos.bus().storage.fdd_dirty[0] {
+                            "DIRTY"
+                        } else {
+                            "CLEAN"
+                        },
+                        if dos.bus().storage.cdrom.has_disc() {
+                            "MOUNT"
+                        } else {
+                            "NONE"
+                        },
+                    );
+                    (Some(cpu_sum), Some(vid_sum), Some(aud_sum), Some(sto_sum))
+                })
+                .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-dos"))]
+        let (dos_cpu_summary, dos_video_summary, dos_audio_summary, dos_storage_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
+        #[cfg(feature = "sys-fmtowns")]
+        let (
+            fmtowns_cpu_summary,
+            fmtowns_video_summary,
+            fmtowns_audio_summary,
+            fmtowns_storage_summary,
+        ) = downcast_fmtowns(&*self.machine)
+            .map(|ft| {
+                let c = ft.config();
+                self.fmtowns_profile_label = c.profile.slug().to_ascii_uppercase();
+                self.fmtowns_ram_mb = c.ram_mb;
+                self.fmtowns_scanlines_label = c.scanline_mode.slug().to_string();
+                self.fmtowns_jit_label = {
+                    #[cfg(feature = "native-jit")]
+                    {
+                        if ft.native_jit().enabled() {
+                            String::from("NJIT")
+                        } else if c.use_wasm_jit {
+                            String::from("WJIT")
+                        } else {
+                            String::from("IR")
+                        }
+                    }
+                    #[cfg(not(feature = "native-jit"))]
+                    {
+                        if c.use_wasm_jit {
+                            String::from("WJIT")
+                        } else {
+                            String::from("IR")
+                        }
+                    }
+                };
+                let st = ft.cpu_state();
+                let v = &ft.bus().video;
+                let a = &ft.bus().audio;
+                let cow = ft.cow_stats();
+                let cpu_sum = format!(
+                    "{} {}MiB {} | CS:{:04X} EIP:{:08X} CR0:{:08X}",
+                    self.fmtowns_profile_label,
+                    c.ram_mb,
+                    self.fmtowns_jit_label,
+                    st.segs[1].selector,
+                    st.eip,
+                    st.cr0,
+                );
+                let vid_sum = format!(
+                    "CRTC {}x{} Scan:{} Spr:{} Zoom:{:04X}",
+                    v.active_width,
+                    v.active_height,
+                    self.fmtowns_scanlines_label,
+                    v.sprites_rendered_last,
+                    v.crtc_regs[27],
+                );
+                let aud_sum = format!(
+                    "YM2612:{:02X} | RF5C68 8Ch Mask:{:02X} | CD-DA",
+                    a.ym2612.read_status(),
+                    a.rf5c68.active_channel_mask(),
+                );
+                let sto_sum = format!(
+                    "SCSI CoW:{} blk ({}B) | CMOS:{}",
+                    cow.dirty_blocks,
+                    cow.total_overlay_bytes,
+                    if ft.bus().chipset.cmos_dirty {
+                        "DIRTY"
+                    } else {
+                        "CLEAN"
+                    },
+                );
+                (Some(cpu_sum), Some(vid_sum), Some(aud_sum), Some(sto_sum))
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-fmtowns"))]
+        let (
+            fmtowns_cpu_summary,
+            fmtowns_video_summary,
+            fmtowns_audio_summary,
+            fmtowns_storage_summary,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
+        #[cfg(feature = "sys-mcd")]
+        let (mcd_cpu_summary, mcd_asic_summary, mcd_audio_summary, mcd_storage_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<McdMachine>()
+            .map(|mcd| {
+                let c = mcd.config();
+                self.mcd_region_label = match mcd.effective_region() {
+                    McdEffectiveRegion::NtscU => String::from("US"),
+                    McdEffectiveRegion::NtscJ => String::from("JP"),
+                    McdEffectiveRegion::Pal => String::from("EU"),
+                };
+                self.mcd_six_button = c.pad_mode == McdPadMode::SixButton;
+                self.mcd_deinterlace_bob = c.video_options.deinterlace_bob;
+                self.mcd_composite_blend = c.video_options.composite_blend;
+                self.mcd_bram_cart = c.bram_cart_enabled;
+                self.mcd_byo_bios = mcd.using_byo_bios();
+
+                let exp = mcd.expansion();
+                let bios_lbl = if self.mcd_byo_bios { "BYO" } else { "HLE" };
+                let cpu_sum = format!(
+                    "M68k:${:06X} S68k:${:06X} Z80:${:04X} | {} BIOS:{bios_lbl}",
+                    mcd.main_m68k().pc & 0x00FF_FFFF,
+                    mcd.sub_m68k().pc & 0x00FF_FFFF,
+                    mcd.z80().pc,
+                    self.mcd_region_label,
+                );
+                let wram_mode = if exp.gate.word_ram_1m { "1M" } else { "2M" };
+                let asic_sum = format!(
+                    "GA IPC CF:{:02X}/{:02X} | WRAM:{wram_mode} | Deint:{} Comp:{}",
+                    exp.gate.com_flag_main,
+                    exp.gate.com_flag_sub,
+                    if self.mcd_deinterlace_bob {
+                        "Bob"
+                    } else {
+                        "Weave"
+                    },
+                    if self.mcd_composite_blend {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                );
+                let aud_sum = format!(
+                    "RF5C164 Mask:{:02X} | YM2612 + PSG + CD-DA | Pad:{}",
+                    exp.rf5c68.active_channel_mask(),
+                    if self.mcd_six_button { "6B" } else { "3B" },
+                );
+                let sto_sum = format!(
+                    "BRAM Int:8KiB({}) Cart:{}({})",
+                    if exp.bram.internal_dirty {
+                        "DIRTY"
+                    } else {
+                        "CLEAN"
+                    },
+                    if c.bram_cart_enabled { "128KiB" } else { "OFF" },
+                    if exp.bram.cart_dirty {
+                        "DIRTY"
+                    } else {
+                        "CLEAN"
+                    },
+                );
+                (Some(cpu_sum), Some(asic_sum), Some(aud_sum), Some(sto_sum))
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-mcd"))]
+        let (mcd_cpu_summary, mcd_asic_summary, mcd_audio_summary, mcd_storage_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -4195,6 +4612,16 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let mcd_sub68k_registers = if system == SystemId::Mcd && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
+        let mcd_z80_registers = if system == SystemId::Mcd && cpu_count >= 3 {
+            insp.read_registers(2)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -4249,6 +4676,24 @@ impl TuiApp {
             (SystemId::Ngp, 0) => String::from("TLCS-900/H"),
             (SystemId::Ngp, 1) => String::from("Z80A (Sound)"),
             (SystemId::Vb, _) => String::from("NEC V810"),
+            (SystemId::Dos, _) => {
+                #[cfg(feature = "sys-dos")]
+                {
+                    match self.dos_profile_label.as_str() {
+                        "PCXT8086" => String::from("8086 (4.77 MHz)"),
+                        "PCAT286" => String::from("80286 (12 MHz)"),
+                        _ => String::from("80386DX+387"),
+                    }
+                }
+                #[cfg(not(feature = "sys-dos"))]
+                {
+                    String::from("x86 CPU")
+                }
+            }
+            (SystemId::FmTowns, _) => String::from("80386DX+387"),
+            (SystemId::Mcd, 0) => String::from("Main M68000"),
+            (SystemId::Mcd, 1) => String::from("Sub M68000"),
+            (SystemId::Mcd, 2) => String::from("Z80 (Sound)"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -4289,6 +4734,8 @@ impl TuiApp {
             neogeo_z80_registers,
             cps_z80_registers,
             ngp_z80_registers,
+            mcd_sub68k_registers,
+            mcd_z80_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -4350,6 +4797,18 @@ impl TuiApp {
             vb_cpu_summary,
             vb_vip_summary,
             vb_vsu_summary,
+            dos_cpu_summary,
+            dos_video_summary,
+            dos_audio_summary,
+            dos_storage_summary,
+            fmtowns_cpu_summary,
+            fmtowns_video_summary,
+            fmtowns_audio_summary,
+            fmtowns_storage_summary,
+            mcd_cpu_summary,
+            mcd_asic_summary,
+            mcd_audio_summary,
+            mcd_storage_summary,
         };
     }
 
@@ -4447,6 +4906,8 @@ impl TuiApp {
                 | SystemId::Dc
                 | SystemId::Saturn
                 | SystemId::Vb
+                | SystemId::Dos
+                | SystemId::FmTowns
         ) || (sys == SystemId::Sega32x && matches!(self.selected_cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
@@ -4460,6 +4921,7 @@ impl TuiApp {
                 | SystemId::Cps
                 | SystemId::Ngp
         ) && self.selected_cpu_id != 1)
+            || (sys == SystemId::Mcd && matches!(self.selected_cpu_id, 0 | 1))
             || sys == SystemId::X68k
         {
             6
@@ -4581,6 +5043,8 @@ impl TuiApp {
                 | SystemId::Dc
                 | SystemId::Saturn
                 | SystemId::Vb
+                | SystemId::Dos
+                | SystemId::FmTowns
         ) || (sys == SystemId::Sega32x && matches!(cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
         {
@@ -4594,6 +5058,7 @@ impl TuiApp {
                 | SystemId::Cps
                 | SystemId::Ngp
         ) && cpu_id != 1)
+            || (sys == SystemId::Mcd && matches!(cpu_id, 0 | 1))
             || sys == SystemId::X68k
         {
             6
@@ -5086,6 +5551,133 @@ impl TuiApp {
         }
     }
 
+    /// Pulses an IBM PC / MS-DOS AT Set 1 keyboard matrix slot (`0x01..=0x7F`) for 6 frames.
+    #[cfg(feature = "sys-dos")]
+    pub fn press_dos_slot(&mut self, slot: u8) {
+        let s = slot & 0x7F;
+        if s == 0 {
+            return;
+        }
+        let row = usize::from((s >> 3) & 0x0F);
+        let col = usize::from(s & 0x07);
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
+    /// Pulses a Fujitsu FM Towns keyboard scan code (`0x00..=0x7F`) for 6 frames.
+    #[cfg(feature = "sys-fmtowns")]
+    pub fn press_fmtowns_scancode(&mut self, scancode: u8) {
+        let row = usize::from((scancode >> 3) & 0x0F);
+        let col = usize::from(scancode & 0x07);
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
+    /// Toggles DOS CGA NTSC composite artifact-color decoding live without resetting (`F12`).
+    pub fn toggle_dos_cga_composite(&mut self) {
+        #[cfg(feature = "sys-dos")]
+        {
+            let Some(dos) = downcast_dos_mut(&mut *self.machine) else {
+                return;
+            };
+            let next = !dos.config().cga_composite;
+            dos.set_cga_composite(next);
+            self.dos_cga_composite = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("DOS CGA NTSC Composite ON")
+            } else {
+                String::from("DOS CGA NTSC Composite OFF (RGBI)")
+            };
+        }
+    }
+
+    /// Cycles FM Towns CRT scanline mode (`off` -> `15khz` -> `31khz`) live (`F12`).
+    pub fn cycle_fmtowns_scanlines(&mut self) {
+        #[cfg(feature = "sys-fmtowns")]
+        {
+            let Some(ft) = downcast_fmtowns_mut(&mut *self.machine) else {
+                return;
+            };
+            let next = match ft.config().scanline_mode {
+                FmTownsScanlineMode::Off => FmTownsScanlineMode::Khz15,
+                FmTownsScanlineMode::Khz15 => FmTownsScanlineMode::Khz31,
+                FmTownsScanlineMode::Khz31 => FmTownsScanlineMode::Off,
+            };
+            ft.set_scanline_mode(next);
+            self.fmtowns_scanlines_label = next.slug().to_string();
+            self.refresh_inspector_cache();
+            self.status_message = format!("FM Towns Scanlines: {}", next.slug());
+        }
+    }
+
+    /// Toggles Mega-CD 3-button / 6-button pad mode live (`F6`).
+    pub fn toggle_mcd_pad_mode(&mut self) {
+        #[cfg(feature = "sys-mcd")]
+        {
+            let Some(mcd) = self.machine.as_any_mut().downcast_mut::<McdMachine>() else {
+                return;
+            };
+            let next_six = mcd.config().pad_mode != McdPadMode::SixButton;
+            mcd.set_pad_mode(next_six);
+            self.mcd_six_button = next_six;
+            self.refresh_inspector_cache();
+            self.status_message = if next_six {
+                String::from("Mega-CD Pad: 6-Button")
+            } else {
+                String::from("Mega-CD Pad: 3-Button")
+            };
+        }
+    }
+
+    /// Toggles Mega-CD Interlace Mode 2 Bob/Weave deinterlacing live (`F11`).
+    pub fn toggle_mcd_deinterlace(&mut self) {
+        #[cfg(feature = "sys-mcd")]
+        {
+            let Some(mcd) = self.machine.as_any_mut().downcast_mut::<McdMachine>() else {
+                return;
+            };
+            let cur = mcd.config().video_options;
+            let next_bob = !cur.deinterlace_bob;
+            mcd.set_video_options(McdVideoOptions {
+                deinterlace_bob: next_bob,
+                composite_blend: cur.composite_blend,
+            });
+            self.mcd_deinterlace_bob = next_bob;
+            self.refresh_inspector_cache();
+            self.status_message = if next_bob {
+                String::from("Mega-CD Deinterlace: Bob")
+            } else {
+                String::from("Mega-CD Deinterlace: Weave")
+            };
+        }
+    }
+
+    /// Toggles Mega-CD horizontal composite/dither pseudo-transparency blending live (`F12`).
+    pub fn toggle_mcd_composite_blend(&mut self) {
+        #[cfg(feature = "sys-mcd")]
+        {
+            let Some(mcd) = self.machine.as_any_mut().downcast_mut::<McdMachine>() else {
+                return;
+            };
+            let cur = mcd.config().video_options;
+            let next_comp = !cur.composite_blend;
+            mcd.set_video_options(McdVideoOptions {
+                deinterlace_bob: cur.deinterlace_bob,
+                composite_blend: next_comp,
+            });
+            self.mcd_composite_blend = next_comp;
+            self.refresh_inspector_cache();
+            self.status_message = if next_comp {
+                String::from("Mega-CD Composite Blend ON")
+            } else {
+                String::from("Mega-CD Composite Blend OFF")
+            };
+        }
+    }
+
     /// Toggles PC-98 24 kHz CRT scanlines live without resetting the machine (`F12`).
     pub fn toggle_pc98_scanlines(&mut self) {
         #[cfg(feature = "sys-pc98")]
@@ -5125,11 +5717,11 @@ impl TuiApp {
         }
     }
 
-    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88, X68k & PC-98; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
+    /// Cycles the active keyboard layout (`Intl` / `JIS` on PC-88, X68k, PC-98, DOS & FM Towns; `Intl` / `JIS` / `Korean 2-bulsik` on MSX).
     pub fn cycle_keyboard_layout(&mut self) {
         if matches!(
             self.machine.descriptor().id,
-            SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
+            SystemId::Pc88 | SystemId::X68k | SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns
         ) {
             self.keyboard_layout = match self.keyboard_layout {
                 KeyboardLayout::Intl => KeyboardLayout::Jis,
@@ -5159,6 +5751,8 @@ impl TuiApp {
         let is_pc88 = sys == SystemId::Pc88;
         let is_x68k = sys == SystemId::X68k;
         let is_pc98 = sys == SystemId::Pc98;
+        let is_dos = sys == SystemId::Dos;
+        let is_fmtowns = sys == SystemId::FmTowns;
         let drive_label = if is_x68k {
             match slot_id {
                 x68k_media_slots::FDD0 => "FDD0",
@@ -5175,6 +5769,18 @@ impl TuiApp {
             match slot_id {
                 pc98_media_slots::FDD0 => "FDD0",
                 pc98_media_slots::FDD1 => "FDD1",
+                _ => "FDD?",
+            }
+        } else if is_dos {
+            match slot_id {
+                dos_media_slots::FDD_A => "FDD A",
+                dos_media_slots::FDD_B => "FDD B",
+                _ => "FDD?",
+            }
+        } else if is_fmtowns {
+            match slot_id {
+                fmtowns_media_slots::FDD0 => "FDD0",
+                fmtowns_media_slots::FDD1 => "FDD1",
                 _ => "FDD?",
             }
         } else {
@@ -5203,7 +5809,7 @@ impl TuiApp {
             open_x68k_disk_storage(path, true)
         } else if is_pc88 {
             open_pc88_disk_storage(path, true)
-        } else if is_pc98 {
+        } else if is_pc98 || is_dos || is_fmtowns {
             open_media_storage(path)
         } else {
             open_media_storage_for_slot(path, true, true)
@@ -5345,7 +5951,12 @@ impl TuiApp {
             String::from("Resumed")
         } else if matches!(
             self.machine.descriptor().id,
-            SystemId::Msx | SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
+            SystemId::Msx
+                | SystemId::Pc88
+                | SystemId::X68k
+                | SystemId::Pc98
+                | SystemId::Dos
+                | SystemId::FmTowns
         ) {
             String::from("Paused (F7=step instr, .=step frame)")
         } else {
@@ -5570,6 +6181,42 @@ impl TuiApp {
         }
     }
 
+    #[cfg(feature = "sys-dos")]
+    fn handle_dos_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_dos_slot(0x1D); // AT Left Ctrl
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_dos_slot(0x38); // AT Left Alt
+        }
+        if let Some((slot, shift)) = map_crossterm_to_dos_slot(key.code) {
+            self.press_dos_slot(slot);
+            let inherit_host_shift =
+                !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+            if shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                self.press_dos_slot(0x2A); // AT Left Shift
+            }
+        }
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    fn handle_fmtowns_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_fmtowns_scancode(0x52); // Towns CTRL
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_fmtowns_scancode(0x56); // Towns ALT
+        }
+        if let Some((sc, shift)) = map_crossterm_to_fmtowns_scancode(key.code) {
+            self.press_fmtowns_scancode(sc);
+            let inherit_host_shift =
+                !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+            if shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                self.press_fmtowns_scancode(0x53); // Towns SHIFT
+            }
+        }
+    }
+
     /// Handles a single keyboard event and updates TUI / emulator state.
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         // Ctrl+C always exits cleanly.
@@ -5588,6 +6235,8 @@ impl TuiApp {
                 SystemId::Pc88 => "PC-88",
                 SystemId::X68k => "X68k",
                 SystemId::Pc98 => "PC-98",
+                SystemId::Dos => "DOS",
+                SystemId::FmTowns => "FM Towns",
                 _ => "MSX",
             };
             self.keyboard_capture = !self.keyboard_capture;
@@ -5645,6 +6294,14 @@ impl TuiApp {
                     #[cfg(feature = "sys-pc98")]
                     self.handle_pc98_captured_key(key);
                 }
+                SystemId::Dos => {
+                    #[cfg(feature = "sys-dos")]
+                    self.handle_dos_captured_key(key);
+                }
+                SystemId::FmTowns => {
+                    #[cfg(feature = "sys-fmtowns")]
+                    self.handle_fmtowns_captured_key(key);
+                }
                 _ => {
                     #[cfg(feature = "sys-msx")]
                     self.handle_msx_captured_key(key);
@@ -5675,6 +6332,38 @@ impl TuiApp {
         let is_ws = self.machine.descriptor().id == SystemId::Ws;
         let is_ngp = self.machine.descriptor().id == SystemId::Ngp;
         let is_vb = self.machine.descriptor().id == SystemId::Vb;
+        let is_dos = self.machine.descriptor().id == SystemId::Dos;
+        let is_fmtowns = self.machine.descriptor().id == SystemId::FmTowns;
+        let is_mcd = self.machine.descriptor().id == SystemId::Mcd;
+
+        if is_dos && key.code == KeyCode::F(12) {
+            self.toggle_dos_cga_composite();
+            return Ok(());
+        }
+
+        if is_fmtowns && key.code == KeyCode::F(12) {
+            self.cycle_fmtowns_scanlines();
+            return Ok(());
+        }
+
+        if is_mcd {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_cpu_view();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(6) {
+                self.toggle_mcd_pad_mode();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(11) {
+                self.toggle_mcd_deinterlace();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_mcd_composite_blend();
+                return Ok(());
+            }
+        }
 
         if is_ws {
             match key.code {
@@ -6414,7 +7103,7 @@ impl TuiApp {
                 _ => {}
             }
         }
-        if (is_msx || is_pc88 || is_x68k || is_pc98)
+        if (is_msx || is_pc88 || is_x68k || is_pc98 || is_dos || is_fmtowns)
             && ((key.code == KeyCode::F(8) && key.modifiers.contains(KeyModifiers::SHIFT))
                 || (key.code == KeyCode::Char('8') && key.modifiers.contains(KeyModifiers::ALT)))
         {
@@ -6424,8 +7113,10 @@ impl TuiApp {
                 String::from("Swap FDD1 (.xdf/.dim) path (empty = eject): ")
             } else if is_pc88 {
                 String::from("Swap Drive 2 path (empty = eject): ")
-            } else if is_pc98 {
+            } else if is_pc98 || is_fmtowns {
                 String::from("Swap FDD1 path (empty = eject): ")
+            } else if is_dos {
+                String::from("Swap FDD B path (empty = eject): ")
             } else {
                 String::from("Swap Floppy B path (empty = eject): ")
             };
@@ -6522,6 +7213,12 @@ impl TuiApp {
                 } else if is_pc98 {
                     #[cfg(feature = "sys-pc98")]
                     self.press_pc98_scancode(0x34);
+                } else if is_dos {
+                    #[cfg(feature = "sys-dos")]
+                    self.press_dos_slot(0x39);
+                } else if is_fmtowns {
+                    #[cfg(feature = "sys-fmtowns")]
+                    self.press_fmtowns_scancode(0x35);
                 } else {
                     self.toggle_pause();
                 }
@@ -6533,15 +7230,17 @@ impl TuiApp {
                 self.step_instruction()?;
             }
             KeyCode::F(8) => {
-                if is_msx || is_pc88 || is_x68k || is_pc98 {
+                if is_msx || is_pc88 || is_x68k || is_pc98 || is_dos || is_fmtowns {
                     self.prompt_mode = Some(PromptKind::SwapFloppyA);
                     self.prompt_input.clear();
                     self.status_message = if is_x68k {
                         String::from("Swap FDD0 (.xdf/.dim) path (empty = eject): ")
                     } else if is_pc88 {
                         String::from("Swap Drive 1 path (empty = eject): ")
-                    } else if is_pc98 {
+                    } else if is_pc98 || is_fmtowns {
                         String::from("Swap FDD0 path (empty = eject): ")
+                    } else if is_dos {
+                        String::from("Swap FDD A path (empty = eject): ")
                     } else {
                         String::from("Swap Floppy A path (empty = eject): ")
                     };
@@ -6676,6 +7375,14 @@ impl TuiApp {
                     if is_pc98 {
                         self.press_pc98_scancode(0x3A);
                     }
+                    #[cfg(feature = "sys-dos")]
+                    if is_dos {
+                        self.press_dos_slot(0x60);
+                    }
+                    #[cfg(feature = "sys-fmtowns")]
+                    if is_fmtowns {
+                        self.press_fmtowns_scancode(0x4D);
+                    }
                 }
             }
             KeyCode::Down => {
@@ -6703,6 +7410,14 @@ impl TuiApp {
                     #[cfg(feature = "sys-pc98")]
                     if is_pc98 {
                         self.press_pc98_scancode(0x3D);
+                    }
+                    #[cfg(feature = "sys-dos")]
+                    if is_dos {
+                        self.press_dos_slot(0x61);
+                    }
+                    #[cfg(feature = "sys-fmtowns")]
+                    if is_fmtowns {
+                        self.press_fmtowns_scancode(0x50);
                     }
                 }
             }
@@ -6732,6 +7447,14 @@ impl TuiApp {
                     if is_pc98 {
                         self.press_pc98_scancode(0x3B);
                     }
+                    #[cfg(feature = "sys-dos")]
+                    if is_dos {
+                        self.press_dos_slot(0x62);
+                    }
+                    #[cfg(feature = "sys-fmtowns")]
+                    if is_fmtowns {
+                        self.press_fmtowns_scancode(0x4F);
+                    }
                 }
             }
             KeyCode::Right => {
@@ -6760,6 +7483,14 @@ impl TuiApp {
                     if is_pc98 {
                         self.press_pc98_scancode(0x3C);
                     }
+                    #[cfg(feature = "sys-dos")]
+                    if is_dos {
+                        self.press_dos_slot(0x63);
+                    }
+                    #[cfg(feature = "sys-fmtowns")]
+                    if is_fmtowns {
+                        self.press_fmtowns_scancode(0x51);
+                    }
                 }
             }
             KeyCode::Char('z') => {
@@ -6786,7 +7517,9 @@ impl TuiApp {
                     || is_x68k
                     || is_dc
                     || is_saturn
-                    || is_sega32x =>
+                    || is_sega32x
+                    || is_fmtowns
+                    || is_mcd =>
             {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
@@ -6800,14 +7533,16 @@ impl TuiApp {
                     || is_x68k
                     || is_dc
                     || is_saturn
-                    || is_sega32x =>
+                    || is_sega32x
+                    || is_fmtowns
+                    || is_mcd =>
             {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
             KeyCode::Char('a') if is_n64 => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
-            KeyCode::Char('w') if is_md || is_x68k || is_sega32x => {
+            KeyCode::Char('w') if is_md || is_x68k || is_sega32x || is_fmtowns || is_mcd => {
                 self.press_gamepad_bit(button_bits::Z.trailing_zeros() as usize);
             }
             KeyCode::Char('w')
@@ -6835,7 +7570,9 @@ impl TuiApp {
                     || is_n64
                     || is_dc
                     || is_saturn
-                    || is_sega32x =>
+                    || is_sega32x
+                    || is_fmtowns
+                    || is_mcd =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -6891,9 +7628,17 @@ impl TuiApp {
                 if is_pc98 {
                     self.press_pc98_scancode(0x1C);
                 }
+                #[cfg(feature = "sys-dos")]
+                if is_dos {
+                    self.press_dos_slot(0x1C);
+                }
+                #[cfg(feature = "sys-fmtowns")]
+                if is_fmtowns {
+                    self.press_fmtowns_scancode(0x1D);
+                }
             }
             KeyCode::Char('s') => {
-                if is_md || is_sega32x {
+                if is_md || is_sega32x || is_mcd {
                     self.press_gamepad_bit(button_bits::MODE.trailing_zeros() as usize)
                 } else {
                     self.press_gamepad_bit(button_bits::SELECT.trailing_zeros() as usize)
@@ -6986,6 +7731,8 @@ impl TuiApp {
                     SystemId::Pc88 => pc88_media_slots::DRIVE_1,
                     SystemId::X68k => x68k_media_slots::FDD0,
                     SystemId::Pc98 => pc98_media_slots::FDD0,
+                    SystemId::Dos => dos_media_slots::FDD_A,
+                    SystemId::FmTowns => fmtowns_media_slots::FDD0,
                     _ => msx_media_slots::FLOPPY_A,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -6995,6 +7742,8 @@ impl TuiApp {
                     SystemId::Pc88 => pc88_media_slots::DRIVE_2,
                     SystemId::X68k => x68k_media_slots::FDD1,
                     SystemId::Pc98 => pc98_media_slots::FDD1,
+                    SystemId::Dos => dos_media_slots::FDD_B,
+                    SystemId::FmTowns => fmtowns_media_slots::FDD1,
                     _ => msx_media_slots::FLOPPY_B,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -7529,6 +8278,226 @@ pub fn map_crossterm_to_pc98_key(code: KeyCode, modifiers: KeyModifiers) -> Opti
         KeyCode::F(9) => (0x6A, false),
         KeyCode::F(10) => (0x6B, false),
         KeyCode::CapsLock => (0x71, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Maps a terminal [`KeyCode`] to an IBM PC / MS-DOS AT Set 1 keyboard matrix slot (`0x01..=0x6F`)
+/// and whether Shift (`0x2A`) must be held.
+#[cfg(feature = "sys-dos")]
+pub fn map_crossterm_to_dos_slot(code: KeyCode) -> Option<(u8, bool)> {
+    let pair = match code {
+        KeyCode::Esc => (0x01, false),
+        KeyCode::Char(c) => match c {
+            '1' => (0x02, false),
+            '!' => (0x02, true),
+            '2' => (0x03, false),
+            '@' => (0x03, true),
+            '3' => (0x04, false),
+            '#' => (0x04, true),
+            '4' => (0x05, false),
+            '$' => (0x05, true),
+            '5' => (0x06, false),
+            '%' => (0x06, true),
+            '6' => (0x07, false),
+            '^' => (0x07, true),
+            '7' => (0x08, false),
+            '&' => (0x08, true),
+            '8' => (0x09, false),
+            '*' => (0x09, true),
+            '9' => (0x0A, false),
+            '(' => (0x0A, true),
+            '0' => (0x0B, false),
+            ')' => (0x0B, true),
+            '-' => (0x0C, false),
+            '_' => (0x0C, true),
+            '=' => (0x0D, false),
+            '+' => (0x0D, true),
+            '[' => (0x1A, false),
+            '{' => (0x1A, true),
+            ']' => (0x1B, false),
+            '}' => (0x1B, true),
+            ';' => (0x27, false),
+            ':' => (0x27, true),
+            '\'' => (0x28, false),
+            '"' => (0x28, true),
+            '`' => (0x29, false),
+            '~' => (0x29, true),
+            '\\' => (0x2B, false),
+            '|' => (0x2B, true),
+            ',' => (0x33, false),
+            '<' => (0x33, true),
+            '.' => (0x34, false),
+            '>' => (0x34, true),
+            '/' => (0x35, false),
+            '?' => (0x35, true),
+            ' ' => (0x39, false),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let sc = match c.to_ascii_lowercase() {
+                    'q' => 0x10,
+                    'w' => 0x11,
+                    'e' => 0x12,
+                    'r' => 0x13,
+                    't' => 0x14,
+                    'y' => 0x15,
+                    'u' => 0x16,
+                    'i' => 0x17,
+                    'o' => 0x18,
+                    'p' => 0x19,
+                    'a' => 0x1E,
+                    's' => 0x1F,
+                    'd' => 0x20,
+                    'f' => 0x21,
+                    'g' => 0x22,
+                    'h' => 0x23,
+                    'j' => 0x24,
+                    'k' => 0x25,
+                    'l' => 0x26,
+                    'z' => 0x2C,
+                    'x' => 0x2D,
+                    'c' => 0x2E,
+                    'v' => 0x2F,
+                    'b' => 0x30,
+                    'n' => 0x31,
+                    _ => 0x32,
+                };
+                (sc, shift)
+            }
+            _ => return None,
+        },
+        KeyCode::Backspace => (0x0E, false),
+        KeyCode::Tab => (0x0F, false),
+        KeyCode::Enter => (0x1C, false),
+        KeyCode::CapsLock => (0x3A, false),
+        KeyCode::F(1) => (0x3B, false),
+        KeyCode::F(2) => (0x3C, false),
+        KeyCode::F(3) => (0x3D, false),
+        KeyCode::F(4) => (0x3E, false),
+        KeyCode::F(5) => (0x3F, false),
+        KeyCode::F(7) => (0x41, false),
+        KeyCode::F(8) => (0x42, false),
+        KeyCode::F(9) => (0x43, false),
+        KeyCode::F(10) => (0x44, false),
+        KeyCode::Up => (0x60, false),
+        KeyCode::Down => (0x61, false),
+        KeyCode::Left => (0x62, false),
+        KeyCode::Right => (0x63, false),
+        KeyCode::Insert => (0x64, false),
+        KeyCode::Delete => (0x65, false),
+        KeyCode::Home => (0x66, false),
+        KeyCode::End => (0x67, false),
+        KeyCode::PageUp => (0x68, false),
+        KeyCode::PageDown => (0x69, false),
+        KeyCode::Pause => (0x6F, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Maps a terminal [`KeyCode`] to a Fujitsu FM Towns hardware scan code (`0x01..=0x7F`)
+/// and whether Towns SHIFT (`0x53`) must be held.
+#[cfg(feature = "sys-fmtowns")]
+pub fn map_crossterm_to_fmtowns_scancode(code: KeyCode) -> Option<(u8, bool)> {
+    let pair = match code {
+        KeyCode::Esc => (0x01, false),
+        KeyCode::Char(c) => match c {
+            '1' => (0x02, false),
+            '!' => (0x02, true),
+            '2' => (0x03, false),
+            '"' => (0x03, true),
+            '3' => (0x04, false),
+            '#' => (0x04, true),
+            '4' => (0x05, false),
+            '$' => (0x05, true),
+            '5' => (0x06, false),
+            '%' => (0x06, true),
+            '6' => (0x07, false),
+            '&' => (0x07, true),
+            '7' => (0x08, false),
+            '\'' => (0x08, true),
+            '8' => (0x09, false),
+            '(' => (0x09, true),
+            '9' => (0x0A, false),
+            ')' => (0x0A, true),
+            '0' => (0x0B, false),
+            '-' => (0x0C, false),
+            '=' => (0x0C, true),
+            '^' => (0x0D, false),
+            '~' => (0x0D, true),
+            '\\' | '\u{00A5}' => (0x0E, false),
+            '|' => (0x0E, true),
+            '@' => (0x1B, false),
+            '`' => (0x1B, true),
+            '[' => (0x1C, false),
+            '{' => (0x1C, true),
+            ';' => (0x27, false),
+            '+' => (0x27, true),
+            ':' => (0x28, false),
+            '*' => (0x28, true),
+            ']' => (0x29, false),
+            '}' => (0x29, true),
+            ',' => (0x31, false),
+            '<' => (0x31, true),
+            '.' => (0x32, false),
+            '>' => (0x32, true),
+            '/' => (0x33, false),
+            '?' => (0x33, true),
+            '_' => (0x34, false),
+            ' ' => (0x35, false),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let sc = match c.to_ascii_lowercase() {
+                    'q' => 0x11,
+                    'w' => 0x12,
+                    'e' => 0x13,
+                    'r' => 0x14,
+                    't' => 0x15,
+                    'y' => 0x16,
+                    'u' => 0x17,
+                    'i' => 0x18,
+                    'o' => 0x19,
+                    'p' => 0x1A,
+                    'a' => 0x1E,
+                    's' => 0x1F,
+                    'd' => 0x20,
+                    'f' => 0x21,
+                    'g' => 0x22,
+                    'h' => 0x23,
+                    'j' => 0x24,
+                    'k' => 0x25,
+                    'l' => 0x26,
+                    'z' => 0x2A,
+                    'x' => 0x2B,
+                    'c' => 0x2C,
+                    'v' => 0x2D,
+                    'b' => 0x2E,
+                    'n' => 0x2F,
+                    _ => 0x30,
+                };
+                (sc, shift)
+            }
+            _ => return None,
+        },
+        KeyCode::Backspace => (0x0F, false),
+        KeyCode::Tab => (0x10, false),
+        KeyCode::Enter => (0x1D, false),
+        KeyCode::Up => (0x4D, false),
+        KeyCode::Home => (0x4E, false),
+        KeyCode::Left => (0x4F, false),
+        KeyCode::Down => (0x50, false),
+        KeyCode::Right => (0x51, false),
+        KeyCode::CapsLock => (0x55, false),
+        KeyCode::F(1) => (0x5D, false),
+        KeyCode::F(2) => (0x5E, false),
+        KeyCode::F(3) => (0x5F, false),
+        KeyCode::F(4) => (0x60, false),
+        KeyCode::F(5) => (0x61, false),
+        KeyCode::F(7) => (0x63, false),
+        KeyCode::F(8) => (0x64, false),
+        KeyCode::F(9) => (0x65, false),
+        KeyCode::F(10) => (0x66, false),
         _ => return None,
     };
     Some(pair)

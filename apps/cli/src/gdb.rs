@@ -19,8 +19,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_pc98_persistent_media, flush_x68k_persistent_save, mount_launch_assets,
-    parse_cheat_specs, MachineFactory, MachineLaunchConfig,
+    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
 };
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 use crate::test_suite::read_cpu_memory;
@@ -132,6 +133,33 @@ fn read_cpu_memory_for_cpu(
     out: &mut [u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    // Sega Mega-CD Triple-CPU address routing (Main M68k = cpu 0, Sub M68k = cpu 1, Z80 = cpu 2).
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("bus_main_68k"))
+    {
+        if cpu_id == 2 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("z80_ram"))
+            {
+                if addr < r.size {
+                    return inspector.read_memory(r.id, addr, out);
+                }
+            }
+        }
+        let bus_name = if cpu_id == 1 {
+            "bus_sub_68k"
+        } else {
+            "bus_main_68k"
+        };
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(bus_name))
+        {
+            return inspector.read_memory(r.id, addr & 0x00FF_FFFF, out);
+        }
+    }
     // Sega Saturn Quad-CPU address routing (Master SH-2, Slave SH-2, SCU DSP, 68EC000 SCSP).
     if regions
         .iter()
@@ -318,6 +346,34 @@ fn write_cpu_memory_for_cpu(
     data: &[u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    // Sega Mega-CD Triple-CPU write routing (Main M68k = cpu 0, Sub M68k = cpu 1, Z80 = cpu 2).
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("bus_main_68k"))
+    {
+        if cpu_id == 2 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("z80_ram"))
+            {
+                if addr < r.size {
+                    return inspector.write_memory(r.id, addr, data);
+                }
+            }
+        }
+        let bus_name = if cpu_id == 1 {
+            "bus_sub_68k"
+        } else {
+            "bus_main_68k"
+        };
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(bus_name))
+        {
+            return inspector.write_memory(r.id, addr & 0x00FF_FFFF, data);
+        }
+        return 0;
+    }
     if let Some(r) = regions
         .iter()
         .find(|r| r.name.eq_ignore_ascii_case("psp_bus") || r.name.eq_ignore_ascii_case("bus_v810"))
@@ -1225,6 +1281,7 @@ const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
         system,
         SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
     ) && selected_cpu == 0)
+        || (matches!(system, SystemId::Mcd) && matches!(selected_cpu, 0 | 1))
         || matches!(system, SystemId::N64 | SystemId::Saturn)
         || (matches!(system, SystemId::Sega32x) && selected_cpu != 1)
 }
@@ -1278,6 +1335,7 @@ fn gdb_register_entries(
             SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
             0,
         )
+        | (SystemId::Mcd, 0 | 1)
         | (SystemId::Saturn, 3) => M68K_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
@@ -1315,7 +1373,8 @@ fn gdb_register_entries(
         | (
             SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
             1,
-        ) => Z80_GDB_REGS
+        )
+        | (SystemId::Mcd, 2) => Z80_GDB_REGS
             .iter()
             .map(|&(name, bits)| {
                 let value = regs
@@ -1403,7 +1462,7 @@ fn gdb_register_entries(
                 (name.to_string(), name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::Pc98, _) => I386_GDB_REGS
+        (SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns, _) => I386_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -1610,6 +1669,7 @@ fn build_target_xml(
             SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
             0,
         )
+        | (SystemId::Mcd, 0 | 1)
         | (SystemId::Saturn, 3) => xml.push_str("<architecture>m68k</architecture>"),
         (SystemId::Saturn, 0 | 1) | (SystemId::Sega32x, 2 | 3) => {
             xml.push_str("<architecture>sh2</architecture>")
@@ -1619,13 +1679,16 @@ fn build_target_xml(
         | (
             SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
             1,
-        ) => xml.push_str("<architecture>z80</architecture>"),
+        )
+        | (SystemId::Mcd, 2) => xml.push_str("<architecture>z80</architecture>"),
         (SystemId::Snes, _) => xml.push_str("<architecture>w65816</architecture>"),
         (SystemId::Nds | SystemId::Gba, _) | (SystemId::Dc, 1) => {
             xml.push_str("<architecture>arm</architecture>")
         }
         (SystemId::Pce, _) => xml.push_str("<architecture>huc6280</architecture>"),
-        (SystemId::Pc98, _) => xml.push_str("<architecture>i386</architecture>"),
+        (SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns, _) => {
+            xml.push_str("<architecture>i386</architecture>")
+        }
         (SystemId::Ws, _) => xml.push_str("<architecture>i8086</architecture>"),
         (SystemId::Ngp, 0) => xml.push_str("<architecture>tlcs900h</architecture>"),
         (SystemId::Vb, _) => xml.push_str("<architecture>v810</architecture>"),
@@ -1639,6 +1702,7 @@ fn build_target_xml(
         system,
         SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
     ) && selected_cpu == 0)
+        || (system == SystemId::Mcd && matches!(selected_cpu, 0 | 1))
         || (system == SystemId::Saturn && selected_cpu == 3)
     {
         "org.gnu.gdb.m68k.core"
@@ -1648,7 +1712,10 @@ fn build_target_xml(
         "org.gnu.gdb.sh.core"
     } else if system == SystemId::Saturn && selected_cpu == 2 {
         "org.wasmulator.saturn.scudsp"
-    } else if matches!(system, SystemId::Pc98 | SystemId::Ws) {
+    } else if matches!(
+        system,
+        SystemId::Pc98 | SystemId::Ws | SystemId::Dos | SystemId::FmTowns
+    ) {
         "org.gnu.gdb.i386.core"
     } else if system == SystemId::Ngp && selected_cpu == 0 {
         "org.wasmulator.ngp.tlcs900h"
@@ -1711,6 +1778,11 @@ const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'st
         (SystemId::Snes, 1) => Some("SPC700"),
         (SystemId::Pc88, 0) => Some("Main Z80"),
         (SystemId::Pc88, 1) => Some("Sub Z80"),
+        (SystemId::Dos, 0) => Some("x86 CPU"),
+        (SystemId::FmTowns, 0) => Some("80386DX"),
+        (SystemId::Mcd, 0) => Some("Main M68000"),
+        (SystemId::Mcd, 1) => Some("Sub M68000"),
+        (SystemId::Mcd, 2) => Some("Z80"),
         _ => None,
     }
 }
@@ -2050,7 +2122,7 @@ impl GdbSession {
                 if let Ok(addr64) = u64::from_str_radix(raw_addr, 16) {
                     let addr = addr64 as u32;
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Pc98 {
+                        if matches!(system, SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns) {
                             insp.write_register(self.selected_cpu, "EIP", addr);
                         } else if system == SystemId::Ws {
                             insp.write_register(self.selected_cpu, "IP", addr & 0xFFFF);
@@ -2072,6 +2144,7 @@ impl GdbSession {
                                 | SystemId::Cps
                                 | SystemId::Ngp
                         ) && self.selected_cpu == 0)
+                            || (system == SystemId::Mcd && matches!(self.selected_cpu, 0 | 1))
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
@@ -2104,7 +2177,7 @@ impl GdbSession {
                 if let Ok(addr64) = u64::from_str_radix(raw_addr, 16) {
                     let addr = addr64 as u32;
                     if let Some(insp) = machine.inspector() {
-                        if system == SystemId::Pc98 {
+                        if matches!(system, SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns) {
                             insp.write_register(self.selected_cpu, "EIP", addr);
                         } else if system == SystemId::Ws {
                             insp.write_register(self.selected_cpu, "IP", addr & 0xFFFF);
@@ -2126,6 +2199,7 @@ impl GdbSession {
                                 | SystemId::Cps
                                 | SystemId::Ngp
                         ) && self.selected_cpu == 0)
+                            || (system == SystemId::Mcd && matches!(self.selected_cpu, 0 | 1))
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
                         {
                             insp.write_register(self.selected_cpu, "PC", addr);
@@ -2397,6 +2471,8 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                     | SystemId::Dc
                     | SystemId::Saturn
                     | SystemId::Vb
+                    | SystemId::Dos
+                    | SystemId::FmTowns
             ) || (sys_id == SystemId::Sega32x && matches!(selected_cpu, 2 | 3))
                 || addr > 0x00FF_FFFF
             {
@@ -2411,6 +2487,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         | SystemId::Cps
                         | SystemId::Ngp
                 ) && selected_cpu == 0)
+                || (sys_id == SystemId::Mcd && matches!(selected_cpu, 0 | 1))
                 || addr > 0xFFFF
             {
                 6
@@ -2464,11 +2541,34 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::Ngp, 0) => "TLCS-900/H",
                         (SystemId::Ngp, 1) => "Z80A (Sound)",
                         (SystemId::Vb, _) => "NEC V810 (32-bit)",
+                        (SystemId::Dos, _) => "x86 (8086/286/386DX)",
+                        (SystemId::FmTowns, _) => "80386DX (FM Towns)",
+                        (SystemId::Mcd, 0) => "Main M68000 (7.67 MHz)",
+                        (SystemId::Mcd, 1) => "Sub M68000 (12.5 MHz)",
+                        (SystemId::Mcd, 2) => "Z80 (Sound)",
                         _ => "CPU",
                     }
                 };
                 if let Some(arg) = tokens.get(1) {
-                    let parsed = if sys_id == SystemId::Saturn {
+                    let parsed = if sys_id == SystemId::Mcd {
+                        if arg.eq_ignore_ascii_case("main")
+                            || arg.eq_ignore_ascii_case("m68k")
+                            || arg.eq_ignore_ascii_case("main68k")
+                        {
+                            Ok(0u8)
+                        } else if arg.eq_ignore_ascii_case("sub")
+                            || arg.eq_ignore_ascii_case("sub68k")
+                            || arg.eq_ignore_ascii_case("subm68k")
+                        {
+                            Ok(1u8)
+                        } else if arg.eq_ignore_ascii_case("z80")
+                            || arg.eq_ignore_ascii_case("sound")
+                        {
+                            Ok(2u8)
+                        } else {
+                            arg.parse::<u8>()
+                        }
+                    } else if sys_id == SystemId::Saturn {
                         if arg.eq_ignore_ascii_case("master")
                             || arg.eq_ignore_ascii_case("sh2m")
                             || arg.eq_ignore_ascii_case("msh2")
@@ -2872,19 +2972,23 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
-        if !matches!(system, SystemId::X68k | SystemId::Pc98) {
+        let hdd_slot = match system {
+            SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
+            SystemId::FmTowns => 3,
+            _ => {
+                return Err(CliError::InvalidArgument(format!(
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    hdd.display()
+                )));
+            }
+        };
+        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
             return Err(CliError::InvalidArgument(format!(
-                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
                 hdd.display()
             )));
         }
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((2, hdd.clone()));
+        extra_media_slots.push((hdd_slot, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -3037,6 +3141,30 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         vb_eye_select: args.vb_eye_select.clone(),
         vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
         vb_parallax_scale: args.vb_parallax_scale,
+        dos_ram_mb: args.dos_ram_mb,
+        dos_cga_composite: resolve_bool_override(args.dos_cga_composite, args.no_dos_cga_composite),
+        dos_wasm_jit: args.dos_wasm_jit,
+        dos_save_path: if system == SystemId::Dos {
+            args.save.clone()
+        } else {
+            None
+        },
+        fmtowns_ram_mb: args.fmtowns_ram_mb,
+        fmtowns_scanlines: args.fmtowns_scanlines.clone(),
+        fmtowns_wasm_jit: args.fmtowns_wasm_jit,
+        fmtowns_save_path: if system == SystemId::FmTowns {
+            args.save.clone()
+        } else {
+            None
+        },
+        mcd_pad_mode: args.mcd_pad_mode.clone(),
+        mcd_deinterlace: args.mcd_deinterlace.clone(),
+        mcd_composite_blend: resolve_bool_override(
+            args.mcd_composite_blend,
+            args.no_mcd_composite_blend,
+        ),
+        mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        smoke_case: None,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -3060,6 +3188,8 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
     };
     flush_x68k_persistent_save(&mut *machine, &config)?;
     flush_pc98_persistent_media(&mut *machine, &config)?;
+    flush_dos_persistent_media(&mut *machine, &config)?;
+    flush_fmtowns_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     res
 }
@@ -4725,5 +4855,241 @@ mod tests {
                 .unwrap(),
             RspAction::Reply(String::from("E01"))
         );
+    }
+
+    #[cfg(feature = "sys-dos")]
+    #[test]
+    fn gdb_session_dos_i386_registers_memory_and_repl() {
+        let factory = crate::factory::DefaultMachineFactory;
+        let cfg = MachineLaunchConfig::new(SystemId::Dos, None);
+        let mut machine = factory.create(&cfg).unwrap();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut *machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected DOS target.xml reply");
+        };
+        assert!(xml.contains("<architecture>i386</architecture>"));
+        assert!(xml.contains("org.gnu.gdb.i386.core"));
+
+        // Write EAX (regnum 0) = 0x12345678 (LE: 78563412) and verify round-trip.
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "P0=78563412")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut *machine, "p0").unwrap(),
+            RspAction::Reply(String::from("78563412"))
+        );
+
+        // Read/write conventional RAM through GDB M/m packets.
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "M00001000,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "m00001000,4")
+                .unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+
+        let mut out = Vec::new();
+        run_interactive_repl(&mut *machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("x86 (8086/286/386DX)"));
+        assert!(text.contains("EAX=0x12345678"));
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn gdb_session_fmtowns_i386_registers_memory_and_repl() {
+        let factory = crate::factory::DefaultMachineFactory;
+        let cfg = MachineLaunchConfig::new(SystemId::FmTowns, None);
+        let mut machine = factory.create(&cfg).unwrap();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1"))
+        );
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut *machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected FM Towns target.xml reply");
+        };
+        assert!(xml.contains("<architecture>i386</architecture>"));
+        assert!(xml.contains("org.gnu.gdb.i386.core"));
+
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "P0=cafebabe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut *machine, "p0").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+
+        // Read/write FM Towns Main RAM through GDB M/m packets.
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "M00002000,4:11223344")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut *machine, "m00002000,4")
+                .unwrap(),
+            RspAction::Reply(String::from("11223344"))
+        );
+
+        let mut out = Vec::new();
+        run_interactive_repl(&mut *machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("80386DX (FM Towns)"));
+        assert!(text.contains("EAX=0xBEBAFECA"));
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn gdb_session_mcd_triple_cpu_threads_memory_and_repl() {
+        let mut machine = wasmulator_mcd::McdMachine::new();
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2,3"))
+        );
+        for (tid, name) in [("1", "Main M68000"), ("2", "Sub M68000"), ("3", "Z80")] {
+            let RspAction::Reply(hex) = session
+                .handle_command(&mut machine, &format!("qThreadExtraInfo,{tid}"))
+                .unwrap()
+            else {
+                panic!("expected reply for tid {tid}");
+            };
+            let decoded = String::from_utf8(hex_to_bytes(&hex).unwrap()).unwrap();
+            assert_eq!(decoded, name);
+        }
+
+        // Thread 1 (Main M68k, big-endian)
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let RspAction::Reply(xml0) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Main 68k target.xml");
+        };
+        assert!(xml0.contains("<architecture>m68k</architecture>"));
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=12345678").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("12345678"))
+        );
+        // Main 68k WRAM at 0xFF0100
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "Mff0100,4:aabbccdd")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "mff0100,4").unwrap(),
+            RspAction::Reply(String::from("aabbccdd"))
+        );
+
+        // Thread 2 (Sub M68k, big-endian, PRG-RAM at 0x001000)
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let RspAction::Reply(xml1) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Sub 68k target.xml");
+        };
+        assert!(xml1.contains("<architecture>m68k</architecture>"));
+        assert_eq!(
+            session.handle_command(&mut machine, "P1=87654321").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p1").unwrap(),
+            RspAction::Reply(String::from("87654321"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M001000,4:13579bdf")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m001000,4").unwrap(),
+            RspAction::Reply(String::from("13579bdf"))
+        );
+
+        // Thread 3 (Z80, little-endian, Z80 RAM at 0x0010)
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg3").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let RspAction::Reply(xml2) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Z80 target.xml");
+        };
+        assert!(xml2.contains("<architecture>z80</architecture>"));
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M0010,2:beef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m0010,2").unwrap(),
+            RspAction::Reply(String::from("beef"))
+        );
+
+        let mut out = Vec::new();
+        run_interactive_repl(
+            &mut machine,
+            Cursor::new("cpu main\ncpu sub\ncpu z80\nregs all\nq\n"),
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Main M68000 (7.67 MHz)"));
+        assert!(text.contains("Sub M68000 (12.5 MHz)"));
+        assert!(text.contains("Z80 (Sound)"));
+        assert!(text.contains("[CPU #0]"));
+        assert!(text.contains("[CPU #1]"));
+        assert!(text.contains("[CPU #2]"));
     }
 }

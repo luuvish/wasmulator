@@ -2537,9 +2537,12 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cps",
  "wasmulator-dc",
+ "wasmulator-dos",
+ "wasmulator-fmtowns",
  "wasmulator-gb",
  "wasmulator-gba",
  "wasmulator-local-server",
+ "wasmulator-mcd",
  "wasmulator-md",
  "wasmulator-msx",
  "wasmulator-n64",
@@ -2717,6 +2720,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
+ "wasmulator-jit-native",
  "wasmulator-jit-wasm",
 ]
 
@@ -2757,12 +2761,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-dos"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-x86",
+ "wasmulator-fdc-disk",
+ "wasmulator-runtime",
+ "wasmulator-sound-opl4",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
 name = "wasmulator-fdc-disk"
 version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
  "wasmulator-core-api",
+]
+
+[[package]]
+name = "wasmulator-fmtowns"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-x86",
+ "wasmulator-fdc-disk",
+ "wasmulator-jis-font",
+ "wasmulator-runtime",
+ "wasmulator-sound-opn",
+ "wasmulator-sound-rf5c68",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2827,6 +2869,23 @@ dependencies = [
  "wasmulator-native-engine",
  "wasmulator-renderer-wgpu",
  "wasmulator-runtime",
+]
+
+[[package]]
+name = "wasmulator-mcd"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "wasm-bindgen",
+ "wasmulator-cdrom-drive",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-cpu-z80",
+ "wasmulator-md",
+ "wasmulator-runtime",
+ "wasmulator-sound-rf5c68",
+ "wasmulator-wasm-abi",
 ]
 
 [[package]]
@@ -2900,9 +2959,12 @@ dependencies = [
  "wasmulator-core-api",
  "wasmulator-cps",
  "wasmulator-dc",
+ "wasmulator-dos",
+ "wasmulator-fmtowns",
  "wasmulator-gb",
  "wasmulator-gba",
  "wasmulator-jit-native",
+ "wasmulator-mcd",
  "wasmulator-md",
  "wasmulator-msx",
  "wasmulator-n64",
@@ -3264,6 +3326,15 @@ dependencies = [
 name = "wasmulator-sound-psx-spu"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-sound-rf5c68"
+version = "0.1.0"
+dependencies = [
+ "postcard",
  "serde",
  "serde_json",
 ]

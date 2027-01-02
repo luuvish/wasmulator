@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Shared OS native execution engine for wasmulator (`crates/host/engine`).
 //!
-//! Provides the canonical 23-system native machine factory, Stage 2B Cranelift native
+//! Provides the canonical 26-system native machine factory, Stage 2B Cranelift native
 //! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
 //! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
 //!
@@ -26,25 +26,41 @@ pub const MAX_REWIND_CAP_MB: u32 = 512;
 pub use error::NativeEngineError;
 #[cfg(feature = "sys-nds")]
 pub use factory::build_synthetic_nds_rom;
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 pub use factory::open_cue_track_files;
 pub use factory::{
     allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
+    apply_dos_runtime_config, apply_fmtowns_runtime_config, apply_mcd_runtime_config,
     apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
     apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
     apply_ws_runtime_config, available_system_slugs, available_systems, build_synthetic_nes_rom,
-    clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware, create_native_machine,
-    create_native_machine_with_jit, inspect_cps_runtime_config, inspect_dc_runtime_config,
-    inspect_n64_runtime_config, inspect_native_jit_stats, inspect_neogeo_runtime_config,
-    inspect_ngp_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
-    inspect_vb_runtime_config, inspect_ws_runtime_config, mount_cue_disc, mount_gdi_disc,
-    mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, CpsRuntimeConfigSnapshot,
-    CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate, JitBackendKind,
-    LoadSystemParams, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeJitRuntimeStats,
-    NativeMachine, NeoGeoRuntimeConfigSnapshot, NeoGeoRuntimeConfigUpdate,
-    NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate, SaturnRuntimeConfigSnapshot,
-    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot, Sega32xRuntimeConfigUpdate,
-    VbRuntimeConfigSnapshot, VbRuntimeConfigUpdate, WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate,
+    clear_dos_firmware, clear_fmtowns_firmware, clear_mcd_firmware, clear_neogeo_firmware,
+    clear_ngp_firmware, clear_ws_firmware, create_native_machine, create_native_machine_with_jit,
+    dos_cow_stats_json, dos_media_slot_dirty, export_dos_cow_overlay, export_dos_media_bytes,
+    export_fmtowns_cow_overlay, export_fmtowns_media_bytes, fmtowns_cow_stats_json,
+    fmtowns_media_slot_dirty, import_dos_cow_overlay, import_fmtowns_cow_overlay,
+    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_dos_runtime_config,
+    inspect_fmtowns_runtime_config, inspect_mcd_runtime_config, inspect_n64_runtime_config,
+    inspect_native_jit_stats, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
+    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
+    inspect_ws_runtime_config, load_staged_cue_manifest, machine_inspector, mount_cue_disc,
+    mount_gdi_disc, mount_synthetic_smoke, native_jit_supported, resolve_jit_backend,
+    stage_cue_track, CpsRuntimeConfigSnapshot, CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot,
+    DcRuntimeConfigUpdate, DosRuntimeConfigSnapshot, DosRuntimeConfigUpdate,
+    FmTownsRuntimeConfigSnapshot, FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams,
+    McdRuntimeConfigSnapshot, McdRuntimeConfigUpdate, N64RuntimeConfigSnapshot,
+    N64RuntimeConfigUpdate, NativeJitRuntimeStats, NativeMachine, NeoGeoRuntimeConfigSnapshot,
+    NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate,
+    SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot,
+    Sega32xRuntimeConfigUpdate, VbRuntimeConfigSnapshot, VbRuntimeConfigUpdate,
+    WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate,
 };
 pub use storage::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,

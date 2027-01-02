@@ -335,6 +335,8 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "ws" | "wsc" => Some(SystemId::Ws),
         "ngp" | "ngc" | "npc" | "ngf" => Some(SystemId::Ngp),
         "vb" | "vboy" => Some(SystemId::Vb),
+        "com" | "exe" | "ima" | "vhd" | "img" => Some(SystemId::Dos),
+        "hd0" | "cmos" => Some(SystemId::FmTowns),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -369,6 +371,71 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
             "nv" | "nvram" | "srm" => 2,
             "sav" | "mem" | "mcr" | "" if stem_has_nvram => 2,
             "mem" | "mcr" | "sav" => 1,
+            _ => 0,
+        };
+    }
+    if system == SystemId::Dos {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return match ext.as_str() {
+            "exe" | "com" => 4,
+            "cue" | "iso" | "chd" | "bin" => 3,
+            "vhd" | "wcov" => 2,
+            "img" => {
+                let is_large_hdd = fs::metadata(path)
+                    .map(|m| m.len() > 4 * 1024 * 1024)
+                    .unwrap_or(false);
+                if is_large_hdd
+                    || stem.contains("hdd")
+                    || stem.contains("hd0")
+                    || stem.contains("hdc")
+                    || stem.contains("diskc")
+                {
+                    2
+                } else {
+                    0
+                }
+            }
+            "ima" => 0,
+            _ => 0,
+        };
+    }
+    if system == SystemId::FmTowns {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return match ext.as_str() {
+            "cue" | "iso" | "chd" | "m3u" => 0,
+            "d88" | "fdi" => 1,
+            "bin" => {
+                let is_floppy_sized = fs::metadata(path)
+                    .map(|m| m.len() > 0 && m.len() <= 4 * 1024 * 1024)
+                    .unwrap_or(false);
+                if is_floppy_sized || stem.contains("fdd") || stem.contains("floppy") {
+                    1
+                } else {
+                    0
+                }
+            }
+            "hdi" | "hd0" | "wcov" => 3,
+            "cmos" | "sav" => 4,
+            _ => 0,
+        };
+    }
+    if system == SystemId::Mcd {
+        let stem_has_cart = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("cart"));
+        return match ext.as_str() {
+            "crm" | "brm2" | "cart" | "brmcart" => 2,
+            "brm" | "sav" | "srm" if stem_has_cart => 2,
+            "brm" | "sav" | "srm" | "brm1" | "int" => 1,
             _ => 0,
         };
     }
@@ -858,5 +925,133 @@ mod tests {
         assert_eq!(default_save_capacity_for_slot(SystemId::Ws, 1), None);
         assert_eq!(default_save_capacity_for_slot(SystemId::Ngp, 1), None);
         assert_eq!(default_save_capacity_for_slot(SystemId::Vb, 1), None);
+    }
+
+    #[test]
+    fn infers_dos_fmtowns_mcd_extensions_and_media_slots() {
+        for ext in ["com", "exe", "ima", "vhd", "img", "COM", "EXE", "VHD"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Dos));
+        }
+        for ext in ["hd0", "cmos", "HD0", "CMOS"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::FmTowns));
+        }
+
+        // DOS slots: 0=FDD_A, 2=HDD_C, 3=CDROM, 4=EXEC
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("boot.ima")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("floppy.img")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("dos_hdd.img")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("drivec.vhd")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("drivec.wcov")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("disc.cue")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("disc.iso")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("game.com")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Dos, Path::new("game.exe")),
+            4
+        );
+
+        // FM Towns slots: 0=CDROM, 1=FDD0, 3=HDD0, 4=CMOS
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("towns.cue")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("towns.iso")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("towns.chd")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("disk.d88")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("disk.fdi")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("fdd0.bin")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("scsi.hdi")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("scsi.hd0")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("scsi.wcov")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("fmtowns.cmos")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::FmTowns, Path::new("fmtowns-cmos.sav")),
+            4
+        );
+
+        // Mega-CD slots: 0=DISC, 1=BRAM_INTERNAL, 2=BRAM_CART
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("disc.cue")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("disc.chd")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("disc.iso")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("mcd-bram-int.brm")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("internal.sav")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("mcd-bram-cart.brm")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("backup.brm2")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Mcd, Path::new("cart_save.sav")),
+            2
+        );
     }
 }

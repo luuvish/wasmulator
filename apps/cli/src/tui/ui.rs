@@ -526,6 +526,46 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightRed),
         )
+    } else if desc.id == SystemId::Dos {
+        let comp = if app.dos_cga_composite { "|Comp" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}MiB|{}{comp}] ",
+                app.inspector_cache.cpu_label,
+                app.dos_profile_label,
+                app.dos_ram_mb,
+                app.dos_jit_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::FmTowns {
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}MiB|{}|Scan:{}] ",
+                app.inspector_cache.cpu_label,
+                app.fmtowns_profile_label,
+                app.fmtowns_ram_mb,
+                app.fmtowns_jit_label,
+                app.fmtowns_scanlines_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Mcd {
+        let pad = if app.mcd_six_button { "6B" } else { "3B" };
+        let deint = if app.mcd_deinterlace_bob {
+            "Bob"
+        } else {
+            "Wve"
+        };
+        let comp = if app.mcd_composite_blend { "|Comp" } else { "" };
+        let bios = if app.mcd_byo_bios { "BYO" } else { "HLE" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{pad}|{deint}{comp}|{bios}] ",
+                app.inspector_cache.cpu_label, app.mcd_region_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -684,6 +724,30 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .map(|m| (m.width, m.height))
             .unwrap_or((default_w, 224));
         format!(" {w}x{h} {}", app.vb_stereo_mode_label)
+    } else if sys == SystemId::Dos {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((640, 400));
+        format!(" {w}x{h} 4:3 {}", app.dos_profile_label)
+    } else if sys == SystemId::FmTowns {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((640, 480));
+        format!(" {w}x{h} 4:3 {}", app.fmtowns_profile_label)
+    } else if sys == SystemId::Mcd {
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((320, 224));
+        format!(" {w}x{h} 4:3 {}", app.mcd_region_label)
     } else {
         app.framebuffer
             .meta(0)
@@ -750,6 +814,9 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_ws = sys == SystemId::Ws;
     let is_ngp = sys == SystemId::Ngp;
     let is_vb = sys == SystemId::Vb;
+    let is_dos = sys == SystemId::Dos;
+    let is_fmtowns = sys == SystemId::FmTowns;
+    let is_mcd = sys == SystemId::Mcd;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -798,6 +865,13 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_ngp {
         format!(
             " [2] CPU: {} ({}/{}) [F3=TLCS-900H/Z80A] & Breakpoints ",
+            cache.cpu_label,
+            cache.selected_cpu_id + 1,
+            cache.cpu_count
+        )
+    } else if is_mcd {
+        format!(
+            " [2] CPU: {} ({}/{}) [F3=Main68k/Sub68k/Z80] & Breakpoints ",
             cache.cpu_label,
             cache.selected_cpu_id + 1,
             cache.cpu_count
@@ -1676,6 +1750,51 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_dos {
+        if let Some(cpu_sum) = &cache.dos_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    if is_fmtowns {
+        if let Some(cpu_sum) = &cache.fmtowns_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+    }
+
+    if is_mcd {
+        if let Some(cpu_sum) = &cache.mcd_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                format!("Triple-CPU: {cpu_sum}"),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.mcd_sub68k_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Sub68k:PC:{:06X} SR:{:04X} | Z80:PC:{:04X} AF:{:04X}",
+                    find_r(&cache.mcd_sub68k_registers, "PC") & 0x00FF_FFFF,
+                    find_r(&cache.mcd_sub68k_registers, "SR") & 0xFFFF,
+                    find_r(&cache.mcd_z80_registers, "PC") & 0xFFFF,
+                    find_r(&cache.mcd_z80_registers, "AF") & 0xFFFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
@@ -1684,6 +1803,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         || is_dc
         || is_saturn
         || is_vb
+        || is_dos
+        || is_fmtowns
         || (is_sega32x && matches!(cache.selected_cpu_id, 2 | 3))
         || (is_n64 && cache.selected_cpu_id == 0)
         || (is_x68k && app.x68k_is_030)
@@ -1691,6 +1812,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         8
     } else if ((is_snes || is_md || is_sega32x || is_neogeo || is_cps || is_ngp)
         && cache.selected_cpu_id != 1)
+        || (is_mcd && matches!(cache.selected_cpu_id, 0 | 1))
         || is_x68k
     {
         6
@@ -1881,6 +2003,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_ws = sys == SystemId::Ws;
     let is_ngp = sys == SystemId::Ngp;
     let is_vb = sys == SystemId::Vb;
+    let is_dos = sys == SystemId::Dos;
+    let is_fmtowns = sys == SystemId::FmTowns;
+    let is_mcd = sys == SystemId::Mcd;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -1951,6 +2076,15 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_vb {
         format!(
             " [4] VB VIP 32-Worlds / Stereo / VSU 6-Ch (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_dos {
+        String::from(" [4] DOS CGA/EGA/VGA/VBE / OPL3+SB16 / CoW HDD / FDD ")
+    } else if is_fmtowns {
+        String::from(" [4] FM Towns CRTC / 1024-Spr / RF5C68+YM2612 / SCSI CoW / CMOS ")
+    } else if is_mcd {
+        format!(
+            " [4] Mega-CD GateArray / ASIC / RF5C164 / BRAM (SL:{:03}) ",
             v.scanline
         )
     } else if is_snes {
@@ -2393,6 +2527,78 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // IBM PC / MS-DOS VGA/VBE, OPL3/SB16 & CoW HDD/FDD telemetry
+    if is_dos {
+        if let Some(vid) = &app.inspector_cache.dos_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.dos_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.dos_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    // Fujitsu FM Towns CRTC/Sprites, RF5C68/YM2612 & SCSI CoW/CMOS telemetry
+    if is_fmtowns {
+        if let Some(vid) = &app.inspector_cache.fmtowns_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.fmtowns_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.fmtowns_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    // Sega Mega-CD Gate Array IPC / ASIC, RF5C164/YM2612 & BRAM telemetry
+    if is_mcd {
+        if let Some(asic) = &app.inspector_cache.mcd_asic_summary {
+            lines.push(Line::from(Span::styled(
+                format!("ASIC: {asic}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.mcd_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SND : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.mcd_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("BRAM: {sto}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -2669,7 +2875,7 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!("CGRAM ({} colors):", v.palettes_rgba.len())
         } else if is_pce {
             format!("VCE CRAM ({} colors):", v.palettes_rgba.len())
-        } else if is_md || is_sms || is_sega32x {
+        } else if is_md || is_sms || is_sega32x || is_mcd {
             format!("CRAM ({} colors):", v.palettes_rgba.len())
         } else if is_x68k {
             format!("Vicon GRB555I ({} colors):", v.palettes_rgba.len())
@@ -2693,6 +2899,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             || is_ws
             || is_ngp
             || is_vb
+            || is_dos
+            || is_fmtowns
+            || is_mcd
         {
             4
         } else {
@@ -2826,6 +3035,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_ws = app.machine.descriptor().id == SystemId::Ws;
     let is_ngp = app.machine.descriptor().id == SystemId::Ngp;
     let is_vb = app.machine.descriptor().id == SystemId::Vb;
+    let is_dos = app.machine.descriptor().id == SystemId::Dos;
+    let is_fmtowns = app.machine.descriptor().id == SystemId::FmTowns;
+    let is_mcd = app.machine.descriptor().id == SystemId::Mcd;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -2834,6 +3046,14 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]GRPH [Pause]Stop [PgUp/Dn]Roll [Ctrl+C]Quit"
     } else if is_pc98 {
         " [Space]PC98-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
+    } else if is_dos && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [Ctrl]CTRL [Alt]ALT [Pause]Break [F12]CGA-Comp [Ctrl+C]Quit"
+    } else if is_dos {
+        " [Space]DOS-Space [p/F2]Pause [F6]KB-Cap [F8/S+F8]FDD-A/B [F12]CGA-Comp [F5/F9]State [?]Help [q]Quit"
+    } else if is_fmtowns && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]ALT [F12]Scan [Ctrl+C]Quit"
+    } else if is_fmtowns {
+        " [Space]Towns-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
     } else if is_pc88 && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
     } else if is_pc88 {
@@ -2880,6 +3100,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [Arr=D-Pad z=A x=B Ret=Option] [F3]TLCS/Z80 [F6]LCD-CC [F11]MonoPal [F5/F9]State [r/R]Rewind [?]Help [q]Quit"
     } else if is_vb {
         " [Arr=L-Pad i/k/j/l=R-Pad z=A x=B w/e=L/R Ret=Start s=Sel] [F6]StereoMode [F11]Eye [F12]Parallax [F5/F9]State [?]Help [q]Quit"
+    } else if is_mcd {
+        " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]M68k/S68k/Z80 [F6]3B/6B [F11]Deint [F12]Comp [F5/F9]State [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -2962,6 +3184,12 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F3/C=TLCS-900H/Z80A  F6=LCD-CC  F11=K1GE MonoPal\n\
   VirtualBoy: Arrows=L-Pad  I/K/J/L=R-Pad  Z=A  X=B  W/E=L/R  Ret=St  S=Sel\n\
               F6=StereoMode(Anaglyph/2D/SBS-3D)  F11=Left/Right Eye  F12=Parallax\n\
+  IBM PC/DOS: Space/Arrows/Enter -> 16x8 AT KB+Gameport  p/F2=Pause\n\
+              F6/Ctrl+K=AT KB Capture  F12=CGA Composite  F8/S+F8=FDD A/B\n\
+  FM Towns  : Space/Arrows/Enter -> 16x8 Towns KB+6B Pad  p/F2=Pause\n\
+              F6/Ctrl+K=Towns KB Capture  F11=Intl/JIS  F12=Scan(Off/15k/31k)  F8/S+F8=FDD0/1\n\
+  Mega-CD   : Z=A  X=B  E=C  D=X  A=Y  W=Z  S=Mode  Enter=Start\n\
+              F3/C=Main68k/Sub68k/Z80  F6=3B/6B Pad  F11=Bob/Weave  F12=Composite\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\

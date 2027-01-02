@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (23-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (26-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,18 +18,24 @@ use wasmulator_core_api::{
 };
 use wasmulator_native_engine::{
     allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
+    apply_dos_runtime_config, apply_fmtowns_runtime_config, apply_mcd_runtime_config,
     apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
     apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
-    apply_ws_runtime_config, clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware,
-    create_native_machine_with_jit, inspect_cps_runtime_config, inspect_dc_runtime_config,
-    inspect_n64_runtime_config, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
-    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
-    inspect_ws_runtime_config, mount_cue_disc, mount_gdi_disc, mount_synthetic_smoke,
-    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigUpdate,
-    DcRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, N64RuntimeConfigUpdate, NativeMachine,
-    NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate, SaturnRuntimeConfigUpdate,
-    Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate, WsRuntimeConfigUpdate,
-    DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+    apply_ws_runtime_config, clear_dos_firmware, clear_fmtowns_firmware, clear_mcd_firmware,
+    clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware, create_native_machine_with_jit,
+    export_dos_cow_overlay, export_fmtowns_cow_overlay, export_fmtowns_media_bytes,
+    fmtowns_media_slot_dirty, import_dos_cow_overlay, import_fmtowns_cow_overlay,
+    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_dos_runtime_config,
+    inspect_fmtowns_runtime_config, inspect_mcd_runtime_config, inspect_n64_runtime_config,
+    inspect_neogeo_runtime_config, inspect_ngp_runtime_config, inspect_saturn_runtime_config,
+    inspect_sega32x_runtime_config, inspect_vb_runtime_config, inspect_ws_runtime_config,
+    load_staged_cue_manifest, machine_inspector, mount_cue_disc, mount_gdi_disc,
+    mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path,
+    stage_cue_track, CpsRuntimeConfigUpdate, DcRuntimeConfigUpdate, DosRuntimeConfigUpdate,
+    FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, McdRuntimeConfigUpdate,
+    N64RuntimeConfigUpdate, NativeMachine, NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate,
+    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate,
+    WsRuntimeConfigUpdate, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
 use wasmulator_runtime::{
@@ -249,6 +255,9 @@ pub struct ServerSession {
     frame_seq: u32,
     last_input: InputFrame,
     last_video_codec: VideoCodec,
+    dos_cow_save_path: Option<PathBuf>,
+    fmtowns_cow_save_path: Option<PathBuf>,
+    fmtowns_cmos_save_path: Option<PathBuf>,
 }
 
 impl ServerSession {
@@ -284,6 +293,9 @@ impl ServerSession {
             frame_seq: 0,
             last_input: InputFrame::neutral(),
             last_video_codec: VideoCodec::RawRgba,
+            dos_cow_save_path: None,
+            fmtowns_cow_save_path: None,
+            fmtowns_cmos_save_path: None,
         }
     }
 
@@ -583,9 +595,45 @@ impl ServerSession {
         (resp, extra)
     }
 
-    /// Flushes persistent storage when disconnecting or unloading a system.
+    /// Flushes persistent storage (SRAM, BRAM, sparse `WCOV` CoW HDD overlays, and FM Towns CMOS)
+    /// when disconnecting, remounting primary media, or unloading a system.
     pub fn flush_persistent(&mut self) {
         if let Some(machine) = self.machine.as_mut() {
+            if self.active_system == Some(SystemId::Dos) {
+                if let Some(ref cow_path) = self.dos_cow_save_path {
+                    if let Some(bytes) = export_dos_cow_overlay(machine.as_ref(), 2) {
+                        if !bytes.is_empty() {
+                            if let Some(parent) = cow_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(cow_path, &bytes);
+                        }
+                    }
+                }
+            } else if self.active_system == Some(SystemId::FmTowns) {
+                if let Some(ref cow_path) = self.fmtowns_cow_save_path {
+                    if let Some(bytes) = export_fmtowns_cow_overlay(machine.as_ref(), 3) {
+                        if !bytes.is_empty() {
+                            if let Some(parent) = cow_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(cow_path, &bytes);
+                        }
+                    }
+                }
+                if let Some(ref cmos_path) = self.fmtowns_cmos_save_path {
+                    if fmtowns_media_slot_dirty(machine.as_ref(), 4) {
+                        if let Some(bytes) = export_fmtowns_media_bytes(machine.as_mut(), 4) {
+                            if !bytes.is_empty() {
+                                if let Some(parent) = cmos_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(cmos_path, &bytes);
+                            }
+                        }
+                    }
+                }
+            }
             let _ = machine.flush_persistent_storage();
         }
     }
@@ -607,6 +655,9 @@ impl ServerSession {
             .ok_or_else(|| ServerError::Session(format!("unknown system '{}'", load.system)))?;
 
         self.flush_persistent();
+        self.dos_cow_save_path = None;
+        self.fmtowns_cow_save_path = None;
+        self.fmtowns_cmos_save_path = None;
 
         let use_native_jit = self.jit_backend == JitBackendKind::Cranelift;
         let mut machine = create_native_machine_with_jit(system, &load, use_native_jit)?;
@@ -638,13 +689,59 @@ impl ServerSession {
             mount_synthetic_smoke(machine.as_mut(), system)?;
         }
 
-        // Attach jailed save slot if requested and `--saves-dir` is configured.
+        // Attach jailed save slot (SRAM / BRAM / sparse WCOV CoW overlay / FM Towns CMOS)
+        // if requested and `--saves-dir` is configured.
         if let Some(ref save_rel) = load.save_path {
             let save_slot = resolve_media_slot_for_path(system, Path::new(save_rel));
-            let save_storage = self
-                .media_manager
-                .open_jailed_save_for_slot(save_rel, system, save_slot)?;
-            machine.mount_media(save_slot, save_storage)?;
+            if system == SystemId::Dos && save_slot == 2 {
+                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                    ServerError::Security(String::from(
+                        "--saves-dir is not configured on this server",
+                    ))
+                })?;
+                let target = jail.resolve_for_write(save_rel)?;
+                if target.is_file() {
+                    let bytes = std::fs::read(&target)?;
+                    if !bytes.is_empty() {
+                        let _ = import_dos_cow_overlay(machine.as_mut(), 2, &bytes)?;
+                    }
+                }
+                self.dos_cow_save_path = Some(target);
+            } else if system == SystemId::FmTowns && save_slot == 3 {
+                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                    ServerError::Security(String::from(
+                        "--saves-dir is not configured on this server",
+                    ))
+                })?;
+                let target = jail.resolve_for_write(save_rel)?;
+                if target.is_file() {
+                    let bytes = std::fs::read(&target)?;
+                    if !bytes.is_empty() {
+                        let _ = import_fmtowns_cow_overlay(machine.as_mut(), 3, &bytes)?;
+                    }
+                }
+                self.fmtowns_cow_save_path = Some(target);
+            } else if system == SystemId::FmTowns && save_slot == 4 {
+                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                    ServerError::Security(String::from(
+                        "--saves-dir is not configured on this server",
+                    ))
+                })?;
+                let target = jail.resolve_for_write(save_rel)?;
+                if target.is_file() {
+                    let bytes = std::fs::read(&target)?;
+                    if !bytes.is_empty() {
+                        machine
+                            .mount_media(4, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+                    }
+                }
+                self.fmtowns_cmos_save_path = Some(target);
+            } else {
+                let save_storage = self
+                    .media_manager
+                    .open_jailed_save_for_slot(save_rel, system, save_slot)?;
+                machine.mount_media(save_slot, save_storage)?;
+            }
         }
 
         let desc = machine.descriptor();
@@ -835,6 +932,13 @@ impl ServerSession {
         let vb_video_obj = params
             .get("vbVideoOptions")
             .or_else(|| params.get("vb_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let mcd_video_obj = params
+            .get("mcdVideoOptions")
+            .or_else(|| params.get("mcd_video_options"))
             .or_else(|| params.get("videoOptions"))
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
@@ -1676,6 +1780,214 @@ impl ServerSession {
                 .map(|v| v.min(u64::from(u16::MAX)) as u16),
         };
 
+        // Parse IBM PC / MS-DOS runtime config RPC fields (locked #12 keys:
+        // `{ dosProfile, dosRamMb, dosCgaComposite, useWasmJit }` + snake_case aliases).
+        let dos_update = DosRuntimeConfigUpdate {
+            profile: params
+                .get("dosProfile")
+                .or_else(|| params.get("dos_profile"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dos) {
+                        params.get("profile")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            ram_mb: params
+                .get("dosRamMb")
+                .or_else(|| params.get("dos_ram_mb"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dos) {
+                        params.get("ramMb").or_else(|| params.get("ram_mb"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8),
+            cga_composite: params
+                .get("dosCgaComposite")
+                .or_else(|| params.get("dos_cga_composite"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dos) {
+                        params
+                            .get("cgaComposite")
+                            .or_else(|| params.get("cga_composite"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            use_wasm_jit: params
+                .get("dosWasmJit")
+                .or_else(|| params.get("dos_wasm_jit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Dos) {
+                        params
+                            .get("useWasmJit")
+                            .or_else(|| params.get("use_wasm_jit"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
+        // Parse Fujitsu FM Towns runtime config RPC fields (locked #12 keys:
+        // `{ fmtownsProfile, fmtownsRamMb, fmtownsScanlineMode, useWasmJit }` + aliases).
+        let fmtowns_update = FmTownsRuntimeConfigUpdate {
+            profile: params
+                .get("fmtownsProfile")
+                .or_else(|| params.get("fmtowns_profile"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::FmTowns) {
+                        params.get("profile")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            ram_mb: params
+                .get("fmtownsRamMb")
+                .or_else(|| params.get("fmtowns_ram_mb"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::FmTowns) {
+                        params.get("ramMb").or_else(|| params.get("ram_mb"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8),
+            scanline_mode: params
+                .get("fmtownsScanlineMode")
+                .or_else(|| params.get("fmtowns_scanline_mode"))
+                .or_else(|| params.get("fmtownsScanlines"))
+                .or_else(|| params.get("fmtowns_scanlines"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::FmTowns) {
+                        params
+                            .get("scanlineMode")
+                            .or_else(|| params.get("scanline_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            use_wasm_jit: params
+                .get("fmtownsWasmJit")
+                .or_else(|| params.get("fmtowns_wasm_jit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::FmTowns) {
+                        params
+                            .get("useWasmJit")
+                            .or_else(|| params.get("use_wasm_jit"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
+        // Parse Sega Mega-CD runtime config RPC fields (locked #12 keys:
+        // `{ mcdRegion, mcdPadMode, mcdDeinterlace, mcdCompositeBlend, mcdBramCartEnabled }` + aliases).
+        let mcd_update = McdRuntimeConfigUpdate {
+            region: params
+                .get("mcdRegion")
+                .or_else(|| params.get("mcd_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            pad_mode: params
+                .get("mcdPadMode")
+                .or_else(|| params.get("mcd_pad_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params.get("padMode").or_else(|| params.get("pad_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            deinterlace: params
+                .get("mcdDeinterlace")
+                .or_else(|| params.get("mcd_deinterlace"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params.get("deinterlace")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| mcd_video_obj.and_then(|obj| obj.get("deinterlace")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            deinterlace_bob: params
+                .get("mcdDeinterlaceBob")
+                .or_else(|| params.get("mcd_deinterlace_bob"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params
+                            .get("deinterlaceBob")
+                            .or_else(|| params.get("deinterlace_bob"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    mcd_video_obj.and_then(|obj| {
+                        obj.get("deinterlaceBob")
+                            .or_else(|| obj.get("deinterlace_bob"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            composite_blend: params
+                .get("mcdCompositeBlend")
+                .or_else(|| params.get("mcd_composite_blend"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params
+                            .get("compositeBlend")
+                            .or_else(|| params.get("composite_blend"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    mcd_video_obj.and_then(|obj| {
+                        obj.get("compositeBlend")
+                            .or_else(|| obj.get("composite_blend"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            bram_cart_enabled: params
+                .get("mcdBramCartEnabled")
+                .or_else(|| params.get("mcd_bram_cart_enabled"))
+                .or_else(|| params.get("mcdBramCart"))
+                .or_else(|| params.get("mcd_bram_cart"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Mcd) {
+                        params
+                            .get("bramCartEnabled")
+                            .or_else(|| params.get("bram_cart_enabled"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -1933,6 +2245,69 @@ impl ServerSession {
             }
         }
 
+        let mut dos_snapshot = None;
+        if self.active_system == Some(SystemId::Dos) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !dos_update.is_empty() {
+                    if let Some(snap) = apply_dos_runtime_config(machine.as_mut(), &dos_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            if !explicit_rw_stride {
+                                let mut updated_rw = self.rewind.config();
+                                updated_rw.stride = snap.recommended_rewind_stride.clamp(1, 10);
+                                self.rewind.set_config(updated_rw);
+                            }
+                            self.encoder.reset_all_displays();
+                        }
+                        dos_snapshot = Some(snap);
+                    }
+                } else {
+                    dos_snapshot = inspect_dos_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut fmtowns_snapshot = None;
+        if self.active_system == Some(SystemId::FmTowns) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !fmtowns_update.is_empty() {
+                    if let Some(snap) =
+                        apply_fmtowns_runtime_config(machine.as_mut(), &fmtowns_update)?
+                    {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            if !explicit_rw_stride {
+                                let mut updated_rw = self.rewind.config();
+                                updated_rw.stride = snap.recommended_rewind_stride.clamp(1, 10);
+                                self.rewind.set_config(updated_rw);
+                            }
+                            self.encoder.reset_all_displays();
+                        }
+                        fmtowns_snapshot = Some(snap);
+                    }
+                } else {
+                    fmtowns_snapshot = inspect_fmtowns_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut mcd_snapshot = None;
+        if self.active_system == Some(SystemId::Mcd) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !mcd_update.is_empty() {
+                    if let Some(snap) = apply_mcd_runtime_config(machine.as_mut(), &mcd_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            self.encoder.reset_all_displays();
+                        }
+                        mcd_snapshot = Some(snap);
+                    }
+                } else {
+                    mcd_snapshot = inspect_mcd_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -1970,6 +2345,15 @@ impl ServerSession {
         }
         if let Some(snap) = vb_snapshot {
             out["vbConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = dos_snapshot {
+            out["dosConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = fmtowns_snapshot {
+            out["fmtownsConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = mcd_snapshot {
+            out["mcdConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -2354,7 +2738,7 @@ impl ServerSession {
             .machine
             .as_mut()
             .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
-        let inspector = machine.inspector().ok_or_else(|| {
+        let inspector = machine_inspector(machine.as_mut()).ok_or_else(|| {
             ServerError::Session(String::from("active system does not expose DebugInspector"))
         })?;
         let method = params
@@ -2461,6 +2845,9 @@ impl ServerSession {
                 Some(SystemId::NeoGeo) => clear_neogeo_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::Ws) => clear_ws_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::Ngp) => clear_ngp_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Dos) => clear_dos_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::FmTowns) => clear_fmtowns_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Mcd) => clear_mcd_firmware(machine.as_mut(), slot_id)?,
                 _ => false,
             };
             if cleared {
@@ -2530,13 +2917,14 @@ impl ServerSession {
         &mut self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ServerError> {
-        if is_cue_filename(params) {
-            return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
-        }
         let mode = params
             .get("mode")
             .and_then(|v| v.as_str())
             .unwrap_or("inline");
+
+        if matches!(mode, "inline" | "remote-chunks" | "remote_chunks") && is_cue_filename(params) {
+            return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
+        }
 
         let decoded_inline_bytes = if mode == "inline" {
             let b64 = params
@@ -2571,6 +2959,9 @@ impl ServerSession {
                 .ok_or_else(|| ServerError::Session(format!("unknown system '{sys_slug}'")))?;
             if self.active_system != Some(sys) || self.machine.is_none() {
                 self.flush_persistent();
+                self.dos_cow_save_path = None;
+                self.fmtowns_cow_save_path = None;
+                self.fmtowns_cmos_save_path = None;
                 let load = LoadSystemParams {
                     system: sys.as_str().to_string(),
                     ..Default::default()
@@ -2602,19 +2993,164 @@ impl ServerSession {
             .or_else(|| params.get("slot_id"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u8;
+        let is_primary_slot = is_primary_drag_slot(self.active_system, slot_id);
 
         match mode {
+            "cue-track" | "cue_track" => {
+                let name = params
+                    .get("fileName")
+                    .or_else(|| params.get("file_name"))
+                    .or_else(|| params.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ServerError::Session(String::from(
+                            "mount_drag_media cue-track mode requires 'fileName' or 'name'",
+                        ))
+                    })?;
+                let b64 = params
+                    .get("dataBase64")
+                    .or_else(|| params.get("data_base64"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ServerError::Session(String::from(
+                            "mount_drag_media cue-track mode requires 'dataBase64'",
+                        ))
+                    })?;
+                let bytes = BASE64_STD
+                    .decode(b64.trim())
+                    .map_err(|e| ServerError::Protocol(format!("invalid dataBase64: {e}")))?;
+                if bytes.len() as u64 > DRAG_INLINE_THRESHOLD_BYTES {
+                    return Err(ServerError::Session(String::from(
+                        "staged .cue track exceeds 64 MiB inline limit",
+                    )));
+                }
+                let size_bytes = bytes.len() as u64;
+                if !stage_cue_track(
+                    self.machine.as_mut().expect("machine loaded").as_mut(),
+                    name,
+                    bytes,
+                ) {
+                    return Err(ServerError::Session(String::from(
+                        "active system does not support staged .cue tracks",
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "staged": true,
+                    "mode": "cue-track",
+                    "name": name,
+                    "sizeBytes": size_bytes,
+                }))
+            }
+            "cue-manifest" | "cue_manifest" => {
+                let cue_text = params
+                    .get("cueText")
+                    .or_else(|| params.get("cue_text"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ServerError::Session(String::from(
+                            "mount_drag_media cue-manifest mode requires 'cueText'",
+                        ))
+                    })?;
+                if !switched_system {
+                    self.flush_persistent();
+                }
+                if !load_staged_cue_manifest(
+                    self.machine.as_mut().expect("machine loaded").as_mut(),
+                    cue_text,
+                )? {
+                    return Err(ServerError::Session(String::from(
+                        "active system does not support staged .cue manifests",
+                    )));
+                }
+                if !switched_system {
+                    self.rewind.clear();
+                }
+                self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
+                Ok(serde_json::json!({
+                    "mounted": true,
+                    "mode": "cue-manifest",
+                }))
+            }
+            "cue-bundle" | "cue_bundle" => {
+                let cue_text = params
+                    .get("cueText")
+                    .or_else(|| params.get("cue_text"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ServerError::Session(String::from(
+                            "mount_drag_media cue-bundle mode requires 'cueText'",
+                        ))
+                    })?;
+                let tracks = params
+                    .get("tracks")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        ServerError::Session(String::from(
+                            "mount_drag_media cue-bundle mode requires 'tracks' array",
+                        ))
+                    })?;
+                if !switched_system {
+                    self.flush_persistent();
+                }
+                let machine = self.machine.as_mut().expect("machine loaded");
+                let mut staged_count = 0usize;
+                for item in tracks {
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("fileName"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            ServerError::Session(String::from(
+                                "cue-bundle track requires 'name' or 'fileName'",
+                            ))
+                        })?;
+                    let b64 = item
+                        .get("dataBase64")
+                        .or_else(|| item.get("data_base64"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            ServerError::Session(String::from(
+                                "cue-bundle track requires 'dataBase64'",
+                            ))
+                        })?;
+                    let bytes = BASE64_STD
+                        .decode(b64.trim())
+                        .map_err(|e| ServerError::Protocol(format!("invalid dataBase64: {e}")))?;
+                    if !stage_cue_track(machine.as_mut(), name, bytes) {
+                        return Err(ServerError::Session(String::from(
+                            "active system does not support staged .cue bundles",
+                        )));
+                    }
+                    staged_count += 1;
+                }
+                if !load_staged_cue_manifest(machine.as_mut(), cue_text)? {
+                    return Err(ServerError::Session(String::from(
+                        "active system does not support staged .cue bundles",
+                    )));
+                }
+                if !switched_system {
+                    self.rewind.clear();
+                }
+                self.encoder.reset_all_displays();
+                self.cached_3d_frame = None;
+                Ok(serde_json::json!({
+                    "mounted": true,
+                    "mode": "cue-bundle",
+                    "tracksMounted": staged_count,
+                }))
+            }
             "inline" => {
                 let bytes = decoded_inline_bytes.expect("inline bytes already decoded");
                 let size_bytes = bytes.len() as u64;
-                if !switched_system && slot_id == 0 {
+                if !switched_system && is_primary_slot {
                     self.flush_persistent();
                 }
                 self.machine
                     .as_mut()
                     .expect("machine verified loaded")
                     .mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
-                if !switched_system && slot_id == 0 {
+                if !switched_system && is_primary_slot {
                     self.rewind.clear();
                 }
                 self.encoder.reset_all_displays();
@@ -2647,14 +3183,14 @@ impl ServerSession {
                     transport,
                     DEFAULT_SERVER_LRU_BLOCKS,
                 );
-                if !switched_system && slot_id == 0 {
+                if !switched_system && is_primary_slot {
                     self.flush_persistent();
                 }
                 self.machine
                     .as_mut()
                     .expect("machine verified loaded")
                     .mount_media(slot_id, Box::new(lru))?;
-                if !switched_system && slot_id == 0 {
+                if !switched_system && is_primary_slot {
                     self.rewind.clear();
                 }
                 self.encoder.reset_all_displays();
@@ -2692,6 +3228,16 @@ impl ServerSession {
             "slotId": slot_id,
         }))
     }
+}
+
+fn is_primary_drag_slot(system: Option<SystemId>, slot_id: u8) -> bool {
+    if slot_id == 0 {
+        return true;
+    }
+    matches!(
+        (system, slot_id),
+        (Some(SystemId::Dos), 2 | 4) | (Some(SystemId::FmTowns), 3)
+    )
 }
 
 const RAW_CUE_DRAG_ERROR: &str = "single-file .cue sheets cannot be mounted alone; .cue sheets require companion .bin/.iso track files (load the .cue from --roms-dir or drop a self-contained .iso/.chd/.bin image)";
@@ -2746,12 +3292,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_23_systems() {
+    fn native_factory_instantiates_all_26_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            23,
-            "all-systems default feature must compile all 23 systems"
+            26,
+            "all-systems default feature must compile all 26 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -5390,6 +5936,329 @@ mod tests {
         ));
         assert_eq!(rw_after_switch.result.unwrap()["framesRewindable"], 0);
 
+        let _ = std::fs::remove_dir_all(&saves_dir);
+    }
+
+    #[cfg(feature = "sys-dos")]
+    #[test]
+    fn dos_session_set_config_debug_savestate_rewind_and_cue_bundle() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "dos",
+                "syntheticSmoke": true,
+                "dosProfile": "pc386dx",
+                "dosRamMb": 16,
+                "dosCgaComposite": false,
+                "useWasmJit": false,
+            }),
+        ));
+        assert!(load_resp.ok, "DOS load failed: {:?}", load_resp.error);
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "dosProfile": "pcat286",
+                "dosRamMb": 4,
+                "dosCgaComposite": true,
+                "useWasmJit": false,
+                "rewindStride": 1,
+            }),
+        ));
+        assert!(cfg_resp.ok, "DOS set_config failed: {:?}", cfg_resp.error);
+        let dos_cfg = &cfg_resp.result.unwrap()["dosConfig"];
+        assert_eq!(dos_cfg["profile"], "pcat286");
+        assert_eq!(dos_cfg["ramMb"], 4);
+        assert_eq!(dos_cfg["cgaComposite"], true);
+        assert_eq!(dos_cfg["useWasmJit"], false);
+
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 14_268,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        // Invalid profile must fail atomically
+        let (bad_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "dosProfile": "alpha21064" }),
+        ));
+        assert!(!bad_resp.ok);
+
+        // DebugRpc works on DosMachine via machine_inspector
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok, "DOS debug_rpc failed: {:?}", dbg_resp.error);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 1);
+
+        // SaveState + LoadState + Rewind
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let wmlt_b64 = save_resp.result.unwrap()["wmltBase64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "dos");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "DOS rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+
+        // Single-file raw .cue drag still rejected cleanly
+        let (cue_err, _) = session.handle_control_req(&ControlReqPayload::new(
+            8,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "fileName": "cd.cue",
+                "dataBase64": BASE64_STD.encode(b"FILE \"cd.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"),
+            }),
+        ));
+        assert!(!cue_err.ok);
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn fmtowns_session_set_config_debug_savestate_rewind_and_firmware_clear() {
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "fmtowns",
+                "syntheticSmoke": true,
+                "fmtownsProfile": "fmtowns33",
+                "fmtownsRamMb": 16,
+                "fmtownsScanlineMode": "off",
+                "useWasmJit": false,
+            }),
+        ));
+        assert!(load_resp.ok, "FM Towns load failed: {:?}", load_resp.error);
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "fmtownsProfile": "fmtowns20",
+                "fmtownsRamMb": 8,
+                "fmtownsScanlineMode": "15khz",
+                "useWasmJit": false,
+                "rewindStride": 1,
+            }),
+        ));
+        assert!(
+            cfg_resp.ok,
+            "FM Towns set_config failed: {:?}",
+            cfg_resp.error
+        );
+        let ft_cfg = &cfg_resp.result.unwrap()["fmtownsConfig"];
+        assert_eq!(ft_cfg["profile"], "fmtowns20");
+        assert_eq!(ft_cfg["ramMb"], 8);
+        assert_eq!(ft_cfg["scanlineMode"], "15khz");
+        assert_eq!(ft_cfg["useWasmJit"], false);
+
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_683,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(
+            dbg_resp.ok,
+            "FM Towns debug_rpc failed: {:?}",
+            dbg_resp.error
+        );
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 1);
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let wmlt_b64 = save_resp.result.unwrap()["wmltBase64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "fmtowns");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "FM Towns rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+
+        // Clear optional BYO firmware slot cleanly
+        let (clr_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::MountFirmware,
+            serde_json::json!({ "slotId": "fmtowns-sys", "clear": true }),
+        ));
+        assert!(
+            clr_resp.ok,
+            "FM Towns clear firmware failed: {:?}",
+            clr_resp.error
+        );
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn mcd_session_set_config_triple_cpu_debug_savestate_rewind_and_bram_flush() {
+        let saves_dir = std::env::temp_dir().join(format!(
+            "wasmulator_session_mcd_bram_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&saves_dir);
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let media_manager = ServerMediaManager::from_paths(None, Some(&saves_dir), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "mcd",
+                "syntheticSmoke": true,
+                "mcdRegion": "us",
+                "mcdPadMode": "6button",
+                "mcdDeinterlace": "weave",
+                "mcdCompositeBlend": false,
+                "mcdBramCartEnabled": true,
+                "savePath": "mcd-bram-int.brm",
+            }),
+        ));
+        assert!(load_resp.ok, "MCD load failed: {:?}", load_resp.error);
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "mcdRegion": "eu",
+                "mcdPadMode": "3button",
+                "mcdDeinterlace": "bob",
+                "mcdCompositeBlend": true,
+                "mcdBramCartEnabled": false,
+                "rewindStride": 1,
+            }),
+        ));
+        assert!(cfg_resp.ok, "MCD set_config failed: {:?}", cfg_resp.error);
+        let mcd_cfg = &cfg_resp.result.unwrap()["mcdConfig"];
+        assert_eq!(mcd_cfg["region"], "eu");
+        assert_eq!(mcd_cfg["effectiveRegion"], "eu");
+        assert_eq!(mcd_cfg["padMode"], "3button");
+        assert_eq!(mcd_cfg["deinterlace"], "bob");
+        assert_eq!(mcd_cfg["compositeBlend"], true);
+        assert_eq!(mcd_cfg["bramCartEnabled"], false);
+
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 20_120,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        let (dbg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::DebugRpc,
+            serde_json::json!({ "method": "status" }),
+        ));
+        assert!(dbg_resp.ok);
+        assert_eq!(dbg_resp.result.unwrap()["cpuCount"], 3);
+
+        let (save_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::SaveState,
+            serde_json::json!({}),
+        ));
+        assert!(save_resp.ok);
+        let wmlt_b64 = save_resp.result.unwrap()["wmltBase64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (load_state_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::LoadState,
+            serde_json::json!({ "wmltBase64": wmlt_b64 }),
+        ));
+        assert!(load_state_resp.ok);
+        assert_eq!(load_state_resp.result.unwrap()["system"], "mcd");
+
+        let (rw_resp, extra) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "step", "frames": 2 }),
+        ));
+        assert!(rw_resp.ok, "MCD rewind failed: {:?}", rw_resp.error);
+        assert!(!extra.is_empty());
+
+        session.flush_persistent();
         let _ = std::fs::remove_dir_all(&saves_dir);
     }
 }

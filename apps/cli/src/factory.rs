@@ -9,12 +9,27 @@ use std::path::{Path, PathBuf};
 use wasmulator_32x::{
     Sega32xConfig, Sega32xMachine, Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
 };
-#[cfg(any(feature = "sys-psx", feature = "sys-pce", feature = "sys-saturn"))]
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-pce",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
 use wasmulator_cdrom_drive::parse_cue;
 #[cfg(feature = "sys-dc")]
 use wasmulator_cdrom_drive::parse_gdi;
-#[cfg(any(feature = "sys-psx", feature = "sys-saturn"))]
-use wasmulator_cdrom_drive::{parse_m3u, OpenedDisc};
+#[cfg(any(feature = "sys-psx", feature = "sys-saturn", feature = "sys-mcd"))]
+use wasmulator_cdrom_drive::parse_m3u;
+#[cfg(any(
+    feature = "sys-psx",
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
+))]
+use wasmulator_cdrom_drive::OpenedDisc;
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
@@ -22,6 +37,12 @@ use wasmulator_core_api::{
 use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
 #[cfg(feature = "sys-dc")]
 use wasmulator_dc::{DcCableKind, DcConfig, DcMachine, DcMapleSlotKind, DcRegion, DcVideoOptions};
+#[cfg(feature = "sys-dos")]
+use wasmulator_dos::{DosConfig, DosMachine, DosProfile, SmokeCase as DosSmokeCase};
+#[cfg(feature = "sys-fmtowns")]
+use wasmulator_fmtowns::{
+    FmTownsConfig, FmTownsMachine, FmTownsProfile, FmTownsScanlineMode, FmTownsSmokeScenario,
+};
 #[cfg(feature = "sys-gb")]
 use wasmulator_gb::{
     GbConfig, GbHardwareProfile, GbMachine, DMG_PALETTE_CLASSIC_OLIVE, DMG_PALETTE_GRAYSCALE,
@@ -29,6 +50,10 @@ use wasmulator_gb::{
 };
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-mcd")]
+use wasmulator_mcd::{
+    McdConfig, McdDeinterlaceMode, McdMachine, McdPadMode, McdRegion, McdSmokeCase, McdVideoOptions,
+};
 #[cfg(feature = "sys-md")]
 use wasmulator_md::{MdConfig, MdMachine, MdPadMode, MdRegionSetting, MdVideoOptions};
 #[cfg(feature = "sys-msx")]
@@ -346,6 +371,52 @@ pub(crate) mod vb_media_slots {
     pub const SRAM: u8 = 1;
 }
 
+#[allow(dead_code)]
+pub(crate) mod dos_media_slots {
+    pub const FDD_A: u8 = 0;
+    pub const FDD_B: u8 = 1;
+    pub const HDD_C: u8 = 2;
+    pub const CDROM: u8 = 3;
+    pub const EXEC: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod dos_firmware_ids {
+    pub const BIOS: &str = "dos-bios";
+    pub const VGABIOS: &str = "dos-vgabios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod fmtowns_media_slots {
+    pub const CDROM: u8 = 0;
+    pub const FDD0: u8 = 1;
+    pub const FDD1: u8 = 2;
+    pub const HDD0: u8 = 3;
+    pub const CMOS: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod fmtowns_firmware_ids {
+    pub const SYS: &str = "fmtowns-sys";
+    pub const DOS: &str = "fmtowns-dos";
+    pub const F20: &str = "fmtowns-f20";
+    pub const FNT: &str = "fmtowns-fnt";
+}
+
+#[allow(dead_code)]
+pub(crate) mod mcd_media_slots {
+    pub const DISC: u8 = 0;
+    pub const BRAM_INTERNAL: u8 = 1;
+    pub const BRAM_CART: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod mcd_firmware_ids {
+    pub const BIOS_JP: &str = "mcd-bios-jp";
+    pub const BIOS_US: &str = "mcd-bios-us";
+    pub const BIOS_EU: &str = "mcd-bios-eu";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -363,7 +434,10 @@ pub(crate) mod vb_media_slots {
     feature = "sys-32x",
     feature = "sys-neogeo",
     feature = "sys-ws",
-    feature = "sys-ngp"
+    feature = "sys-ngp",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -596,6 +670,277 @@ const _: () = {
     assert!(vb_media_slots::SRAM == slots::SRAM);
 };
 
+#[cfg(feature = "sys-dos")]
+const _: () = {
+    use wasmulator_dos::{firmware_ids as fw, media_slots as slots};
+    assert!(dos_media_slots::FDD_A == slots::FDD_A);
+    assert!(dos_media_slots::FDD_B == slots::FDD_B);
+    assert!(dos_media_slots::HDD_C == slots::HDD_C);
+    assert!(dos_media_slots::CDROM == slots::CDROM);
+    assert!(dos_media_slots::EXEC == slots::EXEC);
+    assert!(const_str_eq(dos_firmware_ids::BIOS, fw::BIOS));
+    assert!(const_str_eq(dos_firmware_ids::VGABIOS, fw::VGABIOS));
+};
+
+#[cfg(feature = "sys-fmtowns")]
+const _: () = {
+    use wasmulator_fmtowns::{firmware_ids as fw, media_slots as slots};
+    assert!(fmtowns_media_slots::CDROM == slots::CDROM);
+    assert!(fmtowns_media_slots::FDD0 == slots::FDD0);
+    assert!(fmtowns_media_slots::FDD1 == slots::FDD1);
+    assert!(fmtowns_media_slots::HDD0 == slots::HDD0);
+    assert!(fmtowns_media_slots::CMOS == slots::CMOS);
+    assert!(const_str_eq(fmtowns_firmware_ids::SYS, fw::SYS));
+    assert!(const_str_eq(fmtowns_firmware_ids::DOS, fw::DOS));
+    assert!(const_str_eq(fmtowns_firmware_ids::F20, fw::F20));
+    assert!(const_str_eq(fmtowns_firmware_ids::FNT, fw::FNT));
+};
+
+#[cfg(feature = "sys-mcd")]
+const _: () = {
+    use wasmulator_mcd::{firmware_ids as fw, media_slots as slots};
+    assert!(mcd_media_slots::DISC == slots::DISC);
+    assert!(mcd_media_slots::BRAM_INTERNAL == slots::BRAM_INTERNAL);
+    assert!(mcd_media_slots::BRAM_CART == slots::BRAM_CART);
+    assert!(const_str_eq(mcd_firmware_ids::BIOS_JP, fw::BIOS_JP));
+    assert!(const_str_eq(mcd_firmware_ids::BIOS_US, fw::BIOS_US));
+    assert!(const_str_eq(mcd_firmware_ids::BIOS_EU, fw::BIOS_EU));
+};
+
+/// Thin CLI wrapper around [`DosMachine`] exposing [`Machine::inspector`] for GDB/TUI/REPL
+/// without modifying `crates/systems/sys-dos`.
+#[cfg(feature = "sys-dos")]
+pub struct DosCliMachine(pub DosMachine);
+
+#[cfg(feature = "sys-dos")]
+impl std::ops::Deref for DosCliMachine {
+    type Target = DosMachine;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "sys-dos")]
+impl std::ops::DerefMut for DosCliMachine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "sys-dos")]
+impl Machine for DosCliMachine {
+    fn descriptor(&self) -> &'static wasmulator_core_api::SystemDescriptor {
+        self.0.descriptor()
+    }
+    fn reset(&mut self, kind: ResetKind) {
+        self.0.reset(kind);
+    }
+    fn run_frame(
+        &mut self,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+    ) -> Result<wasmulator_core_api::FrameStats, wasmulator_core_api::CoreError> {
+        self.0.run_frame(ctx)
+    }
+    fn step_cycles(
+        &mut self,
+        cycles: u32,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+    ) -> Result<wasmulator_core_api::StepStats, wasmulator_core_api::CoreError> {
+        self.0.step_cycles(cycles, ctx)
+    }
+    fn step_instruction(
+        &mut self,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+        probe: Option<&mut dyn wasmulator_core_api::DebugProbe>,
+    ) -> Result<wasmulator_core_api::StepStats, wasmulator_core_api::CoreError> {
+        self.0.step_instruction(ctx, probe)
+    }
+    fn mount_media(
+        &mut self,
+        slot_id: u8,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.mount_media(slot_id, storage)
+    }
+    fn eject_media(&mut self, slot_id: u8) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.eject_media(slot_id)
+    }
+    fn mount_firmware(
+        &mut self,
+        slot_id: &str,
+        data: Vec<u8>,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.mount_firmware(slot_id, data)
+    }
+    fn save_state(
+        &self,
+        writer: &mut wasmulator_core_api::SaveStateWriter,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.save_state(writer)
+    }
+    fn load_state(
+        &mut self,
+        reader: &mut wasmulator_core_api::SaveStateReader,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.load_state(reader)
+    }
+    fn take_dirty_pages(&mut self, out_bitset: &mut [u64]) {
+        self.0.take_dirty_pages(out_bitset);
+    }
+    fn sync_cheats(&mut self, cheats: &wasmulator_core_api::CheatTable) {
+        self.0.sync_cheats(cheats);
+    }
+    fn flush_persistent_storage(&mut self) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.flush_persistent_storage()
+    }
+    fn media_fingerprint(&self) -> [u8; 32] {
+        self.0.media_fingerprint()
+    }
+    fn inspector(&mut self) -> Option<&mut dyn wasmulator_core_api::DebugInspector> {
+        Some(&mut self.0)
+    }
+}
+
+/// Safely downcasts any [`CliMachine`] (`DosCliMachine` or raw `DosMachine`) to `&DosMachine`.
+#[cfg(feature = "sys-dos")]
+pub fn downcast_dos(machine: &dyn CliMachine) -> Option<&DosMachine> {
+    if let Some(wrapped) = machine.as_any().downcast_ref::<DosCliMachine>() {
+        Some(&wrapped.0)
+    } else {
+        machine.as_any().downcast_ref::<DosMachine>()
+    }
+}
+
+/// Safely downcasts any [`CliMachine`] (`DosCliMachine` or raw `DosMachine`) to `&mut DosMachine`.
+#[cfg(feature = "sys-dos")]
+pub fn downcast_dos_mut(machine: &mut dyn CliMachine) -> Option<&mut DosMachine> {
+    if machine.as_any().is::<DosCliMachine>() {
+        machine
+            .as_any_mut()
+            .downcast_mut::<DosCliMachine>()
+            .map(|w| &mut w.0)
+    } else {
+        machine.as_any_mut().downcast_mut::<DosMachine>()
+    }
+}
+
+/// Thin CLI wrapper around [`FmTownsMachine`] exposing [`Machine::inspector`] for GDB/TUI/REPL
+/// without modifying `crates/systems/sys-fmtowns`.
+#[cfg(feature = "sys-fmtowns")]
+pub struct FmTownsCliMachine(pub FmTownsMachine);
+
+#[cfg(feature = "sys-fmtowns")]
+impl std::ops::Deref for FmTownsCliMachine {
+    type Target = FmTownsMachine;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "sys-fmtowns")]
+impl std::ops::DerefMut for FmTownsCliMachine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "sys-fmtowns")]
+impl Machine for FmTownsCliMachine {
+    fn descriptor(&self) -> &'static wasmulator_core_api::SystemDescriptor {
+        self.0.descriptor()
+    }
+    fn reset(&mut self, kind: ResetKind) {
+        self.0.reset(kind);
+    }
+    fn run_frame(
+        &mut self,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+    ) -> Result<wasmulator_core_api::FrameStats, wasmulator_core_api::CoreError> {
+        self.0.run_frame(ctx)
+    }
+    fn step_cycles(
+        &mut self,
+        cycles: u32,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+    ) -> Result<wasmulator_core_api::StepStats, wasmulator_core_api::CoreError> {
+        self.0.step_cycles(cycles, ctx)
+    }
+    fn step_instruction(
+        &mut self,
+        ctx: &mut wasmulator_core_api::FrameContext<'_>,
+        probe: Option<&mut dyn wasmulator_core_api::DebugProbe>,
+    ) -> Result<wasmulator_core_api::StepStats, wasmulator_core_api::CoreError> {
+        self.0.step_instruction(ctx, probe)
+    }
+    fn mount_media(
+        &mut self,
+        slot_id: u8,
+        storage: Box<dyn BlockStorage>,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.mount_media(slot_id, storage)
+    }
+    fn eject_media(&mut self, slot_id: u8) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.eject_media(slot_id)
+    }
+    fn mount_firmware(
+        &mut self,
+        slot_id: &str,
+        data: Vec<u8>,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.mount_firmware(slot_id, data)
+    }
+    fn save_state(
+        &self,
+        writer: &mut wasmulator_core_api::SaveStateWriter,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.save_state(writer)
+    }
+    fn load_state(
+        &mut self,
+        reader: &mut wasmulator_core_api::SaveStateReader,
+    ) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.load_state(reader)
+    }
+    fn take_dirty_pages(&mut self, out_bitset: &mut [u64]) {
+        self.0.take_dirty_pages(out_bitset);
+    }
+    fn sync_cheats(&mut self, cheats: &wasmulator_core_api::CheatTable) {
+        self.0.sync_cheats(cheats);
+    }
+    fn flush_persistent_storage(&mut self) -> Result<(), wasmulator_core_api::CoreError> {
+        self.0.flush_persistent_storage()
+    }
+    fn media_fingerprint(&self) -> [u8; 32] {
+        self.0.media_fingerprint()
+    }
+    fn inspector(&mut self) -> Option<&mut dyn wasmulator_core_api::DebugInspector> {
+        Some(&mut self.0)
+    }
+}
+
+/// Safely downcasts any [`CliMachine`] (`FmTownsCliMachine` or raw `FmTownsMachine`) to `&FmTownsMachine`.
+#[cfg(feature = "sys-fmtowns")]
+pub fn downcast_fmtowns(machine: &dyn CliMachine) -> Option<&FmTownsMachine> {
+    if let Some(wrapped) = machine.as_any().downcast_ref::<FmTownsCliMachine>() {
+        Some(&wrapped.0)
+    } else {
+        machine.as_any().downcast_ref::<FmTownsMachine>()
+    }
+}
+
+/// Safely downcasts any [`CliMachine`] (`FmTownsCliMachine` or raw `FmTownsMachine`) to `&mut FmTownsMachine`.
+#[cfg(feature = "sys-fmtowns")]
+pub fn downcast_fmtowns_mut(machine: &mut dyn CliMachine) -> Option<&mut FmTownsMachine> {
+    if machine.as_any().is::<FmTownsCliMachine>() {
+        machine
+            .as_any_mut()
+            .downcast_mut::<FmTownsCliMachine>()
+            .map(|w| &mut w.0)
+    } else {
+        machine.as_any_mut().downcast_mut::<FmTownsMachine>()
+    }
+}
+
 #[cfg(not(all(
     feature = "sys-nes",
     feature = "sys-msx",
@@ -619,7 +964,10 @@ const _: () = {
     feature = "sys-cps",
     feature = "sys-ws",
     feature = "sys-ngp",
-    feature = "sys-vb"
+    feature = "sys-vb",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1398,6 +1746,98 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Dos => match lowered.as_str() {
+            "dos-bios" | "dos_bios" | "pc-bios" | "pc_bios" | "biosrom" => {
+                String::from(dos_firmware_ids::BIOS)
+            }
+            "dos-vgabios" | "dos_vgabios" | "vgabios" | "vga-bios" | "vga_bios" | "vga" => {
+                String::from(dos_firmware_ids::VGABIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("vga") {
+                    String::from(dos_firmware_ids::VGABIOS)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    if meta.len() == 32_768 {
+                        String::from(dos_firmware_ids::VGABIOS)
+                    } else {
+                        String::from(dos_firmware_ids::BIOS)
+                    }
+                } else {
+                    String::from(dos_firmware_ids::BIOS)
+                }
+            }
+            _ => lowered,
+        },
+        SystemId::FmTowns => match lowered.as_str() {
+            "fmtowns-sys" | "fmtowns_sys" | "fmt_sys" | "sys" | "sysrom" => {
+                String::from(fmtowns_firmware_ids::SYS)
+            }
+            "fmtowns-dos" | "fmtowns_dos" | "fmt_dos" | "dos" | "dosrom" => {
+                String::from(fmtowns_firmware_ids::DOS)
+            }
+            "fmtowns-f20" | "fmtowns_f20" | "fmt_f20" | "f20" | "font20" => {
+                String::from(fmtowns_firmware_ids::F20)
+            }
+            "fmtowns-fnt" | "fmtowns_fnt" | "fmt_fnt" | "fnt" | "font" | "font16" => {
+                String::from(fmtowns_firmware_ids::FNT)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("dos") {
+                    String::from(fmtowns_firmware_ids::DOS)
+                } else if fname.contains("f20") || fname.contains("20") {
+                    String::from(fmtowns_firmware_ids::F20)
+                } else if fname.contains("fnt") || fname.contains("font") {
+                    String::from(fmtowns_firmware_ids::FNT)
+                } else {
+                    String::from(fmtowns_firmware_ids::SYS)
+                }
+            }
+            _ => lowered,
+        },
+        SystemId::Mcd => match lowered.as_str() {
+            "mcd-bios-jp" | "mcd_bios_jp" | "jp" | "jpn" | "bios-jp" | "bios_jp" => {
+                String::from(mcd_firmware_ids::BIOS_JP)
+            }
+            "mcd-bios-us" | "mcd_bios_us" | "us" | "usa" | "bios-us" | "bios_us" => {
+                String::from(mcd_firmware_ids::BIOS_US)
+            }
+            "mcd-bios-eu" | "mcd_bios_eu" | "eu" | "eur" | "pal" | "bios-eu" | "bios_eu" => {
+                String::from(mcd_firmware_ids::BIOS_EU)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("_jp")
+                    || fname.contains("-jp")
+                    || fname.contains("jpn")
+                    || fname.contains("japan")
+                {
+                    String::from(mcd_firmware_ids::BIOS_JP)
+                } else if fname.contains("_eu")
+                    || fname.contains("-eu")
+                    || fname.contains("eur")
+                    || fname.contains("pal")
+                {
+                    String::from(mcd_firmware_ids::BIOS_EU)
+                } else {
+                    String::from(mcd_firmware_ids::BIOS_US)
+                }
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -1636,6 +2076,32 @@ pub struct MachineLaunchConfig {
     pub vb_anaglyph_ghosting: Option<u8>,
     /// Optional Virtual Boy stereo parallax scale percentage (`0..=200`, default `100`).
     pub vb_parallax_scale: Option<u16>,
+    /// Optional IBM PC / MS-DOS RAM size in MiB (`1..=64`, clamped per profile).
+    pub dos_ram_mb: Option<u8>,
+    /// Optional IBM PC / MS-DOS mathematical NTSC CGA composite artifact-color mode (`None` -> `false`).
+    pub dos_cga_composite: Option<bool>,
+    /// Enable opt-in Stage 2A `jit-wasm` execution on MS-DOS (`false` = Stage 1 IR / native JIT).
+    pub dos_wasm_jit: bool,
+    /// Optional IBM PC / MS-DOS persistent `--save` file (sparse `WCOV` HDD_C overlay).
+    pub dos_save_path: Option<PathBuf>,
+    /// Optional Fujitsu FM Towns RAM size in MiB (`2..=32`, clamped per profile).
+    pub fmtowns_ram_mb: Option<u8>,
+    /// Optional Fujitsu FM Towns CRT scanline mode (`off` [default], `15khz`, `31khz`).
+    pub fmtowns_scanlines: Option<String>,
+    /// Enable opt-in Stage 2A `jit-wasm` execution on FM Towns (`false` = Stage 1 IR / native JIT).
+    pub fmtowns_wasm_jit: bool,
+    /// Optional Fujitsu FM Towns persistent `--save` file (sparse `WCOV` HDD0 overlay or 8 KiB CMOS).
+    pub fmtowns_save_path: Option<PathBuf>,
+    /// Optional Sega Mega-CD controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    pub mcd_pad_mode: Option<String>,
+    /// Optional Sega Mega-CD Interlace Mode 2 deinterlacer (`weave` [default] or `bob`).
+    pub mcd_deinterlace: Option<String>,
+    /// Optional Sega Mega-CD horizontal composite/dither blend override (`None` -> `false`).
+    pub mcd_composite_blend: Option<bool>,
+    /// Optional Sega Mega-CD 128 KiB Backup RAM Cartridge override (`None` -> `true`).
+    pub mcd_bram_cart: Option<bool>,
+    /// Optional built-in synthetic smoke case identifier (used by `test-suite` manifests).
+    pub smoke_case: Option<String>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
     /// MSX `.dsk`, SNES `.srm`, NDS `.sav`, PSP `ms0:/`, GBA `.sav`, GB/GBC `.sav`/`.rtc`,
     /// PSX `mc0`/`mc1` `.mcr`, PCE 2 KiB BRAM `.brm`, and PC-88 `.d88`/`.d77`/`.dsk` flush
@@ -1751,6 +2217,19 @@ impl MachineLaunchConfig {
             vb_eye_select: None,
             vb_anaglyph_ghosting: None,
             vb_parallax_scale: None,
+            dos_ram_mb: None,
+            dos_cga_composite: None,
+            dos_wasm_jit: false,
+            dos_save_path: None,
+            fmtowns_ram_mb: None,
+            fmtowns_scanlines: None,
+            fmtowns_wasm_jit: false,
+            fmtowns_save_path: None,
+            mcd_pad_mode: None,
+            mcd_deinterlace: None,
+            mcd_composite_blend: None,
+            mcd_bram_cart: None,
+            smoke_case: None,
             writable_file_backing: true,
         }
     }
@@ -2984,8 +3463,430 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Vb, "sys-vb"))
                 }
             }
+            SystemId::Dos => {
+                #[cfg(feature = "sys-dos")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        None => DosProfile::Pc386Dx,
+                        Some(raw) => DosProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown DOS profile '{raw}' (expected one of: pcxt8086, pcat286, pc386dx)"
+                            ))
+                        })?,
+                    };
+                    let ram_mb = match config.dos_ram_mb {
+                        None => profile.default_ram_mb(),
+                        Some(v @ 1..=64) => profile.clamp_ram_mb(v),
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid DOS RAM size '{other}' MiB (expected 1..=64)"
+                            )));
+                        }
+                    };
+                    if config.native_jit && config.dos_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --dos-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let dos_cfg = DosConfig {
+                        profile,
+                        ram_mb,
+                        cga_composite: config.dos_cga_composite.unwrap_or(false),
+                        use_wasm_jit: config.dos_wasm_jit,
+                    };
+                    let mut machine = DosMachine::with_config(dos_cfg);
+                    if let Some(case_name) = config.smoke_case.as_deref() {
+                        if let Some(case) = DosSmokeCase::from_name(case_name) {
+                            machine.load_smoke_case(case);
+                        }
+                    }
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_native_jit_enabled(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(DosCliMachine(machine)))
+                }
+                #[cfg(not(feature = "sys-dos"))]
+                {
+                    Err(disabled_system_error(SystemId::Dos, "sys-dos"))
+                }
+            }
+            SystemId::FmTowns => {
+                #[cfg(feature = "sys-fmtowns")]
+                {
+                    let profile = match config.profile.as_deref() {
+                        None => FmTownsProfile::FmTowns33,
+                        Some(raw) => FmTownsProfile::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown FM Towns profile '{raw}' (expected one of: fmtowns16, fmtowns20, fmtowns33)"
+                            ))
+                        })?,
+                    };
+                    let ram_mb = match config.fmtowns_ram_mb {
+                        None => profile.default_ram_mb(),
+                        Some(v @ 2..=32) => profile.clamp_ram_mb(v),
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid FM Towns RAM size '{other}' MiB (expected 2..=32)"
+                            )));
+                        }
+                    };
+                    let scanline_mode = match config.fmtowns_scanlines.as_deref() {
+                        None => FmTownsScanlineMode::Off,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "off" | "none" | "0" => FmTownsScanlineMode::Off,
+                            "15khz" | "15k" => FmTownsScanlineMode::Khz15,
+                            "31khz" | "31k" => FmTownsScanlineMode::Khz31,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown FM Towns scanline mode '{raw}' (expected one of: off, 15khz, 31khz)"
+                                )));
+                            }
+                        },
+                    };
+                    if config.native_jit && config.fmtowns_wasm_jit {
+                        return Err(CliError::InvalidArgument(String::from(
+                            "--native-jit and --fmtowns-wasm-jit cannot be enabled together",
+                        )));
+                    }
+                    let ft_cfg = FmTownsConfig {
+                        profile,
+                        ram_mb,
+                        scanline_mode,
+                        use_wasm_jit: config.fmtowns_wasm_jit,
+                    };
+                    let smoke_scenario = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(parse_fmtowns_smoke_scenario);
+                    #[cfg_attr(not(feature = "native-jit"), allow(unused_mut))]
+                    let mut machine = if let Some(scenario) = smoke_scenario {
+                        FmTownsMachine::with_smoke_scenario(ft_cfg, scenario)
+                    } else {
+                        FmTownsMachine::with_config(ft_cfg)
+                    };
+                    if config.native_jit {
+                        #[cfg(feature = "native-jit")]
+                        {
+                            machine.set_native_jit_enabled(true);
+                        }
+                        #[cfg(not(feature = "native-jit"))]
+                        {
+                            return Err(CliError::InvalidArgument(String::from(
+                                "--native-jit is not enabled in this CLI build (recompile with `--features native-jit`)",
+                            )));
+                        }
+                    }
+                    Ok(Box::new(FmTownsCliMachine(machine)))
+                }
+                #[cfg(not(feature = "sys-fmtowns"))]
+                {
+                    Err(disabled_system_error(SystemId::FmTowns, "sys-fmtowns"))
+                }
+            }
+            SystemId::Mcd => {
+                #[cfg(feature = "sys-mcd")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => McdRegion::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => McdRegion::Auto,
+                            "us" | "usa" | "ntsc" | "ntsc-u" | "ntsc_u" | "1" => McdRegion::Us,
+                            "jp" | "jpn" | "japan" | "ntsc-j" | "ntsc_j" | "2" => McdRegion::Jp,
+                            "eu" | "eur" | "europe" | "pal" | "3" => McdRegion::Eu,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega-CD region '{raw}' (expected one of: auto, us, jp, eu)"
+                                )));
+                            }
+                        },
+                    };
+                    let pad_mode = match config.mcd_pad_mode.as_deref() {
+                        None => McdPadMode::SixButton,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "3-button" | "3button" | "3btn" | "3" => McdPadMode::ThreeButton,
+                            "6-button" | "6button" | "6btn" | "6" => McdPadMode::SixButton,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega-CD pad mode '{raw}' (expected one of: 3-button, 6-button)"
+                                )));
+                            }
+                        },
+                    };
+                    let deinterlace_bob = match config.mcd_deinterlace.as_deref() {
+                        None => false,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "weave" | "0" => McdDeinterlaceMode::Weave.is_bob(),
+                            "bob" | "1" => McdDeinterlaceMode::Bob.is_bob(),
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Mega-CD deinterlace mode '{raw}' (expected one of: weave, bob)"
+                                )));
+                            }
+                        },
+                    };
+                    let mcd_cfg = McdConfig {
+                        region,
+                        pad_mode,
+                        video_options: McdVideoOptions {
+                            deinterlace_bob,
+                            composite_blend: config.mcd_composite_blend.unwrap_or(false),
+                        },
+                        bram_cart_enabled: config.mcd_bram_cart.unwrap_or(true),
+                    };
+                    let machine = if let Some(case) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(McdSmokeCase::from_suite_name)
+                    {
+                        McdMachine::with_smoke_case(mcd_cfg, case)
+                    } else {
+                        McdMachine::with_config(mcd_cfg)
+                    };
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-mcd"))]
+                {
+                    Err(disabled_system_error(SystemId::Mcd, "sys-mcd"))
+                }
+            }
         }
     }
+}
+
+#[cfg(feature = "sys-fmtowns")]
+fn parse_fmtowns_smoke_scenario(name: &str) -> Option<FmTownsSmokeScenario> {
+    match name.trim() {
+        "fmtowns-smoke-33-crtc-sprites-rf5c68-120f" => {
+            Some(FmTownsSmokeScenario::Default33CrtcSprites)
+        }
+        "fmtowns-smoke-16-dual-layer-15khz-120f" => {
+            Some(FmTownsSmokeScenario::Profile16DualLayer15Khz)
+        }
+        "fmtowns-smoke-20-hicolor-640x480-jis-120f" => {
+            Some(FmTownsSmokeScenario::Profile20HiColor640x480Jis)
+        }
+        "fmtowns-smoke-33-rf5c68-ym2612-cdda-180f" => {
+            Some(FmTownsSmokeScenario::Audio33Rf5c68Ym2612Cdda)
+        }
+        "fmtowns-smoke-cow-scsi-fdd-cmos-120f" => Some(FmTownsSmokeScenario::StorageCowScsiFddCmos),
+        _ => None,
+    }
+}
+
+/// Computes the deterministic sparse `.wcov` CoW sidecar path adjacent to an HDD image
+/// (e.g. `disk.hdi` -> `disk.hdi.wcov` or `drivec.vhd` -> `drivec.vhd.wcov`).
+pub fn cow_sidecar_path(hdd_path: &Path) -> PathBuf {
+    let mut os = hdd_path.as_os_str().to_os_string();
+    os.push(".wcov");
+    PathBuf::from(os)
+}
+
+/// Flushes modified DOS FDD_A/FDD_B floppy images and dirty HDD_C sparse Copy-on-Write (`WCOV`)
+/// overlay blocks when `config.writable_file_backing` is enabled.
+///
+/// Must be called **before** `machine.flush_persistent_storage()`.
+pub fn flush_dos_persistent_media(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::Dos || !config.writable_file_backing {
+        return Ok(());
+    }
+    #[cfg(feature = "sys-dos")]
+    {
+        let Some(dos) = downcast_dos_mut(machine) else {
+            return Ok(());
+        };
+        let mut bindings: Vec<(u8, &Path)> = Vec::new();
+        if let Some(primary) = config.media_path.as_deref() {
+            let slot = resolve_primary_media_slot(SystemId::Dos, primary);
+            bindings.push((slot, primary));
+        }
+        for (slot, path) in &config.extra_media_slots {
+            bindings.push((*slot, path.as_path()));
+        }
+        let mut flushed_hdd_cow = false;
+        for (slot_id, path) in bindings {
+            match slot_id {
+                dos_media_slots::FDD_A | dos_media_slots::FDD_B
+                    if dos.media_slot_dirty(slot_id) =>
+                {
+                    match fs::OpenOptions::new().write(true).open(path) {
+                        Ok(_) => {
+                            let bytes = dos.export_media_bytes(slot_id);
+                            if !bytes.is_empty() {
+                                fs::write(path, &bytes)?;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                }
+                dos_media_slots::HDD_C if dos.media_slot_dirty(dos_media_slots::HDD_C) => {
+                    let overlay = dos.export_cow_overlay(dos_media_slots::HDD_C);
+                    if !overlay.is_empty() {
+                        let target = config
+                            .dos_save_path
+                            .clone()
+                            .unwrap_or_else(|| cow_sidecar_path(path));
+                        if let Some(parent) = target.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        match fs::write(&target, &overlay) {
+                            Ok(()) => flushed_hdd_cow = true,
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                            Err(err) => return Err(CliError::Io(err)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !flushed_hdd_cow {
+            if let Some(save_path) = &config.dos_save_path {
+                if dos.media_slot_dirty(dos_media_slots::HDD_C) {
+                    let overlay = dos.export_cow_overlay(dos_media_slots::HDD_C);
+                    if !overlay.is_empty() {
+                        if let Some(parent) = save_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        fs::write(save_path, &overlay)?;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-dos"))]
+    let _ = machine;
+    Ok(())
+}
+
+/// Flushes modified FM Towns FDD0/FDD1 floppy images, dirty SCSI HDD0 sparse Copy-on-Write
+/// (`WCOV`) overlay blocks, and dirty 8 KiB CMOS RAM when `config.writable_file_backing` is enabled.
+///
+/// Must be called **before** `machine.flush_persistent_storage()`.
+pub fn flush_fmtowns_persistent_media(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::FmTowns || !config.writable_file_backing {
+        return Ok(());
+    }
+    #[cfg(feature = "sys-fmtowns")]
+    {
+        let Some(ft) = downcast_fmtowns_mut(machine) else {
+            return Ok(());
+        };
+        let mut bindings: Vec<(u8, &Path)> = Vec::new();
+        if let Some(primary) = config.media_path.as_deref() {
+            let slot = resolve_primary_media_slot(SystemId::FmTowns, primary);
+            bindings.push((slot, primary));
+        }
+        for (slot, path) in &config.extra_media_slots {
+            bindings.push((*slot, path.as_path()));
+        }
+        let mut flushed_hdd_cow = false;
+        let mut flushed_cmos = false;
+        for (slot_id, path) in bindings {
+            match slot_id {
+                fmtowns_media_slots::FDD0 | fmtowns_media_slots::FDD1
+                    if ft.media_slot_dirty(slot_id) =>
+                {
+                    match fs::OpenOptions::new().write(true).open(path) {
+                        Ok(_) => {
+                            let bytes = ft.export_media_bytes(slot_id);
+                            if !bytes.is_empty() {
+                                fs::write(path, &bytes)?;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                }
+                fmtowns_media_slots::HDD0 if ft.media_slot_dirty(fmtowns_media_slots::HDD0) => {
+                    let overlay = ft.export_cow_overlay(fmtowns_media_slots::HDD0);
+                    if !overlay.is_empty() {
+                        let save_is_wcov = config.fmtowns_save_path.as_ref().is_some_and(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("wcov"))
+                        });
+                        let target = if save_is_wcov {
+                            config.fmtowns_save_path.clone().unwrap()
+                        } else {
+                            cow_sidecar_path(path)
+                        };
+                        if let Some(parent) = target.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        match fs::write(&target, &overlay) {
+                            Ok(()) => flushed_hdd_cow = true,
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                            Err(err) => return Err(CliError::Io(err)),
+                        }
+                    }
+                }
+                fmtowns_media_slots::CMOS if ft.media_slot_dirty(fmtowns_media_slots::CMOS) => {
+                    let cmos = ft.export_media_bytes(fmtowns_media_slots::CMOS);
+                    if !cmos.is_empty() {
+                        if let Some(parent) = path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        fs::write(path, &cmos)?;
+                        flushed_cmos = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(save_path) = &config.fmtowns_save_path {
+            let is_wcov = save_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wcov"));
+            if is_wcov && !flushed_hdd_cow && ft.media_slot_dirty(fmtowns_media_slots::HDD0) {
+                let overlay = ft.export_cow_overlay(fmtowns_media_slots::HDD0);
+                if !overlay.is_empty() {
+                    if let Some(parent) = save_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    fs::write(save_path, &overlay)?;
+                }
+            } else if !is_wcov && !flushed_cmos && ft.media_slot_dirty(fmtowns_media_slots::CMOS) {
+                let cmos = ft.export_media_bytes(fmtowns_media_slots::CMOS);
+                if !cmos.is_empty() {
+                    if let Some(parent) = save_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    fs::write(save_path, &cmos)?;
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-fmtowns"))]
+    let _ = machine;
+    Ok(())
 }
 
 /// Computes the deterministic sparse `.wcov` CoW sidecar path adjacent to a PC-98 HDD image
@@ -3070,7 +3971,10 @@ pub fn flush_pc98_persistent_media(
     feature = "sys-psx",
     feature = "sys-pce",
     feature = "sys-dc",
-    feature = "sys-saturn"
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
 ))]
 fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, CliError> {
     let fbs = FileBlockStorage::open_read_only(path)?;
@@ -3090,7 +3994,10 @@ fn open_optical_stream_storage(path: &Path) -> Result<Box<dyn BlockStorage>, Cli
     feature = "sys-psx",
     feature = "sys-pce",
     feature = "sys-dc",
-    feature = "sys-saturn"
+    feature = "sys-saturn",
+    feature = "sys-dos",
+    feature = "sys-fmtowns",
+    feature = "sys-mcd"
 ))]
 fn resolve_cue_track_path(base_dir: &Path, filename: &str) -> PathBuf {
     let exact = base_dir.join(filename);
@@ -3387,6 +4294,206 @@ fn mount_saturn_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(
     }
     let storage = open_optical_stream_storage(path)?;
     machine.mount_media(saturn_media_slots::DISC, storage)?;
+    Ok(())
+}
+
+/// Mounts a DOS IDE CD-ROM image (`.cue`, `.chd`, `.iso`, `.bin`) via 0-copy streaming.
+#[cfg(feature = "sys-dos")]
+fn mount_dos_cdrom_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!("invalid DOS .cue sheet '{}': {e}", path.display()))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open DOS .cue '{}': {e}", path.display()))
+        })?;
+        let dos = downcast_dos_mut(machine).ok_or_else(|| {
+            CliError::InvalidArgument(String::from(".cue mounting requires a DosMachine instance"))
+        })?;
+        let disc = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
+            CliError::InvalidArgument(format!("failed to open DOS .cue '{}': {e}", path.display()))
+        })?;
+        dos.bus_mut().storage.cdrom = wasmulator_cdrom_drive::DiscTray::with_disc(Box::new(disc));
+        dos.bus_mut().storage.atapi.reset();
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(dos_media_slots::CDROM, storage)?;
+    Ok(())
+}
+
+/// Mounts an FM Towns CDC CD-ROM image (`.cue`, `.chd`, `.iso`, `.bin`) via 0-copy streaming.
+#[cfg(feature = "sys-fmtowns")]
+fn mount_fmtowns_cdrom_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "invalid FM Towns .cue sheet '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open FM Towns .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let ft = downcast_fmtowns_mut(machine).ok_or_else(|| {
+            CliError::InvalidArgument(String::from(
+                ".cue mounting requires an FmTownsMachine instance",
+            ))
+        })?;
+        let disc = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open FM Towns .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        ft.bus_mut().storage.cdc.tray = wasmulator_cdrom_drive::DiscTray::with_disc(Box::new(disc));
+        ft.bus_mut().storage.cdc.cdda_playing = false;
+        ft.bus_mut().storage.cdc.cdda_sector_valid = false;
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(fmtowns_media_slots::CDROM, storage)?;
+    Ok(())
+}
+
+/// Opens a single Sega Mega-CD disc entry (`.cue`, `.chd`, `.iso`, `.bin`) as a boxed [`CdImage`].
+#[cfg(feature = "sys-mcd")]
+fn open_mcd_optical_entry(
+    path: &Path,
+) -> Result<Box<dyn wasmulator_cdrom_drive::CdImage>, CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "invalid Mega-CD .cue sheet '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Mega-CD .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let opened = OpenedDisc::open_cue(&cue_text, files).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Mega-CD .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Box::new(opened))
+    } else {
+        let storage = open_optical_stream_storage(path)?;
+        let opened = OpenedDisc::open_auto(storage).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Mega-CD disc '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Box::new(opened))
+    }
+}
+
+/// Mounts a Sega Mega-CD disc or multi-disc playlist (`.cue`, `.m3u`, `.chd`, `.iso`, `.bin`).
+#[cfg(feature = "sys-mcd")]
+fn mount_mcd_disc_path(machine: &mut dyn CliMachine, path: &Path) -> Result<(), CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cue" {
+        let cue_text = fs::read_to_string(path)?;
+        let sheet = parse_cue(&cue_text).map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "invalid Mega-CD .cue sheet '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let files = wasmulator_native_engine::open_cue_track_files(&sheet, |filename| {
+            let file_path = resolve_cue_track_path(base_dir, filename);
+            open_optical_stream_storage(&file_path)
+        })
+        .map_err(|e| {
+            CliError::InvalidArgument(format!(
+                "failed to open Mega-CD .cue '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let mcd = machine
+            .as_any_mut()
+            .downcast_mut::<McdMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".cue mounting requires an McdMachine instance",
+                ))
+            })?;
+        mcd.mount_cue_files(&cue_text, files)?;
+        return Ok(());
+    }
+    if ext == "m3u" {
+        let m3u_text = fs::read_to_string(path)?;
+        let playlist = parse_m3u(&m3u_text);
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        if playlist.entries.is_empty() {
+            return Err(CliError::InvalidArgument(format!(
+                "empty .m3u playlist '{}'",
+                path.display()
+            )));
+        }
+        let mut discs = Vec::with_capacity(playlist.entries.len());
+        for rel in &playlist.entries {
+            discs.push(open_mcd_optical_entry(&base_dir.join(rel))?);
+        }
+        let mcd = machine
+            .as_any_mut()
+            .downcast_mut::<McdMachine>()
+            .ok_or_else(|| {
+                CliError::InvalidArgument(String::from(
+                    ".m3u mounting requires an McdMachine instance",
+                ))
+            })?;
+        mcd.mount_multi_disc(discs)?;
+        return Ok(());
+    }
+    let storage = open_optical_stream_storage(path)?;
+    machine.mount_media(mcd_media_slots::DISC, storage)?;
     Ok(())
 }
 
@@ -3794,6 +4901,127 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::Dos {
+            if slot_id == dos_media_slots::CDROM {
+                #[cfg(feature = "sys-dos")]
+                {
+                    mount_dos_cdrom_path(machine, path)?;
+                    continue;
+                }
+                #[cfg(not(feature = "sys-dos"))]
+                {
+                    return Err(disabled_system_error(SystemId::Dos, "sys-dos"));
+                }
+            }
+            if slot_id == dos_media_slots::HDD_C {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                #[cfg(feature = "sys-dos")]
+                if config.writable_file_backing {
+                    let overlay_path = config
+                        .dos_save_path
+                        .clone()
+                        .unwrap_or_else(|| cow_sidecar_path(path));
+                    if overlay_path.is_file() {
+                        let overlay = fs::read(&overlay_path)?;
+                        if !overlay.is_empty() {
+                            if let Some(dos) = downcast_dos_mut(machine) {
+                                dos.import_cow_overlay(dos_media_slots::HDD_C, &overlay)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                slot_id,
+                dos_media_slots::FDD_A | dos_media_slots::FDD_B | dos_media_slots::EXEC
+            ) {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::FmTowns {
+            if slot_id == fmtowns_media_slots::CDROM {
+                #[cfg(feature = "sys-fmtowns")]
+                {
+                    mount_fmtowns_cdrom_path(machine, path)?;
+                    continue;
+                }
+                #[cfg(not(feature = "sys-fmtowns"))]
+                {
+                    return Err(disabled_system_error(SystemId::FmTowns, "sys-fmtowns"));
+                }
+            }
+            if slot_id == fmtowns_media_slots::HDD0 {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                #[cfg(feature = "sys-fmtowns")]
+                if config.writable_file_backing {
+                    let save_is_wcov = config.fmtowns_save_path.as_ref().is_some_and(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("wcov"))
+                    });
+                    let overlay_path = if save_is_wcov {
+                        config.fmtowns_save_path.clone().unwrap()
+                    } else {
+                        cow_sidecar_path(path)
+                    };
+                    if overlay_path.is_file() {
+                        let overlay = fs::read(&overlay_path)?;
+                        if !overlay.is_empty() {
+                            if let Some(ft) = downcast_fmtowns_mut(machine) {
+                                ft.import_cow_overlay(fmtowns_media_slots::HDD0, &overlay)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                slot_id,
+                fmtowns_media_slots::FDD0 | fmtowns_media_slots::FDD1
+            ) {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == fmtowns_media_slots::CMOS {
+                if path.is_file() {
+                    let bytes = fs::read(path)?;
+                    if !bytes.is_empty() {
+                        machine.mount_media(
+                            slot_id,
+                            Box::new(MemoryBlockStorage::new_read_only(bytes)),
+                        )?;
+                    }
+                }
+                continue;
+            }
+        }
+        if config.system == SystemId::Mcd {
+            if slot_id == mcd_media_slots::DISC {
+                #[cfg(feature = "sys-mcd")]
+                {
+                    mount_mcd_disc_path(machine, path)?;
+                    continue;
+                }
+                #[cfg(not(feature = "sys-mcd"))]
+                {
+                    return Err(disabled_system_error(SystemId::Mcd, "sys-mcd"));
+                }
+            }
+            if matches!(
+                slot_id,
+                mcd_media_slots::BRAM_INTERNAL | mcd_media_slots::BRAM_CART
+            ) {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -3865,6 +5093,26 @@ pub fn mount_launch_assets(
         }
     }
 
+    // 3e. On FM Towns, import any existing `--save` CMOS file when mounted via `fmtowns_save_path`.
+    #[cfg(feature = "sys-fmtowns")]
+    if config.system == SystemId::FmTowns {
+        if let Some(save_path) = &config.fmtowns_save_path {
+            let is_wcov = save_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wcov"));
+            if !is_wcov && save_path.is_file() {
+                let bytes = fs::read(save_path)?;
+                if !bytes.is_empty() {
+                    machine.mount_media(
+                        fmtowns_media_slots::CMOS,
+                        Box::new(MemoryBlockStorage::new_read_only(bytes)),
+                    )?;
+                }
+            }
+        }
+    }
+
     // 4. Validate that every required media slot for this system was provided.
     //    PSX ships a built-in clean-room synthetic smoke `PS-X EXE` (and can boot BYO `psx-bios`
     //    without a disc), so allow omitting slot 0 on PSX just like PSP.
@@ -3882,6 +5130,7 @@ pub fn mount_launch_assets(
             || (config.system == SystemId::Ws && slot.slot_id == ws_media_slots::CART)
             || (config.system == SystemId::Ngp && slot.slot_id == ngp_media_slots::CART)
             || (config.system == SystemId::Vb && slot.slot_id == vb_media_slots::CART)
+            || (config.system == SystemId::Mcd && slot.slot_id == mcd_media_slots::DISC)
         {
             continue;
         }
@@ -4014,6 +5263,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                     | SystemId::Dc
                     | SystemId::Saturn
                     | SystemId::Sega32x
+                    | SystemId::Mcd
             ) {
                 // Keep contiguous multi-line ARDS / GBA / PSX GameShark blocks intact so slide,
                 // offset, conditional, and multi-byte patch opcodes decode together; flush on
@@ -4109,6 +5359,7 @@ pub fn parse_cheat_specs(system: SystemId, specs: &[String]) -> Result<CheatEngi
                 | SystemId::Dc
                 | SystemId::Saturn
                 | SystemId::Sega32x
+                | SystemId::Mcd
         ) {
             for comma_part in trimmed.split(',') {
                 let comma_part = comma_part.trim();
@@ -6858,6 +8109,146 @@ mod tests {
         let engine = parse_cheat_specs(
             SystemId::Vb,
             &[String::from("05000010:09,05000012=00FF,SRAM:0004:77")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 3);
+    }
+
+    #[cfg(feature = "sys-dos")]
+    #[test]
+    fn default_factory_creates_dos_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Dos, None);
+        cfg.profile = Some(String::from("pcat286"));
+        cfg.dos_ram_mb = Some(4);
+        cfg.dos_cga_composite = Some(true);
+        let mut machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Dos);
+        assert!(machine.inspector().is_some());
+        let dos = downcast_dos(machine.as_ref()).unwrap();
+        assert_eq!(dos.config().profile, DosProfile::PcAt286);
+        assert_eq!(dos.config().ram_mb, 4);
+        assert!(dos.config().cga_composite);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Dos, None);
+        bad.dos_ram_mb = Some(128);
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Dos, "dos-bios", Path::new("bios.rom")),
+            dos_firmware_ids::BIOS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Dos, "vgabios", Path::new("vga.rom")),
+            dos_firmware_ids::VGABIOS
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Dos, Path::new("game.com")),
+            dos_media_slots::EXEC
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Dos, Path::new("drivec.vhd")),
+            dos_media_slots::HDD_C
+        );
+
+        let engine =
+            parse_cheat_specs(SystemId::Dos, &[String::from("001000:42,RAM:001004=5A")]).unwrap();
+        assert_eq!(engine.table().entries().len(), 2);
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn default_factory_creates_fmtowns_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::FmTowns, None);
+        cfg.profile = Some(String::from("fmtowns20"));
+        cfg.fmtowns_ram_mb = Some(8);
+        cfg.fmtowns_scanlines = Some(String::from("15khz"));
+        let mut machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::FmTowns);
+        assert!(machine.inspector().is_some());
+        let ft = downcast_fmtowns(machine.as_ref()).unwrap();
+        assert_eq!(ft.config().profile, FmTownsProfile::FmTowns20);
+        assert_eq!(ft.config().ram_mb, 8);
+        assert_eq!(ft.config().scanline_mode, FmTownsScanlineMode::Khz15);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::FmTowns, None);
+        bad.fmtowns_scanlines = Some(String::from("48khz"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::FmTowns, "fmtowns-sys", Path::new("fmt_sys.rom")),
+            fmtowns_firmware_ids::SYS
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::FmTowns, "fnt", Path::new("fmt_fnt.rom")),
+            fmtowns_firmware_ids::FNT
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::FmTowns, Path::new("disc.iso")),
+            fmtowns_media_slots::CDROM
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::FmTowns, Path::new("scsi.hd0")),
+            fmtowns_media_slots::HDD0
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::FmTowns,
+            &[String::from("020000:99,RAM:020004=1234")],
+        )
+        .unwrap();
+        assert_eq!(engine.table().entries().len(), 2);
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn default_factory_creates_mcd_with_config_firmware_media_and_cheats() {
+        let factory = DefaultMachineFactory;
+        let mut cfg = MachineLaunchConfig::new(SystemId::Mcd, None);
+        cfg.region = Some(String::from("eu"));
+        cfg.mcd_pad_mode = Some(String::from("3-button"));
+        cfg.mcd_deinterlace = Some(String::from("bob"));
+        cfg.mcd_composite_blend = Some(true);
+        cfg.mcd_bram_cart = Some(false);
+        let mut machine = factory.create(&cfg).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Mcd);
+        assert_eq!(machine.inspector().unwrap().cpu_count(), 3);
+        let mcd = machine.as_any().downcast_ref::<McdMachine>().unwrap();
+        assert_eq!(mcd.config().region, McdRegion::Eu);
+        assert_eq!(mcd.config().pad_mode, McdPadMode::ThreeButton);
+        assert!(mcd.config().video_options.deinterlace_bob);
+        assert!(mcd.config().video_options.composite_blend);
+        assert!(!mcd.config().bram_cart_enabled);
+
+        let mut bad = MachineLaunchConfig::new(SystemId::Mcd, None);
+        bad.mcd_deinterlace = Some(String::from("invalid"));
+        assert!(factory.create(&bad).is_err());
+
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Mcd, "mcd-bios-jp", Path::new("jp.bin")),
+            mcd_firmware_ids::BIOS_JP
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Mcd, "eu", Path::new("eu.bin")),
+            mcd_firmware_ids::BIOS_EU
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Mcd, Path::new("disc.cue")),
+            mcd_media_slots::DISC
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Mcd, Path::new("mcd-bram-int.brm")),
+            mcd_media_slots::BRAM_INTERNAL
+        );
+        assert_eq!(
+            resolve_primary_media_slot(SystemId::Mcd, Path::new("mcd-bram-cart.brm")),
+            mcd_media_slots::BRAM_CART
+        );
+
+        let engine = parse_cheat_specs(
+            SystemId::Mcd,
+            &[String::from("FF0020:09,PRG:006010:4E71,WORD:201000:CAFE")],
         )
         .unwrap();
         assert_eq!(engine.table().entries().len(), 3);

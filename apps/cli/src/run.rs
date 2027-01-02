@@ -22,8 +22,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_pc98_persistent_media, flush_x68k_persistent_save, mount_launch_assets,
-    parse_cheat_specs, MachineFactory, MachineLaunchConfig,
+    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
 };
 use crate::media_io::{
     framebuffer_to_rgba, hash_framebuffer, write_rgba_png, write_wav_stereo_pcm16,
@@ -254,7 +255,44 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags & 0xFFFF,
         ),
-        SystemId::Pc98 => format!(
+        SystemId::Mcd if rec.cpu_id == 2 => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"sp\":\"0x{:04X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFFFF,
+            rec.regs[1] & 0xFFFF,
+            rec.regs[2] & 0xFFFF,
+            rec.regs[3] & 0xFFFF,
+            rec.regs[4] & 0xFFFF,
+            rec.flags & 0xFF,
+        ),
+        SystemId::Mcd => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:06X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0x00FF_FFFF,
+            rec.opcode & 0xFFFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
+            rec.flags & 0xFFFF,
+        ),
+        SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"eax\":\"0x{:08X}\",\"ecx\":\"0x{:08X}\",\"edx\":\"0x{:08X}\",\"ebx\":\"0x{:08X}\",\"esp\":\"0x{:08X}\",\"ebp\":\"0x{:08X}\",\"esi\":\"0x{:08X}\",\"edi\":\"0x{:08X}\",\"cs\":\"0x{:04X}\",\"ds\":\"0x{:04X}\",\"es\":\"0x{:04X}\",\"ss\":\"0x{:04X}\",\"cr0\":\"0x{:08X}\",\"cr3\":\"0x{:08X}\"}},\"flags\":\"0x{:08X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -474,19 +512,23 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
-        if !matches!(system, SystemId::X68k | SystemId::Pc98) {
+        let hdd_slot = match system {
+            SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
+            SystemId::FmTowns => 3,
+            _ => {
+                return Err(CliError::InvalidArgument(format!(
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    hdd.display()
+                )));
+            }
+        };
+        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
             return Err(CliError::InvalidArgument(format!(
-                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
                 hdd.display()
             )));
         }
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((2, hdd.clone()));
+        extra_media_slots.push((hdd_slot, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -639,6 +681,30 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         vb_eye_select: args.vb_eye_select.clone(),
         vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
         vb_parallax_scale: args.vb_parallax_scale,
+        dos_ram_mb: args.dos_ram_mb,
+        dos_cga_composite: resolve_bool_override(args.dos_cga_composite, args.no_dos_cga_composite),
+        dos_wasm_jit: args.dos_wasm_jit,
+        dos_save_path: if system == SystemId::Dos {
+            args.save.clone()
+        } else {
+            None
+        },
+        fmtowns_ram_mb: args.fmtowns_ram_mb,
+        fmtowns_scanlines: args.fmtowns_scanlines.clone(),
+        fmtowns_wasm_jit: args.fmtowns_wasm_jit,
+        fmtowns_save_path: if system == SystemId::FmTowns {
+            args.save.clone()
+        } else {
+            None
+        },
+        mcd_pad_mode: args.mcd_pad_mode.clone(),
+        mcd_deinterlace: args.mcd_deinterlace.clone(),
+        mcd_composite_blend: resolve_bool_override(
+            args.mcd_composite_blend,
+            args.no_mcd_composite_blend,
+        ),
+        mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        smoke_case: None,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -647,6 +713,8 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
     let report = run_machine_inner(&mut *machine, args, &cheats, false)?;
     flush_x68k_persistent_save(&mut *machine, &config)?;
     flush_pc98_persistent_media(&mut *machine, &config)?;
+    flush_dos_persistent_media(&mut *machine, &config)?;
+    flush_fmtowns_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     Ok(report)
 }
@@ -805,6 +873,9 @@ fn run_machine_inner(
             const MAX_WS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_NGP_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_VB_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_DOS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_FMTOWNS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_MCD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -821,6 +892,9 @@ fn run_machine_inner(
                 SystemId::Ws => MAX_WS_TRACE_STEPS_PER_FRAME,
                 SystemId::Ngp => MAX_NGP_TRACE_STEPS_PER_FRAME,
                 SystemId::Vb => MAX_VB_TRACE_STEPS_PER_FRAME,
+                SystemId::Dos => MAX_DOS_TRACE_STEPS_PER_FRAME,
+                SystemId::FmTowns => MAX_FMTOWNS_TRACE_STEPS_PER_FRAME,
+                SystemId::Mcd => MAX_MCD_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -871,7 +945,7 @@ fn run_machine_inner(
             if let Some(err) = probe.io_err.take() {
                 return Err(CliError::Io(err));
             }
-            // PSP, PSX, PCE, MD, X68k, PC-98, N64, DC, Saturn, and 32X `step_instruction` do not trigger VBlank/audio/video presentation;
+            // High-level systems whose `step_instruction` does not trigger VBlank/audio/video presentation;
             // finish the frame via `run_frame` after instruction tracing completes.
             if matches!(
                 system,
@@ -890,6 +964,9 @@ fn run_machine_inner(
                     | SystemId::Ws
                     | SystemId::Ngp
                     | SystemId::Vb
+                    | SystemId::Dos
+                    | SystemId::FmTowns
+                    | SystemId::Mcd
             ) && !completed
             {
                 let stats = if capture_audio {

@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -60,15 +60,21 @@ pub struct RunArgs {
     /// `--media game.gb --media 1=game.sav`, `--media game.chd --media 1=mc0.mcr --media 2=mc1.mcr`,
     /// `--media game.pce --media 2=bram.brm`,
     /// `--media disk1.d88 --media 1=disk2.d88 --media 2=tape.t88`,
-    /// or `--media boot.fdi --hdd drive.hdi`).
+    /// `--media boot.fdi --hdd drive.hdi`,
+    /// `--media demo.com --hdd drivec.vhd`,
+    /// `--media towns.cue --hdd towns.hd0`,
+    /// or `--media segacd.cue --save bram.brm`).
     /// On MSX, `.dsk` routes to Floppy A (slot 2), `.cas` routes to Cassette (slot 4),
     /// and `.rom`/`.mx1`/`.mx2` route to Cartridge A (slot 0).
     /// On PC-88, `.d88`/`.d77`/`.dsk` route to Drive 1 (slot 0) and `.t88`/`.cmt` route to Cassette (slot 2).
     /// On PC-98, `.fdi`/`.d88`/`.d98`/`.hdm`/`.nfd`/`.xdf`/`.flp` route to FDD0 (slot 0), `.hdi`/`.nhd`/`.thd` route to HDD0 (slot 2), and `.cue`/`.iso`/`.chd` route to CD-ROM (slot 3).
+    /// On DOS, `.img`/`.ima`/`.flp` route to FDD_A (slot 0), `.vhd`/`.hdd` route to HDD_C (slot 2), `.cue`/`.iso`/`.chd` route to CDROM (slot 3), and `.com`/`.exe` route to EXEC (slot 4).
+    /// On FM Towns, `.cue`/`.iso`/`.chd` route to CDROM (slot 0), `.fdi`/`.d88`/`.bin` route to FDD0 (slot 1), `.hdi`/`.hd0`/`.hdd` route to HDD0 (slot 3), and `.cmos` routes to CMOS (slot 4).
+    /// On Mega-CD, `.cue`/`.iso`/`.chd`/`.m3u` route to DISC (slot 0), `.brm`/`.sav` route to Internal 8 KiB BRAM (slot 1), and `.crm`/`.cart` route to 128 KiB BRAM Cart (slot 2).
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo Memory Card or MVS NVRAM / CPS EEPROM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1, Saturn 32 KiB Internal Backup RAM `.bup`/`.sav` slot 1, 32X Battery SRAM/EEPROM `.srm`/`.sav`/`.eep` slot 1, Neo Geo 2 KiB Memory Card `.mem`/`.mcr`/`.sav` slot 1 or 64 KiB MVS NVRAM `.nv`/`.nvram`/`.srm` slot 2, CPS 128 B 93C46 EEPROM `.eep`/`.nv`/`.sav` slot 1; auto-flushed on exit).
+    /// Optional writable Save / Memory Stick / PSX Memory Card 1 / PCE BRAM / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo Memory Card or MVS NVRAM / CPS EEPROM / DOS CoW overlay / FM Towns CoW or CMOS / Mega-CD BRAM file (SNES `.srm`/`.sav` slot 1, NDS `.sav`/`.dsv` slot 1, PSP `.sav`/`.img`/`.ms0` slot 1, GBA `.sav` slot 1, GB/GBC `.sav`/`.rtc` slot 1, PSX `mc0` `.mcr`/`.mcd` slot 1, PCE 2 KiB BRAM `.brm`/`.sav` slot 2, DC 128 KiB VMU A1 `.vmu`/`.vms`/`.dci` slot 1, Saturn 32 KiB Internal Backup RAM `.bup`/`.sav` slot 1, 32X Battery SRAM/EEPROM `.srm`/`.sav`/`.eep` slot 1, Neo Geo 2 KiB Memory Card `.mem`/`.mcr`/`.sav` slot 1 or 64 KiB MVS NVRAM `.nv`/`.nvram`/`.srm` slot 2, CPS 128 B 93C46 EEPROM `.eep`/`.nv`/`.sav` slot 1, DOS CoW `.wcov` sidecar, FM Towns CoW `.wcov` or 8 KiB `.cmos`, Mega-CD 8 KiB Internal `.brm`/`.sav` slot 1 or 128 KiB Cart `.crm` slot 2; auto-flushed on exit).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -84,15 +90,15 @@ pub struct RunArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A / Drive 1 / FDD0 image (MSX `.dsk` slot 2; PC-88 `.d88`/`.d77`/`.dsk` slot 0; X68k `.xdf`/`.dim` slot 0, mounted writable when permitted).
+    /// Optional Floppy Drive A / Drive 1 / FDD0 image (MSX `.dsk` slot 2; PC-88/X68k/PC-98/DOS slot 0; FM Towns slot 1, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B / Drive 2 / FDD1 image (MSX `.dsk` slot 3; PC-88 `.d88`/`.d77`/`.dsk` slot 1; X68k `.xdf`/`.dim` slot 1, mounted writable when permitted).
+    /// Optional Floppy Drive B / Drive 2 / FDD1 image (MSX `.dsk` slot 3; PC-88/X68k/PC-98/DOS slot 1; FM Towns slot 2, mounted writable when permitted).
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds` or PC-98 `.hdi`/`.nhd`/`.thd` slot 2 behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -112,11 +118,14 @@ pub struct RunArgs {
     /// `pc98-bios=bios.rom`, `pc98-font=font.rom`, `pc98-sound=sound.rom`, `pc98-itf=itf.rom`,
     /// `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`,
     /// `32x-g=32x_g_bios.bin`, `32x-m=32x_m_bios.bin`, `32x-s=32x_s_bios.bin`,
-    /// `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
+    /// `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`,
+    /// `dos-bios=pc_bios.bin`, `dos-vgabios=vgabios.bin`,
+    /// `fmtowns-sys=fmt_sys.rom`, `fmtowns-dos=fmt_dos.rom`, `fmtowns-f20=fmt_f20.rom`, `fmtowns-fnt=fmt_fnt.rom`,
+    /// `mcd-bios-jp=mcd_jp.bin`, `mcd-bios-us=mcd_us.bin`, `mcd-bios-eu=mcd_eu.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PCE: `auto`, `pce`, `supergrafx`, `cdrom2`, `super-cdrom2`, `arcade-card`; PC-88: `pc8801mk2sr`/`mk2sr`, `pc8801ma`/`ma`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; GB/GBC: `auto`, `dmg`, `cgb`; PCE: `auto`, `pce`, `supergrafx`, `cdrom2`, `super-cdrom2`, `arcade-card`; PC-88: `pc8801mk2sr`/`mk2sr`, `pc8801ma`/`ma`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`; DOS: `pcxt8086`, `pcat286`, `pc386dx`; FM Towns: `fmtowns16`, `fmtowns20`, `fmtowns33`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -688,6 +697,58 @@ pub struct RunArgs {
     /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
     pub vb_parallax_scale: Option<u16>,
+
+    /// IBM PC / MS-DOS Main RAM capacity in MiB (`1..=64`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub dos_ram_mb: Option<u8>,
+
+    /// Enable or disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dos_cga_composite: Option<bool>,
+
+    /// Disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder.
+    #[arg(long, default_value_t = false, conflicts_with = "dos_cga_composite")]
+    pub no_dos_cga_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT x86 CPU backend on IBM PC / MS-DOS (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dos_wasm_jit: bool,
+
+    /// Fujitsu FM Towns Main RAM capacity in MiB (`2..=32`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=32))]
+    pub fmtowns_ram_mb: Option<u8>,
+
+    /// Fujitsu FM Towns CRT scanline mode (`off` [default], `15khz`, `31khz`).
+    #[arg(long)]
+    pub fmtowns_scanlines: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT 80386DX CPU backend on Fujitsu FM Towns (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub fmtowns_wasm_jit: bool,
+
+    /// Sega Mega-CD controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub mcd_pad_mode: Option<String>,
+
+    /// Sega Mega-CD Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub mcd_deinterlace: Option<String>,
+
+    /// Enable or disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_composite_blend: Option<bool>,
+
+    /// Disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_composite_blend")]
+    pub no_mcd_composite_blend: bool,
+
+    /// Enable or disable Sega Mega-CD 128 KiB Backup RAM Cartridge (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_bram_cart: Option<bool>,
+
+    /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
+    pub no_mcd_bram_cart: bool,
 
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
@@ -747,17 +808,17 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Path to benchmark ROM / media image (optional for MSX BIOS-only, SNES, or NDS synthetic smoke ROM).
+    /// Path to benchmark ROM / media image (optional for systems with clean-room synthetic smoke workloads).
     /// Repeatable; accepts `<path>` or `<slot>=<path>`.
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
+    /// Optional writable Save / Memory Card / VMU / Backup RAM / CoW / CMOS / BRAM file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`/`.wcov`/`.cmos`/`.brm`/`.crm`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -773,15 +834,15 @@ pub struct BenchArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
+    /// Optional Floppy Drive A image (MSX slot 2; PC-88/X68k/PC-98/DOS slot 0; FM Towns slot 1, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    /// Optional Floppy Drive B image (MSX slot 3; PC-88/X68k/PC-98/DOS slot 1; FM Towns slot 2, mounted writable when permitted).
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds` or PC-98 `.hdi`/`.nhd`/`.thd` slot 2 behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -793,11 +854,11 @@ pub struct BenchArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`, `dos-bios=pc_bios.bin`, `dos-vgabios=vgabios.bin`, `fmtowns-sys=fmt_sys.rom`, `fmtowns-dos=fmt_dos.rom`, `fmtowns-f20=fmt_f20.rom`, `fmtowns-fnt=fmt_fnt.rom`, `mcd-bios-jp=mcd_jp.bin`, `mcd-bios-us=mcd_us.bin`, `mcd-bios-eu=mcd_eu.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`; DOS: `pcxt8086`, `pcat286`, `pc386dx`; FM Towns: `fmtowns16`, `fmtowns20`, `fmtowns33`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -1370,11 +1431,63 @@ pub struct BenchArgs {
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
     pub vb_parallax_scale: Option<u16>,
 
+    /// IBM PC / MS-DOS Main RAM capacity in MiB (`1..=64`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub dos_ram_mb: Option<u8>,
+
+    /// Enable or disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dos_cga_composite: Option<bool>,
+
+    /// Disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder.
+    #[arg(long, default_value_t = false, conflicts_with = "dos_cga_composite")]
+    pub no_dos_cga_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT x86 CPU backend on IBM PC / MS-DOS (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dos_wasm_jit: bool,
+
+    /// Fujitsu FM Towns Main RAM capacity in MiB (`2..=32`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=32))]
+    pub fmtowns_ram_mb: Option<u8>,
+
+    /// Fujitsu FM Towns CRT scanline mode (`off` [default], `15khz`, `31khz`).
+    #[arg(long)]
+    pub fmtowns_scanlines: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT 80386DX CPU backend on Fujitsu FM Towns (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub fmtowns_wasm_jit: bool,
+
+    /// Sega Mega-CD controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub mcd_pad_mode: Option<String>,
+
+    /// Sega Mega-CD Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub mcd_deinterlace: Option<String>,
+
+    /// Enable or disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_composite_blend: Option<bool>,
+
+    /// Disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_composite_blend")]
+    pub no_mcd_composite_blend: bool,
+
+    /// Enable or disable Sega Mega-CD 128 KiB Backup RAM Cartridge (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_bram_cart: Option<bool>,
+
+    /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
+    pub no_mcd_bram_cart: bool,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
 
-    /// Disable Stage 2B native Cranelift JIT CPU backend (explicitly benchmark Stage 1 IR on N64/DC/Saturn/32X/PSP).
+    /// Disable Stage 2B native Cranelift JIT CPU backend (explicitly benchmark Stage 1 IR on N64/DC/Saturn/32X/PSP/DOS/FM Towns).
     #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
     pub no_native_jit: bool,
 
@@ -1536,6 +1649,19 @@ impl Default for BenchArgs {
             vb_eye_select: None,
             vb_anaglyph_ghosting: None,
             vb_parallax_scale: None,
+            dos_ram_mb: None,
+            dos_cga_composite: None,
+            no_dos_cga_composite: false,
+            dos_wasm_jit: false,
+            fmtowns_ram_mb: None,
+            fmtowns_scanlines: None,
+            fmtowns_wasm_jit: false,
+            mcd_pad_mode: None,
+            mcd_deinterlace: None,
+            mcd_composite_blend: None,
+            no_mcd_composite_blend: false,
+            mcd_bram_cart: None,
+            no_mcd_bram_cart: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1602,8 +1728,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1611,7 +1737,7 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
+    /// Optional writable Save / Memory Card / VMU / Backup RAM / CoW / CMOS / BRAM file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`/`.wcov`/`.cmos`/`.brm`/`.crm`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -1627,15 +1753,15 @@ pub struct DebugArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
+    /// Optional Floppy Drive A image (MSX slot 2; PC-88/X68k/PC-98/DOS slot 0; FM Towns slot 1, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    /// Optional Floppy Drive B image (MSX slot 3; PC-88/X68k/PC-98/DOS slot 1; FM Towns slot 2, mounted writable when permitted).
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds` or PC-98 `.hdi`/`.nhd`/`.thd` slot 2 behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -1647,11 +1773,11 @@ pub struct DebugArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`, `dos-bios=pc_bios.bin`, `dos-vgabios=vgabios.bin`, `fmtowns-sys=fmt_sys.rom`, `fmtowns-dos=fmt_dos.rom`, `fmtowns-f20=fmt_f20.rom`, `fmtowns-fnt=fmt_fnt.rom`, `mcd-bios-jp=mcd_jp.bin`, `mcd-bios-us=mcd_us.bin`, `mcd-bios-eu=mcd_eu.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`; DOS: `pcxt8086`, `pcat286`, `pc386dx`; FM Towns: `fmtowns16`, `fmtowns20`, `fmtowns33`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -2223,6 +2349,58 @@ pub struct DebugArgs {
     /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
     pub vb_parallax_scale: Option<u16>,
+
+    /// IBM PC / MS-DOS Main RAM capacity in MiB (`1..=64`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub dos_ram_mb: Option<u8>,
+
+    /// Enable or disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dos_cga_composite: Option<bool>,
+
+    /// Disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder.
+    #[arg(long, default_value_t = false, conflicts_with = "dos_cga_composite")]
+    pub no_dos_cga_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT x86 CPU backend on IBM PC / MS-DOS (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dos_wasm_jit: bool,
+
+    /// Fujitsu FM Towns Main RAM capacity in MiB (`2..=32`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=32))]
+    pub fmtowns_ram_mb: Option<u8>,
+
+    /// Fujitsu FM Towns CRT scanline mode (`off` [default], `15khz`, `31khz`).
+    #[arg(long)]
+    pub fmtowns_scanlines: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT 80386DX CPU backend on Fujitsu FM Towns (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub fmtowns_wasm_jit: bool,
+
+    /// Sega Mega-CD controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub mcd_pad_mode: Option<String>,
+
+    /// Sega Mega-CD Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub mcd_deinterlace: Option<String>,
+
+    /// Enable or disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_composite_blend: Option<bool>,
+
+    /// Disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_composite_blend")]
+    pub no_mcd_composite_blend: bool,
+
+    /// Enable or disable Sega Mega-CD 128 KiB Backup RAM Cartridge (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_bram_cart: Option<bool>,
+
+    /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
+    pub no_mcd_bram_cart: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2248,8 +2426,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -2257,7 +2435,7 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "rom")]
     pub media: Vec<String>,
 
-    /// Optional writable Battery SRAM / Memory Card 1 / DC VMU / Saturn Backup RAM / 32X SRAM / Neo Geo MemCard or NVRAM / CPS EEPROM save file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`).
+    /// Optional writable Save / Memory Card / VMU / Backup RAM / CoW / CMOS / BRAM file (`.srm`/`.sav`/`.mcr`/`.vmu`/`.bup`/`.mem`/`.nv`/`.eep`/`.wcov`/`.cmos`/`.brm`/`.crm`).
     #[arg(long)]
     pub save: Option<PathBuf>,
 
@@ -2273,15 +2451,15 @@ pub struct TuiArgs {
     #[arg(long)]
     pub cart_b: Option<PathBuf>,
 
-    /// Optional Floppy Drive A `.dsk` / `.xdf` / `.dim` image (MSX slot 2; PC-88/X68k slot 0, mounted writable when permitted).
+    /// Optional Floppy Drive A image (MSX slot 2; PC-88/X68k/PC-98/DOS slot 0; FM Towns slot 1, mounted writable when permitted).
     #[arg(long)]
     pub floppy_a: Option<PathBuf>,
 
-    /// Optional Floppy Drive B `.dsk` / `.xdf` / `.dim` image (MSX slot 3; PC-88/X68k slot 1, mounted writable when permitted).
+    /// Optional Floppy Drive B image (MSX slot 3; PC-88/X68k/PC-98/DOS slot 1; FM Towns slot 2, mounted writable when permitted).
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds` or PC-98 `.hdi`/`.nhd`/`.thd` slot 2 behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -2293,11 +2471,11 @@ pub struct TuiArgs {
     #[arg(long)]
     pub bios: Vec<String>,
 
-    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`).
+    /// Optional BYO coprocessor/system firmware image (repeatable, `slot=path`, e.g. `dc-bios=dc_boot.bin`, `dc-flash=dc_flash.bin`, `saturn-bios=saturn_bios.bin`, `32x-g=32x_g.bin`, `32x-m=32x_m.bin`, `32x-s=32x_s.bin`, `neogeo-bios=neogeo_bios.bin`, `ws-boot=ws_boot.rom`, `ngp-bios=ngp_bios.rom`, `dos-bios=pc_bios.bin`, `dos-vgabios=vgabios.bin`, `fmtowns-sys=fmt_sys.rom`, `fmtowns-dos=fmt_dos.rom`, `fmtowns-f20=fmt_f20.rom`, `fmtowns-fnt=fmt_fnt.rom`, `mcd-bios-jp=mcd_jp.bin`, `mcd-bios-us=mcd_us.bin`, `mcd-bios-eu=mcd_eu.bin`).
     #[arg(long)]
     pub firmware: Vec<String>,
 
-    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`).
+    /// Optional hardware machine profile (MSX: `msx1`, `msx2`, `msx2plus`, `korean-msx2`, `korean-msx2plus`; WS: `auto`, `mono`, `color`, `swancrystal`; NGP: `auto`, `mono`, `color`; DOS: `pcxt8086`, `pcat286`, `pc386dx`; FM Towns: `fmtowns16`, `fmtowns20`, `fmtowns33`).
     #[arg(long)]
     pub profile: Option<String>,
 
@@ -2869,6 +3047,58 @@ pub struct TuiArgs {
     /// Virtual Boy stereoscopic parallax depth scale percentage (`0..=200`, default `100`).
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=200))]
     pub vb_parallax_scale: Option<u16>,
+
+    /// IBM PC / MS-DOS Main RAM capacity in MiB (`1..=64`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    pub dos_ram_mb: Option<u8>,
+
+    /// Enable or disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub dos_cga_composite: Option<bool>,
+
+    /// Disable IBM PC / MS-DOS CGA NTSC composite artifact-color decoder.
+    #[arg(long, default_value_t = false, conflicts_with = "dos_cga_composite")]
+    pub no_dos_cga_composite: bool,
+
+    /// Enable Stage 2A WASM-JIT x86 CPU backend on IBM PC / MS-DOS (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub dos_wasm_jit: bool,
+
+    /// Fujitsu FM Towns Main RAM capacity in MiB (`2..=32`; clamped to profile limits).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=32))]
+    pub fmtowns_ram_mb: Option<u8>,
+
+    /// Fujitsu FM Towns CRT scanline mode (`off` [default], `15khz`, `31khz`).
+    #[arg(long)]
+    pub fmtowns_scanlines: Option<String>,
+
+    /// Enable Stage 2A WASM-JIT 80386DX CPU backend on Fujitsu FM Towns (defaults to Stage 1 IR).
+    #[arg(long, default_value_t = false, conflicts_with = "native_jit")]
+    pub fmtowns_wasm_jit: bool,
+
+    /// Sega Mega-CD controller pad mode (`3-button` or `6-button`; defaults to `6-button`).
+    #[arg(long)]
+    pub mcd_pad_mode: Option<String>,
+
+    /// Sega Mega-CD Interlace Mode 2 deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub mcd_deinterlace: Option<String>,
+
+    /// Enable or disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_composite_blend: Option<bool>,
+
+    /// Disable Sega Mega-CD horizontal composite/dither pseudo-transparency blending.
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_composite_blend")]
+    pub no_mcd_composite_blend: bool,
+
+    /// Enable or disable Sega Mega-CD 128 KiB Backup RAM Cartridge (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub mcd_bram_cart: Option<bool>,
+
+    /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
+    #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
+    pub no_mcd_bram_cart: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -3035,7 +3265,7 @@ pub fn parse_u8_radix(raw: &str) -> Result<u8, String> {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd)"
         ))
     })
 }
@@ -3200,11 +3430,150 @@ fn probe_iso_is_psx(path: &Path) -> bool {
         || pvd[1024..1032].eq_ignore_ascii_case(b"CD-XA001")
 }
 
-/// Infers a [`SystemId`] from a media file's extension (`.sfc`/`.smc`/`.fig`/`.swc` -> SNES,
-/// `.nes`/`.unf`/`.fds` -> NES, `.mx1`/`.mx2`/`.dsk`/`.cas` -> MSX,
-/// `.nds`/`.srl`/`.ids` -> NDS, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> PSP [header-aware `.iso`],
-/// `.gba` -> GBA, `.gb`/`.gbc` -> GB/GBC, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> PSX,
-/// `.d88`/`.d77`/`.t88`/`.cmt` -> PC-8801).
+/// Probes an existing `.iso` or `.bin` file's header for a Sega Mega-CD / Sega CD disc signature
+/// (`SEGADISCSYSTEM`, `SEGABOOTDISC`, or `SEGADISC` at sector offset 0 or raw 2352-byte Mode 1
+/// sector offset 16).
+fn probe_sector0_is_mcd(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 48];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let has_sig = |slice: &[u8]| {
+        slice.starts_with(b"SEGADISCSYSTEM")
+            || slice.starts_with(b"SEGABOOTDISC")
+            || slice.starts_with(b"SEGADISC")
+    };
+    (n >= 8 && has_sig(&buf[..n])) || (n >= 24 && has_sig(&buf[16..n]))
+}
+
+/// Probes an existing `.cue` sheet's first referenced track file for a Sega Mega-CD / Sega CD
+/// header signature.
+fn probe_cue_is_mcd(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("FILE ") {
+            let rest = trimmed[5..].trim();
+            let filename = if let Some(after_q) = rest.strip_prefix('"') {
+                after_q.split('"').next()
+            } else {
+                rest.split_whitespace().next()
+            };
+            if let Some(fname) = filename {
+                let direct = base_dir.join(fname);
+                if direct.is_file() && probe_sector0_is_mcd(&direct) {
+                    return true;
+                }
+                if let Some(leaf) = Path::new(fname).file_name() {
+                    let fallback = base_dir.join(leaf);
+                    if fallback.is_file() && probe_sector0_is_mcd(&fallback) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Probes an existing `.iso` or `.bin` file for a Fujitsu FM Towns bootable disc signature
+/// (`IPL4` in sector 0 or `FM TOWNS` / `FM-TOWNS` / `TOWNS` in ISO9660 PVD at sector 16).
+fn probe_sector0_is_fmtowns(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 32];
+    let Ok(n) = f.read(&mut hdr) else {
+        return false;
+    };
+    if (n >= 4 && &hdr[0..4] == b"IPL4") || (n >= 20 && &hdr[16..20] == b"IPL4") {
+        return true;
+    }
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    for pvd_offset in [16 * 2048u64, 16 * 2352 + 16] {
+        if len < pvd_offset + 2048 {
+            continue;
+        }
+        if f.seek(SeekFrom::Start(pvd_offset)).is_err() {
+            continue;
+        }
+        let mut pvd = [0u8; 128];
+        if f.read_exact(&mut pvd).is_err() {
+            continue;
+        }
+        if &pvd[1..6] == b"CD001" {
+            let id_block = &pvd[8..72];
+            if id_block
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"FM TOWNS") || w.eq_ignore_ascii_case(b"FM-TOWNS"))
+                || id_block
+                    .windows(5)
+                    .any(|w| w.eq_ignore_ascii_case(b"TOWNS"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Probes an existing `.cue` sheet's first referenced track file for a Fujitsu FM Towns disc
+/// signature.
+fn probe_cue_is_fmtowns(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("FILE ") {
+            let rest = trimmed[5..].trim();
+            let filename = if let Some(after_q) = rest.strip_prefix('"') {
+                after_q.split('"').next()
+            } else {
+                rest.split_whitespace().next()
+            };
+            if let Some(fname) = filename {
+                let direct = base_dir.join(fname);
+                if direct.is_file() && probe_sector0_is_fmtowns(&direct) {
+                    return true;
+                }
+                if let Some(leaf) = Path::new(fname).file_name() {
+                    let fallback = base_dir.join(leaf);
+                    if fallback.is_file() && probe_sector0_is_fmtowns(&fallback) {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the filename contains an explicit FM Towns hint (`fmtowns` / `towns`)
+/// used to disambiguate shared floppy/HDD extensions (`.fdi`, `.hdi`, `.d88`) from PC-98/PC-88.
+fn filename_hints_fmtowns(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            let lc = name.to_ascii_lowercase();
+            lc.contains("fmtowns") || lc.contains("towns")
+        })
+}
+
+/// Infers a [`SystemId`] from a media file's extension and optional disc/ELF header probe.
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("sfc")
@@ -3218,8 +3587,13 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("fds")
     {
         Some(SystemId::Nes)
-    } else if ext.eq_ignore_ascii_case("d88")
-        || ext.eq_ignore_ascii_case("d77")
+    } else if ext.eq_ignore_ascii_case("d88") {
+        if filename_hints_fmtowns(path) {
+            Some(SystemId::FmTowns)
+        } else {
+            Some(SystemId::Pc88)
+        }
+    } else if ext.eq_ignore_ascii_case("d77")
         || ext.eq_ignore_ascii_case("t88")
         || ext.eq_ignore_ascii_case("cmt")
     {
@@ -3238,6 +3612,10 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     } else if ext.eq_ignore_ascii_case("cue") {
         if probe_cue_is_saturn(path) {
             Some(SystemId::Saturn)
+        } else if probe_cue_is_mcd(path) {
+            Some(SystemId::Mcd)
+        } else if probe_cue_is_fmtowns(path) {
+            Some(SystemId::FmTowns)
         } else {
             Some(SystemId::Psx)
         }
@@ -3255,6 +3633,10 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     } else if ext.eq_ignore_ascii_case("iso") {
         if probe_sector0_is_saturn(path) {
             Some(SystemId::Saturn)
+        } else if probe_sector0_is_mcd(path) {
+            Some(SystemId::Mcd)
+        } else if probe_sector0_is_fmtowns(path) {
+            Some(SystemId::FmTowns)
         } else if probe_iso_is_psx(path) {
             Some(SystemId::Psx)
         } else {
@@ -3301,11 +3683,15 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("hds")
     {
         Some(SystemId::X68k)
-    } else if ext.eq_ignore_ascii_case("fdi")
-        || ext.eq_ignore_ascii_case("d98")
+    } else if ext.eq_ignore_ascii_case("fdi") || ext.eq_ignore_ascii_case("hdi") {
+        if filename_hints_fmtowns(path) {
+            Some(SystemId::FmTowns)
+        } else {
+            Some(SystemId::Pc98)
+        }
+    } else if ext.eq_ignore_ascii_case("d98")
         || ext.eq_ignore_ascii_case("hdm")
         || ext.eq_ignore_ascii_case("nfd")
-        || ext.eq_ignore_ascii_case("hdi")
         || ext.eq_ignore_ascii_case("nhd")
         || ext.eq_ignore_ascii_case("thd")
     {
@@ -3340,6 +3726,20 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::Ngp)
     } else if ext.eq_ignore_ascii_case("vb") || ext.eq_ignore_ascii_case("vboy") {
         Some(SystemId::Vb)
+    } else if ext.eq_ignore_ascii_case("com")
+        || ext.eq_ignore_ascii_case("exe")
+        || ext.eq_ignore_ascii_case("ima")
+        || ext.eq_ignore_ascii_case("vhd")
+        || ext.eq_ignore_ascii_case("img")
+    {
+        Some(SystemId::Dos)
+    } else if ext.eq_ignore_ascii_case("hd0")
+        || ext.eq_ignore_ascii_case("cmos")
+        || (ext.eq_ignore_ascii_case("bin") && probe_sector0_is_fmtowns(path))
+    {
+        Some(SystemId::FmTowns)
+    } else if ext.eq_ignore_ascii_case("bin") && probe_sector0_is_mcd(path) {
+        Some(SystemId::Mcd)
     } else {
         None
     }
@@ -3378,7 +3778,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb|dos|fmtowns|mcd> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy/.com/.exe/.img/.ima/.vhd/.hd0/.cmos)",
     )))
 }
 
@@ -3520,6 +3920,50 @@ pub fn collect_extra_media_slots_for_system(
         }
         if let Some(p) = floppy_b {
             slots.push((1, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::Dos {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on IBM PC / MS-DOS (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        if let Some(p) = cassette {
+            return Err(CliError::InvalidArgument(format!(
+                "--cassette '{}' is not supported on IBM PC / MS-DOS (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((0, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((1, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::FmTowns {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on Fujitsu FM Towns (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        if let Some(p) = cassette {
+            return Err(CliError::InvalidArgument(format!(
+                "--cassette '{}' is not supported on Fujitsu FM Towns (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((1, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((2, p.clone()));
         }
         return Ok(slots);
     }
@@ -4017,6 +4461,62 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((1, path));
+        } else if system == SystemId::Dos {
+            let resolved =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Dos, &path);
+            let slot_id = if resolved == 0 {
+                let primary_is_fdd = primary.as_ref().is_some_and(|p| {
+                    wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Dos, p) == 0
+                });
+                if !primary_is_fdd && !extra.iter().any(|&(s, _)| s == 0) {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                resolved
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::FmTowns {
+            let resolved =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::FmTowns, &path);
+            let slot_id = if resolved == 1 {
+                let primary_is_fdd = primary.as_ref().is_some_and(|p| {
+                    wasmulator_native_engine::resolve_media_slot_for_path(SystemId::FmTowns, p) == 1
+                });
+                if !primary_is_fdd && !extra.iter().any(|&(s, _)| s == 1) {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                resolved
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::Mcd
+            && wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Mcd, &path) != 0
+        {
+            let slot_id =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Mcd, &path);
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -4026,13 +4526,18 @@ pub fn collect_all_media_slots(
     }
 
     if let Some(save_path) = save {
-        // On Sharp X68000 / X68030, slots 0/1/2 are FDD0/FDD1/HDD0; `--save` carries the
-        // CoW HDD `WCOV` overlay or 16 KiB SRAM path via `MachineLaunchConfig.x68k_save_path`.
-        if system != SystemId::X68k {
+        // On Sharp X68000 / X68030, IBM PC / MS-DOS, and Fujitsu FM Towns, `--save` carries the
+        // CoW HDD `WCOV` overlay / SRAM / CMOS path via `MachineLaunchConfig.*_save_path`.
+        if !matches!(system, SystemId::X68k | SystemId::Dos | SystemId::FmTowns) {
             let save_slot = if system == SystemId::Pce
                 || (system == SystemId::NeoGeo
                     && wasmulator_native_engine::resolve_media_slot_for_path(
                         SystemId::NeoGeo,
+                        save_path,
+                    ) == 2)
+                || (system == SystemId::Mcd
+                    && wasmulator_native_engine::resolve_media_slot_for_path(
+                        SystemId::Mcd,
                         save_path,
                     ) == 2)
             {
@@ -4692,7 +5197,13 @@ mod tests {
         assert_eq!(parse_system_id("NGP").unwrap(), SystemId::Ngp);
         assert_eq!(parse_system_id("vb").unwrap(), SystemId::Vb);
         assert_eq!(parse_system_id("VB").unwrap(), SystemId::Vb);
-        let err = parse_system_id("dos").unwrap_err().to_string();
+        assert_eq!(parse_system_id("dos").unwrap(), SystemId::Dos);
+        assert_eq!(parse_system_id("DOS").unwrap(), SystemId::Dos);
+        assert_eq!(parse_system_id("fmtowns").unwrap(), SystemId::FmTowns);
+        assert_eq!(parse_system_id("FMTOWNS").unwrap(), SystemId::FmTowns);
+        assert_eq!(parse_system_id("mcd").unwrap(), SystemId::Mcd);
+        assert_eq!(parse_system_id("MCD").unwrap(), SystemId::Mcd);
+        let err = parse_system_id("amiga").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -4710,6 +5221,9 @@ mod tests {
         assert!(err.contains("ws"), "error should list ws: {err}");
         assert!(err.contains("ngp"), "error should list ngp: {err}");
         assert!(err.contains("vb"), "error should list vb: {err}");
+        assert!(err.contains("dos"), "error should list dos: {err}");
+        assert!(err.contains("fmtowns"), "error should list fmtowns: {err}");
+        assert!(err.contains("mcd"), "error should list mcd: {err}");
     }
 
     #[test]
@@ -6662,6 +7176,261 @@ mod tests {
                 "--vb-eye-select",
                 "--vb-anaglyph-ghosting",
                 "--vb-parallax-scale",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "subcommand '{sub_name}' help is missing '{needle}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_dos_fmtowns_mcd_extensions_and_runtime_flags() {
+        assert_eq!(parse_system_id("dos").unwrap(), SystemId::Dos);
+        assert_eq!(parse_system_id("msdos").unwrap(), SystemId::Dos);
+        assert_eq!(parse_system_id("fmtowns").unwrap(), SystemId::FmTowns);
+        assert_eq!(parse_system_id("towns").unwrap(), SystemId::FmTowns);
+        assert_eq!(parse_system_id("mcd").unwrap(), SystemId::Mcd);
+        assert_eq!(parse_system_id("segacd").unwrap(), SystemId::Mcd);
+
+        for (sample, expected) in [
+            ("demo.com", SystemId::Dos),
+            ("demo.exe", SystemId::Dos),
+            ("boot.ima", SystemId::Dos),
+            ("drivec.vhd", SystemId::Dos),
+            ("floppy.img", SystemId::Dos),
+            ("towns.hd0", SystemId::FmTowns),
+            ("towns.cmos", SystemId::FmTowns),
+            ("fmtowns_boot.fdi", SystemId::FmTowns),
+            ("fmtowns_hdd.hdi", SystemId::FmTowns),
+            ("towns_disk.d88", SystemId::FmTowns),
+            ("pc98_boot.fdi", SystemId::Pc98),
+            ("pc88_disk.d88", SystemId::Pc88),
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(sample)),
+                Some(expected),
+                "unexpected inference for '{sample}'"
+            );
+        }
+
+        let cli_dos = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--media",
+            "demo.com",
+            "--media",
+            "boot.ima",
+            "--hdd",
+            "drivec.vhd",
+            "--save",
+            "drivec.wcov",
+            "--firmware",
+            "dos-bios=pc_bios.bin",
+            "--firmware",
+            "dos-vgabios=vgabios.bin",
+            "--profile",
+            "pcxt8086",
+            "--dos-ram-mb",
+            "16",
+            "--dos-cga-composite",
+            "--dos-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Run(run_dos) = cli_dos.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_dos.profile.as_deref(), Some("pcxt8086"));
+        assert_eq!(run_dos.dos_ram_mb, Some(16));
+        assert_eq!(
+            resolve_bool_override(run_dos.dos_cga_composite, run_dos.no_dos_cga_composite),
+            Some(true)
+        );
+        assert!(run_dos.dos_wasm_jit);
+        let (dos_primary, dos_extra) = collect_all_media_slots(
+            SystemId::Dos,
+            &run_dos.media,
+            run_dos.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dos_primary, Some(PathBuf::from("demo.com")));
+        assert_eq!(dos_extra, vec![(0, PathBuf::from("boot.ima"))]);
+
+        let cli_ft = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "fmtowns",
+            "--media",
+            "disc.cue",
+            "--floppy-a",
+            "boot.fdi",
+            "--floppy-b",
+            "data.fdi",
+            "--hdd",
+            "towns.hd0",
+            "--save",
+            "towns.cmos",
+            "--firmware",
+            "fmtowns-sys=fmt_sys.rom",
+            "--profile",
+            "fmtowns20",
+            "--fmtowns-ram-mb",
+            "8",
+            "--fmtowns-scanlines",
+            "15khz",
+            "--fmtowns-wasm-jit",
+        ])
+        .unwrap();
+        let Command::Run(run_ft) = cli_ft.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_ft.profile.as_deref(), Some("fmtowns20"));
+        assert_eq!(run_ft.fmtowns_ram_mb, Some(8));
+        assert_eq!(run_ft.fmtowns_scanlines.as_deref(), Some("15khz"));
+        assert!(run_ft.fmtowns_wasm_jit);
+        let (ft_primary, ft_extra) = collect_all_media_slots(
+            SystemId::FmTowns,
+            &run_ft.media,
+            run_ft.save.as_ref(),
+            None,
+            run_ft.floppy_a.as_ref(),
+            run_ft.floppy_b.as_ref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ft_primary, Some(PathBuf::from("disc.cue")));
+        assert_eq!(
+            ft_extra,
+            vec![
+                (1, PathBuf::from("boot.fdi")),
+                (2, PathBuf::from("data.fdi")),
+            ]
+        );
+
+        let cli_mcd = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "mcd",
+            "--media",
+            "disc.cue",
+            "--save",
+            "bram_cart.crm",
+            "--region",
+            "eu",
+            "--firmware",
+            "mcd-bios-eu=mcd_eu.bin",
+            "--mcd-pad-mode",
+            "3-button",
+            "--mcd-deinterlace",
+            "bob",
+            "--mcd-composite-blend",
+            "--no-mcd-bram-cart",
+        ])
+        .unwrap();
+        let Command::Run(run_mcd) = cli_mcd.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_mcd.region.as_deref(), Some("eu"));
+        assert_eq!(run_mcd.mcd_pad_mode.as_deref(), Some("3-button"));
+        assert_eq!(run_mcd.mcd_deinterlace.as_deref(), Some("bob"));
+        assert_eq!(
+            resolve_bool_override(run_mcd.mcd_composite_blend, run_mcd.no_mcd_composite_blend),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_bool_override(run_mcd.mcd_bram_cart, run_mcd.no_mcd_bram_cart),
+            Some(false)
+        );
+        let (mcd_primary, mcd_extra) = collect_all_media_slots(
+            SystemId::Mcd,
+            &run_mcd.media,
+            run_mcd.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mcd_primary, Some(PathBuf::from("disc.cue")));
+        assert_eq!(mcd_extra, vec![(2, PathBuf::from("bram_cart.crm"))]);
+
+        // Negation, conflict, and range validation checks.
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "dos",
+            "--dos-ram-mb",
+            "65",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "dos",
+            "--dos-wasm-jit",
+            "--native-jit",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "fmtowns",
+            "--fmtowns-ram-mb",
+            "1",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "fmtowns",
+            "--fmtowns-wasm-jit",
+            "--native-jit",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "mcd",
+            "--mcd-bram-cart",
+            "--no-mcd-bram-cart",
+        ])
+        .is_err());
+
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for sub_name in ["run", "bench", "debug", "tui"] {
+            let mut sub = root_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"))
+                .clone();
+            let help = sub.render_long_help().to_string();
+            for needle in [
+                "dos-bios",
+                "dos-vgabios",
+                "fmtowns-sys",
+                "mcd-bios-us",
+                "--dos-ram-mb",
+                "--dos-cga-composite",
+                "--dos-wasm-jit",
+                "--fmtowns-ram-mb",
+                "--fmtowns-scanlines",
+                "--fmtowns-wasm-jit",
+                "--mcd-pad-mode",
+                "--mcd-deinterlace",
+                "--mcd-composite-blend",
+                "--mcd-bram-cart",
             ] {
                 assert!(
                     help.contains(needle),

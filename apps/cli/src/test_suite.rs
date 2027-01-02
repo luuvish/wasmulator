@@ -244,6 +244,26 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub vb_parallax_scale: Option<u16>,
     #[serde(default)]
+    pub dos_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub dos_cga_composite: Option<bool>,
+    #[serde(default)]
+    pub dos_wasm_jit: bool,
+    #[serde(default)]
+    pub fmtowns_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub fmtowns_scanlines: Option<String>,
+    #[serde(default)]
+    pub fmtowns_wasm_jit: bool,
+    #[serde(default)]
+    pub mcd_pad_mode: Option<String>,
+    #[serde(default)]
+    pub mcd_deinterlace: Option<String>,
+    #[serde(default)]
+    pub mcd_composite_blend: Option<bool>,
+    #[serde(default)]
+    pub mcd_bram_cart: Option<bool>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -472,6 +492,26 @@ pub struct TestCaseSpec {
     pub vb_anaglyph_ghosting: Option<u8>,
     #[serde(default)]
     pub vb_parallax_scale: Option<u16>,
+    #[serde(default)]
+    pub dos_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub dos_cga_composite: Option<bool>,
+    #[serde(default)]
+    pub dos_wasm_jit: bool,
+    #[serde(default)]
+    pub fmtowns_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub fmtowns_scanlines: Option<String>,
+    #[serde(default)]
+    pub fmtowns_wasm_jit: bool,
+    #[serde(default)]
+    pub mcd_pad_mode: Option<String>,
+    #[serde(default)]
+    pub mcd_deinterlace: Option<String>,
+    #[serde(default)]
+    pub mcd_composite_blend: Option<bool>,
+    #[serde(default)]
+    pub mcd_bram_cart: Option<bool>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -1905,7 +1945,7 @@ fn resolve_extra_media_map(
         }
         return out;
     }
-    if matches!(system, SystemId::X68k | SystemId::Pc98) {
+    if matches!(system, SystemId::X68k | SystemId::Pc98 | SystemId::Dos) {
         if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
             out.push((0, resolve_asset_entry(asset_root, rel)));
         }
@@ -1915,10 +1955,25 @@ fn resolve_extra_media_map(
         if let Some(rel) = hdd.map(str::trim).filter(|s| !s.is_empty()) {
             out.push((2, resolve_asset_entry(asset_root, rel)));
         }
-        if system == SystemId::Pc98 {
+        if matches!(system, SystemId::Pc98 | SystemId::Dos) {
             if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
                 out.push((3, resolve_asset_entry(asset_root, rel)));
             }
+        }
+        return out;
+    }
+    if system == SystemId::FmTowns {
+        if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((0, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = hdd.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((3, resolve_asset_entry(asset_root, rel)));
         }
         return out;
     }
@@ -1930,6 +1985,9 @@ fn resolve_extra_media_map(
                     SystemId::NeoGeo,
                     &resolved,
                 ) == 2)
+            || (system == SystemId::Mcd
+                && wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Mcd, &resolved)
+                    == 2)
         {
             2
         } else {
@@ -1938,7 +1996,8 @@ fn resolve_extra_media_map(
         out.push((save_slot, resolved));
     }
     if let Some(rel) = cdrom.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push((1, resolve_asset_entry(asset_root, rel)));
+        let slot = if system == SystemId::Mcd { 0 } else { 1 };
+        out.push((slot, resolve_asset_entry(asset_root, rel)));
     }
     if let Some(rel) = mc0.map(str::trim).filter(|s| !s.is_empty()) {
         out.push((1, resolve_asset_entry(asset_root, rel)));
@@ -2127,6 +2186,35 @@ pub fn execute_test_suite(
                     vb_eye_select: det.vb_eye_select.clone(),
                     vb_anaglyph_ghosting: det.vb_anaglyph_ghosting,
                     vb_parallax_scale: det.vb_parallax_scale,
+                    dos_ram_mb: det.dos_ram_mb,
+                    dos_cga_composite: det.dos_cga_composite,
+                    dos_wasm_jit: det.dos_wasm_jit,
+                    dos_save_path: if system_id == SystemId::Dos {
+                        det.save
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| resolve_asset_entry(&asset_root, rel))
+                    } else {
+                        None
+                    },
+                    fmtowns_ram_mb: det.fmtowns_ram_mb,
+                    fmtowns_scanlines: det.fmtowns_scanlines.clone(),
+                    fmtowns_wasm_jit: det.fmtowns_wasm_jit,
+                    fmtowns_save_path: if system_id == SystemId::FmTowns {
+                        det.save
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| resolve_asset_entry(&asset_root, rel))
+                    } else {
+                        None
+                    },
+                    mcd_pad_mode: det.mcd_pad_mode.clone(),
+                    mcd_deinterlace: det.mcd_deinterlace.clone(),
+                    mcd_composite_blend: det.mcd_composite_blend,
+                    mcd_bram_cart: det.mcd_bram_cart,
+                    smoke_case: None,
                     writable_file_backing: false,
                 };
                 let det_outcomes = run_determinism_checks(
@@ -2218,6 +2306,7 @@ pub fn execute_test_suite(
             continue;
         }
 
+        let is_synthetic_smoke = media_path.is_none();
         let launch = MachineLaunchConfig {
             system: system_id,
             media_path,
@@ -2334,6 +2423,39 @@ pub fn execute_test_suite(
             vb_eye_select: case.vb_eye_select.clone(),
             vb_anaglyph_ghosting: case.vb_anaglyph_ghosting,
             vb_parallax_scale: case.vb_parallax_scale,
+            dos_ram_mb: case.dos_ram_mb,
+            dos_cga_composite: case.dos_cga_composite,
+            dos_wasm_jit: case.dos_wasm_jit,
+            dos_save_path: if system_id == SystemId::Dos {
+                case.save
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| resolve_asset_entry(&asset_root, rel))
+            } else {
+                None
+            },
+            fmtowns_ram_mb: case.fmtowns_ram_mb,
+            fmtowns_scanlines: case.fmtowns_scanlines.clone(),
+            fmtowns_wasm_jit: case.fmtowns_wasm_jit,
+            fmtowns_save_path: if system_id == SystemId::FmTowns {
+                case.save
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| resolve_asset_entry(&asset_root, rel))
+            } else {
+                None
+            },
+            mcd_pad_mode: case.mcd_pad_mode.clone(),
+            mcd_deinterlace: case.mcd_deinterlace.clone(),
+            mcd_composite_blend: case.mcd_composite_blend,
+            mcd_bram_cart: case.mcd_bram_cart,
+            smoke_case: if is_synthetic_smoke {
+                Some(case.name.clone())
+            } else {
+                None
+            },
             writable_file_backing: false,
         };
 
@@ -3296,6 +3418,85 @@ mod tests {
         assert_eq!(det.vb_eye_select.as_deref(), Some("left"));
         assert_eq!(det.vb_anaglyph_ghosting, Some(0));
         assert_eq!(det.vb_parallax_scale, Some(100));
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_dos_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/dos.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "dos");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room DOS cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/dos-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("pc386dx"));
+        assert_eq!(det.dos_ram_mb, Some(16));
+        assert_eq!(det.dos_cga_composite, Some(false));
+        assert!(!det.dos_wasm_jit);
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_fmtowns_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/fmtowns.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "fmtowns");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room FM Towns cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/fmtowns-smoke.wmov.jsonl");
+        assert_eq!(det.profile.as_deref(), Some("fmtowns33"));
+        assert_eq!(det.fmtowns_ram_mb, Some(16));
+        assert_eq!(det.fmtowns_scanlines.as_deref(), Some("off"));
+        assert!(!det.fmtowns_wasm_jit);
+        assert_eq!(det.total_frames, 120);
+        assert_eq!(det.save_state_split_frame, 60);
+        assert_eq!(det.rewind_frames, 30);
+    }
+
+    #[test]
+    fn parses_real_mcd_suite_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/suites/mcd.toml")
+            .canonicalize()
+            .unwrap();
+        let manifest = parse_suite_manifest(&manifest_path).unwrap();
+        assert_eq!(manifest.system, "mcd");
+        assert!(manifest.cases.len() >= 11);
+        assert_eq!(
+            manifest.cases.iter().filter(|c| c.required).count(),
+            5,
+            "expected 5 required clean-room Mega-CD cases"
+        );
+        let det = manifest.determinism.as_ref().unwrap();
+        assert_eq!(det.smoke_rom, "");
+        assert_eq!(det.smoke_movie, "tests/movies/mcd-smoke.wmov.jsonl");
+        assert_eq!(det.region.as_deref(), Some("us"));
+        assert_eq!(det.mcd_pad_mode.as_deref(), Some("6-button"));
+        assert_eq!(det.mcd_deinterlace.as_deref(), Some("weave"));
+        assert_eq!(det.mcd_composite_blend, Some(false));
+        assert_eq!(det.mcd_bram_cart, Some(true));
         assert_eq!(det.total_frames, 120);
         assert_eq!(det.save_state_split_frame, 60);
         assert_eq!(det.rewind_frames, 30);

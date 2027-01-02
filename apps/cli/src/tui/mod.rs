@@ -25,8 +25,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_pc98_persistent_media, flush_x68k_persistent_save, mount_launch_assets,
-    parse_cheat_specs, MachineFactory, MachineLaunchConfig,
+    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
+    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
+    MachineLaunchConfig,
 };
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
@@ -102,22 +103,25 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         extra_media_slots.push((2, mc1.clone()));
     }
     if let Some(hdd) = args.hdd.as_ref() {
-        if !matches!(
-            system,
-            wasmulator_core_api::SystemId::X68k | wasmulator_core_api::SystemId::Pc98
-        ) {
+        let hdd_slot = match system {
+            wasmulator_core_api::SystemId::X68k
+            | wasmulator_core_api::SystemId::Pc98
+            | wasmulator_core_api::SystemId::Dos => 2,
+            wasmulator_core_api::SystemId::FmTowns => 3,
+            _ => {
+                return Err(CliError::InvalidArgument(format!(
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    hdd.display()
+                )));
+            }
+        };
+        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
             return Err(CliError::InvalidArgument(format!(
-                "--hdd '{}' is only supported for '--system x68k' or '--system pc98'",
+                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
                 hdd.display()
             )));
         }
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((2, hdd.clone()));
+        extra_media_slots.push((hdd_slot, hdd.clone()));
     }
     let config = MachineLaunchConfig {
         system,
@@ -155,6 +159,14 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 && wasmulator_native_engine::native_jit_supported())
             || (system == wasmulator_core_api::SystemId::Sega32x
                 && !args.sega32x_wasm_jit
+                && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == wasmulator_core_api::SystemId::Dos
+                && !args.dos_wasm_jit
+                && cfg!(feature = "native-jit")
+                && wasmulator_native_engine::native_jit_supported())
+            || (system == wasmulator_core_api::SystemId::FmTowns
+                && !args.fmtowns_wasm_jit
                 && cfg!(feature = "native-jit")
                 && wasmulator_native_engine::native_jit_supported()),
         psp_lcd_correction: args.psp_lcd_correction,
@@ -286,6 +298,30 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         vb_eye_select: args.vb_eye_select.clone(),
         vb_anaglyph_ghosting: args.vb_anaglyph_ghosting,
         vb_parallax_scale: args.vb_parallax_scale,
+        dos_ram_mb: args.dos_ram_mb,
+        dos_cga_composite: resolve_bool_override(args.dos_cga_composite, args.no_dos_cga_composite),
+        dos_wasm_jit: args.dos_wasm_jit,
+        dos_save_path: if system == wasmulator_core_api::SystemId::Dos {
+            args.save.clone()
+        } else {
+            None
+        },
+        fmtowns_ram_mb: args.fmtowns_ram_mb,
+        fmtowns_scanlines: args.fmtowns_scanlines.clone(),
+        fmtowns_wasm_jit: args.fmtowns_wasm_jit,
+        fmtowns_save_path: if system == wasmulator_core_api::SystemId::FmTowns {
+            args.save.clone()
+        } else {
+            None
+        },
+        mcd_pad_mode: args.mcd_pad_mode.clone(),
+        mcd_deinterlace: args.mcd_deinterlace.clone(),
+        mcd_composite_blend: resolve_bool_override(
+            args.mcd_composite_blend,
+            args.no_mcd_composite_blend,
+        ),
+        mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        smoke_case: None,
         writable_file_backing: true,
     };
     let mut machine = factory.create(&config)?;
@@ -334,6 +370,12 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("ngp-synthetic-smoke.ngc")
             } else if system == wasmulator_core_api::SystemId::Vb {
                 String::from("vb-synthetic-smoke.vb")
+            } else if system == wasmulator_core_api::SystemId::Dos {
+                String::from("dos-synthetic-smoke.com")
+            } else if system == wasmulator_core_api::SystemId::FmTowns {
+                String::from("fmtowns-synthetic-smoke.iso")
+            } else if system == wasmulator_core_api::SystemId::Mcd {
+                String::from("mcd-synthetic-smoke.cue")
             } else {
                 system.as_str().to_string()
             }
@@ -343,6 +385,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
     run_tui_loop(&mut app)?;
     flush_x68k_persistent_save(&mut *app.machine, &config)?;
     flush_pc98_persistent_media(&mut *app.machine, &config)?;
+    flush_dos_persistent_media(&mut *app.machine, &config)?;
+    flush_fmtowns_persistent_media(&mut *app.machine, &config)?;
     app.machine.flush_persistent_storage()?;
     Ok(())
 }
