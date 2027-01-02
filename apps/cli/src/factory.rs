@@ -21,15 +21,6 @@ use wasmulator_atari::{
 };
 #[cfg(feature = "sys-c64")]
 use wasmulator_c64::{C64Config, C64Machine, C64Region, C64SmokeScenario, SidModel};
-#[cfg(feature = "sys-coleco")]
-use wasmulator_coleco::{
-    ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoMachine, ColecoRegion,
-    ColecoSmokeScenario,
-};
-#[cfg(feature = "sys-lynx")]
-use wasmulator_lynx::{
-    LynxBiosMode, LynxConfig, LynxMachine, LynxModel, LynxOrientation, LynxSmokeScenario,
-};
 #[cfg(any(
     feature = "sys-psx",
     feature = "sys-pce",
@@ -51,6 +42,11 @@ use wasmulator_cdrom_drive::parse_m3u;
     feature = "sys-mcd"
 ))]
 use wasmulator_cdrom_drive::OpenedDisc;
+#[cfg(feature = "sys-coleco")]
+use wasmulator_coleco::{
+    ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoMachine, ColecoRegion,
+    ColecoSmokeScenario,
+};
 use wasmulator_core_api::{
     BlockStorage, CheatEntry, Machine, MemoryBlockStorage, ResetKind, StorageError, SystemId,
 };
@@ -71,6 +67,10 @@ use wasmulator_gb::{
 };
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-lynx")]
+use wasmulator_lynx::{
+    LynxBiosMode, LynxConfig, LynxMachine, LynxModel, LynxOrientation, LynxSmokeScenario,
+};
 #[cfg(feature = "sys-mcd")]
 use wasmulator_mcd::{
     McdConfig, McdDeinterlaceMode, McdMachine, McdPadMode, McdRegion, McdSmokeCase, McdVideoOptions,
@@ -828,7 +828,10 @@ const _: () = {
     use wasmulator_coleco::{firmware_ids as fw, media_slots as slots};
     assert!(coleco_media_slots::CARTRIDGE == slots::CARTRIDGE);
     assert!(coleco_media_slots::SAVE == slots::SAVE);
-    assert!(const_str_eq(coleco_firmware_ids::COLECO_BIOS, fw::COLECO_BIOS));
+    assert!(const_str_eq(
+        coleco_firmware_ids::COLECO_BIOS,
+        fw::COLECO_BIOS
+    ));
 };
 
 #[cfg(feature = "sys-atari")]
@@ -2327,6 +2330,8 @@ pub struct MachineLaunchConfig {
     pub c64_mouse_1351: Option<bool>,
     /// Optional Commodore 64 cycle-synced 1541 drive override (`None` -> `false`).
     pub c64_true_drive_1541: Option<bool>,
+    /// Optional Commodore 64 persistent `--save` file (growable EasyFlash overlay / disk save).
+    pub c64_save_path: Option<PathBuf>,
     /// Optional Commodore Amiga Chip RAM KiB (`512 | 1024 | 2048`).
     pub amiga_chip_ram_kb: Option<u16>,
     /// Optional Commodore Amiga Slow RAM KiB (`0 | 512`).
@@ -2514,6 +2519,7 @@ impl MachineLaunchConfig {
             c64_joy_swap: None,
             c64_mouse_1351: None,
             c64_true_drive_1541: None,
+            c64_save_path: None,
             amiga_chip_ram_kb: None,
             amiga_slow_ram_kb: None,
             amiga_fast_ram_mb: None,
@@ -4238,9 +4244,7 @@ impl MachineFactory for DefaultMachineFactory {
                         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                             "joystick" | "cx40" => AtariController::Joystick,
                             "paddle" | "paddles" => AtariController::Paddle,
-                            "proline" | "pro-line" | "7800" | "2button" => {
-                                AtariController::ProLine
-                            }
+                            "proline" | "pro-line" | "7800" | "2button" => AtariController::ProLine,
                             _ => {
                                 return Err(CliError::InvalidArgument(format!(
                                     "unknown Atari controller '{raw}' (expected one of: joystick, paddle, proline)"
@@ -4593,6 +4597,58 @@ pub fn flush_fmtowns_persistent_media(
 /// Flushes modified Commodore 64 writable media (`DISK8` `.d64`/`.g64` and `EASYFLASH` `.crt`)
 /// when `config.writable_file_backing` is enabled.
 ///
+/// Returns `true` when `path` is an existing non-empty CCS64 `.crt` image (`C64 CARTRIDGE   `).
+fn is_existing_c64_crt_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < 64 {
+        return false;
+    }
+    let mut magic = [0u8; 16];
+    f.read_exact(&mut magic).is_ok() && &magic == b"C64 CARTRIDGE   "
+}
+
+/// Returns `true` when `path` uses a C64 floppy disk extension (`.d64` or `.g64`).
+fn is_c64_disk_save_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("d64") || e.eq_ignore_ascii_case("g64"))
+}
+
+/// Writes `bytes` to `target`, creating parent directories when needed (ignoring permission errors).
+fn write_c64_save_bytes(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target)
+    {
+        Ok(_) => {
+            fs::write(target, bytes)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+    Ok(())
+}
+
+/// Flushes modified Commodore 64 `DISK8` (`.d64`/`.g64`) and `EASYFLASH` (`.crt`) images when
+/// `config.writable_file_backing` is enabled, honoring `config.c64_save_path` overlay redirection
+/// so primary EasyFlash `.crt` or base disk images are never clobbered when `--save` is active.
+///
 /// Must be called **before** `machine.flush_persistent_storage()`.
 pub fn flush_c64_persistent_media(
     machine: &mut dyn CliMachine,
@@ -4614,31 +4670,48 @@ pub fn flush_c64_persistent_media(
         for (slot, path) in &config.extra_media_slots {
             bindings.push((*slot, path.as_path()));
         }
+        let has_easyflash_binding = bindings
+            .iter()
+            .any(|&(s, _)| s == c64_media_slots::EASYFLASH);
+        let save_is_disk_ext = config
+            .c64_save_path
+            .as_deref()
+            .is_some_and(is_c64_disk_save_ext);
+        let mut flushed_save_overlay = false;
         for (slot_id, path) in bindings {
-            if matches!(
-                slot_id,
-                c64_media_slots::DISK8 | c64_media_slots::EASYFLASH | c64_media_slots::CARTRIDGE
-            ) && c64.media_slot_dirty(slot_id)
-            {
-                let bytes = c64.export_media_bytes(slot_id);
-                if !bytes.is_empty() {
-                    if let Some(parent) = path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            let _ = fs::create_dir_all(parent);
-                        }
+            if !c64.media_slot_dirty(slot_id) {
+                continue;
+            }
+            match slot_id {
+                c64_media_slots::EASYFLASH | c64_media_slots::CARTRIDGE => {
+                    let target = config.c64_save_path.as_deref().unwrap_or(path);
+                    let bytes = c64.export_media_bytes(slot_id);
+                    write_c64_save_bytes(target, &bytes)?;
+                    if config.c64_save_path.is_some() {
+                        flushed_save_overlay = true;
                     }
-                    match fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(path)
+                }
+                c64_media_slots::DISK8 => {
+                    let target = if save_is_disk_ext && !has_easyflash_binding {
+                        config.c64_save_path.as_deref().unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    let bytes = c64.export_media_bytes(slot_id);
+                    write_c64_save_bytes(target, &bytes)?;
+                    if save_is_disk_ext && !has_easyflash_binding && config.c64_save_path.is_some()
                     {
-                        Ok(_) => {
-                            fs::write(path, &bytes)?;
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
-                        Err(err) => return Err(CliError::Io(err)),
+                        flushed_save_overlay = true;
                     }
+                }
+                _ => {}
+            }
+        }
+        if !flushed_save_overlay {
+            if let Some(save_path) = config.c64_save_path.as_deref() {
+                if c64.media_slot_dirty(c64_media_slots::EASYFLASH) {
+                    let bytes = c64.export_media_bytes(c64_media_slots::EASYFLASH);
+                    write_c64_save_bytes(save_path, &bytes)?;
                 }
             }
         }
@@ -5870,7 +5943,55 @@ pub fn mount_launch_assets(
             }
         }
         if config.system == SystemId::C64 {
-            if matches!(slot_id, c64_media_slots::DISK8 | c64_media_slots::EASYFLASH) {
+            if slot_id == c64_media_slots::EASYFLASH {
+                if let Some(save_path) = config.c64_save_path.as_deref() {
+                    if is_existing_c64_crt_file(save_path) {
+                        let storage =
+                            open_growable_save_storage(save_path, config.writable_file_backing)?;
+                        machine.mount_media(slot_id, storage)?;
+                    } else {
+                        // Mount base EasyFlash `.crt` read-only so `flush_persistent_storage()`
+                        // never clobbers the primary `.crt`; dirty flashes flush lazily to
+                        // `config.c64_save_path` via `flush_c64_persistent_media`.
+                        let storage = open_media_storage(path)?;
+                        machine.mount_media(slot_id, storage)?;
+                    }
+                } else {
+                    let storage =
+                        open_media_storage_for_slot(path, true, config.writable_file_backing)?;
+                    machine.mount_media(slot_id, storage)?;
+                }
+                continue;
+            }
+            if slot_id == c64_media_slots::DISK8 {
+                let has_easyflash_binding = media_bindings
+                    .iter()
+                    .any(|&(s, _)| s == c64_media_slots::EASYFLASH);
+                if let Some(save_path) = config.c64_save_path.as_deref() {
+                    if !has_easyflash_binding && is_c64_disk_save_ext(save_path) {
+                        if save_path.is_file()
+                            && fs::metadata(save_path)
+                                .map(|m| m.len() > 0)
+                                .unwrap_or(false)
+                        {
+                            let storage = open_media_storage_for_slot(
+                                save_path,
+                                true,
+                                config.writable_file_backing,
+                            )?;
+                            machine.mount_media(slot_id, storage)?;
+                        } else {
+                            // Keep base `.d64`/`.g64` untouched on disk while remaining writable
+                            // in-guest; dirty disk writes flush to `save_path`.
+                            let bytes = fs::read(path)?;
+                            machine.mount_media(
+                                slot_id,
+                                Box::new(MemoryBlockStorage::new_writable(bytes)),
+                            )?;
+                        }
+                        continue;
+                    }
+                }
                 let storage =
                     open_media_storage_for_slot(path, true, config.writable_file_backing)?;
                 machine.mount_media(slot_id, storage)?;
@@ -6047,6 +6168,22 @@ pub fn mount_launch_assets(
                         Box::new(MemoryBlockStorage::new_read_only(bytes)),
                     )?;
                 }
+            }
+        }
+    }
+
+    // 3f. On Commodore 64, if `--save` points to an existing valid EasyFlash `.crt` and neither
+    //     slot 0 nor slot 4 was already mounted, mount it via growable save storage; a non-existent
+    //     `--save` file stays deferred (no ENOENT) and is lazily created if EasyFlash becomes dirty.
+    #[cfg(feature = "sys-c64")]
+    if config.system == SystemId::C64 {
+        if let Some(save_path) = config.c64_save_path.as_deref() {
+            let has_cart_slot = media_bindings.iter().any(|&(s, _)| {
+                matches!(s, c64_media_slots::CARTRIDGE | c64_media_slots::EASYFLASH)
+            });
+            if !has_cart_slot && is_existing_c64_crt_file(save_path) {
+                let storage = open_growable_save_storage(save_path, config.writable_file_backing)?;
+                machine.mount_media(c64_media_slots::EASYFLASH, storage)?;
             }
         }
     }
@@ -9506,6 +9643,67 @@ mod tests {
             normalize_firmware_slot_id(SystemId::C64, "1541", Path::new("dos1541.rom")),
             "c64-1541"
         );
+
+        // WH-06: C64 `--save <path>` with a non-existent file succeeds cleanly without ENOENT
+        // and acts as an EasyFlash overlay without clobbering the primary EasyFlash `.crt`.
+        let new_prg_save = dir.join("nested").join("brand_new_prg_save.ef");
+        let mut prg_save_cfg = MachineLaunchConfig::new(SystemId::C64, Some(dir.join("smoke.prg")));
+        prg_save_cfg.c64_save_path = Some(new_prg_save.clone());
+        let mut prg_save_m = factory.create(&prg_save_cfg).unwrap();
+        mount_launch_assets(&mut *prg_save_m, &prg_save_cfg).unwrap();
+        flush_c64_persistent_media(&mut *prg_save_m, &prg_save_cfg).unwrap();
+        prg_save_m.flush_persistent_storage().unwrap();
+        assert!(
+            !new_prg_save.exists(),
+            "clean PRG run with --save must not create a spurious 0-byte stub"
+        );
+
+        // Primary EasyFlash `.crt` + non-existent `--save overlay.ef`:
+        // program flash -> flush creates overlay.ef while primary `.crt` stays byte-identical!
+        let orig_ef_bytes = fs::read(&ef_path).unwrap();
+        let ef_overlay = dir.join("saves").join("easyflash_overlay.ef");
+        assert!(!ef_overlay.exists());
+
+        let mut ef_cfg = MachineLaunchConfig::new(SystemId::C64, Some(ef_path.clone()));
+        ef_cfg.c64_save_path = Some(ef_overlay.clone());
+        let mut ef_m = factory.create(&ef_cfg).unwrap();
+        mount_launch_assets(&mut *ef_m, &ef_cfg).unwrap();
+        {
+            let c64 = ef_m.as_any_mut().downcast_mut::<C64Machine>().unwrap();
+            // Switch to Ultimax + bank 2 and program byte 0x42 at ROML $0010 via AM29F040 command
+            c64.bus_mut().cart.write_io1(0x00, 2);
+            c64.bus_mut().cart.write_io1(0x02, 0x05);
+            c64.bus_mut().cart.write_roml(0x0555, 0xAA);
+            c64.bus_mut().cart.write_roml(0x02AA, 0x55);
+            c64.bus_mut().cart.write_roml(0x0555, 0xA0);
+            c64.bus_mut().cart.write_roml(0x0010, 0x42);
+            assert!(c64.media_slot_dirty(c64_media_slots::EASYFLASH));
+        }
+        flush_c64_persistent_media(&mut *ef_m, &ef_cfg).unwrap();
+        ef_m.flush_persistent_storage().unwrap();
+
+        assert!(
+            ef_overlay.is_file(),
+            "dirty EasyFlash writes must lazily create and populate --save overlay"
+        );
+        assert_eq!(
+            fs::read(&ef_path).unwrap(),
+            orig_ef_bytes,
+            "primary EasyFlash .crt must remain untouched when --save overlay is used"
+        );
+
+        // Reloading with the same primary EasyFlash `.crt` + existing `--save overlay.ef` restores 0x42!
+        let mut ef_reload = factory.create(&ef_cfg).unwrap();
+        mount_launch_assets(&mut *ef_reload, &ef_cfg).unwrap();
+        {
+            let c64 = ef_reload.as_any_mut().downcast_mut::<C64Machine>().unwrap();
+            c64.bus_mut().cart.write_io1(0x00, 2);
+            assert_eq!(
+                c64.bus().cart.read_roml(0x0010),
+                0x42,
+                "reloading with existing --save overlay must restore persisted EasyFlash byte"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

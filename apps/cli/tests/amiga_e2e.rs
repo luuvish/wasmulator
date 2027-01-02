@@ -278,8 +278,79 @@ fn amiga_test_suite_manifest_passes_all_7_required_and_determinism_offline() {
             "case '{expected}' failed: {}",
             outcome.detail
         );
+        if expected.starts_with("amiga-smoke-") {
+            assert!(
+                outcome.detail.contains("(expected "),
+                "WH-14: required Amiga smoke case '{expected}' must enforce a pinned non-empty expected_hash, got: {}",
+                outcome.detail
+            );
+        }
     }
     assert!(json_out.is_file());
+
+    // WH-14: Verify every required Amiga smoke scenario renders genuinely non-blank multi-color pixels.
+    for (scenario, cfg, frames) in [
+        (
+            AmigaSmokeScenario::A500PalCopperBlitter,
+            AmigaConfig::for_model(AmigaModel::Amiga500),
+            120usize,
+        ),
+        (
+            AmigaSmokeScenario::A500NtscDpfEhbHam6,
+            AmigaConfig {
+                region: wasmulator_amiga::AmigaRegion::Ntsc,
+                chip_ram_kb: 1024,
+                slow_ram_kb: 0,
+                fast_ram_mb: 2,
+                deinterlace: wasmulator_amiga::AmigaDeinterlaceMode::Bob,
+                ..AmigaConfig::for_model(AmigaModel::Amiga500)
+            },
+            120usize,
+        ),
+        (
+            AmigaSmokeScenario::A1200PalAgaHam868020,
+            AmigaConfig::for_model(AmigaModel::Amiga1200),
+            120usize,
+        ),
+        (
+            AmigaSmokeScenario::PaulaModulationCia,
+            AmigaConfig::for_model(AmigaModel::Amiga500),
+            180usize,
+        ),
+        (
+            AmigaSmokeScenario::AdfMultidriveCowHdf,
+            AmigaConfig::for_model(AmigaModel::Amiga1200),
+            120usize,
+        ),
+    ] {
+        use std::collections::HashSet;
+        use wasmulator_core_api::{FrameContext, Machine, NullAudioSink};
+        let mut m = AmigaMachine::with_config(cfg);
+        m.load_smoke_scenario(scenario).unwrap();
+        let _ = m.set_config(cfg);
+        let mut fb = wasmulator_cli::run::allocate_framebuffer(m.descriptor());
+        let mut audio = NullAudioSink::new();
+        let input = InputFrame::neutral();
+        for f in 0..frames {
+            fb.begin_frame();
+            let mut ctx =
+                FrameContext::new(&input, &mut fb, &mut audio).with_present_video(f + 1 == frames);
+            m.run_frame(&mut ctx).unwrap();
+        }
+        let pixels = fb
+            .presented_pixels(0)
+            .expect("Amiga smoke must present display 0");
+        let colors: HashSet<[u8; 3]> = pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        let non_black = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+            .count();
+        assert!(
+            colors.len() >= 2 && non_black > 1000,
+            "WH-14: Amiga smoke scenario {scenario:?} rendered blank/trivial frame (colors={}, non_black={non_black})",
+            colors.len()
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -265,8 +265,50 @@ fn c64_test_suite_manifest_passes_all_7_required_and_determinism_offline() {
             "case '{expected}' failed: {}",
             outcome.detail
         );
+        if expected.starts_with("c64-smoke-") {
+            assert!(
+                outcome.detail.contains("(expected "),
+                "WH-14: required C64 smoke case '{expected}' must enforce a pinned non-empty expected_hash, got: {}",
+                outcome.detail
+            );
+        }
     }
     assert!(json_out.is_file());
+
+    // WH-14: Verify every required C64 smoke scenario renders genuinely non-blank multi-color pixels.
+    for scenario in [
+        C64SmokeScenario::Pal6581Vic2Sprites,
+        C64SmokeScenario::Ntsc8580DigiBoost,
+        C64SmokeScenario::PalBorderOpenFli,
+        C64SmokeScenario::CrtEasyFlashPrg,
+        C64SmokeScenario::D64IecCiaTimers,
+    ] {
+        use std::collections::HashSet;
+        use wasmulator_core_api::{FrameContext, Machine, NullAudioSink};
+        let mut m = C64Machine::with_smoke_scenario(C64Config::default(), scenario);
+        let mut fb = wasmulator_cli::run::allocate_framebuffer(m.descriptor());
+        let mut audio = NullAudioSink::new();
+        let input = InputFrame::neutral();
+        for f in 0..120 {
+            fb.begin_frame();
+            let mut ctx =
+                FrameContext::new(&input, &mut fb, &mut audio).with_present_video(f == 119);
+            m.run_frame(&mut ctx).unwrap();
+        }
+        let pixels = fb
+            .presented_pixels(0)
+            .expect("C64 smoke must present display 0");
+        let colors: HashSet<[u8; 3]> = pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        let non_black = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+            .count();
+        assert!(
+            colors.len() >= 3 && non_black > 1000,
+            "WH-14: C64 smoke scenario {scenario:?} rendered blank/trivial frame (colors={}, non_black={non_black})",
+            colors.len()
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

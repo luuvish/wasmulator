@@ -96,7 +96,7 @@ description = "Clean-room HLE Kernal + PETSCII on PAL 6569 VIC-II (50.1245 Hz, 3
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "caddba32768f57ba"
 
 [[cases]]
 name = "c64-smoke-ntsc-8580-digiboost-120f"
@@ -116,7 +116,7 @@ description = "Clean-room NTSC 6567R8 VIC-II (59.8261 Hz, 320x200 cropped active
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "66873c422e5a2f55"
 
 [[cases]]
 name = "c64-smoke-pal-border-open-fli-120f"
@@ -136,7 +136,7 @@ description = "Clean-room PAL 6569 VIC-II top/bottom/left/right border opening (
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "27240ea4417bfb31"
 
 [[cases]]
 name = "c64-smoke-crt-easyflash-prg-120f"
@@ -156,7 +156,7 @@ description = "Clean-room instant .prg auto-execution & EasyFlash .crt (EXROM/GA
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "cd44ed153b69cbce"
 
 [[cases]]
 name = "c64-smoke-d64-iec-cia-timers-120f"
@@ -176,7 +176,7 @@ description = "Clean-room writable .d64 IEC serial bus & cycle-synced 1541 drive
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "245a76d3ff00c988"
 
 # =============================================================================
 # 2. Open-Source Permissive Commodore 64 Hardware Tests (Zlib / MIT / PD)

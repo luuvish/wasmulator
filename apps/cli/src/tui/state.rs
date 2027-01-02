@@ -26,8 +26,6 @@ use wasmulator_c64::{
 };
 #[cfg(feature = "sys-coleco")]
 use wasmulator_coleco::{ColecoControllerMode, ColecoMachine, ColecoRegion};
-#[cfg(feature = "sys-lynx")]
-use wasmulator_lynx::{LynxMachine, LynxModel, LynxOrientation};
 use wasmulator_core_api::{
     button_bits, mic_flags, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
@@ -43,6 +41,8 @@ use wasmulator_fmtowns::FmTownsScanlineMode;
 use wasmulator_gb::{GbDmgPalettePreset, GbEffectiveMode, GbMachine, MbcKind};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::GbaMachine;
+#[cfg(feature = "sys-lynx")]
+use wasmulator_lynx::{LynxMachine, LynxModel, LynxOrientation};
 #[cfg(feature = "sys-mcd")]
 use wasmulator_mcd::{McdEffectiveRegion, McdMachine, McdPadMode, McdVideoOptions};
 #[cfg(feature = "sys-md")]
@@ -378,7 +378,7 @@ pub struct TuiApp {
     pub snes_layer_mask: u8,
     mouse_delta_x: i16,
     mouse_delta_y: i16,
-    mouse_button_hold: [u8; 2],
+    mouse_button_hold: [u8; 3],
     last_mouse_pos: Option<(u16, u16)>,
 
     /// NDS dual-screen layout (`false` = Stacked `256×384`, `true` = Side-by-Side `512×192`).
@@ -1766,7 +1766,7 @@ impl TuiApp {
             snes_layer_mask,
             mouse_delta_x: 0,
             mouse_delta_y: 0,
-            mouse_button_hold: [0; 2],
+            mouse_button_hold: [0; 3],
             last_mouse_pos: None,
             nds_side_by_side: false,
             nds_layer_mask_a,
@@ -5272,7 +5272,11 @@ impl TuiApp {
                     cfg.controller.slug(),
                     b.riot.effective_swchb(),
                     if cfg.hsc_enabled { "ON" } else { "OFF" },
-                    if b.byo_bios.is_some() { "BYO" } else { "DIRECT" },
+                    if b.byo_bios.is_some() {
+                        "BYO"
+                    } else {
+                        "DIRECT"
+                    },
                 );
                 (Some(vid_sum), Some(aud_sum), Some(io_sum))
             })
@@ -5317,8 +5321,16 @@ impl TuiApp {
                 let mikey_sum = format!(
                     "LCD {w}x{h} ({}) Rot:{} CC:{} Grid:{} | T0:{:02X} T2:{:02X}",
                     eff.as_str(),
-                    if cfg.auto_rotate_controls { "Auto" } else { "Raw" },
-                    if cfg.lcd_color_correction { "ON" } else { "OFF" },
+                    if cfg.auto_rotate_controls {
+                        "Auto"
+                    } else {
+                        "Raw"
+                    },
+                    if cfg.lcd_color_correction {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
                     if cfg.lcd_grid { "ON" } else { "OFF" },
                     b.mikey.timers[0].count,
                     b.mikey.timers[2].count,
@@ -6020,7 +6032,7 @@ impl TuiApp {
         self.snes_mouse_mode = !self.snes_mouse_mode;
         self.mouse_delta_x = 0;
         self.mouse_delta_y = 0;
-        self.mouse_button_hold = [0; 2];
+        self.mouse_button_hold = [0; 3];
         self.last_mouse_pos = None;
         #[cfg(feature = "sys-snes")]
         if let Some(snes) = self.machine.as_any_mut().downcast_mut::<SnesMachine>() {
@@ -6248,7 +6260,18 @@ impl TuiApp {
         };
     }
 
-    /// Translates terminal mouse motion and L/R button events into SNES Mouse or NDS Touch Screen.
+    /// Returns `true` when relative terminal mouse input (`pointer_flags::ACTIVE | RELATIVE`,
+    /// dx/dy, and LMB/RMB/MMB buttons) is active for the loaded system:
+    /// SNES Mouse mode, C64 Commodore 1351 mouse (`c64_mouse_1351`), or Amiga Bus Mouse.
+    pub fn relative_mouse_active(&self) -> bool {
+        let sys = self.machine.descriptor().id;
+        (self.has_snes_mouse && self.snes_mouse_mode)
+            || (sys == SystemId::C64 && self.c64_mouse_1351)
+            || sys == SystemId::Amiga
+    }
+
+    /// Translates terminal mouse motion and L/R/M button events into SNES Mouse, C64 1351 Mouse,
+    /// Amiga Bus Mouse, or NDS Touch Screen input.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
         if self.machine.descriptor().id == SystemId::Nds {
             match ev.kind {
@@ -6268,7 +6291,7 @@ impl TuiApp {
             }
             return;
         }
-        if !self.has_snes_mouse || !self.snes_mouse_mode {
+        if !self.relative_mouse_active() {
             return;
         }
         match ev.kind {
@@ -6283,6 +6306,12 @@ impl TuiApp {
                         .mouse_delta_y
                         .saturating_add(dy.clamp(-127, 127) as i16);
                 }
+                match ev.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => self.mouse_button_hold[0] = 6,
+                    MouseEventKind::Drag(MouseButton::Right) => self.mouse_button_hold[1] = 6,
+                    MouseEventKind::Drag(MouseButton::Middle) => self.mouse_button_hold[2] = 6,
+                    _ => {}
+                }
                 self.last_mouse_pos = Some((ev.column, ev.row));
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -6293,11 +6322,18 @@ impl TuiApp {
                 self.mouse_button_hold[1] = 6;
                 self.last_mouse_pos = Some((ev.column, ev.row));
             }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                self.mouse_button_hold[2] = 6;
+                self.last_mouse_pos = Some((ev.column, ev.row));
+            }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.mouse_button_hold[0] = 0;
             }
             MouseEventKind::Up(MouseButton::Right) => {
                 self.mouse_button_hold[1] = 0;
+            }
+            MouseEventKind::Up(MouseButton::Middle) => {
+                self.mouse_button_hold[2] = 0;
             }
             _ => {}
         }
@@ -6533,6 +6569,10 @@ impl TuiApp {
             let next = !c64.config().mouse_1351;
             c64.set_mouse_1351(next);
             self.c64_mouse_1351 = next;
+            self.mouse_delta_x = 0;
+            self.mouse_delta_y = 0;
+            self.mouse_button_hold = [0; 3];
+            self.last_mouse_pos = None;
             self.refresh_inspector_cache();
             self.status_message = if next {
                 String::from("C64 1351 Mouse Mode ON")
@@ -6636,7 +6676,11 @@ impl TuiApp {
             self.refresh_inspector_cache();
             self.status_message = format!(
                 "ColecoVision Sprite Limit: {}",
-                if next { "ON (4/line)" } else { "OFF (Unlimited)" }
+                if next {
+                    "ON (4/line)"
+                } else {
+                    "OFF (Unlimited)"
+                }
             );
         }
     }
@@ -6769,10 +6813,8 @@ impl TuiApp {
             l.set_video_options(cfg.lcd_color_correction, next);
             self.lynx_lcd_grid = next;
             self.refresh_inspector_cache();
-            self.status_message = format!(
-                "Atari Lynx LCD Grid: {}",
-                if next { "ON" } else { "OFF" }
-            );
+            self.status_message =
+                format!("Atari Lynx LCD Grid: {}", if next { "ON" } else { "OFF" });
         }
     }
 
@@ -7281,12 +7323,13 @@ impl TuiApp {
         if self.machine.descriptor().id == SystemId::Atari && self.atari_bw_mode {
             self.current_input.system_flags |= atari_system_flags::BW_MODE;
         }
-        if self.has_snes_mouse && self.snes_mouse_mode {
+        if self.relative_mouse_active() {
             self.current_input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
             self.current_input.pointer_x = self.mouse_delta_x;
             self.current_input.pointer_y = self.mouse_delta_y;
             self.current_input.pointer_buttons = u8::from(self.mouse_button_hold[0] > 0)
-                | (u8::from(self.mouse_button_hold[1] > 0) << 1);
+                | (u8::from(self.mouse_button_hold[1] > 0) << 1)
+                | (u8::from(self.mouse_button_hold[2] > 0) << 2);
             self.mouse_delta_x = 0;
             self.mouse_delta_y = 0;
         } else if self.machine.descriptor().id == SystemId::Nds && self.nds_touch_active {
@@ -11048,13 +11091,21 @@ mod tests {
         assert_eq!(coleco_app.inspector_cache.cpu_label, "Z80A (Coleco)");
         assert!(coleco_app.coleco_sprite_limit);
         assert!(!coleco_app.coleco_overscan_border);
-        coleco_app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        coleco_app
+            .handle_key(KeyEvent::from(KeyCode::F(6)))
+            .unwrap();
         assert_eq!(coleco_app.coleco_controller_label, "super-action");
-        coleco_app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        coleco_app
+            .handle_key(KeyEvent::from(KeyCode::F(11)))
+            .unwrap();
         assert!(!coleco_app.coleco_sprite_limit);
-        coleco_app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        coleco_app
+            .handle_key(KeyEvent::from(KeyCode::F(12)))
+            .unwrap();
         assert!(coleco_app.coleco_overscan_border);
-        coleco_app.handle_key(KeyEvent::from(KeyCode::Char('*'))).unwrap();
+        coleco_app
+            .handle_key(KeyEvent::from(KeyCode::Char('*')))
+            .unwrap();
         coleco_app.step_frame().unwrap();
         assert_ne!(coleco_app.current_input.pad_buttons[0] & (1 << 18), 0);
 
@@ -11070,13 +11121,22 @@ mod tests {
         assert_eq!(atari_app.inspector_cache.cpu_label, "MOS 6507 (2600)");
         atari_app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
         assert_eq!(atari_app.atari_controller_label, "paddle");
-        atari_app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::F(11)))
+            .unwrap();
         assert!(atari_app.atari_phosphor_blend);
-        atari_app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::F(12)))
+            .unwrap();
         assert!(atari_app.atari_artifact_colors);
-        atari_app.handle_key(KeyEvent::from(KeyCode::Char('B'))).unwrap();
+        atari_app
+            .handle_key(KeyEvent::from(KeyCode::Char('B')))
+            .unwrap();
         atari_app.step_frame().unwrap();
-        assert_ne!(atari_app.current_input.system_flags & atari_system_flags::BW_MODE, 0);
+        assert_ne!(
+            atari_app.current_input.system_flags & atari_system_flags::BW_MODE,
+            0
+        );
 
         // 3. Atari Lynx: F6 TATE rotation (left-90 -> right-90 -> normal), F11 grid, F12 LCD CC, OPT1/OPT2/PAUSE
         let mut lynx_app = TuiApp::new(
@@ -11099,5 +11159,119 @@ mod tests {
         lynx_app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
         lynx_app.step_frame().unwrap();
         assert_ne!(lynx_app.current_input.pad_buttons[0] & (1 << 8), 0);
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn c64_tui_relative_mouse_1351_routes_motion_and_buttons_only_when_enabled() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use wasmulator_c64::C64Machine;
+
+        let mut app = TuiApp::new(
+            Box::new(C64Machine::new()),
+            String::from("c64-synthetic-smoke.prg"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+
+        let mk_mouse = |kind: MouseEventKind, col: u16, row: u16| MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // With c64_mouse_1351 = false (default), mouse events must be ignored
+        assert!(!app.c64_mouse_1351);
+        assert!(!app.relative_mouse_active());
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 10, 10));
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 14, 12));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), 14, 12));
+        app.step_frame().unwrap();
+        assert_eq!(app.current_input.pointer_flags, 0);
+        assert_eq!(app.current_input.pointer_x, 0);
+        assert_eq!(app.current_input.pointer_y, 0);
+        assert_eq!(app.current_input.pointer_buttons, 0);
+
+        // Toggle 1351 mouse ON via 'M' hotkey
+        app.handle_key(KeyEvent::from(KeyCode::Char('M'))).unwrap();
+        assert!(app.c64_mouse_1351);
+        assert!(app.relative_mouse_active());
+
+        // Seed position then move (+3 cols = +12 dx, +2 rows = +16 dy) + press LMB & RMB
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 10, 10));
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 13, 12));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), 13, 12));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Right), 13, 12));
+        app.step_frame().unwrap();
+        assert_eq!(
+            app.current_input.pointer_flags,
+            pointer_flags::ACTIVE | pointer_flags::RELATIVE
+        );
+        assert_eq!(app.current_input.pointer_x, 12);
+        assert_eq!(app.current_input.pointer_y, 16);
+        assert_eq!(app.current_input.pointer_buttons & 0x03, 0x03);
+
+        // Release LMB -> only RMB remains held
+        app.handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), 13, 12));
+        app.step_frame().unwrap();
+        assert_eq!(app.current_input.pointer_x, 0);
+        assert_eq!(app.current_input.pointer_y, 0);
+        assert_eq!(app.current_input.pointer_buttons & 0x03, 0x02);
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn amiga_tui_relative_mouse_routes_motion_and_lmb_rmb_mmb() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use wasmulator_amiga::AmigaMachine;
+
+        let mut app = TuiApp::new(
+            Box::new(AmigaMachine::new()),
+            String::from("amiga-synthetic-smoke.adf"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+
+        let mk_mouse = |kind: MouseEventKind, col: u16, row: u16| MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        assert!(app.relative_mouse_active());
+
+        // Seed position then move (+5 cols = +20 dx, -1 row = -8 dy) + press LMB, RMB, MMB
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 20, 20));
+        app.handle_mouse(mk_mouse(MouseEventKind::Moved, 25, 19));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), 25, 19));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Right), 25, 19));
+        app.handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Middle), 25, 19));
+        app.step_frame().unwrap();
+
+        assert_eq!(
+            app.current_input.pointer_flags,
+            pointer_flags::ACTIVE | pointer_flags::RELATIVE
+        );
+        assert_eq!(app.current_input.pointer_x, 20);
+        assert_eq!(app.current_input.pointer_y, -8);
+        assert_eq!(app.current_input.pointer_buttons, 0x07);
+
+        let am = app.machine.as_any().downcast_ref::<AmigaMachine>().unwrap();
+        assert!(am.bus().input.mouse_active);
+        assert_eq!(am.bus().input.mouse_buttons, 0x07);
+
+        // Release MMB & LMB -> only RMB (bit 1) stays active
+        app.handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Middle), 25, 19));
+        app.handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), 25, 19));
+        app.step_frame().unwrap();
+        assert_eq!(app.current_input.pointer_buttons, 0x02);
+        let am = app.machine.as_any().downcast_ref::<AmigaMachine>().unwrap();
+        assert_eq!(am.bus().input.mouse_buttons, 0x02);
     }
 }

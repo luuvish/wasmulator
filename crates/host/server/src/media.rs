@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{BlockStorage, StorageError};
 use wasmulator_native_engine::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,
-    GrowableHostSaveStorage, DEFAULT_HOST_LRU_BLOCKS,
+    probe_hdf_is_amiga, GrowableHostSaveStorage, DEFAULT_HOST_LRU_BLOCKS,
 };
 use wasmulator_runtime::{LruBlockCache, LRU_BLOCK_SIZE};
 
@@ -284,8 +284,15 @@ impl ServerMediaManager {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let inferred_system =
-                    infer_system_from_extension(&ext).map(|s| s.as_str().to_string());
+                let inferred_system = if ext == "hdf" {
+                    let is_amiga = jail
+                        .resolve_existing(&f.rel_path)
+                        .ok()
+                        .is_some_and(|p| probe_hdf_is_amiga(&p));
+                    Some(String::from(if is_amiga { "amiga" } else { "x68k" }))
+                } else {
+                    infer_system_from_extension(&ext).map(|s| s.as_str().to_string())
+                };
                 LibraryEntry {
                     path: f.rel_path,
                     name: f.name,
@@ -552,5 +559,43 @@ mod tests {
         drop(storage);
         drop(broker);
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn list_library_disambiguates_amiga_and_x68k_hdf_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_media_hdf_probe_{}_{}",
+            std::process::id(),
+            generate_token_128().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut amiga_rdsk = vec![0u8; 4096];
+        amiga_rdsk[512..516].copy_from_slice(b"RDSK");
+        fs::write(dir.join("workbench_rdb.hdf"), &amiga_rdsk).unwrap();
+
+        let mut amiga_ffs = vec![0u8; 1024];
+        amiga_ffs[0..4].copy_from_slice(b"DOS\x03");
+        fs::write(dir.join("dh0_ffs.hdf"), &amiga_ffs).unwrap();
+
+        let mut x68k_scsi = vec![0u8; 1024];
+        x68k_scsi[0..8].copy_from_slice(b"X68SCSI1");
+        fs::write(dir.join("human68k.hdf"), &x68k_scsi).unwrap();
+
+        fs::write(dir.join("raw_headerless.hdf"), vec![0u8; 2048]).unwrap();
+
+        let mgr = ServerMediaManager::from_paths(Some(&dir), None, None).unwrap();
+        let items = mgr.list_library().unwrap();
+        let by_name: HashMap<&str, Option<&str>> = items
+            .iter()
+            .map(|e| (e.name.as_str(), e.inferred_system.as_deref()))
+            .collect();
+
+        assert_eq!(by_name.get("workbench_rdb.hdf"), Some(&Some("amiga")));
+        assert_eq!(by_name.get("dh0_ffs.hdf"), Some(&Some("amiga")));
+        assert_eq!(by_name.get("human68k.hdf"), Some(&Some("x68k")));
+        assert_eq!(by_name.get("raw_headerless.hdf"), Some(&Some("x68k")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -77,6 +77,6 @@ pub use factory::{
 };
 pub use storage::{
     default_save_capacity_for_slot, infer_system_from_extension, open_host_file_lru,
-    resolve_media_slot_for_path, GrowableHostSaveStorage, HostFileBlockStorage,
+    probe_hdf_is_amiga, resolve_media_slot_for_path, GrowableHostSaveStorage, HostFileBlockStorage,
     DEFAULT_HOST_LRU_BLOCKS,
 };

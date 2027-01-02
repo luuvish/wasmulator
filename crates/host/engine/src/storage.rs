@@ -308,6 +308,46 @@ impl BlockStorage for GrowableHostSaveStorage {
     }
 }
 
+/// Probes an existing `.hdf` file's header (blocks `0..16`, up to 8 KiB) to disambiguate
+/// Commodore Amiga HDD images (`RDSK`, `DOS\0..7`, `SFS\0`, `PFS\1`, `PFS\3`, `PDS\3`) from
+/// Sharp X68000 SASI/SCSI images (`X68SCSI1` & headerless `.hdf` -> `X68k` non-regression).
+#[must_use]
+pub fn probe_hdf_is_amiga(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 16 * 512];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return false,
+        }
+    }
+    if n >= 8 && &buf[0..8] == b"X68SCSI1" {
+        return false;
+    }
+    if n >= 4
+        && ((&buf[0..3] == b"DOS" && buf[3] <= 7)
+            || &buf[0..4] == b"SFS\0"
+            || (&buf[0..3] == b"PFS" && (buf[3] == 1 || buf[3] == 3))
+            || &buf[0..4] == b"PDS\x03")
+    {
+        return true;
+    }
+    for blk in 0..16usize {
+        let off = blk * 512;
+        if off + 4 > n {
+            break;
+        }
+        if &buf[off..off + 4] == b"RDSK" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Infers the most likely [`SystemId`] from a media file extension.
 #[must_use]
 pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
@@ -1283,5 +1323,56 @@ mod tests {
             resolve_media_slot_for_path(SystemId::Lynx, Path::new("save.sav")),
             1
         );
+    }
+
+    #[test]
+    fn probe_hdf_is_amiga_disambiguates_amiga_and_x68k_headers() {
+        let dir = temp_dir("probe_hdf");
+
+        // Amiga RDB ("RDSK") at block 0 and block 3
+        let rdsk0 = dir.join("rdsk0.hdf");
+        let mut b = vec![0u8; 4096];
+        b[0..4].copy_from_slice(b"RDSK");
+        fs::write(&rdsk0, &b).unwrap();
+        assert!(probe_hdf_is_amiga(&rdsk0));
+
+        let rdsk3 = dir.join("rdsk3.hdf");
+        let mut b3 = vec![0u8; 4096];
+        b3[3 * 512..3 * 512 + 4].copy_from_slice(b"RDSK");
+        fs::write(&rdsk3, &b3).unwrap();
+        assert!(probe_hdf_is_amiga(&rdsk3));
+
+        // Amiga OFS/FFS/SFS/PFS partition headers
+        for (name, magic) in [
+            ("dos0.hdf", *b"DOS\0"),
+            ("dos3.hdf", *b"DOS\x03"),
+            ("dos7.hdf", *b"DOS\x07"),
+            ("sfs0.hdf", *b"SFS\0"),
+            ("pfs1.hdf", *b"PFS\x01"),
+            ("pfs3.hdf", *b"PFS\x03"),
+            ("pds3.hdf", *b"PDS\x03"),
+        ] {
+            let p = dir.join(name);
+            let mut img = vec![0u8; 1024];
+            img[0..4].copy_from_slice(&magic);
+            fs::write(&p, &img).unwrap();
+            assert!(probe_hdf_is_amiga(&p), "expected {name} to probe as Amiga");
+        }
+
+        // Sharp X68000 SASI/SCSI & headerless `.hdf` must stay false (X68k non-regression)
+        let x68 = dir.join("human68k.hdf");
+        let mut x68_img = vec![0u8; 4096];
+        x68_img[0..8].copy_from_slice(b"X68SCSI1");
+        fs::write(&x68, &x68_img).unwrap();
+        assert!(!probe_hdf_is_amiga(&x68));
+
+        let headerless = dir.join("raw.hdf");
+        fs::write(&headerless, vec![0u8; 4096]).unwrap();
+        assert!(!probe_hdf_is_amiga(&headerless));
+
+        // Non-existent path returns false cleanly
+        assert!(!probe_hdf_is_amiga(&dir.join("missing.hdf")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -45,8 +45,10 @@ use wasmulator_runtime::{
 };
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("wasmulator-coleco-e2e-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "wasmulator-coleco-e2e-{tag}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -336,7 +338,10 @@ fn coleco_savestate_rewind_cheats_gdb_and_tui_end_to_end() {
     assert!(packets
         .iter()
         .any(|p| p.contains("<architecture>z80</architecture>")));
-    let expected_hex_len: usize = Z80_GDB_REGS.iter().map(|(_, bits)| (*bits as usize) / 4).sum();
+    let expected_hex_len: usize = Z80_GDB_REGS
+        .iter()
+        .map(|(_, bits)| (*bits as usize) / 4)
+        .sum();
     assert!(packets
         .iter()
         .any(|p| p.len() == expected_hex_len && p.chars().all(|c| c.is_ascii_hexdigit())));

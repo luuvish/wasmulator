@@ -3083,8 +3083,7 @@ pub fn apply_atari_runtime_config(
             hsc_enabled: update.hsc_enabled.unwrap_or(prev.hsc_enabled),
         };
         let clear_rewind = atari.set_config(next);
-        let dimensions_changed =
-            prev_hw != atari.active_hardware() || prev.region != next.region;
+        let dimensions_changed = prev_hw != atari.active_hardware() || prev.region != next.region;
         return Ok(Some(snapshot_atari_machine(
             atari,
             dimensions_changed,
@@ -3941,11 +3940,7 @@ pub struct LoadSystemParams {
     pub coleco_controller: Option<String>,
     #[serde(rename = "atariModel", alias = "atari_model", default)]
     pub atari_model: Option<String>,
-    #[serde(
-        rename = "atariPhosphorBlend",
-        alias = "atari_phosphor_blend",
-        default
-    )]
+    #[serde(rename = "atariPhosphorBlend", alias = "atari_phosphor_blend", default)]
     pub atari_phosphor_blend: Option<bool>,
     #[serde(
         rename = "atariArtifactColors",
@@ -7424,15 +7419,21 @@ mod tests {
         machine
             .mount_firmware(firmware_ids::COLECO_BIOS, byo)
             .unwrap();
-        assert!(inspect_coleco_runtime_config(machine.as_ref())
-            .unwrap()
-            .byo_bios_loaded);
+        assert!(
+            inspect_coleco_runtime_config(machine.as_ref())
+                .unwrap()
+                .byo_bios_loaded
+        );
         assert!(clear_coleco_firmware(machine.as_mut(), firmware_ids::COLECO_BIOS).unwrap());
-        assert!(!inspect_coleco_runtime_config(machine.as_ref())
-            .unwrap()
-            .byo_bios_loaded);
-        assert!(export_coleco_media_bytes(machine.as_ref(), media_slots::CARTRIDGE)
-            .is_some_and(|b| !b.is_empty()));
+        assert!(
+            !inspect_coleco_runtime_config(machine.as_ref())
+                .unwrap()
+                .byo_bios_loaded
+        );
+        assert!(
+            export_coleco_media_bytes(machine.as_ref(), media_slots::CARTRIDGE)
+                .is_some_and(|b| !b.is_empty())
+        );
         let _ = coleco_media_slot_dirty(machine.as_ref(), media_slots::SAVE);
     }
 
@@ -7517,9 +7518,11 @@ mod tests {
         machine
             .mount_firmware(firmware_ids::A7800_BIOS, fake_bios)
             .unwrap();
-        assert!(inspect_atari_runtime_config(machine.as_ref())
-            .unwrap()
-            .byo_bios_loaded);
+        assert!(
+            inspect_atari_runtime_config(machine.as_ref())
+                .unwrap()
+                .byo_bios_loaded
+        );
         assert!(clear_atari_firmware(machine.as_mut(), firmware_ids::A7800_BIOS).unwrap());
         assert_eq!(
             export_atari_media_bytes(machine.as_ref(), media_slots::HSC_NVRAM)
@@ -7621,9 +7624,11 @@ mod tests {
         machine
             .mount_firmware(firmware_ids::LYNX_BOOT, byo)
             .unwrap();
-        assert!(inspect_lynx_runtime_config(machine.as_ref())
-            .unwrap()
-            .byo_bios_loaded);
+        assert!(
+            inspect_lynx_runtime_config(machine.as_ref())
+                .unwrap()
+                .byo_bios_loaded
+        );
         assert!(clear_lynx_firmware(machine.as_mut(), firmware_ids::LYNX_BOOT).unwrap());
         assert!(export_lynx_media_bytes(machine.as_ref(), media_slots::CART)
             .is_some_and(|b| !b.is_empty()));

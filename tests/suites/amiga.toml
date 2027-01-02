@@ -104,7 +104,7 @@ description = "Clean-room HLE Kickstart stub on Amiga 500 PAL OCS (MC68000 7.09 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "30a524ddd9a86ff8"
 
 [[cases]]
 name = "amiga-smoke-a500-ntsc-dpf-ehb-ham6-120f"
@@ -127,7 +127,7 @@ description = "Clean-room Amiga 500 NTSC ECS (59.94 Hz, 1 MiB Chip + 2 MiB Fast 
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "b1b36a99a7fa5eaf"
 
 [[cases]]
 name = "amiga-smoke-a1200-pal-aga-ham8-68020-120f"
@@ -150,7 +150,7 @@ description = "Clean-room Amiga 1200 PAL AGA (14.19 MHz MC68020 32-bit ISA, 2 Mi
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "959e1073400794d0"
 
 [[cases]]
 name = "amiga-smoke-paula-modulation-cia-180f"
@@ -173,7 +173,7 @@ description = "Sustained 180-frame Paula 4-ch DMA PCM audio exercising ADKCON ha
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "3e427d72b2757d98"
 
 [[cases]]
 name = "amiga-smoke-adf-multidrive-cow-hdf-120f"
@@ -196,7 +196,7 @@ description = "Clean-room storage persistence smoke exercising Paula MFM DMA wri
 [cases.pass]
 kind = "framebuffer_hash"
 hash_algo = "xxhash64"
-expected_hash = ""
+expected_hash = "7224f859c6950dc1"
 
 # =============================================================================
 # 2. Open-Source Permissive Commodore Amiga Hardware Tests (Unlicense / MIT)

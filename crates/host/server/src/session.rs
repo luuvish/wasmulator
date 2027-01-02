@@ -692,8 +692,10 @@ impl ServerSession {
         .clamp(1, 4);
 
         // Mount jailed local ROM, inline base64 ROM, or optional clean-room synthetic smoke ROM.
+        let mut mounted_slot_id: Option<u32> = None;
         if let Some(rel_path) = load.path.as_deref().or(load.rel_path.as_deref()) {
-            self.mount_jailed_rom_into(machine.as_mut(), system, rel_path)?;
+            let slot = self.mount_jailed_rom_into(machine.as_mut(), system, rel_path)?;
+            mounted_slot_id = Some(u32::from(slot));
         } else if let Some(ref b64) = load.rom_base64 {
             let bytes = BASE64_STD
                 .decode(b64.trim())
@@ -718,8 +720,20 @@ impl ServerSession {
                 MemoryBlockStorage::new_read_only(bytes)
             };
             machine.mount_media(0, Box::new(storage))?;
+            mounted_slot_id = Some(0);
         } else if load.synthetic_smoke {
             mount_synthetic_smoke(machine.as_mut(), system)?;
+            if matches!(
+                system,
+                SystemId::Nes
+                    | SystemId::Nds
+                    | SystemId::Psp
+                    | SystemId::Md
+                    | SystemId::Sms
+                    | SystemId::N64
+            ) {
+                mounted_slot_id = Some(0);
+            }
         }
 
         // Attach jailed save slot (SRAM / BRAM / sparse WCOV CoW overlay / FM Towns CMOS)
@@ -827,13 +841,17 @@ impl ServerSession {
         self.machine = Some(machine);
         self.active_system = Some(system);
 
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "system": system.as_str(),
             "descriptor": desc_json,
             "rewindCapMb": self.rewind_cap_mb,
             "gpuBackend": self.renderer.backend_kind().as_str(),
             "jitBackend": self.jit_backend.as_str(),
-        }))
+        });
+        if let Some(slot_id) = mounted_slot_id {
+            out["mountedSlotId"] = serde_json::json!(slot_id);
+        }
+        Ok(out)
     }
 
     fn mount_jailed_rom_into(
@@ -841,8 +859,9 @@ impl ServerSession {
         machine: &mut dyn NativeMachine,
         system: SystemId,
         rel_path: &str,
-    ) -> Result<(), ServerError> {
+    ) -> Result<u8, ServerError> {
         let (canonical, storage) = self.media_manager.open_jailed_rom(rel_path)?;
+        let slot_id = resolve_media_slot_for_path(system, &canonical);
         let ext = canonical
             .extension()
             .and_then(|e| e.to_str())
@@ -855,7 +874,7 @@ impl ServerSession {
                 self.media_manager
                     .open_jailed_cue_track(&canonical, track_filename)
             })? {
-                return Ok(());
+                return Ok(slot_id);
             }
         }
 
@@ -865,7 +884,7 @@ impl ServerSession {
                 self.media_manager
                     .open_jailed_cue_track(&canonical, track_filename)
             })? {
-                return Ok(());
+                return Ok(slot_id);
             }
         }
 
@@ -911,7 +930,7 @@ impl ServerSession {
                 }
             });
             match mount_res {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(slot_id),
                 Ok(false) => {}
                 Err(err) => {
                     if let Some(sec) = security_err {
@@ -922,9 +941,8 @@ impl ServerSession {
             }
         }
 
-        let slot_id = resolve_media_slot_for_path(system, &canonical);
         machine.mount_media(slot_id, storage)?;
-        Ok(())
+        Ok(slot_id)
     }
 
     fn op_reset(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, ServerError> {
@@ -3079,8 +3097,7 @@ impl ServerSession {
         if self.active_system == Some(SystemId::Atari) {
             if let Some(machine) = self.machine.as_mut() {
                 if !atari_update.is_empty() {
-                    if let Some(snap) =
-                        apply_atari_runtime_config(machine.as_mut(), &atari_update)?
+                    if let Some(snap) = apply_atari_runtime_config(machine.as_mut(), &atari_update)?
                     {
                         if snap.clear_rewind {
                             self.rewind.clear();
@@ -3586,7 +3603,11 @@ impl ServerSession {
                 "regions": inspector.memory_regions(),
             })),
             "read_memory" => {
-                let region_id = params.get("regionId").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                let region_id = params
+                    .get("regionId")
+                    .or_else(|| params.get("region_id"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u8;
                 let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let length = (params.get("length").and_then(|v| v.as_u64()).unwrap_or(256)
                     as usize)
@@ -3599,6 +3620,90 @@ impl ServerSession {
                     "offset": offset,
                     "bytesBase64": BASE64_STD.encode(&buf),
                     "length": read,
+                }))
+            }
+            "write_memory" => {
+                const MAX_WRITE_BYTES: usize = 64 * 1024;
+                let raw_region_id = params
+                    .get("regionId")
+                    .or_else(|| params.get("region_id"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let region_id = u8::try_from(raw_region_id).map_err(|_| {
+                    ServerError::Session(format!("invalid write_memory regionId {raw_region_id}"))
+                })?;
+                let raw_offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let offset = u32::try_from(raw_offset).map_err(|_| {
+                    ServerError::Session(format!("invalid write_memory offset {raw_offset}"))
+                })?;
+
+                let data: Vec<u8> = if let Some(b64) = params
+                    .get("bytesBase64")
+                    .or_else(|| params.get("bytes_base64"))
+                    .or_else(|| params.get("dataBase64"))
+                    .or_else(|| params.get("data_base64"))
+                    .and_then(|v| v.as_str())
+                {
+                    BASE64_STD.decode(b64.trim()).map_err(|e| {
+                        ServerError::Protocol(format!("invalid write_memory bytesBase64: {e}"))
+                    })?
+                } else if let Some(arr) = params.get("bytes").and_then(|v| v.as_array()) {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let byte_u64 = item.as_u64().ok_or_else(|| {
+                            ServerError::Protocol(String::from(
+                                "write_memory 'bytes' array must contain integers 0..=255",
+                            ))
+                        })?;
+                        let byte = u8::try_from(byte_u64).map_err(|_| {
+                            ServerError::Protocol(format!(
+                                "write_memory byte value {byte_u64} out of 0..=255 range"
+                            ))
+                        })?;
+                        out.push(byte);
+                    }
+                    out
+                } else {
+                    return Err(ServerError::Session(String::from(
+                        "write_memory requires 'bytesBase64' or 'bytes'",
+                    )));
+                };
+
+                if data.len() > MAX_WRITE_BYTES {
+                    return Err(ServerError::Session(format!(
+                        "write_memory payload ({} bytes) exceeds 64 KiB limit",
+                        data.len()
+                    )));
+                }
+
+                let regions = inspector.memory_regions();
+                let region = regions.iter().find(|r| r.id == region_id).ok_or_else(|| {
+                    ServerError::Session(format!("unknown memory region {region_id}"))
+                })?;
+                if !region.writable {
+                    return Err(ServerError::Session(format!(
+                        "memory region {region_id} ('{}') is read-only",
+                        region.name
+                    )));
+                }
+                if !data.is_empty() && u64::from(offset) >= u64::from(region.size) {
+                    return Err(ServerError::Session(format!(
+                        "write_memory offset 0x{offset:X} out of bounds for region {region_id} ('{}', size 0x{:X})",
+                        region.name, region.size
+                    )));
+                }
+
+                let written = inspector.write_memory(region_id, offset, &data);
+                if !data.is_empty() && written == 0 {
+                    return Err(ServerError::Session(format!(
+                        "write_memory wrote 0 bytes at region {region_id} offset 0x{offset:X} (out of bounds or read-only)"
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "regionId": region_id,
+                    "offset": offset,
+                    "written": written,
+                    "length": written,
                 }))
             }
             "disassemble" => {
@@ -3973,6 +4078,7 @@ impl ServerSession {
                 let size_bytes = bytes.len() as u64;
                 if !switched_system && is_primary_slot {
                     self.flush_persistent();
+                    self.clear_slot_save_path(slot_id);
                 }
                 let machine = self.machine.as_mut().expect("machine verified loaded");
                 let slot_writable = machine
@@ -4022,6 +4128,7 @@ impl ServerSession {
                 );
                 if !switched_system && is_primary_slot {
                     self.flush_persistent();
+                    self.clear_slot_save_path(slot_id);
                 }
                 self.machine
                     .as_mut()
@@ -4045,6 +4152,16 @@ impl ServerSession {
         }
     }
 
+    fn clear_slot_save_path(&mut self, slot_id: u8) {
+        match (self.active_system, slot_id) {
+            (Some(SystemId::Dos), 2) => self.dos_cow_save_path = None,
+            (Some(SystemId::FmTowns), 3) => self.fmtowns_cow_save_path = None,
+            (Some(SystemId::FmTowns), 4) => self.fmtowns_cmos_save_path = None,
+            (Some(SystemId::Amiga), 4) => self.amiga_cow_save_path = None,
+            _ => {}
+        }
+    }
+
     fn op_eject_media(
         &mut self,
         params: &serde_json::Value,
@@ -4062,6 +4179,7 @@ impl ServerSession {
             .as_mut()
             .expect("machine verified loaded")
             .eject_media(slot_id)?;
+        self.clear_slot_save_path(slot_id);
         self.rewind.clear();
         self.encoder.reset_all_displays();
         self.cached_3d_frame = None;
@@ -7944,7 +8062,11 @@ mod tests {
                 "colecoController": "super-action",
             }),
         ));
-        assert!(cfg_resp.ok, "Coleco set_config failed: {:?}", cfg_resp.error);
+        assert!(
+            cfg_resp.ok,
+            "Coleco set_config failed: {:?}",
+            cfg_resp.error
+        );
         let c = &cfg_resp.result.unwrap()["colecoConfig"];
         assert_eq!(c["region"], "pal");
         assert_eq!(c["sgm"], true);
@@ -7964,7 +8086,11 @@ mod tests {
                 "dataBase64": BASE64_STD.encode(&fake_bios),
             }),
         ));
-        assert!(fw_resp.ok, "Coleco mount_firmware failed: {:?}", fw_resp.error);
+        assert!(
+            fw_resp.ok,
+            "Coleco mount_firmware failed: {:?}",
+            fw_resp.error
+        );
 
         let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             4,
@@ -7974,7 +8100,11 @@ mod tests {
                 "clear": true,
             }),
         ));
-        assert!(clear_resp.ok, "Coleco clear_firmware failed: {:?}", clear_resp.error);
+        assert!(
+            clear_resp.ok,
+            "Coleco clear_firmware failed: {:?}",
+            clear_resp.error
+        );
     }
 
     #[cfg(feature = "sys-atari")]
@@ -8047,7 +8177,11 @@ mod tests {
                 "dataBase64": BASE64_STD.encode(&fake_bios),
             }),
         ));
-        assert!(fw_resp.ok, "Atari mount_firmware failed: {:?}", fw_resp.error);
+        assert!(
+            fw_resp.ok,
+            "Atari mount_firmware failed: {:?}",
+            fw_resp.error
+        );
 
         let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             4,
@@ -8057,7 +8191,11 @@ mod tests {
                 "clear": true,
             }),
         ));
-        assert!(clear_resp.ok, "Atari clear_firmware failed: {:?}", clear_resp.error);
+        assert!(
+            clear_resp.ok,
+            "Atari clear_firmware failed: {:?}",
+            clear_resp.error
+        );
     }
 
     #[cfg(feature = "sys-lynx")]
@@ -8105,7 +8243,11 @@ mod tests {
                 "lynxLcdGrid": true,
             }),
         ));
-        assert!(tate_resp.ok, "Lynx TATE set_config failed: {:?}", tate_resp.error);
+        assert!(
+            tate_resp.ok,
+            "Lynx TATE set_config failed: {:?}",
+            tate_resp.error
+        );
         let l = &tate_resp.result.unwrap()["lynxConfig"];
         assert_eq!(l["orientation"], "left-90");
         assert_eq!(l["effectiveOrientation"], "left-90");
@@ -8143,7 +8285,11 @@ mod tests {
                 "dataBase64": BASE64_STD.encode(&fake_boot),
             }),
         ));
-        assert!(fw_resp.ok, "Lynx mount_firmware failed: {:?}", fw_resp.error);
+        assert!(
+            fw_resp.ok,
+            "Lynx mount_firmware failed: {:?}",
+            fw_resp.error
+        );
 
         let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
             4,
@@ -8153,6 +8299,336 @@ mod tests {
                 "clear": true,
             }),
         ));
-        assert!(clear_resp.ok, "Lynx clear_firmware failed: {:?}", clear_resp.error);
+        assert!(
+            clear_resp.ok,
+            "Lynx clear_firmware failed: {:?}",
+            clear_resp.error
+        );
+    }
+
+    #[cfg(all(feature = "sys-c64", feature = "sys-amiga"))]
+    #[test]
+    fn load_system_returns_mounted_slot_id_for_c64_and_amiga_library_media() {
+        use crate::security::generate_token_128;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_session_mounted_slot_{}_{}",
+            std::process::id(),
+            generate_token_128().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Minimal valid C64 .d64 (35 tracks = 174,848 bytes), .prg ($0801 + RTS), EasyFlash .crt (hwType=32)
+        std::fs::write(dir.join("work.d64"), vec![0u8; 174_848]).unwrap();
+        std::fs::write(dir.join("prog.prg"), [0x01u8, 0x08, 0x60]).unwrap();
+        // EasyFlash .crt WITHOUT "easyflash" in filename -> header hwType=32 routes to slot 4!
+        let mut ef_crt = vec![0u8; 64 + 16 + 8192];
+        ef_crt[0..16].copy_from_slice(b"C64 CARTRIDGE   ");
+        ef_crt[16..20].copy_from_slice(&64u32.to_be_bytes());
+        ef_crt[20..22].copy_from_slice(&0x0100u16.to_be_bytes());
+        ef_crt[22..24].copy_from_slice(&32u16.to_be_bytes()); // EasyFlash
+        ef_crt[24] = 1; // EXROM
+        ef_crt[25] = 0; // GAME
+        ef_crt[64..68].copy_from_slice(b"CHIP");
+        ef_crt[68..72].copy_from_slice(&(16u32 + 8192).to_be_bytes());
+        ef_crt[76..78].copy_from_slice(&0x8000u16.to_be_bytes());
+        ef_crt[78..80].copy_from_slice(&8192u16.to_be_bytes());
+        std::fs::write(dir.join("cart_ef.crt"), &ef_crt).unwrap();
+
+        // Minimal valid Amiga .adf (901,120 bytes) and .hdf (64 KiB RDSK)
+        std::fs::write(dir.join("boot.adf"), vec![0u8; 901_120]).unwrap();
+        let mut hdf = vec![0u8; 64 * 1024];
+        hdf[0..4].copy_from_slice(b"RDSK");
+        std::fs::write(dir.join("wb.hdf"), &hdf).unwrap();
+
+        let media_manager = ServerMediaManager::from_paths(Some(&dir), None, None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            media_manager,
+            ..Default::default()
+        });
+
+        // Bare system load with no media omits mountedSlotId
+        let (bare, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "c64" }),
+        ));
+        assert!(bare.ok);
+        assert!(bare.result.unwrap().get("mountedSlotId").is_none());
+
+        for (req_id, sys, path, expected_slot) in [
+            (2, "c64", "work.d64", 1u64),
+            (3, "c64", "prog.prg", 3u64),
+            (4, "c64", "cart_ef.crt", 4u64),
+            (5, "amiga", "boot.adf", 0u64),
+            (6, "amiga", "wb.hdf", 4u64),
+        ] {
+            let (resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                req_id,
+                ControlOp::LoadSystem,
+                serde_json::json!({ "system": sys, "path": path }),
+            ));
+            assert!(resp.ok, "load_system {sys} {path} failed: {:?}", resp.error);
+            let res = resp.result.unwrap();
+            assert_eq!(
+                res.get("mountedSlotId").and_then(|v| v.as_u64()),
+                Some(expected_slot),
+                "unexpected mountedSlotId for {sys}/{path}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "sys-amiga", feature = "sys-dos", feature = "sys-fmtowns"))]
+    #[test]
+    fn eject_media_clears_hdd_cow_save_paths_preventing_cross_hdd_overwrite() {
+        use crate::security::generate_token_128;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_session_eject_cow_{}_{}",
+            std::process::id(),
+            generate_token_128().unwrap()
+        ));
+        let roms = dir.join("roms");
+        let saves = dir.join("saves");
+        std::fs::create_dir_all(&roms).unwrap();
+        std::fs::create_dir_all(&saves).unwrap();
+
+        let mut hdf1 = vec![0u8; 64 * 1024];
+        hdf1[0..4].copy_from_slice(b"RDSK");
+        std::fs::write(roms.join("wb1.hdf"), &hdf1).unwrap();
+        let dos_hdd = vec![0u8; 64 * 1024];
+        std::fs::write(roms.join("dos_c.vhd"), &dos_hdd).unwrap();
+        let ft_hdd = vec![0u8; 64 * 1024];
+        std::fs::write(roms.join("towns.hd0"), &ft_hdd).unwrap();
+
+        let media_manager =
+            ServerMediaManager::from_paths(Some(&roms), Some(&saves), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            media_manager,
+            ..Default::default()
+        });
+
+        // 1. Amiga HDF0 (slot 4) eject clears `amiga_cow_save_path`
+        let (load_amiga, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "amiga",
+                "path": "wb1.hdf",
+                "savePath": "wb1.wcov",
+            }),
+        ));
+        assert!(load_amiga.ok, "Amiga load failed: {:?}", load_amiga.error);
+        assert!(session.amiga_cow_save_path.is_some());
+
+        // Eject slot 4 -> must clear amiga_cow_save_path
+        let (eject_amiga, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 4 }),
+        ));
+        assert!(eject_amiga.ok);
+        assert!(
+            session.amiga_cow_save_path.is_none(),
+            "eject_media(4) on Amiga must clear amiga_cow_save_path"
+        );
+
+        // Pre-seed sentinel content in wb1.wcov, drag-mount a second HDF, flush -> wb1.wcov untouched!
+        let wb1_wcov = saves.join("wb1.wcov");
+        std::fs::write(&wb1_wcov, b"WB1_SENTINEL").unwrap();
+        let mut hdf2 = vec![0u8; 64 * 1024];
+        hdf2[0..4].copy_from_slice(b"RDSK");
+        let (drag_amiga, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "slotId": 4,
+                "dataBase64": BASE64_STD.encode(&hdf2),
+            }),
+        ));
+        assert!(drag_amiga.ok, "Amiga drag failed: {:?}", drag_amiga.error);
+        session.flush_persistent();
+        assert_eq!(std::fs::read(&wb1_wcov).unwrap(), b"WB1_SENTINEL");
+
+        // 2. DOS HDD_C (slot 2) eject clears `dos_cow_save_path`
+        let (load_dos, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "dos",
+                "path": "dos_c.vhd",
+                "savePath": "dos_c.wcov",
+            }),
+        ));
+        assert!(load_dos.ok, "DOS load failed: {:?}", load_dos.error);
+        assert!(session.dos_cow_save_path.is_some());
+        let (eject_dos, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 2 }),
+        ));
+        assert!(eject_dos.ok);
+        assert!(
+            session.dos_cow_save_path.is_none(),
+            "eject_media(2) on DOS must clear dos_cow_save_path"
+        );
+
+        // 3. FM Towns HDD0 (slot 3) eject clears `fmtowns_cow_save_path`
+        let (load_ft, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "fmtowns",
+                "path": "towns.hd0",
+                "savePath": "towns.wcov",
+            }),
+        ));
+        assert!(load_ft.ok, "FM Towns load failed: {:?}", load_ft.error);
+        assert!(session.fmtowns_cow_save_path.is_some());
+        let (eject_ft, _) = session.handle_control_req(&ControlReqPayload::new(
+            7,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 3 }),
+        ));
+        assert!(eject_ft.ok);
+        assert!(
+            session.fmtowns_cow_save_path.is_none(),
+            "eject_media(3) on FM Towns must clear fmtowns_cow_save_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn debug_rpc_write_memory_writes_reads_and_validates_bounds_and_errors() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "c64" }),
+        ));
+        assert!(load_resp.ok);
+
+        // 1. Write via bytesBase64 into C64 RAM (region 0, offset 0x0400) and read back
+        let payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        let (w_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::DebugRpc,
+            serde_json::json!({
+                "method": "write_memory",
+                "regionId": 0,
+                "offset": 0x0400,
+                "bytesBase64": BASE64_STD.encode(payload),
+            }),
+        ));
+        assert!(w_resp.ok, "write_memory failed: {:?}", w_resp.error);
+        let wr = w_resp.result.unwrap();
+        assert_eq!(wr["regionId"], 0);
+        assert_eq!(wr["offset"], 0x0400);
+        assert_eq!(wr["written"], 4);
+        assert_eq!(wr["length"], 4);
+
+        let (r_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::DebugRpc,
+            serde_json::json!({
+                "method": "read_memory",
+                "regionId": 0,
+                "offset": 0x0400,
+                "length": 4,
+            }),
+        ));
+        assert!(r_resp.ok);
+        let read_bytes = BASE64_STD
+            .decode(r_resp.result.unwrap()["bytesBase64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(read_bytes, payload);
+
+        // 2. Write via `bytes` array fallback
+        let (w_arr, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::DebugRpc,
+            serde_json::json!({
+                "method": "write_memory",
+                "regionId": 0,
+                "offset": 0x0410,
+                "bytes": [0x12, 0x34, 0x56],
+            }),
+        ));
+        assert!(w_arr.ok, "write_memory array failed: {:?}", w_arr.error);
+        assert_eq!(w_arr.result.unwrap()["written"], 3);
+
+        // 3. Error cases: read-only region (CHARGEN = 7), unknown region (99), OOB offset,
+        //    missing payload, invalid base64, and oversized (>64 KiB) payload
+        for (req_id, params) in [
+            (
+                5,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 7,
+                    "offset": 0,
+                    "bytesBase64": BASE64_STD.encode([0xAA]),
+                }),
+            ),
+            (
+                6,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 99,
+                    "offset": 0,
+                    "bytesBase64": BASE64_STD.encode([0xAA]),
+                }),
+            ),
+            (
+                7,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 0,
+                    "offset": 0x2_0000,
+                    "bytesBase64": BASE64_STD.encode([0xAA]),
+                }),
+            ),
+            (
+                8,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 0,
+                    "offset": 0,
+                }),
+            ),
+            (
+                9,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 0,
+                    "offset": 0,
+                    "bytesBase64": "!!!not-base64!!!",
+                }),
+            ),
+            (
+                10,
+                serde_json::json!({
+                    "method": "write_memory",
+                    "regionId": 0,
+                    "offset": 0,
+                    "bytesBase64": BASE64_STD.encode(vec![0u8; 64 * 1024 + 1]),
+                }),
+            ),
+        ] {
+            let (err_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+                req_id,
+                ControlOp::DebugRpc,
+                params,
+            ));
+            assert!(
+                !err_resp.ok,
+                "expected error for write_memory test case #{req_id}, got {:?}",
+                err_resp.result
+            );
+        }
     }
 }

@@ -2379,6 +2379,15 @@ pub fn execute_test_suite(
                     c64_joy_swap: det.c64_joy_swap,
                     c64_mouse_1351: det.c64_mouse_1351,
                     c64_true_drive_1541: det.c64_true_drive_1541,
+                    c64_save_path: if system_id == SystemId::C64 {
+                        det.save
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| resolve_asset_entry(&asset_root, rel))
+                    } else {
+                        None
+                    },
                     amiga_chip_ram_kb: det.amiga_chip_ram_kb,
                     amiga_slow_ram_kb: det.amiga_slow_ram_kb,
                     amiga_fast_ram_mb: det.amiga_fast_ram_mb,
@@ -2656,6 +2665,15 @@ pub fn execute_test_suite(
             c64_joy_swap: case.c64_joy_swap,
             c64_mouse_1351: case.c64_mouse_1351,
             c64_true_drive_1541: case.c64_true_drive_1541,
+            c64_save_path: if system_id == SystemId::C64 {
+                case.save
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| resolve_asset_entry(&asset_root, rel))
+            } else {
+                None
+            },
             amiga_chip_ram_kb: case.amiga_chip_ram_kb,
             amiga_slow_ram_kb: case.amiga_slow_ram_kb,
             amiga_fast_ram_mb: case.amiga_fast_ram_mb,

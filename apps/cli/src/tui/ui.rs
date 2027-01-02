@@ -622,8 +622,16 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default().fg(Color::LightCyan),
         )
     } else if desc.id == SystemId::Atari {
-        let phos = if app.atari_phosphor_blend { "|Phos" } else { "" };
-        let art = if app.atari_artifact_colors { "|Art" } else { "" };
+        let phos = if app.atari_phosphor_blend {
+            "|Phos"
+        } else {
+            ""
+        };
+        let art = if app.atari_artifact_colors {
+            "|Art"
+        } else {
+            ""
+        };
         let bw = if app.atari_bw_mode { "|B&W" } else { "" };
         Span::styled(
             format!(

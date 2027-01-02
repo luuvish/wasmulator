@@ -134,11 +134,16 @@ fn read_cpu_memory_for_cpu(
 ) -> usize {
     let regions = inspector.memory_regions();
     // Commodore 64 Dual-CPU (MOS 6510 = cpu 0, 1541 6502 = cpu 1) address routing.
-    if regions
-        .iter()
-        .any(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
-    {
+    if regions.iter().any(|r| {
+        r.name.eq_ignore_ascii_case("drive1541_bus") || r.name.eq_ignore_ascii_case("drive1541_ram")
+    }) {
         if cpu_id == 1 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("drive1541_bus"))
+            {
+                return inspector.read_memory(r.id, addr & 0xFFFF, out);
+            }
             if let Some(r) = regions
                 .iter()
                 .find(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
@@ -147,6 +152,7 @@ fn read_cpu_memory_for_cpu(
                     return inspector.read_memory(r.id, addr, out);
                 }
             }
+            return 0;
         }
         if let Some(r) = regions
             .iter()
@@ -378,11 +384,16 @@ fn write_cpu_memory_for_cpu(
 ) -> usize {
     let regions = inspector.memory_regions();
     // Commodore 64 Dual-CPU (MOS 6510 = cpu 0, 1541 6502 = cpu 1) write routing.
-    if regions
-        .iter()
-        .any(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
-    {
+    if regions.iter().any(|r| {
+        r.name.eq_ignore_ascii_case("drive1541_bus") || r.name.eq_ignore_ascii_case("drive1541_ram")
+    }) {
         if cpu_id == 1 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("drive1541_bus"))
+            {
+                return inspector.write_memory(r.id, addr & 0xFFFF, data);
+            }
             if let Some(r) = regions
                 .iter()
                 .find(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
@@ -3073,44 +3084,14 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
-    if let Some(mc0) = args.mc0.as_ref() {
-        if extra_media_slots.iter().any(|&(s, _)| s == 1) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
-                mc0.display()
-            )));
-        }
-        extra_media_slots.push((1, mc0.clone()));
-    }
-    if let Some(mc1) = args.mc1.as_ref() {
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
-                mc1.display()
-            )));
-        }
-        extra_media_slots.push((2, mc1.clone()));
-    }
-    if let Some(hdd) = args.hdd.as_ref() {
-        let hdd_slot = match system {
-            SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
-            SystemId::FmTowns => 3,
-            SystemId::Amiga => 4,
-            _ => {
-                return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
-                    hdd.display()
-                )));
-            }
-        };
-        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((hdd_slot, hdd.clone()));
-    }
+    crate::cli::append_optional_device_media_slots(
+        system,
+        media_path.as_deref(),
+        &mut extra_media_slots,
+        args.mc0.as_ref(),
+        args.mc1.as_ref(),
+        args.hdd.as_ref(),
+    )?;
     let config = MachineLaunchConfig {
         system,
         media_path,
@@ -3294,6 +3275,11 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.c64_true_drive_1541,
             args.no_c64_true_drive_1541,
         ),
+        c64_save_path: if system == SystemId::C64 {
+            args.save.clone()
+        } else {
+            None
+        },
         amiga_chip_ram_kb: args.amiga_chip_ram_kb,
         amiga_slow_ram_kb: args.amiga_slow_ram_kb,
         amiga_fast_ram_mb: args.amiga_fast_ram_mb,
@@ -5323,6 +5309,102 @@ mod tests {
         run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("MOS 6510 (C64)"));
+
+        // WH-04: Switch to 1541 CPU #1 (thread 2) and verify full DRIVE1541_BUS routing
+        // ($0000..$07FF RAM, $1800 VIA1, $1C00 VIA2, $C000..$FFFF 1541 ROM) + CPU #1 breakpoints.
+        // Seed distinct bytes in main C64 RAM at $1802 / $1C02 so any fallback to CPU_BUS fails!
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "M1802,1:11").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "M1c02,1:22").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+
+        // Select 1541 CPU #1 (thread 2)
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+
+        // Write & read 1541 VIA1 DDRB ($1802) and VIA2 DDRB ($1C02)
+        assert_eq!(
+            session.handle_command(&mut machine, "M1802,1:5a").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m1802,1").unwrap(),
+            RspAction::Reply(String::from("5a"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "M1c02,1:a5").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m1c02,1").unwrap(),
+            RspAction::Reply(String::from("a5"))
+        );
+
+        // Confirm main C64 RAM at $1802 / $1C02 was NOT modified by CPU #1 VIA writes
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg1").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m1802,1").unwrap(),
+            RspAction::Reply(String::from("11"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m1c02,1").unwrap(),
+            RspAction::Reply(String::from("22"))
+        );
+
+        // Verify 1541 ROM ($FFFC..$FFFF reset/IRQ vectors) reads 1541 ROM, NOT C64 Kernal ROM
+        assert_eq!(
+            session.handle_command(&mut machine, "Hg2").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        let expected_1541_vecs = bytes_to_hex_lower(&[
+            machine.bus().drive1541.peek_bus(0xFFFC),
+            machine.bus().drive1541.peek_bus(0xFFFD),
+            machine.bus().drive1541.peek_bus(0xFFFE),
+            machine.bus().drive1541.peek_bus(0xFFFF),
+        ]);
+        assert_eq!(
+            session.handle_command(&mut machine, "mfffc,4").unwrap(),
+            RspAction::Reply(expected_1541_vecs)
+        );
+
+        // Place a tiny 1541 6502 loop in 1541 RAM ($0300: NOP; NOP; JMP $0300), set PC=$0300,
+        // set execute breakpoint on CPU #1 at $0301, and verify `c` stops on S05 with 1541 PC=$0301!
+        let mut wire_in = Vec::new();
+        for pkt in [
+            "Hg2",
+            "M0300,5:eaea4c0003", // $0300: NOP; $0301: NOP; $0302: JMP $0300
+            "P5=0003",            // CPU #1 PC = $0300 (16-bit LE)
+            "Z0,0301,1",          // Breakpoint on CPU #1 at $0301
+            "c",                  // Continue until CPU #1 hits $0301
+            "p5",                 // Read CPU #1 PC back
+            "D",                  // Detach
+        ] {
+            wire_in.extend_from_slice(&frame_rsp_packet(pkt.as_bytes()));
+        }
+        let mut wire_out = Vec::new();
+        serve_gdb_io(&mut machine, &mut Cursor::new(wire_in), &mut wire_out).unwrap();
+        let out_str = String::from_utf8_lossy(&wire_out);
+        assert!(
+            out_str.contains("$S05#"),
+            "expected S05 breakpoint stop on C64 1541 CPU #1, got: {out_str}"
+        );
+        assert!(
+            out_str.contains("$0103#"),
+            "expected 1541 CPU #1 PC=$0301 (LE 0103) at breakpoint, got: {out_str}"
+        );
     }
 
     #[cfg(feature = "sys-amiga")]
@@ -5370,6 +5452,77 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("MC68000/MC68020 (Amiga)"));
         assert!(text.contains("D0=0xCAFEBABE"));
+
+        // WH-04: Verify Amiga GDB `step` & `continue` advance scanlines (`beam_vpos`) and reach
+        // VBlank (`VERTB` IRQ / frame completion) instead of hanging on line 0.
+        let mut a500 =
+            wasmulator_amiga::AmigaMachine::for_model(wasmulator_amiga::AmigaModel::Amiga500);
+        let mut a500_session = GdbSession::new();
+        // Step once to let HLE Kickstart COLD_BOOT clear CIAA OVL, exposing Chip RAM at $000000.
+        assert_eq!(
+            a500_session.handle_command(&mut a500, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+
+        // Program at $002000:
+        //   $002000: 33FC 0020 00DF F09C   MOVE.W #$0020, $00DFF09C  ; clear VERTB in INTREQ
+        //   $002008: 0839 0005 00DF F01F   BTST   #5, $00DFF01F      ; poll VERTB (bit 5 of INTREQR low byte)
+        //   $002010: 67F6                  BEQ.S  $002008            ; spin until VBlank sets VERTB!
+        //   $002012: 4E71                  NOP                       ; breakpoint target after VBlank!
+        //   $002014: 60FE                  BRA.S  $002014
+        let prog_hex = "33fc002000dff09c0839000500dff01f67f64e7160fe";
+        let frame_before = a500.bus().frame_counter_rtc;
+        let line_before = a500.bus().beam_vpos;
+
+        // First verify repeated GDB `s` single-steps advance beam_vpos across scanlines.
+        assert_eq!(
+            a500_session
+                .handle_command(&mut a500, &format!("M002000,16:{prog_hex}"))
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            a500_session
+                .handle_command(&mut a500, "P11=00002000")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        // Step enough instructions to cross multiple 227-CCK scanlines (~1500 CPU cycles)
+        for _ in 0..80 {
+            assert_eq!(
+                a500_session.handle_command(&mut a500, "s").unwrap(),
+                RspAction::Reply(String::from("S05"))
+            );
+        }
+        assert!(
+            a500.bus().beam_vpos > line_before || a500.bus().frame_counter_rtc > frame_before,
+            "Amiga GDB single-step must advance scanlines (before={line_before}, after={}, frame={})",
+            a500.bus().beam_vpos,
+            a500.bus().frame_counter_rtc
+        );
+
+        // Now set execute breakpoint at $002012 (post-VBlank NOP) and GDB `c` (continue):
+        // must reach VBlank, set VERTB, exit spin loop, and hit breakpoint with S05!
+        let mut wire_in = Vec::new();
+        for pkt in ["Z0,002012,2", "c", "p11", "D"] {
+            wire_in.extend_from_slice(&frame_rsp_packet(pkt.as_bytes()));
+        }
+        let mut wire_out = Vec::new();
+        serve_gdb_io(&mut a500, &mut Cursor::new(wire_in), &mut wire_out).unwrap();
+        let out_str = String::from_utf8_lossy(&wire_out);
+        assert!(
+            out_str.contains("$S05#"),
+            "expected Amiga GDB continue to reach VBlank and hit post-VBlank breakpoint, got: {out_str}"
+        );
+        assert!(
+            out_str.contains("$00002012#"),
+            "expected Amiga PC=0x00002012 after VBlank breakpoint, got: {out_str}"
+        );
+        assert!(
+            a500.bus().frame_counter_rtc > frame_before,
+            "expected Amiga frame counter to advance across VBlank (before={frame_before}, after={})",
+            a500.bus().frame_counter_rtc
+        );
     }
 
     #[cfg(feature = "sys-coleco")]

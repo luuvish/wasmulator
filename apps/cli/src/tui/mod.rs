@@ -84,46 +84,14 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         args.floppy_b.as_ref(),
         args.cassette.as_ref(),
     )?;
-    if let Some(mc0) = args.mc0.as_ref() {
-        if extra_media_slots.iter().any(|&(s, _)| s == 1) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
-                mc0.display()
-            )));
-        }
-        extra_media_slots.push((1, mc0.clone()));
-    }
-    if let Some(mc1) = args.mc1.as_ref() {
-        if extra_media_slots.iter().any(|&(s, _)| s == 2) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
-                mc1.display()
-            )));
-        }
-        extra_media_slots.push((2, mc1.clone()));
-    }
-    if let Some(hdd) = args.hdd.as_ref() {
-        let hdd_slot = match system {
-            wasmulator_core_api::SystemId::X68k
-            | wasmulator_core_api::SystemId::Pc98
-            | wasmulator_core_api::SystemId::Dos => 2,
-            wasmulator_core_api::SystemId::FmTowns => 3,
-            wasmulator_core_api::SystemId::Amiga => 4,
-            _ => {
-                return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
-                    hdd.display()
-                )));
-            }
-        };
-        if extra_media_slots.iter().any(|&(s, _)| s == hdd_slot) {
-            return Err(CliError::InvalidArgument(format!(
-                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
-                hdd.display()
-            )));
-        }
-        extra_media_slots.push((hdd_slot, hdd.clone()));
-    }
+    crate::cli::append_optional_device_media_slots(
+        system,
+        media_path.as_deref(),
+        &mut extra_media_slots,
+        args.mc0.as_ref(),
+        args.mc1.as_ref(),
+        args.hdd.as_ref(),
+    )?;
     let config = MachineLaunchConfig {
         system,
         media_path,
@@ -331,6 +299,11 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             args.c64_true_drive_1541,
             args.no_c64_true_drive_1541,
         ),
+        c64_save_path: if system == wasmulator_core_api::SystemId::C64 {
+            args.save.clone()
+        } else {
+            None
+        },
         amiga_chip_ram_kb: args.amiga_chip_ram_kb,
         amiga_slow_ram_kb: args.amiga_slow_ram_kb,
         amiga_fast_ram_mb: args.amiga_fast_ram_mb,

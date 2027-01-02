@@ -855,7 +855,11 @@ pub struct RunArgs {
     pub coleco_overscan_border: Option<bool>,
 
     /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
-    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "coleco_overscan_border"
+    )]
     pub no_coleco_overscan_border: bool,
 
     /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
@@ -883,7 +887,11 @@ pub struct RunArgs {
     pub atari_artifact_colors: Option<bool>,
 
     /// Disable Atari 7800 NTSC artifact color blending.
-    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "atari_artifact_colors"
+    )]
     pub no_atari_artifact_colors: bool,
 
     /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
@@ -915,7 +923,11 @@ pub struct RunArgs {
     pub lynx_auto_rotate_controls: Option<bool>,
 
     /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_auto_rotate_controls"
+    )]
     pub no_lynx_auto_rotate_controls: bool,
 
     /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
@@ -923,7 +935,11 @@ pub struct RunArgs {
     pub lynx_lcd_color_correction: Option<bool>,
 
     /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_lcd_color_correction"
+    )]
     pub no_lynx_lcd_color_correction: bool,
 
     /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
@@ -1776,7 +1792,11 @@ pub struct BenchArgs {
     pub coleco_overscan_border: Option<bool>,
 
     /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
-    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "coleco_overscan_border"
+    )]
     pub no_coleco_overscan_border: bool,
 
     /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
@@ -1804,7 +1824,11 @@ pub struct BenchArgs {
     pub atari_artifact_colors: Option<bool>,
 
     /// Disable Atari 7800 NTSC artifact color blending.
-    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "atari_artifact_colors"
+    )]
     pub no_atari_artifact_colors: bool,
 
     /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
@@ -1836,7 +1860,11 @@ pub struct BenchArgs {
     pub lynx_auto_rotate_controls: Option<bool>,
 
     /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_auto_rotate_controls"
+    )]
     pub no_lynx_auto_rotate_controls: bool,
 
     /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
@@ -1844,7 +1872,11 @@ pub struct BenchArgs {
     pub lynx_lcd_color_correction: Option<bool>,
 
     /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_lcd_color_correction"
+    )]
     pub no_lynx_lcd_color_correction: bool,
 
     /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
@@ -2930,7 +2962,11 @@ pub struct DebugArgs {
     pub coleco_overscan_border: Option<bool>,
 
     /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
-    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "coleco_overscan_border"
+    )]
     pub no_coleco_overscan_border: bool,
 
     /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
@@ -2958,7 +2994,11 @@ pub struct DebugArgs {
     pub atari_artifact_colors: Option<bool>,
 
     /// Disable Atari 7800 NTSC artifact color blending.
-    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "atari_artifact_colors"
+    )]
     pub no_atari_artifact_colors: bool,
 
     /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
@@ -2990,7 +3030,11 @@ pub struct DebugArgs {
     pub lynx_auto_rotate_controls: Option<bool>,
 
     /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_auto_rotate_controls"
+    )]
     pub no_lynx_auto_rotate_controls: bool,
 
     /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
@@ -2998,7 +3042,11 @@ pub struct DebugArgs {
     pub lynx_lcd_color_correction: Option<bool>,
 
     /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_lcd_color_correction"
+    )]
     pub no_lynx_lcd_color_correction: bool,
 
     /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
@@ -3816,7 +3864,11 @@ pub struct TuiArgs {
     pub coleco_overscan_border: Option<bool>,
 
     /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
-    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "coleco_overscan_border"
+    )]
     pub no_coleco_overscan_border: bool,
 
     /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
@@ -3844,7 +3896,11 @@ pub struct TuiArgs {
     pub atari_artifact_colors: Option<bool>,
 
     /// Disable Atari 7800 NTSC artifact color blending.
-    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "atari_artifact_colors"
+    )]
     pub no_atari_artifact_colors: bool,
 
     /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
@@ -3876,7 +3932,11 @@ pub struct TuiArgs {
     pub lynx_auto_rotate_controls: Option<bool>,
 
     /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_auto_rotate_controls"
+    )]
     pub no_lynx_auto_rotate_controls: bool,
 
     /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
@@ -3884,7 +3944,11 @@ pub struct TuiArgs {
     pub lynx_lcd_color_correction: Option<bool>,
 
     /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
-    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "lynx_lcd_color_correction"
+    )]
     pub no_lynx_lcd_color_correction: bool,
 
     /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
@@ -4422,41 +4486,6 @@ fn filename_hints_fmtowns(path: &Path) -> bool {
         })
 }
 
-/// Probes an existing `.hdf` file's header (blocks `0..16`, up to 8 KiB) to disambiguate
-/// Commodore Amiga HDD images (`RDSK`, `DOS\0..7`, `SFS\0`, `PFS\1`, `PFS\3`, `PDS\3`) from
-/// Sharp X68000 SASI/SCSI images (`X68SCSI1` & headerless `.hdf` -> `X68k` non-regression).
-fn probe_hdf_is_amiga(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; 16 * 512];
-    let Ok(n) = f.read(&mut buf) else {
-        return false;
-    };
-    if n >= 8 && &buf[0..8] == b"X68SCSI1" {
-        return false;
-    }
-    if n >= 4
-        && ((&buf[0..3] == b"DOS" && buf[3] <= 7)
-            || &buf[0..4] == b"SFS\0"
-            || (&buf[0..3] == b"PFS" && (buf[3] == 1 || buf[3] == 3))
-            || &buf[0..4] == b"PDS\x03")
-    {
-        return true;
-    }
-    for blk in 0..16usize {
-        let off = blk * 512;
-        if off + 4 > n {
-            break;
-        }
-        if &buf[off..off + 4] == b"RDSK" {
-            return true;
-        }
-    }
-    false
-}
-
 /// Probes an existing `.bin` image for Atari 7800 `.a78` (`ATARI7800`), Atari Lynx `.lnx` (`LYNX`)
 /// or BLL `.o` (`\x80\x08....BS93`), or ColecoVision (`$AA55`/`$55AA`) header signatures.
 fn probe_bin_phase21_system(path: &Path) -> Option<SystemId> {
@@ -4585,7 +4614,7 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     {
         Some(SystemId::Sms)
     } else if ext.eq_ignore_ascii_case("hdf") {
-        if probe_hdf_is_amiga(path) {
+        if wasmulator_native_engine::probe_hdf_is_amiga(path) {
             Some(SystemId::Amiga)
         } else {
             Some(SystemId::X68k)
@@ -4958,8 +4987,9 @@ pub fn collect_extra_media_slots_for_system(
 /// Resolved primary media path plus explicit `(slot_id, path)` bindings.
 pub type ResolvedMediaSlots = (Option<PathBuf>, Vec<(u8, PathBuf)>);
 
-/// Resolves `--media` (bare path and `<slot>=<path>`), `--save`, and MSX slot flags into
-/// `(primary_media_path, extra_media_slots)`.
+/// Resolves `--media` (bare path and `<slot>=<path>`), `--save`, and slot flags into
+/// `(primary_media_path, extra_media_slots)`, resolving primary media's slot first and rejecting
+/// any duplicate-slot collision across primary and extra slots.
 pub fn collect_all_media_slots(
     system: SystemId,
     media_specs: &[String],
@@ -4971,11 +5001,17 @@ pub fn collect_all_media_slots(
 ) -> Result<ResolvedMediaSlots, CliError> {
     let mut primary: Option<PathBuf> = None;
     let mut extra: Vec<(u8, PathBuf)> = Vec::new();
+    let slot_in_use = |primary: &Option<PathBuf>, extra: &[(u8, PathBuf)], slot_id: u8| -> bool {
+        let primary_slot = primary
+            .as_ref()
+            .map(|p| wasmulator_native_engine::resolve_media_slot_for_path(system, p));
+        primary_slot == Some(slot_id) || extra.iter().any(|&(s, _)| s == slot_id)
+    };
 
     for spec in media_specs {
         let (explicit_slot, path) = split_media_slot_spec(spec);
         if let Some(slot_id) = explicit_slot {
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -4983,6 +5019,13 @@ pub fn collect_all_media_slots(
             }
             extra.push((slot_id, path));
         } else if primary.is_none() {
+            let p_slot = wasmulator_native_engine::resolve_media_slot_for_path(system, &path);
+            if extra.iter().any(|&(s, _)| s == p_slot) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {p_slot} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
             primary = Some(path);
         } else if system == SystemId::Snes
             && path
@@ -5459,7 +5502,7 @@ pub fn collect_all_media_slots(
             } else {
                 resolved
             };
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5481,7 +5524,7 @@ pub fn collect_all_media_slots(
             } else {
                 resolved
             };
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5493,7 +5536,7 @@ pub fn collect_all_media_slots(
         {
             let slot_id =
                 wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Mcd, &path);
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5503,10 +5546,7 @@ pub fn collect_all_media_slots(
         } else if system == SystemId::C64 {
             let slot_id =
                 wasmulator_native_engine::resolve_media_slot_for_path(SystemId::C64, &path);
-            let primary_slot = primary
-                .as_ref()
-                .map(|p| wasmulator_native_engine::resolve_media_slot_for_path(SystemId::C64, p));
-            if primary_slot == Some(slot_id) || extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5537,7 +5577,7 @@ pub fn collect_all_media_slots(
             } else {
                 resolved
             };
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5552,7 +5592,7 @@ pub fn collect_all_media_slots(
                     path.display()
                 )));
             }
-            if extra.iter().any(|&(s, _)| s == slot_id) {
+            if slot_in_use(&primary, &extra, slot_id) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {slot_id} specified multiple times (conflict with '{}')",
                     path.display()
@@ -5568,16 +5608,15 @@ pub fn collect_all_media_slots(
     }
 
     if let Some(save_path) = save {
-        // On Sharp X68000 / X68030, IBM PC / MS-DOS, Fujitsu FM Towns, and Commodore Amiga,
-        // `--save` carries the CoW HDD `WCOV` overlay / SRAM / CMOS path via
-        // `MachineLaunchConfig.*_save_path`.
+        // On Sharp X68000 / X68030, IBM PC / MS-DOS, Fujitsu FM Towns, Commodore 64, and
+        // Commodore Amiga, `--save` carries the growable/CoW overlay, EasyFlash, SRAM, or CMOS
+        // path via `MachineLaunchConfig.*_save_path` so it never collides with primary media slots
+        // or fails with ENOENT on newly created save files.
         if !matches!(
             system,
-            SystemId::X68k | SystemId::Dos | SystemId::FmTowns | SystemId::Amiga
+            SystemId::X68k | SystemId::Dos | SystemId::FmTowns | SystemId::C64 | SystemId::Amiga
         ) {
-            let save_slot = if system == SystemId::C64 {
-                4
-            } else if system == SystemId::Pce
+            let save_slot = if system == SystemId::Pce
                 || (system == SystemId::NeoGeo
                     && wasmulator_native_engine::resolve_media_slot_for_path(
                         SystemId::NeoGeo,
@@ -5598,7 +5637,7 @@ pub fn collect_all_media_slots(
             } else {
                 1
             };
-            if extra.iter().any(|&(s, _)| s == save_slot) {
+            if slot_in_use(&primary, &extra, save_slot) {
                 return Err(CliError::InvalidArgument(format!(
                     "media slot {save_slot} specified multiple times (conflict with --save '{}')",
                     save_path.display()
@@ -5611,7 +5650,7 @@ pub fn collect_all_media_slots(
     for (slot_id, path) in
         collect_extra_media_slots_for_system(system, cart_b, floppy_a, floppy_b, cassette)?
     {
-        if extra.iter().any(|&(s, _)| s == slot_id) {
+        if slot_in_use(&primary, &extra, slot_id) {
             return Err(CliError::InvalidArgument(format!(
                 "media slot {slot_id} specified multiple times (conflict with '{}')",
                 path.display()
@@ -5621,6 +5660,64 @@ pub fn collect_all_media_slots(
     }
 
     Ok((primary, extra))
+}
+
+/// Appends optional `--mc0`, `--mc1`, and `--hdd` device slots after resolving primary media's
+/// slot so collisions with either `primary` or existing `extra` slots are rejected uniformly
+/// across `run`, `bench`, `tui`, and `debug`.
+pub fn append_optional_device_media_slots(
+    system: SystemId,
+    primary: Option<&Path>,
+    extra: &mut Vec<(u8, PathBuf)>,
+    mc0: Option<&PathBuf>,
+    mc1: Option<&PathBuf>,
+    hdd: Option<&PathBuf>,
+) -> Result<(), CliError> {
+    let primary_slot =
+        primary.map(|p| wasmulator_native_engine::resolve_media_slot_for_path(system, p));
+    let slot_in_use = |extra: &[(u8, PathBuf)], slot_id: u8| -> bool {
+        primary_slot == Some(slot_id) || extra.iter().any(|&(s, _)| s == slot_id)
+    };
+
+    if let Some(mc0) = mc0 {
+        if slot_in_use(extra, 1) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 1 specified multiple times (conflict with --mc0 '{}')",
+                mc0.display()
+            )));
+        }
+        extra.push((1, mc0.clone()));
+    }
+    if let Some(mc1) = mc1 {
+        if slot_in_use(extra, 2) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot 2 specified multiple times (conflict with --mc1 '{}')",
+                mc1.display()
+            )));
+        }
+        extra.push((2, mc1.clone()));
+    }
+    if let Some(hdd) = hdd {
+        let hdd_slot = match system {
+            SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
+            SystemId::FmTowns => 3,
+            SystemId::Amiga => 4,
+            _ => {
+                return Err(CliError::InvalidArgument(format!(
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
+                    hdd.display()
+                )));
+            }
+        };
+        if slot_in_use(extra, hdd_slot) {
+            return Err(CliError::InvalidArgument(format!(
+                "media slot {hdd_slot} specified multiple times (conflict with --hdd '{}')",
+                hdd.display()
+            )));
+        }
+        extra.push((hdd_slot, hdd.clone()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8791,6 +8888,124 @@ mod tests {
             vec![(1, PathBuf::from("df1.adf")), (4, PathBuf::from("wb.hdf")),]
         );
 
+        // WH-06: Primary-slot duplicate collisions must be rejected across --media/--hdd/--floppy-a
+        assert!(
+            collect_all_media_slots(
+                SystemId::Amiga,
+                &[String::from("wb1.hdf"), String::from("wb2.hdf")],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "duplicate Amiga --media wb1.hdf --media wb2.hdf must error"
+        );
+        let (wb_primary, mut wb_extra) = collect_all_media_slots(
+            SystemId::Amiga,
+            &[String::from("wb1.hdf")],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            append_optional_device_media_slots(
+                SystemId::Amiga,
+                wb_primary.as_deref(),
+                &mut wb_extra,
+                None,
+                None,
+                Some(&PathBuf::from("wb2.hdf")),
+            )
+            .is_err(),
+            "--media wb1.hdf --hdd wb2.hdf must error on Amiga slot 4"
+        );
+        assert!(
+            collect_all_media_slots(
+                SystemId::Amiga,
+                &[String::from("a.adf")],
+                None,
+                None,
+                Some(&PathBuf::from("b.adf")),
+                None,
+                None,
+            )
+            .is_err(),
+            "--media a.adf --floppy-a b.adf must error on Amiga slot 0"
+        );
+        assert!(
+            collect_all_media_slots(
+                SystemId::C64,
+                &[String::from("a.d64")],
+                None,
+                None,
+                Some(&PathBuf::from("b.d64")),
+                None,
+                None,
+            )
+            .is_err(),
+            "--media a.d64 --floppy-a b.d64 must error on C64 slot 1"
+        );
+        assert!(
+            collect_all_media_slots(
+                SystemId::Amiga,
+                &[String::from("4=wb1.hdf"), String::from("wb2.hdf")],
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "explicit slot 4 + primary wb2.hdf must error"
+        );
+
+        // WH-06: C64 --save does NOT collide with primary EasyFlash .crt (slot 4)
+        let (ef_primary, ef_extra) = collect_all_media_slots(
+            SystemId::C64,
+            &[String::from("easyflash.crt")],
+            Some(&PathBuf::from("new_progress.ef")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ef_primary, Some(PathBuf::from("easyflash.crt")));
+        assert!(
+            ef_extra.is_empty(),
+            "C64 --save must be carried via c64_save_path instead of colliding with slot 4"
+        );
+
+        // Non-colliding combos still succeed
+        let (ok_p, mut ok_e) = collect_all_media_slots(
+            SystemId::Amiga,
+            &[String::from("a.adf")],
+            None,
+            None,
+            None,
+            Some(&PathBuf::from("b.adf")),
+            None,
+        )
+        .unwrap();
+        append_optional_device_media_slots(
+            SystemId::Amiga,
+            ok_p.as_deref(),
+            &mut ok_e,
+            None,
+            None,
+            Some(&PathBuf::from("wb.hdf")),
+        )
+        .unwrap();
+        assert_eq!(
+            ok_e,
+            vec![(1, PathBuf::from("b.adf")), (4, PathBuf::from("wb.hdf"))]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8835,7 +9050,10 @@ mod tests {
         let Command::Run(run_c) = cli_coleco.command else {
             panic!("expected Run");
         };
-        assert_eq!(resolve_bool_override(run_c.coleco_sgm, run_c.no_coleco_sgm), Some(true));
+        assert_eq!(
+            resolve_bool_override(run_c.coleco_sgm, run_c.no_coleco_sgm),
+            Some(true)
+        );
         assert_eq!(
             resolve_bool_override(run_c.coleco_sprite_limit, run_c.no_coleco_sprite_limit),
             Some(false)
@@ -8889,7 +9107,10 @@ mod tests {
         };
         assert_eq!(run_a.atari_model.as_deref(), Some("atari7800"));
         assert_eq!(run_a.atari_pokey.as_deref(), Some("0450"));
-        assert_eq!(resolve_bool_override(run_a.atari_hsc, run_a.no_atari_hsc), Some(false));
+        assert_eq!(
+            resolve_bool_override(run_a.atari_hsc, run_a.no_atari_hsc),
+            Some(false)
+        );
         let (a_prim, a_extra) = collect_all_media_slots(
             SystemId::Atari,
             &run_a.media,
