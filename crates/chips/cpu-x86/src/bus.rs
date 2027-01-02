@@ -152,6 +152,29 @@ pub trait X86Bus {
         false
     }
 
+    /// Clean-room HLE protected-mode software interrupt hook invoked on protected-mode
+    /// (non-V86) `INT imm8` instructions before architectural IDT dispatch (e.g., for
+    /// MS-DOS DPMI `INT 31h`, 32-bit DOS-extender `INT 21h`, or FM Towns 32-bit Towns OS
+    /// / Towns BIOS services).
+    ///
+    /// Returning `true` indicates the bus handled the call completely; returning `false`
+    /// (default) falls through to normal protected-mode IDT vectoring.
+    #[inline]
+    fn on_pm_int(&mut self, _vector: u8, _cpu: &mut X86State) -> bool {
+        false
+    }
+
+    /// Clean-room HLE protected-mode sentinel trap hook invoked when executing `0xC4 0xC4`
+    /// (illegal register-operand `LES`) in protected mode (non-V86), before raising `#UD`.
+    ///
+    /// Enables protected-mode HLE stubs (e.g., DPMI raw mode-switch/callback stubs, VBE 2.0
+    /// protected-mode banking entry points, or FM Towns `$FFFC0000+` ROM traps) without
+    /// conflicting with real-mode `on_bios_trap` handlers.
+    #[inline]
+    fn on_pm_trap(&mut self, _cs: u16, _eip: u32, _cpu: &mut X86State) -> bool {
+        false
+    }
+
     /// Optional hint allowing the bus to request early exit from [`crate::BlockExecutor::execute_block`].
     #[inline]
     fn should_yield(&self) -> bool {

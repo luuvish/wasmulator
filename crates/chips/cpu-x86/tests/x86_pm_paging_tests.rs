@@ -807,3 +807,239 @@ fn test_80386_pushad_and_rep_movsb_page_fault_restart_and_386_ext() {
     );
     assert!(cpu.state.read_mem8(&mut bus, seg::FS, 0x0101).is_ok());
 }
+
+#[test]
+fn test_80386_dos_fmtowns_ac_detect_pm_hle_hooks_v86_int3_and_unreal_mode() {
+    // 1. Canonical Intel 386 vs 486 detection via EFLAGS.AC (bit 18 = 0x0004_0000):
+    //    On CpuModel::I80386, AC must remain hardwired to 0 across POPFD/PUSHFD!
+    {
+        let mut bus = PmBus::new(0x20000);
+        #[rustfmt::skip]
+        let code: &[u8] = &[
+            0x66, 0x9C,                         // PUSHFD
+            0x66, 0x58,                         // POP EAX
+            0x66, 0x89, 0xC1,                   // MOV ECX, EAX
+            0x66, 0x35, 0x00, 0x00, 0x04, 0x00, // XOR EAX, 0x0004_0000
+            0x66, 0x50,                         // PUSH EAX
+            0x66, 0x9D,                         // POPFD
+            0x66, 0x9C,                         // PUSHFD
+            0x66, 0x58,                         // POP EAX
+            0x66, 0x31, 0xC8,                   // XOR EAX, ECX
+            0xF4,                               // HLT
+        ];
+        bus.load(0x1000, code);
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        for s in 0..4 {
+            cpu.state.segs[s] = SegmentReg::new_real(0);
+        }
+        cpu.state.eip = 0x1000;
+        cpu.state.set_reg16(reg::SP, 0x2000);
+        for _ in 0..20 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert_eq!(
+            cpu.state.reg32(reg::EAX) & eflags::AC,
+            0,
+            "80386DX must keep EFLAGS.AC hardwired to 0 for 386 vs 486 detection"
+        );
+    }
+
+    // 2. Protected-mode HLE hooks (`on_pm_int` for DPMI `INT 31h` / Towns OS `INT 21h`
+    //    and `on_pm_trap` for `0xC4 0xC4` protected-mode ROM stubs) + fallthrough to IDT/#UD!
+    {
+        struct PmHleBus {
+            ram: Vec<u8>,
+            pm_ints: Vec<(u8, u16)>,
+            pm_traps: Vec<(u16, u32)>,
+        }
+        impl X86Bus for PmHleBus {
+            fn read8(&mut self, phys_addr: u32) -> u8 {
+                self.ram.get(phys_addr as usize).copied().unwrap_or(0xFF)
+            }
+            fn write8(&mut self, phys_addr: u32, val: u8) {
+                if let Some(slot) = self.ram.get_mut(phys_addr as usize) {
+                    *slot = val;
+                }
+            }
+            fn peek8(&self, phys_addr: u32) -> u8 {
+                self.ram.get(phys_addr as usize).copied().unwrap_or(0xFF)
+            }
+            fn on_pm_int(&mut self, vector: u8, cpu: &mut wasmulator_cpu_x86::X86State) -> bool {
+                if vector == 0x31 {
+                    self.pm_ints.push((vector, cpu.reg16(reg::AX)));
+                    cpu.set_reg32(reg::EAX, 0x0000_0090); // DPMI 0.90!
+                    cpu.set_flag(eflags::CF, false);
+                    return true;
+                }
+                false
+            }
+            fn on_pm_trap(
+                &mut self,
+                cs: u16,
+                eip: u32,
+                cpu: &mut wasmulator_cpu_x86::X86State,
+            ) -> bool {
+                if cs == 0x0008 && eip == 0x2009 {
+                    self.pm_traps.push((cs, eip));
+                    cpu.set_reg32(reg::EBX, 0x544F_574E); // "TOWN"
+                    return true;
+                }
+                false
+            }
+        }
+
+        let mut bus = PmHleBus {
+            ram: vec![0u8; 0x40000],
+            pm_ints: Vec::new(),
+            pm_traps: Vec::new(),
+        };
+        let put64 = |ram: &mut [u8], addr: usize, v: u64| {
+            ram[addr..addr + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        put64(&mut bus.ram, 0x1008, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0));
+        put64(&mut bus.ram, 0x1010, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0));
+        put64(
+            &mut bus.ram,
+            0x1800 + 0x21 * 8,
+            make_gate_desc(0x0008, 0x6000, 0, 0xEE),
+        );
+        put64(
+            &mut bus.ram,
+            0x1800 + 6 * 8,
+            make_gate_desc(0x0008, 0x6100, 0, 0x8E),
+        );
+        bus.ram[0x6000..0x6006].copy_from_slice(&[0xB9, 0x21, 0x00, 0x00, 0x00, 0xCF]);
+        bus.ram[0x6100..0x6106].copy_from_slice(&[0xBA, 0x06, 0x00, 0x00, 0x00, 0xF4]);
+        #[rustfmt::skip]
+        let prog: &[u8] = &[
+            0xB8, 0x00, 0x04, 0x00, 0x00, // 2000: MOV EAX, 0x0400 (DPMI Get Version)
+            0xCD, 0x31,                   // 2005: INT 31h -> intercepted by on_pm_int!
+            0xCD, 0x21,                   // 2007: INT 21h -> unhandled -> IDT[0x21] sets ECX=0x21!
+            0xC4, 0xC4,                   // 2009: handled by on_pm_trap -> sets EBX="TOWN"!
+            0xC4, 0xC4,                   // 200B: unhandled -> raises #UD -> IDT[6] sets EDX=6 & HLT!
+        ];
+        bus.ram[0x2000..0x2000 + prog.len()].copy_from_slice(prog);
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        cpu.state.gdtr = DescriptorTableReg::new(0x1000, 0x18);
+        cpu.state.idtr = DescriptorTableReg::new(0x1800, 0x07FF);
+        cpu.state.cr0 = cr0::PE | cr0::ET;
+        cpu.state.segs[seg::CS] =
+            SegmentReg::from_descriptor(0x08, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0), true);
+        cpu.state.segs[seg::DS] =
+            SegmentReg::from_descriptor(0x10, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0), true);
+        cpu.state.segs[seg::ES] = cpu.state.segs[seg::DS];
+        cpu.state.segs[seg::SS] = cpu.state.segs[seg::DS];
+        cpu.state.eip = 0x2000;
+        cpu.state.set_reg32(reg::ESP, 0x9000);
+
+        for _ in 0..20 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert_eq!(bus.pm_ints, vec![(0x31, 0x0400)]);
+        assert_eq!(bus.pm_traps, vec![(0x0008, 0x2009)]);
+        assert_eq!(cpu.state.reg32(reg::EAX), 0x0000_0090);
+        assert_eq!(cpu.state.reg32(reg::EBX), 0x544F_574E);
+        assert_eq!(cpu.state.reg32(reg::ECX), 0x0000_0021);
+        assert_eq!(cpu.state.reg32(reg::EDX), 6);
+    }
+
+    // 3. V86 mode with IOPL == 0: `INT 3` (0xCC) vectors cleanly through PM IDT[3] (DPL=3)
+    //    instead of falsely raising `#GP(0)`!
+    {
+        let mut bus = PmBus::new(0x40000);
+        bus.w64(0x1008, make_seg_desc(0, 0xF_FFFF, 0x9A, 0xC0));
+        bus.w64(0x1010, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0));
+        bus.w64(0x1018, make_seg_desc(0x2000, 0x0067, 0x89, 0x00)); // 32-bit TSS
+        bus.w32(0x2000 + 4, 0x8800); // ESP0
+        bus.w16(0x2000 + 8, 0x0010); // SS0
+        bus.w64(0x1800 + 3 * 8, make_gate_desc(0x0008, 0x5000, 0, 0xEE));
+        bus.w64(0x1800 + 13 * 8, make_gate_desc(0x0008, 0x5100, 0, 0x8E));
+        bus.load(0x5000, &[0xB8, 0x03, 0x00, 0x00, 0x00, 0xF4]); // MOV EAX, 3; HLT
+        bus.load(0x5100, &[0xB8, 0x0D, 0x00, 0x00, 0x00, 0xF4]); // MOV EAX, 13; HLT
+        bus.load(0x3000, &[0xCC]); // INT 3 in V86 mode at 0x0300:0x0000!
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        cpu.state.gdtr = DescriptorTableReg::new(0x1000, 0x20);
+        cpu.state.idtr = DescriptorTableReg::new(0x1800, 0x07FF);
+        cpu.state.cr0 = cr0::PE | cr0::ET;
+        cpu.state.cpl = 0;
+        cpu.state.load_tr(&mut bus, 0x18).expect("LTR");
+        cpu.state.cpl = 3;
+        cpu.state.eflags = eflags::VM | eflags::RESERVED1;
+        for s in 0..6 {
+            cpu.state.segs[s] = SegmentReg::new_v86(0x0300);
+        }
+        cpu.state.eip = 0x0000;
+        cpu.state.set_reg32(reg::ESP, 0x0400);
+
+        for _ in 0..10 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert_eq!(
+            cpu.state.reg32(reg::EAX),
+            3,
+            "V86 INT 3 with IOPL=0 must vector to IDT[3] (#BP), not #GP(0)"
+        );
+    }
+
+    // 4. 80386 Unreal Mode (enter PM -> load 4 GiB DS -> exit PM -> reload DS=0 -> access 0x150000 with 0x67 prefix!)
+    {
+        let mut bus = PmBus::new(0x20_0000); // 2 MiB
+        bus.w32(0x15_0000, 0x1357_2468);
+        bus.w64(0x1008, make_seg_desc(0, 0xF_FFFF, 0x92, 0xC0));
+        bus.w16(0x0500, 0x0017);
+        bus.w32(0x0502, 0x0000_1000);
+
+        #[rustfmt::skip]
+        let code: &[u8] = &[
+            0x0F, 0x01, 0x16, 0x00, 0x05,       // LGDT [0x0500]
+            0x0F, 0x20, 0xC0,                   // MOV EAX, CR0
+            0x0C, 0x01,                         // OR AL, 1
+            0x0F, 0x22, 0xC0,                   // MOV CR0, EAX (enter PM!)
+            0xB8, 0x08, 0x00,                   // MOV AX, 0x0008
+            0x8E, 0xD8,                         // MOV DS, AX (caches 4 GiB limit!)
+            0x0F, 0x20, 0xC0,                   // MOV EAX, CR0
+            0x24, 0xFE,                         // AND AL, 0xFE
+            0x0F, 0x22, 0xC0,                   // MOV CR0, EAX (return to Real Mode!)
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX (sets base=0, preserves 4 GiB limit!)
+            0x66, 0xBB, 0x00, 0x00, 0x15, 0x00, // MOV EBX, 0x0015_0000
+            0x67, 0x66, 0x8B, 0x03,             // MOV EAX, [EBX] (32-bit addr + 32-bit data in Unreal Mode!)
+            0xF4,                               // HLT
+        ];
+        bus.load(0x0600, code);
+
+        let mut cpu = X86InterpreterCpu::new(CpuModel::I80386);
+        for s in 0..4 {
+            cpu.state.segs[s] = SegmentReg::new_real(0);
+        }
+        cpu.state.eip = 0x0600;
+        for _ in 0..30 {
+            if cpu.state.halted {
+                break;
+            }
+            cpu.step(&mut bus);
+        }
+        assert!(cpu.state.halted);
+        assert!(!cpu.state.is_pm());
+        assert_eq!(cpu.state.segs[seg::DS].limit, 0xFFFF_FFFF);
+        assert_eq!(
+            cpu.state.reg32(reg::EAX),
+            0x1357_2468,
+            "386 Unreal Mode 32-bit read above 1 MiB failed"
+        );
+    }
+}

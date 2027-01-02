@@ -1358,10 +1358,9 @@ impl X86State {
             return Ok(());
         }
 
-        // V86 software `INT n` requires IOPL == 3 (otherwise traps `#GP(0)` to V86 monitor!).
-        if self.is_v86() && is_soft_int && self.iopl() < 3 {
-            return Err(X86Fault::GeneralProtection(0));
-        }
+        // Note: V86 `INT imm8` (0xCD) IOPL < 3 trapping is enforced in `exec.rs` so
+        // non-IOPL-sensitive software traps (`INT 3` 0xCC, `INTO` 0xCE) vector cleanly
+        // through the protected-mode IDT (subject to gate DPL >= 3) per Intel 80386DX spec.
 
         // Protected-mode IDT lookup (8 bytes per gate).
         let idt_off = u32::from(vector) * 8;

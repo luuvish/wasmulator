@@ -767,7 +767,11 @@ impl X86State {
             0x70..=0x7F => {
                 if alu::eval_cc(op & 0x0F, self.eflags) {
                     let target = self.eip.wrapping_add(insn.imm);
-                    self.eip = if op32 { target } else { target & 0xFFFF };
+                    let target = if op32 { target } else { target & 0xFFFF };
+                    if self.is_pm() && !self.is_v86() && target > self.segs[seg::CS].limit {
+                        return Err(X86Fault::GeneralProtection(0));
+                    }
+                    self.eip = target;
                     Ok(8)
                 } else {
                     Ok(3)
@@ -1041,7 +1045,7 @@ impl X86State {
                 } else {
                     (self.eflags & 0xFFFF_0000) | u32::from(self.pop16(bus)?)
                 };
-                let mut mask = if op32 { 0x0007_7FD5 } else { 0x0000_FFFF };
+                let mut mask = if op32 { 0x0003_7FD5 } else { 0x0000_FFFF };
                 mask &= !(eflags::VM | eflags::RF);
                 if self.is_v86() {
                     mask &= !eflags::IOPL_MASK;
@@ -1206,15 +1210,19 @@ impl X86State {
                 Ok(10)
             }
 
-            // ---- LES / LDS (plus `0xC4 0xC4` clean-room HLE BIOS ROM trap in real/V86 mode) ----
+            // ---- LES / LDS (plus `0xC4 0xC4` clean-room HLE BIOS/PM ROM trap) ----
             0xC4 | 0xC5 => {
                 if (insn.modrm >> 6) == 3 {
-                    if op == 0xC4
-                        && insn.modrm == 0xC4
-                        && (!self.is_pm() || self.is_v86())
-                        && bus.on_bios_trap(self.segs[seg::CS].selector, start_eip, self)
-                    {
-                        return Ok(24);
+                    if op == 0xC4 && insn.modrm == 0xC4 {
+                        let cs = self.segs[seg::CS].selector;
+                        let handled = if !self.is_pm() || self.is_v86() {
+                            bus.on_bios_trap(cs, start_eip, self)
+                        } else {
+                            bus.on_pm_trap(cs, start_eip, self)
+                        };
+                        if handled {
+                            return Ok(24);
+                        }
                     }
                     return Err(X86Fault::InvalidOpcode);
                 }
@@ -1340,7 +1348,11 @@ impl X86State {
                 if self.is_v86() && self.iopl() < 3 {
                     return Err(X86Fault::GeneralProtection(0));
                 }
-                if (!self.is_pm() || self.is_v86()) && bus.on_bios_int(vec, self) {
+                if !self.is_pm() || self.is_v86() {
+                    if bus.on_bios_int(vec, self) {
+                        return Ok(24);
+                    }
+                } else if bus.on_pm_int(vec, self) {
                     return Ok(24);
                 }
                 self.deliver_interrupt(bus, vec, true, None)?;
@@ -1457,7 +1469,11 @@ impl X86State {
                     };
                 if take {
                     let t = self.eip.wrapping_add(insn.imm);
-                    self.eip = if op32 { t } else { t & 0xFFFF };
+                    let target = if op32 { t } else { t & 0xFFFF };
+                    if self.is_pm() && !self.is_v86() && target > self.segs[seg::CS].limit {
+                        return Err(X86Fault::GeneralProtection(0));
+                    }
+                    self.eip = target;
                     Ok(11)
                 } else {
                     Ok(5)
@@ -1471,7 +1487,11 @@ impl X86State {
                 };
                 if count == 0 {
                     let t = self.eip.wrapping_add(insn.imm);
-                    self.eip = if op32 { t } else { t & 0xFFFF };
+                    let target = if op32 { t } else { t & 0xFFFF };
+                    if self.is_pm() && !self.is_v86() && target > self.segs[seg::CS].limit {
+                        return Err(X86Fault::GeneralProtection(0));
+                    }
+                    self.eip = target;
                     Ok(9)
                 } else {
                     Ok(5)

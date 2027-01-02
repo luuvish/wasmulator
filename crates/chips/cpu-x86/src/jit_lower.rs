@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::decode::DecodedInsn;
+#[cfg(feature = "alloc")]
 use crate::ir::DecodedBlock;
 use crate::state::X86State;
 

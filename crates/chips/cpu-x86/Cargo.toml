@@ -6,17 +6,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Clean-room x86 (8086/8088, NEC V30, 80286, 80386DX) + 80387 x87 FPU CPU core with Stage 1 IR block cache and Stage 2 jit-wasm backend for wasmulator"
+description = "Clean-room x86 (8086/8088, NEC V30, 80286, 80386DX) + 80387 x87 FPU CPU core with Stage 1 IR block cache, Stage 2A jit-wasm, and Stage 2B Cranelift native-jit backends for wasmulator"
 
 [features]
 default = ["alloc", "jit-wasm"]
 alloc = []
 std = ["alloc"]
 jit-wasm = ["alloc", "dep:wasmulator-jit-wasm"]
+native-jit = ["std", "dep:wasmulator-jit-native"]
 
 [dependencies]
 serde = { workspace = true }
 wasmulator-jit-wasm = { workspace = true, optional = true }
+wasmulator-jit-native = { workspace = true, optional = true }
 
 [dev-dependencies]
 miniz_oxide = { workspace = true }

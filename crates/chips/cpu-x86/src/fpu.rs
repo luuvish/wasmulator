@@ -706,9 +706,13 @@ pub fn exec_x87<B: X86Bus>(
             }
             _ => Ok(10),
         },
-        // ---- 0xDF register: FNSTSW AX (DF E0) ----
+        // ---- 0xDF register: FFREEP ST(i) (DF C0..C7), FNSTSW AX (DF E0) ----
         (0xDF, None) => {
-            if modrm == 0xE0 {
+            if (0xC0..=0xC7).contains(&modrm) {
+                let p = cpu.fpu.phys_index(rm);
+                cpu.fpu.set_tag_phys(p, tag::EMPTY);
+                cpu.fpu.pop();
+            } else if modrm == 0xE0 {
                 let sw = cpu.fpu.sw;
                 cpu.set_reg16(reg::AX, sw);
             }

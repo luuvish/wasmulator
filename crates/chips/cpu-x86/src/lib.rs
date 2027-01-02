@@ -13,12 +13,15 @@
 //!   - `I80386` (32-bit flat/segmented PM, 4 KiB hardware paging + TLB + `#PF`
 //!     atomic restartability, Virtual-8086 mode, hardware TSS task switching,
 //!     and complete pure-Rust 80387 x87 FPU)
-//! - Two-stage [`BlockExecutor`] architecture:
+//! - Multi-stage [`BlockExecutor`] architecture:
 //!   - [`InterpreterExecutor`] — exact single-instruction reference executor
 //!   - Stage 1 [`DecodedBlockCache`] — pre-decoded IR superblocks with O(1) 4 KiB
 //!     physical page dirty-generation SMC invalidation and HLT/idle-loop fusion
+//!   - Stage 2A `WasmJitExecutor` (`jit-wasm`) — `wasmulator-jit-wasm` WebAssembly JIT
+//!   - Stage 2B `NativeJitExecutor` / `X86NativeJitBackend` (`native-jit`) — Cranelift
+//!     `x86_64` / `aarch64` native JIT (`wasmulator-jit-native`)
 //!   - [`jit_lower`] — linear-memory [`X86JitContext`] ABI layout + flat IR
-//!     lowering helper for Wave 2 `crates/core/jit-wasm`
+//!     lowering helpers
 //! - Compact deterministic `serde` [`X86Snapshot`] excluding host caches.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -38,8 +41,12 @@ pub mod exec_v30;
 pub mod fpu;
 pub mod fpu_math;
 pub mod ir;
+#[cfg(any(feature = "jit-wasm", feature = "native-jit"))]
+pub(crate) mod jit_ir;
 pub mod jit_lower;
 pub mod mmu;
+#[cfg(feature = "native-jit")]
+pub mod native_jit;
 pub mod state;
 #[cfg(feature = "jit-wasm")]
 pub mod wasm_jit;
@@ -52,23 +59,35 @@ pub use exec::StepResult;
 pub use fpu::{sw as fpu_sw, tag as fpu_tag, X87Fpu, X87Snapshot};
 pub use fpu_math::{Ext80, FpuPrec, FpuRound};
 pub use ir::{BlockKey, DecodedBlock, MAX_BLOCK_OPS, PAGE_MASK, PAGE_SHIFT};
+#[cfg(any(feature = "jit-wasm", feature = "native-jit"))]
+pub use jit_ir::X86_JIT_LAYOUT;
 pub use jit_lower::{ctx_off, lower_single_insn, JitIrOp, JitWidth, X86JitContext};
 #[cfg(feature = "alloc")]
 pub use jit_lower::{lower_block_to_jit_ir, JitLoweredBlock};
 pub use mmu::{CpuResult, GateDesc, TaskSwitchKind, X86Fault};
+#[cfg(feature = "native-jit")]
+pub use native_jit::{NativeJitExecutor, X86NativeJitStats};
 pub use state::{
     cr0, eflags, exc, reg, seg, CpuModel, DescriptorTableReg, SegmentReg, SystemSegReg, TlbCache,
     X86Snapshot, X86State,
 };
 #[cfg(feature = "jit-wasm")]
-pub use wasm_jit::{WasmJitExecutor, X86_JIT_LAYOUT};
+pub use wasm_jit::WasmJitExecutor;
+
+/// Cross-crate symmetry alias for Stage 2B Cranelift native JIT executor.
+#[cfg(feature = "native-jit")]
+pub type X86NativeJitBackend = NativeJitExecutor;
 
 /// Type alias for Stage 1 x86 CPU using [`DecodedBlockCache`].
 pub type X86Cpu = CpuX86<DecodedBlockCache>;
 
-/// Type alias for Stage 2 x86 CPU using [`WasmJitExecutor`] backed by `wasmulator-jit-wasm`.
+/// Type alias for Stage 2A x86 CPU using [`WasmJitExecutor`] backed by `wasmulator-jit-wasm`.
 #[cfg(feature = "jit-wasm")]
 pub type X86JitCpu = CpuX86<WasmJitExecutor>;
+
+/// Type alias for Stage 2B x86 CPU using [`NativeJitExecutor`] backed by `wasmulator-jit-native` (Cranelift).
+#[cfg(feature = "native-jit")]
+pub type X86NativeJitCpu = CpuX86<NativeJitExecutor>;
 
 /// Type alias for exact single-step reference x86 CPU using [`InterpreterExecutor`].
 pub type X86InterpreterCpu = CpuX86<InterpreterExecutor>;

@@ -799,7 +799,9 @@ impl X86State {
                     (val & 0x0FD5) | 0x0002
                 }
             }
-            CpuModel::I80386 => (val & 0x0007_7FD5) | 0x0002,
+            // Intel 80386DX: bit 18 (AC) is 486+ and hardwired to 0 on 386DX so
+            // DOS extenders / Towns OS CPU-detection routines accurately detect 80386DX.
+            CpuModel::I80386 => (val & 0x0003_7FD5) | 0x0002,
         }
     }
 
