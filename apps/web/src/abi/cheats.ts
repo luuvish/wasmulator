@@ -4544,7 +4544,7 @@ export class C64CheatDecoder {
  * Clean-room Commodore Amiga 500 / 1200 cheat decoder matching Rust
  * `crates/core/runtime/src/cheat_p20.rs::AmigaCheatDecoder` 1:1:
  * - Region 0 (`CHIP:` / `0:`): Chip RAM (`0x000000..=0x1FFFFF`, up to 2 MiB)
- * - Region 1 (`FAST:` / `1:`): Fast RAM (`0x200000..=0x9FFFFF` physical or `0x000000..=0x7FFFFF` offset)
+ * - Region 1 (`FAST:` / `1:`): Fast RAM (`0x200000..=0x9FFFFF` physical or `0x000000..=0x1FFFFF` offset)
  * - Region 2 (`SLOW:` / `2:`): Slow/Ranger RAM (`0xC00000..=0xD7FFFF` physical or `0x000000..=0x17FFFF` offset)
  * - Supports `CHIP:`/`FAST:`/`SLOW:`/`RAM:`/`0:`/`1:`/`2:` tags, `ADDR:VAL[=CMP]`,
  *   `ADDR:SIZE:VAL[=CMP]`, `ADDR=VAL`, `ADDR-VAL`, `ADDR:VAL:CMP`, 8-hex `AAAAAAVV`, and
@@ -4657,7 +4657,7 @@ export class AmigaCheatDecoder {
         const addr = AmigaCheatDecoder.resolveFastRamAddress(rawAddr);
         if (addr === null) {
           throw new Error(
-            `Amiga Fast RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x200000..=0x9FFFFF or 0x000000..=0x7FFFFF)`,
+            `Amiga Fast RAM address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(6, "0")} out of range (0x200000..=0x9FFFFF or 0x000000..=0x1FFFFF)`,
           );
         }
         return { regionId: AMIGA_CHEAT_REGION_FAST_RAM, addr };

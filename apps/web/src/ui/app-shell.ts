@@ -2,7 +2,7 @@
 // Pure Vanilla TypeScript Application Shell orchestrating Worker, Renderer, AudioEngine,
 // FramePacer, InputManager, OPFS Storage + BroadcastChannel Lock Guard, and Web Components.
 
-import { parseCheatCode } from "../abi/cheats.js";
+import { parseCheatCode, RamSearcher } from "../abi/cheats.js";
 import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
   AMIGA_MEDIA_SLOT,
@@ -404,6 +404,7 @@ import {
   resolveSaturnRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
   resolveSega32xRuntimeConfig,
+  resolveServerLibraryMountedSlotId,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveSystemCalibrationConfig,
@@ -418,7 +419,9 @@ import {
   SEGA32X_CONFIG_STORAGE_KEY,
   SEGA32X_HLE_BOOT_BADGE,
   sega32xBatterySaveFilename,
+  shouldAcquireSeparateSlotLock,
   shouldAllowPinningMediaFile,
+  shouldAutoEnableC64Mouse1351OnPointerLock,
   shouldAutoMountSaturnCartBackupRam,
   shouldFlushMediaSlotInBatteryPass,
   shouldHardResetOnMediaMount,
@@ -626,6 +629,7 @@ export {
   resolveSaturnRuntimeConfig,
   resolveSecondaryDisplayUiPolicy,
   resolveSega32xRuntimeConfig,
+  resolveServerLibraryMountedSlotId,
   resolveSmsRuntimeConfig,
   resolveSnesRuntimeConfig,
   resolveSystemCalibrationConfig,
@@ -640,7 +644,9 @@ export {
   SEGA32X_CONFIG_STORAGE_KEY,
   SEGA32X_HLE_BOOT_BADGE,
   sega32xBatterySaveFilename,
+  shouldAcquireSeparateSlotLock,
   shouldAllowPinningMediaFile,
+  shouldAutoEnableC64Mouse1351OnPointerLock,
   shouldAutoMountSaturnCartBackupRam,
   shouldFlushMediaSlotInBatteryPass,
   shouldHardResetOnMediaMount,
@@ -818,6 +824,8 @@ export class WasmulatorApp {
   private readOnlyReason = "";
   private activeGlobalSaveLockKey: string | null = null;
   private cheats: CheatEntry[] = [];
+  private readonly serverRamSearcher = new RamSearcher();
+  private serverRamSearchRegionId: number | undefined;
   private rewindMaxMiB = 64;
   private rafId = 0;
   private canvasPixelWidth = 640;
@@ -5998,11 +6006,33 @@ export class WasmulatorApp {
       this.cheatPanelEl.updateCheats(this.cheats);
     });
     this.root.addEventListener("wmul:ram-search", async (ev) => {
-      const { op, targetValue, reset } = (
-        ev as CustomEvent<{ op: Parameters<EmulatorWorkerClient["ramSearch"]>[0]; targetValue: number; reset: boolean }>
+      const { op, targetValue, reset, regionId } = (
+        ev as CustomEvent<{
+          op: Parameters<EmulatorWorkerClient["ramSearch"]>[0];
+          targetValue: number;
+          reset: boolean;
+          regionId?: number;
+        }>
       ).detail;
+      if (this.serverConnected && this.serverCore) {
+        try {
+          if (reset || regionId !== this.serverRamSearchRegionId) {
+            this.serverRamSearcher.reset();
+            this.serverRamSearchRegionId = regionId;
+          }
+          const ram = await this.serverCore.readRamRegion(this.systemSlug, regionId);
+          const hits = this.serverRamSearcher.search(ram, op, targetValue, 64);
+          this.cheatPanelEl.updateSearchResults(hits, this.serverRamSearcher.candidateCount);
+        } catch (err) {
+          this.toast.show(
+            `Server RAM search failed: ${err instanceof Error ? err.message : String(err)}`,
+            "warn",
+          );
+        }
+        return;
+      }
       if (!this.workerClient) return;
-      const res = await this.workerClient.ramSearch(op, targetValue, reset);
+      const res = await this.workerClient.ramSearch(op, targetValue, reset, regionId);
       this.cheatPanelEl.updateSearchResults(res.hits, res.candidateCount);
     });
 
@@ -6274,6 +6304,7 @@ export class WasmulatorApp {
     const isDosHdd = this.systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C;
     const isFmTownsHdd = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0;
     const isFmTownsCmos = this.systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.CMOS;
+    const isC64EasyFlash = this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH;
     const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
     const isMcdBram =
       this.systemSlug === "mcd" &&
@@ -6313,6 +6344,7 @@ export class WasmulatorApp {
       isWsSram ||
       isNgpFlash ||
       isVbSram ||
+      isC64EasyFlash ||
       (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) ||
       (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) ||
       (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) ||
@@ -6343,7 +6375,14 @@ export class WasmulatorApp {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     this.workerClient?.ejectMedia(slotId);
-    if (slotInfo?.writable && slotInfo.opfsKey && slotInfo.opfsKey !== this.currentMediaKey) {
+    if (isC64EasyFlash) {
+      this.locks.release(this.currentMediaKey);
+      this.syncReadOnlyConflictBanner();
+    } else if (
+      slotInfo?.writable &&
+      slotInfo.opfsKey &&
+      shouldAcquireSeparateSlotLock(this.systemSlug, slotId, slotInfo.opfsKey, this.currentMediaKey)
+    ) {
       this.locks.release(slotInfo.opfsKey);
       this.syncReadOnlyConflictBanner();
     }
@@ -6626,6 +6665,8 @@ export class WasmulatorApp {
       this.activeGlobalSaveLockKey = null;
     }
     this.locks.release(this.currentMediaKey);
+    this.serverRamSearcher.reset();
+    this.serverRamSearchRegionId = undefined;
     this.input.stopAllRumble();
     this.input.setKeyboardCapture(false);
     if (document.pointerLockElement === this.canvasEl) {
@@ -6737,7 +6778,9 @@ export class WasmulatorApp {
     name: string,
     sizeBytes = 0,
   ): Promise<void> {
-    const detected = detectSystemFromMedia(name);
+    const headerPrefix =
+      (await this.opfs.readBytesPrefix("pinned", key, 16 * 1024)) ?? undefined;
+    const detected = detectSystemFromMedia(name, headerPrefix);
     if (
       detected &&
       detected !== this.systemSlug &&
@@ -6757,6 +6800,7 @@ export class WasmulatorApp {
       name,
       occupiedBefore,
       sizeBytes > 0 ? sizeBytes : undefined,
+      headerPrefix,
     );
     const slotDesc = this.descriptor.mediaSlots.find((s) => s.slotId === targetSlot);
     const isWritable = Boolean(slotDesc?.writable);
@@ -6792,7 +6836,7 @@ export class WasmulatorApp {
             : isAmigaHdd
               ? amigaCowOverlayKey(name)
               : isC64EasyFlash
-                ? c64EasyFlashSaveFilename(name)
+                ? resolveBatteryFlushFilename("c64", this.currentMediaKey)
                 : `${this.systemSlug}-dsk-${name}`;
     const persistedFloppy = isC64EasyFlash
       ? await this.opfs.readBytes("saves", opfsKey)
@@ -6802,7 +6846,10 @@ export class WasmulatorApp {
           isWritable,
           isPc98Hdd || isX68kHdd || isDosHdd || isFmTownsHdd || isAmigaHdd,
         );
-    if (isWritable && !isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd && !isAmigaHdd && opfsKey !== this.currentMediaKey) {
+    if (
+      isWritable &&
+      shouldAcquireSeparateSlotLock(this.systemSlug, targetSlot, opfsKey, this.currentMediaKey)
+    ) {
       await this.acquireSaveLock(opfsKey);
     }
     this.mountedSlots.set(targetSlot, {
@@ -7448,16 +7495,17 @@ export class WasmulatorApp {
     const isAmigaHdd = this.systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0;
     const isC64EasyFlash = this.systemSlug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH;
     const isCowHddSlot = isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd;
-    // Flush existing dirty floppy in this slot before hot-swapping (CoW HDD slots are flushed via *.attach)
+    // Flush existing dirty floppy in this slot before hot-swapping (CoW HDD slots are flushed via *.attach;
+    // C64 EasyFlash is flushed via flushCtrl below under the unified primary session lock)
     const prevSlot = this.mountedSlots.get(slotId);
-    if (!isCowHddSlot && prevSlot?.writable && prevSlot.dirty) {
+    if (!isCowHddSlot && !isC64EasyFlash && prevSlot?.writable && prevSlot.dirty) {
       await this.flushSingleFloppySlot(slotId, "eject");
     }
     if (
       !isCowHddSlot &&
       prevSlot?.writable &&
       prevSlot.opfsKey &&
-      prevSlot.opfsKey !== this.currentMediaKey
+      shouldAcquireSeparateSlotLock(this.systemSlug, slotId, prevSlot.opfsKey, this.currentMediaKey)
     ) {
       this.locks.release(prevSlot.opfsKey);
     }
@@ -7482,7 +7530,7 @@ export class WasmulatorApp {
           : isAmigaHdd
             ? amigaCowOverlayKey(file.name)
             : isC64EasyFlash
-              ? c64EasyFlashSaveFilename(file.name)
+              ? resolveBatteryFlushFilename("c64", this.currentMediaKey)
               : `${this.systemSlug}-dsk-${file.name}`;
     if (isPc98Hdd || isDosHdd || isFmTownsHdd || isAmigaHdd) {
       const cowStore = isPc98Hdd
@@ -7520,7 +7568,7 @@ export class WasmulatorApp {
         opfsKey,
       });
     } else if (isWritable) {
-      if (opfsKey !== this.currentMediaKey) {
+      if (shouldAcquireSeparateSlotLock(this.systemSlug, slotId, opfsKey, this.currentMediaKey)) {
         await this.acquireSaveLock(opfsKey);
       }
       // Restore previously persisted writable disk/EasyFlash image from OPFS if present
@@ -8661,8 +8709,12 @@ export class WasmulatorApp {
     let flushedNeoGeoMemcard = false;
     let flushedFmTownsCmos = false;
     let flushedMcdBramInt = false;
+    let flushedC64EasyFlash = false;
     if (bytes) {
-      const saveKey = resolveBatteryFlushFilename(this.systemSlug, this.currentMediaKey);
+      const saveKey =
+        (this.systemSlug === "c64"
+          ? this.mountedSlots.get(C64_MEDIA_SLOT.EASYFLASH)?.opfsKey
+          : undefined) ?? resolveBatteryFlushFilename(this.systemSlug, this.currentMediaKey);
       try {
         await this.opfs.writeBytes("saves", saveKey, bytes);
         if (this.systemSlug === "dc") {
@@ -8804,6 +8856,7 @@ export class WasmulatorApp {
           }
           this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
         } else if (this.systemSlug === "c64") {
+          flushedC64EasyFlash = true;
           const saveInfo = this.mountedSlots.get(C64_MEDIA_SLOT.EASYFLASH);
           if (saveInfo) {
             saveInfo.dirty = false;
@@ -8834,6 +8887,7 @@ export class WasmulatorApp {
         flushedSaturnBupInt,
         flushedFmTownsCmos,
         flushedMcdBramInt,
+        flushedC64EasyFlash,
       }),
     );
     for (const slotId of slotsToFlush) {
@@ -9372,6 +9426,22 @@ export class WasmulatorApp {
     if (!this.input.hasRelativePointer()) return;
     if (lock) {
       if (typeof this.canvasEl.requestPointerLock === "function") {
+        if (shouldAutoEnableC64Mouse1351OnPointerLock(this.systemSlug, lock, this.c64Config)) {
+          this.c64Config = resolveC64RuntimeConfig({ ...this.c64Config, mouse1351: true });
+          void this.opfs.saveJson(C64_CONFIG_STORAGE_KEY, this.c64Config);
+          this.workerClient?.setC64Mouse1351(true);
+          this.forwardServerConfig({ c64Mouse1351: true });
+          this.displayPanelEl.update({
+            systemSlug: this.systemSlug,
+            c64Config: this.c64Config,
+          });
+          this.refreshInputPanel();
+          this.toast.show(
+            "Enabled Commodore 1351 Mouse (Port 1) for Pointer Lock.",
+            "info",
+            2600,
+          );
+        }
         this.canvasEl.requestPointerLock();
       } else {
         this.toast.show("Pointer Lock API is unavailable in this browser.", "warn");
@@ -10143,6 +10213,8 @@ export class WasmulatorApp {
     this.serverConnected = false;
     this.serverConnecting = false;
     this.serverSystemLoaded = false;
+    this.serverRamSearcher.reset();
+    this.serverRamSearchRegionId = undefined;
     this.activeCore = this.wasmCore;
     this.serverCanvasEl.hidden = true;
     this.canvasEl.hidden = false;
@@ -10237,20 +10309,27 @@ export class WasmulatorApp {
       this.syncServerCanvases(desc.slug);
       this.hasMountedMedia = true;
       this.currentMediaName = relPath.split("/").pop() || relPath;
-      this.mountedSlots.set(0, {
-        slotId: 0,
-        name: this.currentMediaName,
-        sizeBytes: 0,
-        writable: false,
-        dirty: false,
-        opfsKey: `${desc.slug}-server-slot0-${this.currentMediaName}`,
-      });
       this.pacer.updateConfig({
         nativeFpsNum: desc.nativeFpsNum,
         nativeFpsDen: desc.nativeFpsDen,
       });
       this.pacer.resetClock();
       await this.applyDescriptorToUi(desc);
+      const slotId = resolveServerLibraryMountedSlotId(
+        desc.slug,
+        this.currentMediaName,
+        desc.mountedSlotId,
+      );
+      this.mountedSlots.set(slotId, {
+        slotId,
+        name: this.currentMediaName,
+        sizeBytes: 0,
+        writable: Boolean(desc.mediaSlots.find((s) => s.slotId === slotId)?.writable),
+        dirty: false,
+        opfsKey: `${desc.slug}-server-slot${slotId}-${this.currentMediaName}`,
+      });
+      this.serverRamSearcher.reset();
+      this.serverRamSearchRegionId = undefined;
       if (desc.slug === "n64") {
         this.forwardServerConfig(buildN64ServerConfigPayload(this.n64Config));
       } else if (desc.slug === "dc") {

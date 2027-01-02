@@ -92,8 +92,32 @@ export function hasPc98TelemetryChanged(
 }
 
 /**
+ * Returns `true` when `(systemSlug, slotId)` is a sparse `WCOV` Copy-on-Write HDD slot
+ * (`PC-98 HDD0`, `DOS HDD_C`, `FM Towns HDD0`, `Amiga HDF0`).
+ */
+export function isWcovHddMediaSlot(systemSlug: SystemSlug, slotId: number): boolean {
+  return (
+    (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+    (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+    (systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
+  );
+}
+
+/**
+ * Returns `true` when `(systemSlug, slotId)` is any Copy-on-Write HDD slot
+ * (`X68000 HDD0` plus all sparse `WCOV` HDD slots).
+ */
+export function isCowHddMediaSlot(systemSlug: SystemSlug, slotId: number): boolean {
+  return (
+    (systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
+    isWcovHddMediaSlot(systemSlug, slotId)
+  );
+}
+
+/**
  * Determines whether a pinned OPFS `OpfsSyncHandleBlockDevice` should be opened writable.
- * CoW-backed HDD slots (X68000 HDD0 & PC-9801/PC-9821 HDD0) ALWAYS keep the pinned base
+ * CoW-backed HDD slots (X68000, PC-98, DOS, FM Towns, Amiga) ALWAYS keep the pinned base
  * read-only so all guest writes stay strictly inside the sparse `WCOV` overlay.
  */
 export function shouldOpenPinnedBlockDeviceWritable(
@@ -101,13 +125,7 @@ export function shouldOpenPinnedBlockDeviceWritable(
   slotId: number,
   slotWritable: boolean,
 ): boolean {
-  if (
-    (systemSlug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
-    (systemSlug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
-    (systemSlug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
-    (systemSlug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
-    (systemSlug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0)
-  ) {
+  if (isCowHddMediaSlot(systemSlug, slotId)) {
     return false;
   }
   return slotWritable;

@@ -550,8 +550,10 @@ export function computeDisplayViewport(
   });
 
   const effectivePar: ParMode = config.widescreen16x9 ? "16:9" : config.parMode;
+  const isHorizontalComputer =
+    config.systemSlug === "amiga" || config.systemSlug === "dos";
   const isVerticalTate =
-    logicalHeight > logicalWidth ||
+    (!isHorizontalComputer && logicalHeight > logicalWidth) ||
     config.tateRotation === "tate-cw" ||
     config.tateRotation === "tate-ccw";
   let targetAspect: number;

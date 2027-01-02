@@ -593,11 +593,22 @@ export interface WasmBridgeMachineInstance {
   mount_host_media?(slotId: number, handle: number, byteLen: number, writable: boolean): void;
   cassette_rewind?(): void;
   cassette_fast_forward?(): void;
-  cassette_seek?(blockIndex: number): void;
+  cassette_seek?(offset: number): void;
   cassette_status_json?(): string;
   export_media?(slotId: number): Uint8Array;
   opl4_wavebank_loaded?(): boolean;
   free?(): void;
+}
+
+/**
+ * Locked Commodore 64 (`WasmulatorC64`) WASM bridge contract including Datasette transport
+ * exports (`cassette_rewind`, `cassette_fast_forward`, `cassette_seek`, `cassette_status_json`).
+ */
+export interface WasmulatorC64Bridge extends WasmBridgeMachineInstance {
+  cassette_rewind(): void;
+  cassette_fast_forward(): void;
+  cassette_seek(offset: number): void;
+  cassette_status_json(): string;
 }
 
 /**
@@ -899,6 +910,7 @@ export class WasmHybridCore implements CoreInstance {
   private drcFillRatio = 0.5;
   private ramRegionId = 0;
   private ramRegionSize = 2048;
+  private readonly ramRegionSizes = new Map<number, number>();
   private rewindEnabled: boolean;
   private rewindMaxMiB = 64;
   private rewindStride: number;
@@ -3931,6 +3943,7 @@ export class WasmHybridCore implements CoreInstance {
       this.rewindBufferedFrames = 0;
     }
     this.syncRewindFramesAfterReset();
+    this.detectRamRegionSize();
     this.refreshLinearMemoryViews(true);
   }
 
@@ -4106,6 +4119,7 @@ export class WasmHybridCore implements CoreInstance {
       this.rewindBufferedFrames = 0;
     }
     this.syncRewindFramesAfterReset();
+    this.detectRamRegionSize();
     this.refreshLinearMemoryViews(true);
   }
 
@@ -4294,15 +4308,15 @@ export class WasmHybridCore implements CoreInstance {
   getCassetteStatus(): CassetteStatus {
     if (this.bridge.cassette_status_json) {
       try {
-        const parsed = JSON.parse(this.bridge.cassette_status_json()) as Partial<CassetteStatus>;
+        const parsed = JSON.parse(this.bridge.cassette_status_json()) as Record<string, unknown>;
         return {
           loaded: Boolean(parsed.loaded),
-          name: parsed.name ?? null,
-          blockIndex: parsed.blockIndex ?? 0,
-          blockCount: parsed.blockCount ?? 0,
-          byteOffset: parsed.byteOffset ?? 0,
-          byteLength: parsed.byteLength ?? 0,
-          motorOn: Boolean(parsed.motorOn),
+          name: typeof parsed.name === "string" ? parsed.name : null,
+          blockIndex: Number(parsed.blockIndex ?? parsed.block_index ?? 0) || 0,
+          blockCount: Number(parsed.blockCount ?? parsed.block_count ?? 0) || 0,
+          byteOffset: Number(parsed.byteOffset ?? parsed.byte_offset ?? 0) || 0,
+          byteLength: Number(parsed.byteLength ?? parsed.byte_length ?? 0) || 0,
+          motorOn: Boolean(parsed.motorOn ?? parsed.motor_on),
         };
       } catch {
         // Ignore malformed JSON
@@ -4518,15 +4532,20 @@ export class WasmHybridCore implements CoreInstance {
     }
   }
 
-  readRam(offset: number, length: number): Uint8Array {
-    return this.bridge.debug_read_memory(this.ramRegionId, offset >>> 0, length >>> 0);
+  readRam(offset: number, length: number, regionId?: number): Uint8Array {
+    const targetRegion = regionId !== undefined ? regionId | 0 : this.ramRegionId;
+    return this.bridge.debug_read_memory(targetRegion, offset >>> 0, length >>> 0);
   }
 
-  writeRam(offset: number, data: Uint8Array): void {
-    this.bridge.debug_write_memory(this.ramRegionId, offset >>> 0, data);
+  writeRam(offset: number, data: Uint8Array, regionId?: number): void {
+    const targetRegion = regionId !== undefined ? regionId | 0 : this.ramRegionId;
+    this.bridge.debug_write_memory(targetRegion, offset >>> 0, data);
   }
 
-  getRamSize(): number {
+  getRamSize(regionId?: number): number {
+    if (regionId !== undefined) {
+      return this.ramRegionSizes.get(regionId | 0) ?? 0;
+    }
     return this.ramRegionSize;
   }
 
@@ -4720,13 +4739,34 @@ export class WasmHybridCore implements CoreInstance {
     this.cachedBuffer = null;
   }
 
+  private resolveRegionSizeCap(regionId: number): number {
+    if (this.descriptor.slug === "amiga") {
+      if (regionId === 1) return 8 * 1024 * 1024; // Fast RAM (up to 8 MiB)
+      if (regionId === 2) return 0x180000; // Slow/Ranger RAM (up to 1.5 MiB)
+      return 2 * 1024 * 1024; // Chip RAM (up to 2 MiB)
+    }
+    if (this.descriptor.slug === "psp") return 4 * 1024 * 1024;
+    if (this.descriptor.slug === "dos") return 64 * 1024 * 1024;
+    if (this.descriptor.slug === "fmtowns") return 32 * 1024 * 1024;
+    if (this.descriptor.slug === "dc") return 16 * 1024 * 1024;
+    if (this.descriptor.slug === "n64") return 8 * 1024 * 1024;
+    if (this.descriptor.slug === "saturn") return 6 * 1024 * 1024;
+    return 1024 * 1024;
+  }
+
   private detectRamRegionSize(): void {
+    this.ramRegionSizes.clear();
     try {
       const regions = JSON.parse(this.bridge.debug_memory_regions_json()) as Array<{
         id: number;
         name?: string;
         size: number;
       }>;
+      for (const r of regions) {
+        const rid = r.id ?? 0;
+        const size = Math.max(0, Number(r.size) || 0);
+        this.ramRegionSizes.set(rid, Math.min(size, this.resolveRegionSizeCap(rid)));
+      }
       if (this.descriptor.slug === "psp") {
         // Prefer USER_RAM (Region 1, 0x0880_0000+) instead of Region 0 (empty 8 MiB Kernel RAM)
         const userRam =
@@ -4741,25 +4781,12 @@ export class WasmHybridCore implements CoreInstance {
       }
       if (regions[0] && regions[0].size > 0) {
         this.ramRegionId = regions[0].id ?? 0;
-        const cap =
-          this.descriptor.slug === "dos"
-            ? 64 * 1024 * 1024
-            : this.descriptor.slug === "fmtowns"
-              ? 32 * 1024 * 1024
-              : this.descriptor.slug === "dc"
-                ? 16 * 1024 * 1024
-                : this.descriptor.slug === "n64"
-                  ? 8 * 1024 * 1024
-                  : this.descriptor.slug === "saturn"
-                    ? 6 * 1024 * 1024
-                    : this.descriptor.slug === "amiga"
-                      ? 2 * 1024 * 1024
-                      : 1024 * 1024;
-        this.ramRegionSize = Math.min(regions[0].size, cap);
+        this.ramRegionSize = Math.min(regions[0].size, this.resolveRegionSizeCap(this.ramRegionId));
       }
     } catch {
       this.ramRegionId = 0;
       this.ramRegionSize = 2048;
+      this.ramRegionSizes.set(0, 2048);
     }
   }
 }

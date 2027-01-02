@@ -26,8 +26,10 @@ export type C64KeyboardMode = "positional" | "symbolic";
 export interface C64MatrixCoord {
   readonly row: number;
   readonly col: number;
-  /** Optional Right Shift synthesis (e.g., ArrowUp -> RSHIFT + CRSR_UD, F2 -> RSHIFT + F1). */
+  /** Optional Right Shift synthesis (e.g., ArrowUp -> RSHIFT + CRSR_UD, F2 -> RSHIFT + F1, or Symbolic `'` -> RSHIFT + DIGIT_7). */
   readonly shift?: boolean;
+  /** Suppresses physical host Shift in Symbolic mode when the C64 key is unshifted (e.g., `+`, `*`, `:`, `@`, `^`). */
+  readonly unshift?: boolean;
   /** True for the dedicated RESTORE NMI key (`row = 8, col = 0`). */
   readonly restoreNmi?: boolean;
 }
@@ -212,25 +214,138 @@ const POSITIONAL_C64_OVERRIDES: Readonly<Record<string, C64MatrixCoord>> = {
 };
 
 /**
- * Symbolic mapping: matches the printed symbols on a modern US/Intl keyboard (`-`, `=`, `;`, etc.).
+ * Symbolic unshifted mapping (`shiftHeld === false`): matches the printed unshifted symbols on a
+ * modern US/Intl keyboard (`-`, `=`, `;`, `'` -> Shift+7, `[` -> Shift+:, `]` -> Shift+;).
  */
 const SYMBOLIC_C64_OVERRIDES: Readonly<Record<string, C64MatrixCoord>> = {
-  Backquote: C64_KEY.LEFT_ARROW,
-  Minus: C64_KEY.MINUS,
-  Equal: C64_KEY.EQUAL,
+  Backquote: { ...C64_KEY.LEFT_ARROW, unshift: true },
+  Minus: { ...C64_KEY.MINUS, unshift: true },
+  Equal: { ...C64_KEY.EQUAL, unshift: true },
   Insert: C64_KEY.POUND,
-  BracketLeft: C64_KEY.AT,
-  BracketRight: C64_KEY.PLUS,
+  BracketLeft: { ...C64_KEY.COLON, shift: true },
+  BracketRight: { ...C64_KEY.SEMICOLON, shift: true },
   Delete: C64_KEY.UP_ARROW,
-  Semicolon: C64_KEY.SEMICOLON,
-  Quote: C64_KEY.COLON,
+  Semicolon: { ...C64_KEY.SEMICOLON, unshift: true },
+  Quote: { ...C64_KEY.DIGIT_7, shift: true },
   Backslash: C64_KEY.ASTERISK,
   End: C64_KEY.UP_ARROW,
-  NumpadAdd: C64_KEY.PLUS,
-  NumpadSubtract: C64_KEY.MINUS,
-  NumpadMultiply: C64_KEY.ASTERISK,
-  NumpadDivide: C64_KEY.SLASH,
+  NumpadAdd: { ...C64_KEY.PLUS, unshift: true },
+  NumpadSubtract: { ...C64_KEY.MINUS, unshift: true },
+  NumpadMultiply: { ...C64_KEY.ASTERISK, unshift: true },
+  NumpadDivide: { ...C64_KEY.SLASH, unshift: true },
 };
+
+/**
+ * Symbolic shifted mapping (`shiftHeld === true`): maps US shifted punctuation/symbols to the
+ * exact C64 PETSCII key + shift state matching `apps/cli/src/tui/state.rs::map_crossterm_to_c64_key`.
+ */
+const SYMBOLIC_C64_SHIFTED_OVERRIDES: Readonly<Record<string, C64MatrixCoord>> = {
+  Digit1: { ...C64_KEY.DIGIT_1, shift: true }, // !
+  Digit2: { ...C64_KEY.AT, unshift: true }, // @
+  Digit3: { ...C64_KEY.DIGIT_3, shift: true }, // #
+  Digit4: { ...C64_KEY.DIGIT_4, shift: true }, // $
+  Digit5: { ...C64_KEY.DIGIT_5, shift: true }, // %
+  Digit6: { ...C64_KEY.UP_ARROW, unshift: true }, // ^
+  Digit7: { ...C64_KEY.DIGIT_6, shift: true }, // &
+  Digit8: { ...C64_KEY.ASTERISK, unshift: true }, // *
+  Digit9: { ...C64_KEY.DIGIT_8, shift: true }, // (
+  Digit0: { ...C64_KEY.DIGIT_9, shift: true }, // )
+  Equal: { ...C64_KEY.PLUS, unshift: true }, // +
+  Minus: { ...C64_KEY.LEFT_ARROW, unshift: true }, // _ -> PETSCII left-arrow
+  Semicolon: { ...C64_KEY.COLON, unshift: true }, // :
+  Quote: { ...C64_KEY.DIGIT_2, shift: true }, // "
+  BracketLeft: { ...C64_KEY.COLON, shift: true }, // { -> [
+  BracketRight: { ...C64_KEY.SEMICOLON, shift: true }, // } -> ]
+  Comma: { ...C64_KEY.COMMA, shift: true }, // <
+  Period: { ...C64_KEY.PERIOD, shift: true }, // >
+  Slash: { ...C64_KEY.SLASH, shift: true }, // ?
+  Backquote: { ...C64_KEY.UP_ARROW, shift: true }, // ~ -> π
+  NumpadAdd: { ...C64_KEY.PLUS, unshift: true },
+  NumpadSubtract: { ...C64_KEY.MINUS, unshift: true },
+  NumpadMultiply: { ...C64_KEY.ASTERISK, unshift: true },
+  NumpadDivide: { ...C64_KEY.SLASH, unshift: true },
+};
+
+/**
+ * Character-level Symbolic lookup (`KeyboardEvent.key`) matching `map_crossterm_to_c64_key` 1:1
+ * so both US and non-US/ISO/JIS keyboards emit exact C64 PETSCII symbols.
+ */
+const SYMBOLIC_C64_CHAR_MAP: Readonly<Record<string, C64MatrixCoord>> = {
+  "1": { ...C64_KEY.DIGIT_1, unshift: true },
+  "!": { ...C64_KEY.DIGIT_1, shift: true },
+  "2": { ...C64_KEY.DIGIT_2, unshift: true },
+  '"': { ...C64_KEY.DIGIT_2, shift: true },
+  "3": { ...C64_KEY.DIGIT_3, unshift: true },
+  "#": { ...C64_KEY.DIGIT_3, shift: true },
+  "4": { ...C64_KEY.DIGIT_4, unshift: true },
+  $: { ...C64_KEY.DIGIT_4, shift: true },
+  "5": { ...C64_KEY.DIGIT_5, unshift: true },
+  "%": { ...C64_KEY.DIGIT_5, shift: true },
+  "6": { ...C64_KEY.DIGIT_6, unshift: true },
+  "&": { ...C64_KEY.DIGIT_6, shift: true },
+  "7": { ...C64_KEY.DIGIT_7, unshift: true },
+  "'": { ...C64_KEY.DIGIT_7, shift: true },
+  "8": { ...C64_KEY.DIGIT_8, unshift: true },
+  "(": { ...C64_KEY.DIGIT_8, shift: true },
+  "9": { ...C64_KEY.DIGIT_9, unshift: true },
+  ")": { ...C64_KEY.DIGIT_9, shift: true },
+  "0": { ...C64_KEY.DIGIT_0, unshift: true },
+  "+": { ...C64_KEY.PLUS, unshift: true },
+  "-": { ...C64_KEY.MINUS, unshift: true },
+  "=": { ...C64_KEY.EQUAL, unshift: true },
+  "@": { ...C64_KEY.AT, unshift: true },
+  "*": { ...C64_KEY.ASTERISK, unshift: true },
+  ":": { ...C64_KEY.COLON, unshift: true },
+  "[": { ...C64_KEY.COLON, shift: true },
+  ";": { ...C64_KEY.SEMICOLON, unshift: true },
+  "]": { ...C64_KEY.SEMICOLON, shift: true },
+  ",": { ...C64_KEY.COMMA, unshift: true },
+  "<": { ...C64_KEY.COMMA, shift: true },
+  ".": { ...C64_KEY.PERIOD, unshift: true },
+  ">": { ...C64_KEY.PERIOD, shift: true },
+  "/": { ...C64_KEY.SLASH, unshift: true },
+  "?": { ...C64_KEY.SLASH, shift: true },
+  "`": { ...C64_KEY.LEFT_ARROW, unshift: true },
+  "^": { ...C64_KEY.UP_ARROW, unshift: true },
+  "£": { ...C64_KEY.POUND, unshift: true },
+};
+
+const SYMBOLIC_C64_LETTER_MAP: Readonly<Record<string, C64MatrixCoord>> = {
+  a: C64_KEY.A,
+  b: C64_KEY.B,
+  c: C64_KEY.C,
+  d: C64_KEY.D,
+  e: C64_KEY.E,
+  f: C64_KEY.F,
+  g: C64_KEY.G,
+  h: C64_KEY.H,
+  i: C64_KEY.I,
+  j: C64_KEY.J,
+  k: C64_KEY.K,
+  l: C64_KEY.L,
+  m: C64_KEY.M,
+  n: C64_KEY.N,
+  o: C64_KEY.O,
+  p: C64_KEY.P,
+  q: C64_KEY.Q,
+  r: C64_KEY.R,
+  s: C64_KEY.S,
+  t: C64_KEY.T,
+  u: C64_KEY.U,
+  v: C64_KEY.V,
+  w: C64_KEY.W,
+  x: C64_KEY.X,
+  y: C64_KEY.Y,
+  z: C64_KEY.Z,
+};
+
+export function mapSymbolicCharToC64Matrix(key: string): C64MatrixCoord | null {
+  if (key.length !== 1) return null;
+  const symbol = SYMBOLIC_C64_CHAR_MAP[key];
+  if (symbol) return symbol;
+  const lower = key.toLowerCase();
+  return SYMBOLIC_C64_LETTER_MAP[lower] ?? null;
+}
 
 export const C64_LAYOUT_TABLES: Readonly<
   Record<C64KeyboardMode, Readonly<Record<string, C64MatrixCoord>>>
@@ -273,8 +388,22 @@ export function normalizeC64KeyboardMode(
 export function mapKeyboardCodeToC64Matrix(
   code: string,
   modeOrLayout: KeyboardLayoutId | C64KeyboardMode = "positional",
+  shiftHeld = false,
+  key?: string,
 ): C64MatrixCoord | null {
   const mode = normalizeC64KeyboardMode(modeOrLayout);
+  if (mode === "symbolic") {
+    if (key && key.length === 1) {
+      const charCoord = mapSymbolicCharToC64Matrix(key);
+      if (charCoord) {
+        return charCoord;
+      }
+    }
+    if (shiftHeld) {
+      const shifted = SYMBOLIC_C64_SHIFTED_OVERRIDES[code];
+      if (shifted) return shifted;
+    }
+  }
   return C64_LAYOUT_TABLES[mode][code] ?? null;
 }
 
@@ -290,29 +419,86 @@ export function isC64MatrixKeyCode(
  * Packs currently pressed browser `KeyboardEvent.code` values into the 16-byte C64
  * `InputFrame.keyboardMatrix` buffer (`rows 0..7` = CIA1 8x8 matrix active-high,
  * `row 8 col 0` = RESTORE NMI). Returns `true` if `RESTORE` NMI is asserted.
+ *
+ * In Symbolic mode, inspects `keyByCode` (`KeyboardEvent.key`) and `(code, shiftHeld)` to
+ * synthesize or suppress C64 Shift so shifted symbols (`"`, `'`, `(`, `)`, `+`, `*`, `:`,
+ * `@`, `&`, `[`, `]`, `=`, `;`, `<`, `>`, `?`, `^`) emit exact C64 PETSCII characters.
  */
 export function writePressedCodesToC64Matrix(
   pressedCodes: Iterable<string>,
   modeOrLayout: KeyboardLayoutId | C64KeyboardMode,
   outMatrix: Uint8Array,
+  keyByCode?: ReadonlyMap<string, string>,
 ): boolean {
   const mode = normalizeC64KeyboardMode(modeOrLayout);
-  const table = C64_LAYOUT_TABLES[mode];
+  if (mode === "positional") {
+    const table = C64_LAYOUT_TABLES.positional;
+    let restorePressed = false;
+    for (const code of pressedCodes) {
+      const coord = table[code];
+      if (!coord) continue;
+      if (coord.row < outMatrix.length) {
+        outMatrix[coord.row] = (outMatrix[coord.row] ?? 0) | (1 << coord.col);
+      }
+      if (coord.shift && C64_KEY.RSHIFT.row < outMatrix.length) {
+        outMatrix[C64_KEY.RSHIFT.row] =
+          (outMatrix[C64_KEY.RSHIFT.row] ?? 0) | (1 << C64_KEY.RSHIFT.col);
+      }
+      if (coord.restoreNmi) {
+        restorePressed = true;
+      }
+    }
+    return restorePressed;
+  }
+
+  const codes = Array.isArray(pressedCodes) ? pressedCodes : Array.from(pressedCodes);
+  const leftShiftHeld = codes.includes("ShiftLeft");
+  const rightShiftHeld = codes.includes("ShiftRight");
+  const shiftHeld = leftShiftHeld || rightShiftHeld;
+  let synthShift = false;
+  let suppressShift = false;
   let restorePressed = false;
-  for (const code of pressedCodes) {
-    const coord = table[code];
+
+  for (const code of codes) {
+    if (code === "ShiftLeft" || code === "ShiftRight") continue;
+    const coord = mapKeyboardCodeToC64Matrix(code, "symbolic", shiftHeld, keyByCode?.get(code));
     if (!coord) continue;
     if (coord.row < outMatrix.length) {
       outMatrix[coord.row] = (outMatrix[coord.row] ?? 0) | (1 << coord.col);
     }
-    if (coord.shift && C64_KEY.RSHIFT.row < outMatrix.length) {
-      outMatrix[C64_KEY.RSHIFT.row] =
-        (outMatrix[C64_KEY.RSHIFT.row] ?? 0) | (1 << C64_KEY.RSHIFT.col);
+    if (coord.shift) {
+      synthShift = true;
+    } else if (coord.unshift) {
+      suppressShift = true;
     }
     if (coord.restoreNmi) {
       restorePressed = true;
     }
   }
+
+  if (synthShift) {
+    const shiftKey = leftShiftHeld ? C64_KEY.LSHIFT : C64_KEY.RSHIFT;
+    if (shiftKey.row < outMatrix.length) {
+      outMatrix[shiftKey.row] = (outMatrix[shiftKey.row] ?? 0) | (1 << shiftKey.col);
+    }
+  } else if (suppressShift) {
+    if (C64_KEY.LSHIFT.row < outMatrix.length) {
+      outMatrix[C64_KEY.LSHIFT.row] = (outMatrix[C64_KEY.LSHIFT.row] ?? 0) & ~(1 << C64_KEY.LSHIFT.col);
+    }
+    if (C64_KEY.RSHIFT.row < outMatrix.length) {
+      outMatrix[C64_KEY.RSHIFT.row] = (outMatrix[C64_KEY.RSHIFT.row] ?? 0) & ~(1 << C64_KEY.RSHIFT.col);
+    }
+  } else {
+    if (leftShiftHeld && C64_KEY.LSHIFT.row < outMatrix.length) {
+      outMatrix[C64_KEY.LSHIFT.row] =
+        (outMatrix[C64_KEY.LSHIFT.row] ?? 0) | (1 << C64_KEY.LSHIFT.col);
+    }
+    if (rightShiftHeld && C64_KEY.RSHIFT.row < outMatrix.length) {
+      outMatrix[C64_KEY.RSHIFT.row] =
+        (outMatrix[C64_KEY.RSHIFT.row] ?? 0) | (1 << C64_KEY.RSHIFT.col);
+    }
+  }
+
   return restorePressed;
 }
 

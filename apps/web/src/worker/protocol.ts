@@ -451,7 +451,14 @@ export type MainToWorkerMessage =
   | { type: "load-state"; reqId: number; bytes: Uint8Array }
   | { type: "set-rewind-config"; enabled: boolean; maxMiB: number; stride?: number }
   | { type: "sync-cheats"; cheats: CheatEntry[] }
-  | { type: "ram-search"; reqId: number; op: RamSearchOp; targetValue: number; reset?: boolean }
+  | {
+      type: "ram-search";
+      reqId: number;
+      op: RamSearchOp;
+      targetValue: number;
+      reset?: boolean;
+      regionId?: number;
+    }
   | { type: "ram-write"; addr: number; value: number }
   | { type: "movie-record-start"; includeInitialState: boolean }
   | { type: "movie-record-stop"; reqId: number }

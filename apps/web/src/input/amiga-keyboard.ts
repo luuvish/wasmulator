@@ -286,7 +286,8 @@ export const AMIGA_LAYOUT_TABLES: Readonly<
 
 /**
  * Essential Amiga gameplay/boot keys forwarded to the CIAA scan-code matrix even when full
- * Keyboard Capture is OFF (`Space`, `Enter`, `Escape`, Arrows, `F1`–`F5`, `Help`, `Delete`).
+ * Keyboard Capture is OFF (`Space`, `Enter`, `Escape`, Arrows, Numpad, `Delete`,
+ * `Help`/`PageDown`/`Insert`, Left/Right Amiga, and `F1`–`F5`).
  */
 export const AMIGA_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "Space",
@@ -302,8 +303,31 @@ export const AMIGA_GAMEPLAY_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   "F3",
   "F4",
   "F5",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "NumpadDecimal",
+  "NumpadAdd",
+  "NumpadSubtract",
+  "NumpadMultiply",
+  "NumpadDivide",
+  "NumpadParenLeft",
+  "NumpadParenRight",
   "Help",
+  "PageDown",
+  "Insert",
   "Delete",
+  "MetaLeft",
+  "MetaRight",
+  "Home",
+  "End",
 ]);
 
 export function mapKeyboardCodeToAmigaMatrix(

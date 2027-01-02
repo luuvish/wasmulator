@@ -46,6 +46,7 @@ import {
   DEFAULT_SNES_RUNTIME_CONFIG,
   DEFAULT_X68K_RUNTIME_CONFIG,
   DEFAULT_X68K_VIDEO_OPTIONS,
+  detectMediaSlotForFilename,
   DOS_MEDIA_SLOT,
   DOS_RAM_MAX_MB,
   DOS_RAM_MIN_MB,
@@ -1336,6 +1337,64 @@ export const VB_DIRECT_BOOT_BADGE =
 
 export function c64EasyFlashSaveFilename(mediaKey: string): string {
   return `${mediaKey}.ef`;
+}
+
+/**
+ * Returns `true` when engaging Pointer Lock on Commodore 64 should auto-enable `c64Config.mouse1351`
+ * so relative pointer motion and buttons work immediately instead of being silently dropped.
+ */
+export function shouldAutoEnableC64Mouse1351OnPointerLock(
+  systemSlug: SystemSlug,
+  lock: boolean,
+  c64Config: Pick<C64RuntimeConfig, "mouse1351">,
+): boolean {
+  return systemSlug === "c64" && lock && !c64Config.mouse1351;
+}
+
+/**
+ * Resolves the mounted media slot ID for a Local Native Server library boot (`op_load_system`),
+ * preferring the server-reported `mountedSlotId` when present and falling back to headerless
+ * filename slot routing instead of hardcoding slot `0`.
+ */
+export function resolveServerLibraryMountedSlotId(
+  systemSlug: SystemSlug,
+  filename: string,
+  serverMountedSlotId?: number,
+): number {
+  if (
+    typeof serverMountedSlotId === "number" &&
+    Number.isInteger(serverMountedSlotId) &&
+    serverMountedSlotId >= 0
+  ) {
+    return serverMountedSlotId;
+  }
+  return detectMediaSlotForFilename(systemSlug, filename);
+}
+
+/**
+ * Returns whether mounting a writable media slot should acquire an independent OPFS tab lock
+ * separate from the primary session lock (`currentMediaKey`). CoW HDD slots manage dedicated
+ * overlay locks via `CowOverlayPersistenceStore`, and C64 EasyFlash shares the primary session
+ * lock (`currentMediaKey`) to avoid acquiring dual tab locks for the same cartridge.
+ */
+export function shouldAcquireSeparateSlotLock(
+  slug: SystemSlug,
+  slotId: number,
+  opfsKey: string,
+  currentMediaKey: string,
+): boolean {
+  if (opfsKey === currentMediaKey) return false;
+  if (
+    (slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) ||
+    (slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) ||
+    (slug === "dos" && slotId === DOS_MEDIA_SLOT.HDD_C) ||
+    (slug === "fmtowns" && slotId === FMTOWNS_MEDIA_SLOT.HDD0) ||
+    (slug === "amiga" && slotId === AMIGA_MEDIA_SLOT.HDF0) ||
+    (slug === "c64" && slotId === C64_MEDIA_SLOT.EASYFLASH)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function resolveC64RuntimeConfig(
@@ -3259,13 +3318,14 @@ export interface BatteryFlushSlotPassFlags {
   readonly flushedSaturnBupInt?: boolean;
   readonly flushedFmTownsCmos?: boolean;
   readonly flushedMcdBramInt?: boolean;
+  readonly flushedC64EasyFlash?: boolean;
 }
 
 /**
  * Returns whether `slotId` should also be flushed via `flushSingleFloppySlot` during
  * `performBatteryFlush`. Dedicated cartridge battery/Flash save slots (including WS/NGP/VB
- * Slot 1) are already persisted via `flushBattery` into OPFS `"saves"` and must NEVER be
- * double-flushed into the `"floppies"` namespace.
+ * Slot 1 and already-flushed C64 EasyFlash Slot 4) are persisted via `flushBattery` into
+ * OPFS `"saves"` and must NEVER be double-flushed or duplicated under mismatched keys.
  */
 export function shouldFlushMediaSlotInBatteryPass(
   slug: SystemSlug,
@@ -3303,6 +3363,11 @@ export function shouldFlushMediaSlotInBatteryPass(
       slug === "mcd" &&
       Boolean(flags.flushedMcdBramInt) &&
       slotId === MCD_MEDIA_SLOT.BRAM_INTERNAL
+    ) &&
+    !(
+      slug === "c64" &&
+      Boolean(flags.flushedC64EasyFlash) &&
+      slotId === C64_MEDIA_SLOT.EASYFLASH
     ) &&
     !(slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) &&
     !(slug === "pc98" && slotId === PC98_MEDIA_SLOT.HDD0) &&

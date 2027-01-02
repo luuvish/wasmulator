@@ -9,6 +9,7 @@ export class WmulCheatPanelElement extends HTMLElement {
   private cheats: CheatEntry[] = [];
   private hits: RamSearchHit[] = [];
   private candidateCount = 0;
+  private searchRegionId = 0;
 
   connectedCallback(): void {
     this.render();
@@ -17,6 +18,22 @@ export class WmulCheatPanelElement extends HTMLElement {
   setSystemSlug(systemSlug: SystemSlug): void {
     if (this.systemSlug === systemSlug) return;
     this.systemSlug = systemSlug;
+    this.searchRegionId = 0;
+    this.hits = [];
+    this.candidateCount = 0;
+    this.render();
+  }
+
+  getSearchRegionId(): number {
+    return this.searchRegionId;
+  }
+
+  setSearchRegionId(regionId: number): void {
+    const norm = regionId === 1 || regionId === 2 ? regionId : 0;
+    if (this.searchRegionId === norm) return;
+    this.searchRegionId = norm;
+    this.hits = [];
+    this.candidateCount = 0;
     this.render();
   }
 
@@ -109,8 +126,32 @@ export class WmulCheatPanelElement extends HTMLElement {
         : this.systemSlug === "pc98"
           ? 5
           : 4;
-    const formatAddr = (addr: number): string =>
-      `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addr > 0xfffff && this.systemSlug === "pc98" ? 6 : addrPadWidth, "0")}`;
+    const formatAddr = (addr: number): string => {
+      if (this.systemSlug === "amiga") {
+        const prefix =
+          this.searchRegionId === 1 ? "FAST:" : this.searchRegionId === 2 ? "SLOW:" : "CHIP:";
+        const phys =
+          this.searchRegionId === 1
+            ? 0x200000 + addr
+            : this.searchRegionId === 2
+              ? 0xc00000 + addr
+              : addr;
+        return `${prefix}$${phys.toString(16).toUpperCase().padStart(6, "0")}`;
+      }
+      return `$${addr.toString(16).toUpperCase().padStart(addr > 0xffffff ? 8 : addr > 0xfffff && this.systemSlug === "pc98" ? 6 : addrPadWidth, "0")}`;
+    };
+
+    const amigaRegionSelectHtml =
+      this.systemSlug === "amiga"
+        ? `
+        <div class="wmul-row wmul-mt">
+          <select class="wmul-select" data-el="search-region" aria-label="Amiga RAM Region">
+            <option value="0" ${this.searchRegionId === 0 ? "selected" : ""}>Chip RAM ($000000–$1FFFFF)</option>
+            <option value="1" ${this.searchRegionId === 1 ? "selected" : ""}>Fast RAM ($200000–$9FFFFF)</option>
+            <option value="2" ${this.searchRegionId === 2 ? "selected" : ""}>Slow RAM ($C00000–$D7FFFF)</option>
+          </select>
+        </div>`
+        : "";
 
     const hitsHtml =
       this.hits.length === 0
@@ -147,6 +188,7 @@ export class WmulCheatPanelElement extends HTMLElement {
           <h4>Interactive RAM Search</h4>
           <span class="wmul-hint">${this.candidateCount} matches</span>
         </div>
+        ${amigaRegionSelectHtml}
         <div class="wmul-row">
           <select class="wmul-select" data-el="search-op">
             <option value="exact">Exact Value</option>
@@ -185,13 +227,29 @@ export class WmulCheatPanelElement extends HTMLElement {
       );
     });
 
+    this.querySelector<HTMLSelectElement>('[data-el="search-region"]')?.addEventListener(
+      "change",
+      (ev) => {
+        const nextRegion = Number((ev.target as HTMLSelectElement).value) || 0;
+        this.searchRegionId = nextRegion === 1 || nextRegion === 2 ? nextRegion : 0;
+        this.hits = [];
+        this.candidateCount = 0;
+        this.render();
+      },
+    );
+
     this.querySelector('[data-el="search-run"]')?.addEventListener("click", () => {
       const op = (this.querySelector<HTMLSelectElement>('[data-el="search-op"]')?.value ??
         "exact") as RamSearchOp;
       const targetValue = Number(
         this.querySelector<HTMLInputElement>('[data-el="search-val"]')?.value ?? 0,
       );
-      this.emit("wmul:ram-search", { op, targetValue, reset: false });
+      this.emit("wmul:ram-search", {
+        op,
+        targetValue,
+        reset: false,
+        ...(this.systemSlug === "amiga" ? { regionId: this.searchRegionId } : {}),
+      });
     });
 
     this.querySelector('[data-el="search-reset"]')?.addEventListener("click", () => {
@@ -200,13 +258,35 @@ export class WmulCheatPanelElement extends HTMLElement {
       const targetValue = Number(
         this.querySelector<HTMLInputElement>('[data-el="search-val"]')?.value ?? 0,
       );
-      this.emit("wmul:ram-search", { op, targetValue, reset: true });
+      this.emit("wmul:ram-search", {
+        op,
+        targetValue,
+        reset: true,
+        ...(this.systemSlug === "amiga" ? { regionId: this.searchRegionId } : {}),
+      });
     });
 
     this.querySelectorAll<HTMLButtonElement>("[data-ram-freeze]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const addr = Number(btn.dataset.ramFreeze ?? 0);
         const val = Number(btn.dataset.ramVal ?? 0);
+        const hexVal = val.toString(16).toUpperCase().padStart(2, "0");
+        if (this.systemSlug === "amiga") {
+          const tag =
+            this.searchRegionId === 1 ? "FAST" : this.searchRegionId === 2 ? "SLOW" : "CHIP";
+          const physAddr =
+            this.searchRegionId === 1
+              ? 0x200000 + addr
+              : this.searchRegionId === 2
+                ? 0xc00000 + addr
+                : addr;
+          const hexAddr = physAddr.toString(16).toUpperCase().padStart(6, "0");
+          this.emit("wmul:cheat-add", {
+            code: `${tag}:${hexAddr}:${hexVal}`,
+            name: `Freeze ${tag}:$${hexAddr}`,
+          });
+          return;
+        }
         const width =
           addr > 0xffffff
             ? 8
@@ -216,12 +296,11 @@ export class WmulCheatPanelElement extends HTMLElement {
                 this.systemSlug === "saturn" ||
                 this.systemSlug === "dos" ||
                 this.systemSlug === "fmtowns" ||
-                this.systemSlug === "mcd" ||
-                this.systemSlug === "amiga"
+                this.systemSlug === "mcd"
               ? 6
               : 4;
         const hexAddr = addr.toString(16).toUpperCase().padStart(width, "0");
-        const hexCode = `${hexAddr}:${val.toString(16).toUpperCase().padStart(2, "0")}`;
+        const hexCode = `${hexAddr}:${hexVal}`;
         this.emit("wmul:cheat-add", { code: hexCode, name: `Freeze $${hexAddr}` });
       });
     });

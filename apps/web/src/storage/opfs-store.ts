@@ -186,6 +186,37 @@ export class OpfsStore {
     }
   }
 
+  /**
+   * Reads up to `maxBytes` from the start of an OPFS entry without materializing large
+   * pinned HDD/ISO images into RAM (used for 16 KiB header magic probing before mount).
+   */
+  async readBytesPrefix(
+    namespace: OpfsNamespace,
+    key: string,
+    maxBytes = 16 * 1024,
+  ): Promise<Uint8Array | null> {
+    await this.init();
+    const safeKey = sanitizeSegment(key);
+    const limit = Math.max(0, maxBytes | 0);
+    if (!this.usingOpfs || !this.rootDir) {
+      const entry = this.memoryFallback.get(`${namespace}/${safeKey}`);
+      if (!entry) return null;
+      return new Uint8Array(entry.bytes.subarray(0, Math.min(limit, entry.bytes.byteLength)));
+    }
+
+    try {
+      const dir = await this.rootDir.getDirectoryHandle(namespace, { create: false });
+      const fileHandle = await dir.getFileHandle(safeKey, { create: false });
+      const file = await fileHandle.getFile();
+      const slice = file.slice(0, Math.min(limit, file.size));
+      return new Uint8Array(await slice.arrayBuffer());
+    } catch {
+      const mem = this.memoryFallback.get(`${namespace}/${safeKey}`);
+      if (!mem) return null;
+      return new Uint8Array(mem.bytes.subarray(0, Math.min(limit, mem.bytes.byteLength)));
+    }
+  }
+
   async deleteEntry(namespace: OpfsNamespace, key: string): Promise<void> {
     await this.init();
     const safeKey = sanitizeSegment(key);

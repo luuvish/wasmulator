@@ -3605,12 +3605,12 @@ export function createSystemDescriptor(slug: SystemSlug): SystemDescriptor {
           },
           {
             portId: 3,
-            label: "Amiga 2-Button Quadrature Bus Mouse (Port 0)",
+            label: "Amiga 3-Button Quadrature Bus Mouse (Port 0)",
             device: {
               kind: "pointer",
               displayId: 0,
               relative: true,
-              buttons: 2,
+              buttons: 3,
             },
           },
         ],
@@ -3713,6 +3713,8 @@ export class MockCore implements CoreInstance {
   private lastMicFlags = 0;
   private lidClosed = false;
   private readonly wram = new Uint8Array(MOCK_WRAM_SIZE);
+  private readonly amigaFastRam = new Uint8Array(MOCK_WRAM_SIZE);
+  private readonly amigaSlowRam = new Uint8Array(MOCK_WRAM_SIZE);
   private readonly batteryRam = new Uint8Array(MOCK_BATTERY_RAM_SIZE);
   private pceBram = createFormattedPceBram();
   private batteryDirty = false;
@@ -4112,6 +4114,8 @@ export class MockCore implements CoreInstance {
     this.phase = 0;
     if (kind === "hard") {
       this.wram.fill(0);
+      this.amigaFastRam.fill(0);
+      this.amigaSlowRam.fill(0);
     }
     this.syncWramFromState();
   }
@@ -7186,21 +7190,37 @@ export class MockCore implements CoreInstance {
     this.activeCheats = cheats;
   }
 
-  readRam(offset: number, length: number): Uint8Array {
-    const start = Math.max(0, Math.min(this.wram.length, offset | 0));
-    const end = Math.max(start, Math.min(this.wram.length, start + (length | 0)));
-    return new Uint8Array(this.wram.subarray(start, end));
+  private resolveMockRamBuffer(regionId?: number): Uint8Array {
+    if (this.descriptor.slug === "amiga") {
+      if (regionId === 1) {
+        return this.amigaConfig.fastRamMb > 0 ? this.amigaFastRam : new Uint8Array(0);
+      }
+      if (regionId === 2) {
+        return this.amigaConfig.slowRamKb > 0 ? this.amigaSlowRam : new Uint8Array(0);
+      }
+    }
+    return this.wram;
   }
 
-  writeRam(offset: number, data: Uint8Array): void {
-    const start = Math.max(0, Math.min(this.wram.length, offset | 0));
-    const count = Math.min(data.length, this.wram.length - start);
-    this.wram.set(data.subarray(0, count), start);
-    this.syncStateFromWram();
+  readRam(offset: number, length: number, regionId?: number): Uint8Array {
+    const buf = this.resolveMockRamBuffer(regionId);
+    const start = Math.max(0, Math.min(buf.length, offset | 0));
+    const end = Math.max(start, Math.min(buf.length, start + (length | 0)));
+    return new Uint8Array(buf.subarray(start, end));
   }
 
-  getRamSize(): number {
-    return this.wram.length;
+  writeRam(offset: number, data: Uint8Array, regionId?: number): void {
+    const buf = this.resolveMockRamBuffer(regionId);
+    const start = Math.max(0, Math.min(buf.length, offset | 0));
+    const count = Math.min(data.length, buf.length - start);
+    buf.set(data.subarray(0, count), start);
+    if (buf === this.wram) {
+      this.syncStateFromWram();
+    }
+  }
+
+  getRamSize(regionId?: number): number {
+    return this.resolveMockRamBuffer(regionId).length;
   }
 
   getBatteryRam(): Uint8Array | null {
@@ -11706,9 +11726,11 @@ export class MockCore implements CoreInstance {
       const rgb: readonly [number, number, number] =
         (this.mouseButtons & 1) !== 0
           ? [255, 100, 48]
-          : (this.mouseButtons & 2) !== 0
-            ? [100, 220, 255]
-            : [255, 255, 255];
+          : (this.mouseButtons & 4) !== 0
+            ? [120, 255, 128]
+            : (this.mouseButtons & 2) !== 0
+              ? [100, 220, 255]
+              : [255, 255, 255];
       this.drawRectRgb(this.mouseX - 4, this.mouseY - 4, 9, 9, rgb, [0, 0, 0]);
     }
   }

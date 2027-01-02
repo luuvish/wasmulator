@@ -1234,6 +1234,7 @@ export class InputManager {
   private descriptor: SystemDescriptor;
   private bindings: InputBindingsSnapshot;
   private readonly pressedKeys = new Set<string>();
+  private readonly pressedKeyChars = new Map<string, string>();
   private virtualPad0Mask = 0;
   private virtualAxis0X = 0;
   private virtualAxis0Y = 0;
@@ -1264,6 +1265,7 @@ export class InputManager {
   private keyDownBound: ((ev: KeyboardEvent) => void) | null = null;
   private keyUpBound: ((ev: KeyboardEvent) => void) | null = null;
   private blurBound: (() => void) | null = null;
+  private visibilityBound: (() => void) | null = null;
 
   constructor(descriptor: SystemDescriptor) {
     this.descriptor = descriptor;
@@ -1514,7 +1516,34 @@ export class InputManager {
     return () => this.listeners.delete(listener);
   }
 
-  attachKeyboard(target: Window = window): () => void {
+  attachKeyboard(target: Window = window, docArg?: Document): () => void {
+    const doc =
+      docArg ??
+      (target as Window & { document?: Document }).document ??
+      (typeof document !== "undefined" ? document : undefined);
+    const modifierCodes: ReadonlySet<string> = new Set([
+      "ShiftLeft",
+      "ShiftRight",
+      "ControlLeft",
+      "ControlRight",
+      "AltLeft",
+      "AltRight",
+      "MetaLeft",
+      "MetaRight",
+    ]);
+    const recordKeyChar = (ev: KeyboardEvent): void => {
+      if (
+        typeof ev.key === "string" &&
+        ev.key.length === 1 &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        (!ev.altKey ||
+          this.pressedKeys.has("AltRight") ||
+          Boolean(typeof ev.getModifierState === "function" && ev.getModifierState("AltGraph")))
+      ) {
+        this.pressedKeyChars.set(ev.code, ev.key);
+      }
+    };
     this.keyDownBound = (ev: KeyboardEvent) => {
       if (this.isEditableTarget(ev.target)) return;
 
@@ -1528,6 +1557,13 @@ export class InputManager {
       ) {
         ev.preventDefault();
         this.setKeyboardCapture(!this.keyboardCaptureEnabled);
+        return;
+      }
+
+      // On Commodore 64, Alt+J is the host global Joystick Port 1/2 Swap shortcut handled by
+      // app-shell.ts; suppress KeyJ here so it never leaks CBM+J (Capture ON) or P2 Left (Capture OFF).
+      if (this.descriptor.slug === "c64" && ev.altKey && ev.code === "KeyJ") {
+        ev.preventDefault();
         return;
       }
 
@@ -1574,6 +1610,7 @@ export class InputManager {
           ev.preventDefault();
         }
         this.pressedKeys.add(ev.code);
+        recordKeyChar(ev);
         return;
       }
 
@@ -1600,12 +1637,25 @@ export class InputManager {
         ev.preventDefault();
       }
       this.pressedKeys.add(ev.code);
+      recordKeyChar(ev);
     };
     this.keyUpBound = (ev: KeyboardEvent) => {
       this.pressedKeys.delete(ev.code);
+      this.pressedKeyChars.delete(ev.code);
+      if (ev.code === "MetaLeft" || ev.code === "MetaRight") {
+        // macOS drops keyup events for non-modifier keys pressed while Cmd (Meta) is held,
+        // which otherwise sticks guest keys (e.g. C64 CBM / Amiga LAMIGA/RAMIGA).
+        for (const heldCode of Array.from(this.pressedKeys)) {
+          if (!modifierCodes.has(heldCode)) {
+            this.pressedKeys.delete(heldCode);
+            this.pressedKeyChars.delete(heldCode);
+          }
+        }
+      }
     };
     this.blurBound = () => {
       this.pressedKeys.clear();
+      this.pressedKeyChars.clear();
       this.manualMatrix.fill(0);
       this.virtualPad0Mask = 0;
       this.virtualAxis0X = 0;
@@ -1618,13 +1668,24 @@ export class InputManager {
       this.relativeDeltaY = 0;
       this.relativeMouseButtons = 0;
     };
+    this.visibilityBound = () => {
+      if (doc && (doc.visibilityState === "hidden" || doc.hidden)) {
+        this.blurBound?.();
+      }
+    };
     target.addEventListener("keydown", this.keyDownBound);
     target.addEventListener("keyup", this.keyUpBound);
     target.addEventListener("blur", this.blurBound);
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", this.visibilityBound);
+    }
     return () => {
       if (this.keyDownBound) target.removeEventListener("keydown", this.keyDownBound);
       if (this.keyUpBound) target.removeEventListener("keyup", this.keyUpBound);
       if (this.blurBound) target.removeEventListener("blur", this.blurBound);
+      if (this.visibilityBound && doc && typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("visibilitychange", this.visibilityBound);
+      }
     };
   }
 
@@ -1684,9 +1745,16 @@ export class InputManager {
     };
   }
 
-  setKeyState(code: string, pressed: boolean): void {
-    if (pressed) this.pressedKeys.add(code);
-    else this.pressedKeys.delete(code);
+  setKeyState(code: string, pressed: boolean, key?: string): void {
+    if (pressed) {
+      this.pressedKeys.add(code);
+      if (typeof key === "string" && key.length === 1) {
+        this.pressedKeyChars.set(code, key);
+      }
+    } else {
+      this.pressedKeys.delete(code);
+      this.pressedKeyChars.delete(code);
+    }
   }
 
   setVirtualButton(buttonName: string, pressed: boolean): void {
@@ -2126,6 +2194,7 @@ export class InputManager {
           this.pressedKeys,
           this.keyboardLayout,
           this.frameState.keyboardMatrix,
+          this.pressedKeyChars,
         );
       } else if (this.hasKeyboardMatrix()) {
         for (const code of this.pressedKeys) {
@@ -2134,6 +2203,7 @@ export class InputManager {
               [code],
               this.keyboardLayout,
               this.frameState.keyboardMatrix,
+              this.pressedKeyChars,
             );
           }
         }

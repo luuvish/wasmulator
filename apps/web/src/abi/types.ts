@@ -2288,9 +2288,9 @@ export interface CoreInstance {
   rewindFrames?(steps: number): number | null;
   getRewindStats?(): RewindStats;
   syncCheats(cheats: readonly CheatEntry[]): void;
-  readRam(offset: number, length: number): Uint8Array;
-  writeRam(offset: number, data: Uint8Array): void;
-  getRamSize(): number;
+  readRam(offset: number, length: number, regionId?: number): Uint8Array;
+  writeRam(offset: number, data: Uint8Array, regionId?: number): void;
+  getRamSize(regionId?: number): number;
   getBatteryRam(): Uint8Array | null;
   loadBatteryRam(bytes: Uint8Array): void;
   consumeBatteryDirty(): boolean;

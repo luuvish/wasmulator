@@ -1820,11 +1820,19 @@ export class EmulatorWorkerClient {
     op: RamSearchOp,
     targetValue: number,
     reset = false,
+    regionId?: number,
   ): Promise<{ hits: RamSearchHit[]; candidateCount: number }> {
     const reqId = this.nextReqId++;
     return new Promise((resolve) => {
       this.pendingSearch.set(reqId, resolve);
-      this.post({ type: "ram-search", reqId, op, targetValue, reset });
+      this.post({
+        type: "ram-search",
+        reqId,
+        op,
+        targetValue,
+        reset,
+        ...(regionId !== undefined ? { regionId } : {}),
+      });
     });
   }
 

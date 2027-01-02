@@ -67,6 +67,27 @@ export const DEFAULT_SERVER_HOST_PORT = `127.0.0.1:${DEFAULT_SERVER_PORT}`;
 /** Inline drag-and-drop upload threshold (64 MiB). Larger files stream via BlockReadReq/Resp. */
 export const SERVER_INLINE_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
 
+export interface ServerLoadedSystemDescriptor extends SystemDescriptor {
+  readonly mountedSlotId?: number;
+}
+
+const SERVER_DEBUG_READ_CHUNK_BYTES = 64 * 1024;
+
+function resolveServerRamSizeCap(systemSlug: SystemSlug, regionId: number): number {
+  if (systemSlug === "amiga") {
+    if (regionId === 1) return 8 * 1024 * 1024;
+    if (regionId === 2) return 0x180000;
+    return 2 * 1024 * 1024;
+  }
+  if (systemSlug === "psp") return 4 * 1024 * 1024;
+  if (systemSlug === "dos") return 64 * 1024 * 1024;
+  if (systemSlug === "fmtowns") return 32 * 1024 * 1024;
+  if (systemSlug === "dc") return 16 * 1024 * 1024;
+  if (systemSlug === "n64") return 8 * 1024 * 1024;
+  if (systemSlug === "saturn") return 6 * 1024 * 1024;
+  return 1024 * 1024;
+}
+
 export interface ServerCueTrackInput {
   readonly name: string;
   readonly bytes?: Uint8Array;
@@ -719,7 +740,7 @@ export class LocalServerCore implements CoreInstance {
   async loadLocalServerFile(
     systemSlug: SystemSlug,
     relPath: string,
-  ): Promise<SystemDescriptor> {
+  ): Promise<ServerLoadedSystemDescriptor> {
     this.videoPresenter.reset();
     this.audioSink?.clear();
     this.inFlightFrames = 0;
@@ -732,13 +753,28 @@ export class LocalServerCore implements CoreInstance {
       resp.result && typeof resp.result === "object"
         ? (resp.result as Record<string, unknown>)
         : null;
+    const rawSlot = resObj?.mountedSlotId ?? resObj?.mounted_slot_id;
+    const mountedSlotId =
+      typeof rawSlot === "number" && Number.isInteger(rawSlot) && rawSlot >= 0
+        ? rawSlot
+        : undefined;
     if (resObj && resObj.descriptor && typeof resObj.descriptor === "object") {
       const desc = resObj.descriptor as Partial<SystemDescriptor>;
       if (desc.slug && isSystemSlug(desc.slug) && Array.isArray(desc.displays)) {
-        return desc as SystemDescriptor;
+        return {
+          ...(desc as SystemDescriptor),
+          ...(mountedSlotId !== undefined ? { mountedSlotId } : {}),
+        };
       }
     }
-    return createSystemDescriptor(systemSlug);
+    const effectiveSlug =
+      typeof resObj?.system === "string" && isSystemSlug(resObj.system)
+        ? resObj.system
+        : systemSlug;
+    return {
+      ...createSystemDescriptor(effectiveSlug),
+      ...(mountedSlotId !== undefined ? { mountedSlotId } : {}),
+    };
   }
 
   /**
@@ -988,6 +1024,77 @@ export class LocalServerCore implements CoreInstance {
   async debugRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
     const resp = await this.sendControl("debug_rpc", { method, ...params });
     return resp.result;
+  }
+
+  /**
+   * Reads an entire inspectable RAM region from the Local Native Server using
+   * `debug_rpc("memory_regions")` + chunked 64 KiB `debug_rpc("read_memory")` requests
+   * (stopping immediately on short/empty reads when actual configured RAM is smaller than
+   * the static descriptor maximum, e.g. Amiga A500 512 KiB vs 2 MiB Chip RAM).
+   */
+  async readRamRegion(systemSlug: SystemSlug, regionId?: number): Promise<Uint8Array> {
+    const regionsRes = await this.debugRpc("memory_regions");
+    const rawRegions =
+      regionsRes && typeof regionsRes === "object" && Array.isArray((regionsRes as { regions?: unknown }).regions)
+        ? ((regionsRes as { regions: Array<{ id?: number; name?: string; size?: number }> }).regions)
+        : [];
+
+    let targetRegionId = regionId !== undefined ? regionId | 0 : 0;
+    let regionSize = SERVER_DEBUG_READ_CHUNK_BYTES;
+
+    if (rawRegions.length > 0) {
+      let chosen =
+        regionId !== undefined
+          ? rawRegions.find((r) => (r.id ?? 0) === targetRegionId)
+          : systemSlug === "psp"
+            ? rawRegions.find(
+                (r) => typeof r.name === "string" && r.name.toUpperCase() === "USER_RAM" && (r.size ?? 0) > 0,
+              ) ?? rawRegions.find((r) => r.id === 1 && (r.size ?? 0) > 0)
+            : rawRegions[0];
+      if (!chosen && regionId === undefined) {
+        chosen = rawRegions[0];
+      }
+      if (chosen) {
+        targetRegionId = chosen.id ?? targetRegionId;
+        const reportedSize = Math.max(0, Number(chosen.size ?? 0) || 0);
+        regionSize = Math.min(reportedSize, resolveServerRamSizeCap(systemSlug, targetRegionId));
+      } else {
+        regionSize = 0;
+      }
+    }
+
+    if (regionSize <= 0) {
+      return new Uint8Array(0);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    for (let offset = 0; offset < regionSize; offset += SERVER_DEBUG_READ_CHUNK_BYTES) {
+      const reqLen = Math.min(SERVER_DEBUG_READ_CHUNK_BYTES, regionSize - offset);
+      const readRes = await this.debugRpc("read_memory", {
+        regionId: targetRegionId,
+        offset,
+        length: reqLen,
+      });
+      const rec = readRes && typeof readRes === "object" ? (readRes as Record<string, unknown>) : null;
+      const b64 = typeof rec?.bytesBase64 === "string" ? rec.bytesBase64 : "";
+      const chunk = b64.length > 0 ? decodeBase64(b64) : new Uint8Array(0);
+      if (chunk.byteLength > 0) {
+        chunks.push(chunk);
+        totalBytes += chunk.byteLength;
+      }
+      if (chunk.byteLength < reqLen) {
+        break;
+      }
+    }
+
+    const out = new Uint8Array(totalBytes);
+    let cursor = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, cursor);
+      cursor += chunk.byteLength;
+    }
+    return out;
   }
 
   /** Sends an explicit AudioWatermark report to the server for loopback DRC pacing. */

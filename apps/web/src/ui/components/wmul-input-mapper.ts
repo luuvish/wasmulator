@@ -749,7 +749,7 @@ export class WmulInputMapperElement extends HTMLElement {
               <input type="checkbox" data-el="amiga-input-cd32-pad" ${this.amigaCd32Pad ? "checked" : ""} />
               <span>CD32 7-Button Pad Mode (Red/Blue/Green/Yellow, Play, Rew, Fwd)</span>
             </label>
-            <p class="wmul-hint">Port 0 streams 2-button quadrature Bus Mouse via Pointer Lock; Port 1 maps primary joystick or CD32 7-button pad. Switching CD32 mode updates the neutral MIT SVG touch pad immediately.</p>
+            <p class="wmul-hint">Port 0 streams 3-button quadrature Bus Mouse (L/M/R) via Pointer Lock; Port 1 maps primary joystick or CD32 7-button pad. Switching CD32 mode updates the neutral MIT SVG touch pad immediately.</p>
           </div>
         `
       : "";

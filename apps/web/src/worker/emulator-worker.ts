@@ -89,6 +89,8 @@ import {
 import {
   dispatchPc98ControlMessage,
   getPc98RuntimeConfig,
+  isCowHddMediaSlot,
+  isWcovHddMediaSlot,
   queryPc98CowStats,
   queryPc98DiskInfo,
   queryPc98JitStats,
@@ -219,6 +221,7 @@ let pspMpegPrefetcher: WebCodecsMpegPrefetcher | null = null;
 const blockStorage = new WorkerBlockStorageBridge();
 const opfsStore = new OpfsStore();
 const ramSearcher = new RamSearcher();
+let lastRamSearchRegionId: number | undefined;
 const rewindBuffer = new RewindBuffer(64, 1);
 const scratchInput = new Uint8Array(INPUT_FRAME_BYTES);
 
@@ -434,6 +437,7 @@ async function initSystem(slug: SystemSlug): Promise<void> {
   core?.dispose();
   rewindBuffer.clear();
   ramSearcher.reset();
+  lastRamSearchRegionId = undefined;
   pc98TelemetryStepCounter = 0;
   dosTelemetryStepCounter = 0;
   fmtownsTelemetryStepCounter = 0;
@@ -791,12 +795,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           try {
             const syncHandle = await opfsStore.openPinnedSyncHandle(msg.pinnedKey);
             if (syncHandle) {
-              const isCowHdd =
-                (core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0) ||
-                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
-                (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
-                (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
-              // Keep pinned X68000 / PC-98 / DOS / FM Towns HDD base read-only so all writes stay inside the sparse WCOV overlay
+              const isCowHdd = isCowHddMediaSlot(core.descriptor.slug, msg.slotId);
+              // Keep pinned X68000 / PC-98 / DOS / FM Towns / Amiga HDD base read-only so all writes stay inside the sparse WCOV overlay
               const dev = new OpfsSyncHandleBlockDevice(
                 msg.name,
                 syncHandle,
@@ -921,10 +921,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               msg.slotId,
               msg.name,
               dev,
-              isWritable ||
-                (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
-                (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
-                (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0),
+              isWritable || isWcovHddMediaSlot(core.descriptor.slug, msg.slotId),
             );
             activeMediaBacking = mounted.backing;
           }
@@ -951,10 +948,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const slotLabel = slotDesc?.label ?? `Slot ${msg.slotId}`;
           const isX68kHdd =
             core.descriptor.slug === "x68k" && msg.slotId === X68K_MEDIA_SLOT.HDD0;
-          const isWcovHdd =
-            (core.descriptor.slug === "pc98" && msg.slotId === PC98_MEDIA_SLOT.HDD0) ||
-            (core.descriptor.slug === "dos" && msg.slotId === DOS_MEDIA_SLOT.HDD_C) ||
-            (core.descriptor.slug === "fmtowns" && msg.slotId === FMTOWNS_MEDIA_SLOT.HDD0);
+          const isWcovHdd = isWcovHddMediaSlot(core.descriptor.slug, msg.slotId);
           post({
             type: "notice",
             severity: "info",
@@ -1031,6 +1025,10 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const fmtownsCow = queryFmTownsCowStats(core);
         if (fmtownsCow) {
           post({ type: "fmtowns-cow-stats", stats: fmtownsCow });
+        }
+        const amigaCow = queryAmigaCowStats(core);
+        if (amigaCow) {
+          post({ type: "amiga-cow-stats", stats: amigaCow });
         }
       }
       break;
@@ -2417,6 +2415,8 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       const result = dispatchAmigaControlMessage(core, msg);
       if (result.clearRewind) {
         rewindBuffer.clear();
+        ramSearcher.reset();
+        lastRamSearchRegionId = undefined;
       }
       if (result.recommendedRewindStride !== undefined) {
         if (core.handlesNativeRewind && core.setRewindConfig && core.getRewindStats) {
@@ -2549,6 +2549,7 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
       pc98TelemetryStepCounter = 0;
       dosTelemetryStepCounter = 0;
       fmtownsTelemetryStepCounter = 0;
+      amigaTelemetryStepCounter = 0;
       sabAudio?.clear();
       if (audioPort) {
         audioPort.postMessage({ type: "clear" });
@@ -2941,10 +2942,12 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         post({ type: "ram-search-result", reqId: msg.reqId, hits: [], candidateCount: 0 });
         return;
       }
-      if (msg.reset) {
+      if (msg.reset || msg.regionId !== lastRamSearchRegionId) {
         ramSearcher.reset();
+        lastRamSearchRegionId = msg.regionId;
       }
-      const ram = core.readRam(0, core.getRamSize());
+      const ramSize = core.getRamSize(msg.regionId);
+      const ram = ramSize > 0 ? core.readRam(0, ramSize, msg.regionId) : new Uint8Array(0);
       const hits = ramSearcher.search(ram, msg.op, msg.targetValue, 64);
       post({
         type: "ram-search-result",
