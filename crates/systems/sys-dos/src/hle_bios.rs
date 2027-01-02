@@ -31,7 +31,7 @@ pub(crate) mod reg8 {
 use crate::bus::DosBus;
 use crate::chipset::{from_bcd, to_bcd};
 use crate::cp437_font::{build_font_8x14, build_font_8x16, build_font_8x8};
-use crate::video::{vbe_mode_geometry, VBE_LFB_PHYS_BASE};
+use crate::video::{vbe_mode_geometry, vga_font_block_offset, VBE_LFB_PHYS_BASE};
 
 /// Clean-room HLE System BIOS ROM size (`64 KiB` mapped at `$F0000..=$FFFFF`).
 pub const HLE_BIOS_ROM_BYTES: usize = 64 * 1024;
@@ -102,7 +102,6 @@ pub fn build_hle_bios_rom() -> Vec<u8> {
     // Dedicated HLE interrupt trap stubs (`0xC4 0xC4` hypercall + `0xCF` IRET)
     let trap_iret = [0xC4, 0xC4, 0xCF];
     for off in [
-        stub_off::INT_08,
         stub_off::INT_09,
         stub_off::INT_10,
         stub_off::INT_11,
@@ -124,6 +123,9 @@ pub fn build_hle_bios_rom() -> Vec<u8> {
         let p = usize::from(off);
         rom[p..p + 3].copy_from_slice(&trap_iret);
     }
+    // `INT 08h` chains user timer tick `INT 1Ch` after updating BDA ticks & sending Master EOI (`DOS-14`)!
+    let int08_p = usize::from(stub_off::INT_08);
+    rom[int08_p..int08_p + 5].copy_from_slice(&[0xC4, 0xC4, 0xCD, 0x1C, 0xCF]);
 
     // Far-call trap stubs (`0xC4 0xC4` hypercall + `0xCB` RETF) for XMS, DPMI switch, VBE bank fn
     // XMS entry begins with standard `EB 03 90 90 90` hookable header required by XMS 3.0 spec!
@@ -155,8 +157,8 @@ pub fn build_hle_bios_rom() -> Vec<u8> {
     rom[oem_p..oem_p + oem.len()].copy_from_slice(oem);
 
     // VBE supported mode list (`u16 LE` terminated by `0xFFFF`)
-    let modes: [u16; 10] = [
-        0x100, 0x101, 0x103, 0x110, 0x111, 0x112, 0x114, 0x115, 0x120, 0xFFFF,
+    let modes: [u16; 11] = [
+        0x100, 0x101, 0x103, 0x110, 0x111, 0x112, 0x113, 0x114, 0x115, 0x120, 0xFFFF,
     ];
     let mut mp = usize::from(stub_off::VBE_MODE_LIST);
     for m in modes {
@@ -284,6 +286,7 @@ pub fn init_hle_bios_and_boot(cpu: &mut X86State, bus: &mut DosBus) {
 
     // Initialize clean-room DOS kernel MCB & VFS state
     bus.dos.reset_for_boot(bus.config.ext_ram_bytes());
+    cpu.mark_smc_all();
 
     // 3. Boot priority: Direct EXEC (slot 4) -> Bootable FDD_A -> Bootable HDD_C -> Idle/Smoke
     if let Some(bytes) = bus.storage.exec_bytes.clone() {
@@ -351,7 +354,7 @@ fn setup_boot_sector_cpu(cpu: &mut X86State, boot_drive: u8) {
 #[inline]
 pub fn set_iret_cf(cpu: &mut X86State, bus: &mut DosBus, cf: bool) {
     cpu.set_flag(eflags::CF, cf);
-    if !cpu.is_pm() || cpu.is_v86() {
+    if !bus.dos.in_dpmi_rm_sim && (!cpu.is_pm() || cpu.is_v86()) {
         let sp = cpu.reg16(reg::SP);
         let flags_addr = cpu.segs[seg::SS]
             .base
@@ -370,7 +373,7 @@ pub fn set_iret_cf(cpu: &mut X86State, bus: &mut DosBus, cf: bool) {
 #[inline]
 pub fn set_iret_zf(cpu: &mut X86State, bus: &mut DosBus, zf: bool) {
     cpu.set_flag(eflags::ZF, zf);
-    if !cpu.is_pm() || cpu.is_v86() {
+    if !bus.dos.in_dpmi_rm_sim && (!cpu.is_pm() || cpu.is_v86()) {
         let sp = cpu.reg16(reg::SP);
         let flags_addr = cpu.segs[seg::SS]
             .base
@@ -383,6 +386,89 @@ pub fn set_iret_zf(cpu: &mut X86State, bus: &mut DosBus, zf: bool) {
         }
         bus.write16(flags_addr, fl);
     }
+}
+
+/// Returns `(buf_start, buf_end)` bounds for the BDA keyboard ring (`0040:001E..003E`).
+#[inline]
+fn bda_kbd_bounds(bus: &DosBus) -> (u16, u16) {
+    let start = bus.peek_conv_ram16(0x0480);
+    let end = bus.peek_conv_ram16(0x0482);
+    if start >= 0x001E && end > start && end <= 0x0100 && ((end - start) & 1) == 0 {
+        (start, end)
+    } else {
+        (0x001E, 0x003E)
+    }
+}
+
+/// Pushes 1 BIOS key word `(scan << 8) | ascii` into BDA ring buffer `0040:001E..003D`.
+pub fn bda_kbd_push(bus: &mut DosBus, word: u16) -> bool {
+    let (start, end) = bda_kbd_bounds(bus);
+    let mut head = bus.peek_conv_ram16(0x041A);
+    let mut tail = bus.peek_conv_ram16(0x041C);
+    if head < start || head >= end || ((head - start) & 1) != 0 {
+        head = start;
+        bus.write_conv_ram16(0x041A, head);
+    }
+    if tail < start || tail >= end || ((tail - start) & 1) != 0 {
+        tail = start;
+        bus.write_conv_ram16(0x041C, tail);
+    }
+    let next_tail = if tail + 2 >= end { start } else { tail + 2 };
+    if next_tail == head {
+        return false; // Ring full
+    }
+    bus.write_conv_ram16(0x0400 + u32::from(tail), word);
+    bus.write_conv_ram16(0x041C, next_tail);
+    true
+}
+
+/// Drains newly queued BIOS key words from `chipset.kbd.bios_key_fifo` into BDA `0040:001E..003D`
+/// and syncs BDA shift flags (`0040:0017`).
+pub fn sync_kbd_fifo_to_bda(bus: &mut DosBus) {
+    bus.write_conv_ram16(0x0417, bus.chipset.kbd.shift_flags);
+    while let Some(&word) = bus.chipset.kbd.bios_key_fifo.front() {
+        if bda_kbd_push(bus, word) {
+            let _ = bus.chipset.kbd.bios_key_fifo.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Peeks the next key word in the BDA keyboard ring `0040:001E..003D` without removing it.
+pub fn bda_kbd_peek(bus: &mut DosBus) -> Option<u16> {
+    sync_kbd_fifo_to_bda(bus);
+    let (start, end) = bda_kbd_bounds(bus);
+    let head = bus.peek_conv_ram16(0x041A);
+    let tail = bus.peek_conv_ram16(0x041C);
+    if head != tail && head >= start && head < end {
+        Some(bus.peek_conv_ram16(0x0400 + u32::from(head)))
+    } else {
+        bus.chipset.kbd.bios_key_fifo.front().copied()
+    }
+}
+
+/// Pops the next key word from the BDA keyboard ring `0040:001E..003D`.
+pub fn bda_kbd_pop(bus: &mut DosBus) -> Option<u16> {
+    sync_kbd_fifo_to_bda(bus);
+    let (start, end) = bda_kbd_bounds(bus);
+    let head = bus.peek_conv_ram16(0x041A);
+    let tail = bus.peek_conv_ram16(0x041C);
+    if head != tail && head >= start && head < end {
+        let word = bus.peek_conv_ram16(0x0400 + u32::from(head));
+        let next_head = if head + 2 >= end { start } else { head + 2 };
+        bus.write_conv_ram16(0x041A, next_head);
+        sync_kbd_fifo_to_bda(bus);
+        return Some(word);
+    }
+    bus.chipset.kbd.bios_key_fifo.pop_front()
+}
+
+/// Clears both the BDA keyboard ring buffer and `bios_key_fifo`.
+pub fn bda_kbd_clear(bus: &mut DosBus) {
+    let head = bus.peek_conv_ram16(0x041A);
+    bus.write_conv_ram16(0x041C, head);
+    bus.chipset.kbd.bios_key_fifo.clear();
 }
 
 /// Main real-mode / V86 trap dispatcher invoked on `0xC4 0xC4` inside `0xF000:xxxx`.
@@ -446,10 +532,13 @@ fn handle_int_08(bus: &mut DosBus) {
     bus.chipset.pic.write_master_cmd(0x20);
 }
 
-/// `INT 09h` — Keyboard IRQ 1: drains i8042 scan code & syncs BDA shift flags + Master EOI.
+/// `INT 09h` — Keyboard IRQ 1: drains i8042 scan code, syncs BDA ring & shift flags, re-raises IRQ if more bytes queued, + Master EOI.
 fn handle_int_09(bus: &mut DosBus) {
     let _sc = bus.chipset.kbd.read_data();
-    bus.write_conv_ram16(0x0417, bus.chipset.kbd.shift_flags);
+    if let Some(line) = bus.chipset.kbd.next_irq_after_read() {
+        bus.chipset.pic.raise_irq(line);
+    }
+    sync_kbd_fifo_to_bda(bus);
     bus.chipset.pic.write_master_cmd(0x20);
 }
 
@@ -512,24 +601,35 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_reg16(reg::CX, shape);
         }
         0x05 => {
-            // Select Active Display Page
-            bus.write_conv_ram8(0x0462, al & 7);
+            // Select Active Display Page (update BDA 0040:0062, 0040:004E, and CRTC Start Address)
+            let page = al & 7;
+            bus.write_conv_ram8(0x0462, page);
+            let page_bytes = bus.peek_conv_ram16(0x044C).max(4000);
+            let page_stride = (page_bytes + 0x00FF) & !0x00FF; // align to 256-byte page boundary (0x1000 for 80x25)
+            let page_off = u16::from(page).wrapping_mul(page_stride);
+            bus.write_conv_ram16(0x044E, page_off);
+            let word_start = page_off >> 1;
+            bus.video.crtc_regs[0x0C] = (word_start >> 8) as u8;
+            bus.video.crtc_regs[0x0D] = (word_start & 0xFF) as u8;
         }
         0x06 | 0x07 => {
-            // Scroll Window Up (06h) / Down (07h)
+            // Scroll Window Up (06h) / Down (07h) honoring dynamic BDA rows/cols (supports 80x43/80x50!)
             let lines = al;
             let attr = cpu.reg8(reg8::BH);
-            let top = usize::from(cpu.reg8(reg8::CH)).min(24);
-            let left = usize::from(cpu.reg8(reg8::CL)).min(79);
-            let bot = usize::from(cpu.reg8(reg8::DH)).min(24);
-            let right = usize::from(cpu.reg8(reg8::DL)).min(79);
             let cols = usize::from(bus.peek_conv_ram16(0x044A).max(40));
+            let max_col = cols.saturating_sub(1);
+            let max_row = usize::from(bus.peek_conv_ram8(0x0484).max(24));
+            let top = usize::from(cpu.reg8(reg8::CH)).min(max_row);
+            let left = usize::from(cpu.reg8(reg8::CL)).min(max_col);
+            let bot = usize::from(cpu.reg8(reg8::DH)).min(max_row);
+            let right = usize::from(cpu.reg8(reg8::DL)).min(max_col);
+            let page_word_base = usize::from(bus.peek_conv_ram16(0x044E) >> 1);
             if top <= bot && left <= right {
                 let h = bot - top + 1;
                 if lines == 0 || usize::from(lines) >= h {
                     for r in top..=bot {
                         for c in left..=right {
-                            let idx = r * cols + c;
+                            let idx = (page_word_base + r * cols + c) & 0x3FFF;
                             bus.video.write_vga_plane_byte(0, idx, b' ');
                             bus.video.write_vga_plane_byte(1, idx, attr);
                         }
@@ -539,8 +639,8 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                     if ah == 0x06 {
                         for r in top..=bot - n {
                             for c in left..=right {
-                                let src = (r + n) * cols + c;
-                                let dst = r * cols + c;
+                                let src = (page_word_base + (r + n) * cols + c) & 0x3FFF;
+                                let dst = (page_word_base + r * cols + c) & 0x3FFF;
                                 let ch = bus.video.read_vga_plane_byte(0, src);
                                 let at = bus.video.read_vga_plane_byte(1, src);
                                 bus.video.write_vga_plane_byte(0, dst, ch);
@@ -549,7 +649,7 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                         }
                         for r in (bot + 1 - n)..=bot {
                             for c in left..=right {
-                                let dst = r * cols + c;
+                                let dst = (page_word_base + r * cols + c) & 0x3FFF;
                                 bus.video.write_vga_plane_byte(0, dst, b' ');
                                 bus.video.write_vga_plane_byte(1, dst, attr);
                             }
@@ -557,8 +657,8 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                     } else {
                         for r in (top + n..=bot).rev() {
                             for c in left..=right {
-                                let src = (r - n) * cols + c;
-                                let dst = r * cols + c;
+                                let src = (page_word_base + (r - n) * cols + c) & 0x3FFF;
+                                let dst = (page_word_base + r * cols + c) & 0x3FFF;
                                 let ch = bus.video.read_vga_plane_byte(0, src);
                                 let at = bus.video.read_vga_plane_byte(1, src);
                                 bus.video.write_vga_plane_byte(0, dst, ch);
@@ -567,7 +667,7 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                         }
                         for r in top..top + n {
                             for c in left..=right {
-                                let dst = r * cols + c;
+                                let dst = (page_word_base + r * cols + c) & 0x3FFF;
                                 bus.video.write_vga_plane_byte(0, dst, b' ');
                                 bus.video.write_vga_plane_byte(1, dst, attr);
                             }
@@ -616,25 +716,121 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
             }
         }
         0x0C => {
-            // Write Graphics Pixel (AL=color, CX=x, DX=y)
+            // Write Graphics Pixel (AL=color, bit 7=XOR for non-256-color modes, CX=x, DX=y)
             let x = usize::from(cpu.reg16(reg::CX));
             let y = usize::from(cpu.reg16(reg::DX));
-            if bus.video.bios_mode == 0x13 && x < 320 && y < 200 {
-                let idx = y * 320 + x;
-                bus.video.write_vram8(0x000A_0000 + idx as u32, al);
+            let xor = (al & 0x80) != 0;
+            match bus.video.bios_mode {
+                0x13 if x < 320 && y < 200 => {
+                    let idx = y * 320 + x;
+                    bus.video.write_vram8(0x000A_0000 + idx as u32, al);
+                }
+                0x04 | 0x05 if x < 320 && y < 200 => {
+                    let bank = if (y & 1) != 0 { 0x2000 } else { 0 };
+                    let cpu_off = bank + (y >> 1) * 80 + (x >> 2);
+                    let shift = 6 - ((x & 3) * 2);
+                    let mask = 0x03u8 << shift;
+                    let cur = bus.video.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1);
+                    let val = (al & 0x03) << shift;
+                    let next = if xor { cur ^ val } else { (cur & !mask) | val };
+                    bus.video
+                        .write_vga_plane_byte(cpu_off & 1, cpu_off >> 1, next);
+                }
+                0x06 if x < 640 && y < 200 => {
+                    let bank = if (y & 1) != 0 { 0x2000 } else { 0 };
+                    let cpu_off = bank + (y >> 1) * 80 + (x >> 3);
+                    let bit = 0x80u8 >> (x & 7);
+                    let cur = bus.video.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1);
+                    let next = if xor {
+                        if (al & 1) != 0 {
+                            cur ^ bit
+                        } else {
+                            cur
+                        }
+                    } else if (al & 1) != 0 {
+                        cur | bit
+                    } else {
+                        cur & !bit
+                    };
+                    bus.video
+                        .write_vga_plane_byte(cpu_off & 1, cpu_off >> 1, next);
+                }
+                0x0D | 0x0E | 0x10 | 0x11 | 0x12 => {
+                    let (w, h) = match bus.video.bios_mode {
+                        0x0D => (320usize, 200usize),
+                        0x0E => (640, 200),
+                        0x10 => (640, 350),
+                        _ => (640, 480),
+                    };
+                    if x < w && y < h {
+                        let byte_off = y * (w / 8) + (x >> 3);
+                        let bit = 0x80u8 >> (x & 7);
+                        for p in 0..4usize {
+                            let cur = bus.video.read_vga_plane_byte(p, byte_off);
+                            let set = ((al >> p) & 1) != 0;
+                            let next = if xor {
+                                if set {
+                                    cur ^ bit
+                                } else {
+                                    cur
+                                }
+                            } else if set {
+                                cur | bit
+                            } else {
+                                cur & !bit
+                            };
+                            bus.video.write_vga_plane_byte(p, byte_off, next);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         0x0D => {
-            // Read Graphics Pixel
+            // Read Graphics Pixel (CX=x, DX=y -> AL=color)
             let x = usize::from(cpu.reg16(reg::CX));
             let y = usize::from(cpu.reg16(reg::DX));
-            if bus.video.bios_mode == 0x13 && x < 320 && y < 200 {
-                let idx = y * 320 + x;
-                let px = bus.video.peek_vram8(0x000A_0000 + idx as u32);
-                cpu.set_reg8(reg8::AL, px);
-            } else {
-                cpu.set_reg8(reg8::AL, 0);
-            }
+            let px = match bus.video.bios_mode {
+                0x13 if x < 320 && y < 200 => {
+                    let idx = y * 320 + x;
+                    bus.video.peek_vram8(0x000A_0000 + idx as u32)
+                }
+                0x04 | 0x05 if x < 320 && y < 200 => {
+                    let bank = if (y & 1) != 0 { 0x2000 } else { 0 };
+                    let cpu_off = bank + (y >> 1) * 80 + (x >> 2);
+                    let shift = 6 - ((x & 3) * 2);
+                    (bus.video.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1) >> shift) & 0x03
+                }
+                0x06 if x < 640 && y < 200 => {
+                    let bank = if (y & 1) != 0 { 0x2000 } else { 0 };
+                    let cpu_off = bank + (y >> 1) * 80 + (x >> 3);
+                    let bit = 0x80u8 >> (x & 7);
+                    u8::from((bus.video.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1) & bit) != 0)
+                }
+                0x0D | 0x0E | 0x10 | 0x11 | 0x12 => {
+                    let (w, h) = match bus.video.bios_mode {
+                        0x0D => (320usize, 200usize),
+                        0x0E => (640, 200),
+                        0x10 => (640, 350),
+                        _ => (640, 480),
+                    };
+                    if x < w && y < h {
+                        let byte_off = y * (w / 8) + (x >> 3);
+                        let bit = 0x80u8 >> (x & 7);
+                        let mut c = 0u8;
+                        for p in 0..4usize {
+                            if (bus.video.read_vga_plane_byte(p, byte_off) & bit) != 0 {
+                                c |= 1u8 << p;
+                            }
+                        }
+                        c
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            cpu.set_reg8(reg8::AL, px);
         }
         0x0E => {
             // Teletype Character Output
@@ -730,7 +926,8 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                 0x00 | 0x10 => {
                     // Load user soft-font from ES:BP (BH=bytes/char, BL=block, CX=count, DX=first)
                     let bytes_per_char = usize::from(cpu.reg8(reg8::BH)).clamp(1, 32);
-                    let block = usize::from(cpu.reg8(reg8::BL) & 7);
+                    let block = cpu.reg8(reg8::BL) & 7;
+                    let block_base = vga_font_block_offset(block);
                     let count = usize::from(cpu.reg16(reg::CX)).min(256);
                     let first = usize::from(cpu.reg16(reg::DX)).min(255);
                     let src_base = cpu.segs[seg::ES]
@@ -738,7 +935,7 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                         .wrapping_add(u32::from(cpu.reg16(reg::BP)));
                     for i in 0..count {
                         let ch = (first + i) & 0xFF;
-                        let dst_off = block * 8192 + ch * 32;
+                        let dst_off = block_base + ch * 32;
                         for row in 0..bytes_per_char {
                             let b = bus.read8(src_base + (i * bytes_per_char + row) as u32);
                             bus.video.write_vga_plane_byte(2, dst_off + row, b);
@@ -798,13 +995,15 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
             }
         }
         0x13 => {
-            // Write String (ES:BP, CX=len, DH=row, DL=col, BL=attr, AL=mode)
+            // Write String (ES:BP, CX=len, DH=row, DL=col, BL=attr, AL=mode) honoring dynamic BDA rows/cols
             let mode = al;
             let len = usize::from(cpu.reg16(reg::CX));
             let attr = cpu.reg8(reg8::BL);
-            let mut row = usize::from(cpu.reg8(reg8::DH)).min(24);
-            let mut col = usize::from(cpu.reg8(reg8::DL)).min(79);
             let cols = usize::from(bus.peek_conv_ram16(0x044A).max(40));
+            let max_col = cols.saturating_sub(1);
+            let max_row = usize::from(bus.peek_conv_ram8(0x0484).max(24));
+            let mut row = usize::from(cpu.reg8(reg8::DH)).min(max_row);
+            let mut col = usize::from(cpu.reg8(reg8::DL)).min(max_col);
             let base = cpu.segs[seg::ES]
                 .base
                 .wrapping_add(u32::from(cpu.reg16(reg::BP)));
@@ -822,7 +1021,7 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                 if ch == b'\r' {
                     col = 0;
                 } else if ch == b'\n' {
-                    row = (row + 1).min(24);
+                    row = (row + 1).min(max_row);
                 } else {
                     let cell = row * cols + col;
                     bus.video.write_vga_plane_byte(0, cell, ch);
@@ -830,7 +1029,7 @@ pub fn handle_int_10(cpu: &mut X86State, bus: &mut DosBus) {
                     col += 1;
                     if col >= cols {
                         col = 0;
-                        row = (row + 1).min(24);
+                        row = (row + 1).min(max_row);
                     }
                 }
             }
@@ -917,20 +1116,27 @@ fn handle_vbe_int10(cpu: &mut X86State, bus: &mut DosBus) {
 
     match al {
         0x00 => {
-            // Get VBE Controller Information (`512 B` if "VBE2" signature provided, else `256 B`)
+            // Get VBE Controller Information: write 512 B ONLY when caller pre-filled "VBE2" (else 256 B!)
+            let is_vbe2 = bus.read8(es_di) == b'V'
+                && bus.read8(es_di.wrapping_add(1)) == b'B'
+                && bus.read8(es_di.wrapping_add(2)) == b'E'
+                && bus.read8(es_di.wrapping_add(3)) == b'2';
+            let write_len = if is_vbe2 { 512 } else { 256 };
             let mut info = [0u8; 512];
             info[0..4].copy_from_slice(b"VESA");
             info[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // VBE 2.0
             info[6..8].copy_from_slice(&stub_off::VBE_OEM_STR.to_le_bytes());
             info[8..10].copy_from_slice(&HLE_BIOS_SEG.to_le_bytes());
-            info[10..14].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // 8-bit DAC switchable
+            // Capabilities bit 0 = 0 (fixed 6-bit VGA DAC, aligned with AX=4F08h returning BH=6)
+            info[10..14].copy_from_slice(&0x0000_0000u32.to_le_bytes());
             info[14..16].copy_from_slice(&stub_off::VBE_MODE_LIST.to_le_bytes());
             info[16..18].copy_from_slice(&HLE_BIOS_SEG.to_le_bytes());
             // Total VRAM in 64 KiB blocks (4 MiB = 64 blocks)
             info[18..20].copy_from_slice(&64u16.to_le_bytes());
-            for (i, &b) in info.iter().enumerate() {
+            for (i, &b) in info.iter().take(write_len).enumerate() {
                 bus.write8(es_di.wrapping_add(i as u32), b);
             }
+            cpu.mark_smc_range(es_di, write_len as u32);
             cpu.set_reg16(reg::AX, 0x004F);
         }
         0x01 => {
@@ -940,7 +1146,7 @@ fn handle_vbe_int10(cpu: &mut X86State, bus: &mut DosBus) {
                 cpu.set_reg16(reg::AX, 0x014F);
                 return;
             };
-            let bytes_per_px = (bpp / 8).max(1);
+            let bytes_per_px = bpp.div_ceil(8).max(1);
             let pitch = w * bytes_per_px;
             let mut mi = [0u8; 256];
             // ModeAttributes: supported | tty | color | graphics | LFB available
@@ -961,7 +1167,18 @@ fn handle_vbe_int10(cpu: &mut X86State, bus: &mut DosBus) {
             mi[26] = 1; // NumberOfBanks
             mi[27] = if bpp == 8 { 4 } else { 6 }; // Packed Pixel (4) / Direct Color (6)
             mi[29] = 1; // NumberOfImagePages
-            if bpp == 16 {
+            if bpp == 15 {
+                // 15-bit 5:5:5 RGB (modes 0x110 / 0x113)
+                mi[31] = 5;
+                mi[32] = 10;
+                mi[33] = 5;
+                mi[34] = 5;
+                mi[35] = 5;
+                mi[36] = 0;
+                mi[37] = 1;
+                mi[38] = 15;
+            } else if bpp == 16 {
+                // 16-bit 5:6:5 RGB (modes 0x111 / 0x114)
                 mi[31] = 5;
                 mi[32] = 11;
                 mi[33] = 6;
@@ -981,6 +1198,7 @@ fn handle_vbe_int10(cpu: &mut X86State, bus: &mut DosBus) {
             for (i, &b) in mi.iter().enumerate() {
                 bus.write8(es_di.wrapping_add(i as u32), b);
             }
+            cpu.mark_smc_range(es_di, 256);
             cpu.set_reg16(reg::AX, 0x004F);
         }
         0x02 => {
@@ -1012,7 +1230,9 @@ fn handle_vbe_int10(cpu: &mut X86State, bus: &mut DosBus) {
         0x06 => {
             // Set/Get Logical Scanline Length
             let bl = cpu.reg8(reg8::BL);
-            let bpp = (bus.video.vbe_regs[crate::video::vbe_reg::BPP] / 8).max(1);
+            let bpp = bus.video.vbe_regs[crate::video::vbe_reg::BPP]
+                .div_ceil(8)
+                .max(1);
             if bl == 0x00 {
                 let w = cpu.reg16(reg::CX).clamp(320, 2048);
                 bus.video.vbe_regs[crate::video::vbe_reg::VIRT_WIDTH] = w;
@@ -1066,7 +1286,7 @@ fn handle_vbe_window_call(cpu: &mut X86State, bus: &mut DosBus) {
 // INT 13h — Floppy & Hard Disk BIOS (CHS + IBM/MS LBA Extensions 41h..48h)
 // ============================================================================
 
-fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
+pub fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
     let ah = cpu.reg8(reg8::AH);
     let dl = cpu.reg8(reg8::DL);
 
@@ -1116,6 +1336,7 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
                         for (i, &b) in tmp.iter().enumerate() {
                             bus.write8(buf_addr.wrapping_add(i as u32), b);
                         }
+                        cpu.mark_smc_range(buf_addr, total_bytes as u32);
                     }
                     r
                 }
@@ -1143,6 +1364,7 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
                         for (i, &b) in tmp.iter().enumerate() {
                             bus.write8(buf_addr.wrapping_add(i as u32), b);
                         }
+                        cpu.mark_smc_range(buf_addr, total_bytes as u32);
                     }
                     r
                 }
@@ -1165,10 +1387,24 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
             // Get Drive Parameters
             if dl < 2 && bus.storage.fdc.is_disk_mounted(usize::from(dl)) {
                 let geom = bus.storage.fdd_geometry(usize::from(dl));
-                let max_cyl = geom.tracks.saturating_sub(1);
-                cpu.set_reg8(reg8::BL, 0x04); // 1.44M 3.5"
-                cpu.set_reg8(reg8::CH, max_cyl);
-                cpu.set_reg8(reg8::CL, geom.sectors_per_track & 0x3F);
+                let max_cyl = u16::from(geom.tracks.saturating_sub(1));
+                let drive_type = if geom.tracks <= 40 && geom.sectors_per_track <= 9 {
+                    0x01 // 360K 5.25"
+                } else if geom.sectors_per_track == 15 {
+                    0x02 // 1.2M 5.25"
+                } else if geom.sectors_per_track <= 9 {
+                    0x03 // 720K 3.5"
+                } else if geom.sectors_per_track >= 36 {
+                    0x05 // 2.88M 3.5"
+                } else {
+                    0x04 // 1.44M 3.5"
+                };
+                cpu.set_reg8(reg8::BL, drive_type);
+                cpu.set_reg8(reg8::CH, (max_cyl & 0xFF) as u8);
+                cpu.set_reg8(
+                    reg8::CL,
+                    (((max_cyl >> 2) as u8) & 0xC0) | (geom.sectors_per_track & 0x3F),
+                );
                 cpu.set_reg8(reg8::DH, geom.sides.saturating_sub(1));
                 cpu.set_reg8(
                     reg8::DL,
@@ -1263,6 +1499,7 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
                     for (i, &b) in tmp.iter().enumerate() {
                         bus.write8(buf_addr.wrapping_add(i as u32), b);
                     }
+                    cpu.mark_smc_range(buf_addr, total_bytes as u32);
                 }
                 r
             } else {
@@ -1298,6 +1535,7 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
                 bus.write32(dst + 16, total as u32);
                 bus.write32(dst + 20, (total >> 32) as u32);
                 bus.write16(dst + 24, 512);
+                cpu.mark_smc_range(dst, 26);
                 cpu.set_reg8(reg8::AH, 0x00);
                 set_iret_cf(cpu, bus, false);
             } else {
@@ -1316,7 +1554,7 @@ fn handle_int_13(cpu: &mut X86State, bus: &mut DosBus) {
 // INT 14h (Serial), INT 15h (Extended Mem / Sys), INT 16h (KBD), INT 1Ah (RTC)
 // ============================================================================
 
-fn handle_int_14(cpu: &mut X86State, bus: &mut DosBus) {
+pub fn handle_int_14(cpu: &mut X86State, bus: &mut DosBus) {
     let ah = cpu.reg8(reg8::AH);
     let port = cpu.reg16(reg::DX);
     let uart = if port == 0 {
@@ -1341,7 +1579,7 @@ fn handle_int_14(cpu: &mut X86State, bus: &mut DosBus) {
     }
 }
 
-fn handle_int_15(cpu: &mut X86State, bus: &mut DosBus) {
+pub fn handle_int_15(cpu: &mut X86State, bus: &mut DosBus) {
     let ax = cpu.reg16(reg::AX);
     let ah = cpu.reg8(reg8::AH);
 
@@ -1383,6 +1621,7 @@ fn handle_int_15(cpu: &mut X86State, bus: &mut DosBus) {
             bus.write32(dst + 8, len as u32);
             bus.write32(dst + 12, (len >> 32) as u32);
             bus.write32(dst + 16, kind);
+            cpu.mark_smc_range(dst, 20);
             cpu.set_reg32(reg::EAX, 0x534D_4150);
             cpu.set_reg32(reg::EBX, next);
             cpu.set_reg32(reg::ECX, 20);
@@ -1459,6 +1698,9 @@ fn handle_int_15(cpu: &mut X86State, bus: &mut DosBus) {
             for (i, &b) in tmp.iter().enumerate() {
                 bus.write_phys_raw8(dst_addr.wrapping_add(i as u32), b);
             }
+            if !tmp.is_empty() {
+                cpu.mark_smc_range(dst_addr, tmp.len() as u32);
+            }
             cpu.set_reg8(reg8::AH, 0x00);
             set_iret_cf(cpu, bus, false);
         }
@@ -1487,17 +1729,25 @@ fn handle_int_15(cpu: &mut X86State, bus: &mut DosBus) {
     }
 }
 
-fn handle_int_16(cpu: &mut X86State, bus: &mut DosBus) {
+pub fn handle_int_16(cpu: &mut X86State, bus: &mut DosBus) {
     let ah = cpu.reg8(reg8::AH);
     match ah {
         0x00 | 0x10 => {
-            // Read Keystroke (pop if available; if empty return 0 without hanging headless tests)
-            let word = bus.chipset.kbd.bios_key_fifo.pop_front().unwrap_or(0);
-            cpu.set_reg16(reg::AX, word);
+            // Read Keystroke (blocking via HLT rewind when BDA keyboard ring is empty!)
+            if let Some(word) = bda_kbd_pop(bus) {
+                cpu.set_reg16(reg::AX, word);
+            } else if !bus.dos.in_dpmi_rm_sim {
+                // Rewind back onto the `0xC4 0xC4` trap stub, enable IF, and HLT until a key arrives
+                cpu.eip = cpu.eip.wrapping_sub(2);
+                cpu.set_flag(eflags::IF, true);
+                cpu.halted = true;
+            } else {
+                cpu.set_reg16(reg::AX, 0);
+            }
         }
         0x01 | 0x11 => {
-            // Check Keystroke Ready (ZF=0 if key available, ZF=1 if empty)
-            if let Some(&word) = bus.chipset.kbd.bios_key_fifo.front() {
+            // Check Keystroke Ready (ZF=0 if key available in BDA ring, ZF=1 if empty)
+            if let Some(word) = bda_kbd_peek(bus) {
                 cpu.set_reg16(reg::AX, word);
                 set_iret_zf(cpu, bus, false);
             } else {
@@ -1506,15 +1756,17 @@ fn handle_int_16(cpu: &mut X86State, bus: &mut DosBus) {
             }
         }
         0x02 => {
+            sync_kbd_fifo_to_bda(bus);
             cpu.set_reg8(reg8::AL, (bus.chipset.kbd.shift_flags & 0xFF) as u8);
         }
         0x12 => {
+            sync_kbd_fifo_to_bda(bus);
             cpu.set_reg16(reg::AX, bus.chipset.kbd.shift_flags);
         }
         0x05 => {
-            // Push Keystroke into Keyboard Buffer (`CX = scan<<8 | ascii`)
-            if bus.chipset.kbd.bios_key_fifo.len() < 32 {
-                bus.chipset.kbd.bios_key_fifo.push_back(cpu.reg16(reg::CX));
+            // Push Keystroke into BDA Keyboard Ring Buffer (`CX = scan<<8 | ascii`)
+            sync_kbd_fifo_to_bda(bus);
+            if bda_kbd_push(bus, cpu.reg16(reg::CX)) {
                 cpu.set_reg8(reg8::AL, 0);
             } else {
                 cpu.set_reg8(reg8::AL, 1);
@@ -1524,7 +1776,7 @@ fn handle_int_16(cpu: &mut X86State, bus: &mut DosBus) {
     }
 }
 
-fn handle_int_1a(cpu: &mut X86State, bus: &mut DosBus) {
+pub fn handle_int_1a(cpu: &mut X86State, bus: &mut DosBus) {
     let ah = cpu.reg8(reg8::AH);
     match ah {
         0x00 => {

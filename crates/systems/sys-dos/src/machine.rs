@@ -16,14 +16,17 @@
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{
     BlockStorage, Breakpoint, BreakpointKind, CheatKind, CheatTable, CoreError, CpuTraceRecord,
-    DebugProbe, FrameContext, FrameStats, InterlaceField, Machine, MemoryBlockStorage, PixelFormat,
-    ResetKind, SaveStateReader, SaveStateWriter, StepStats, SystemDescriptor, SystemId,
+    DebugInspector, DebugProbe, FrameContext, FrameStats, InterlaceField, Machine,
+    MemoryBlockStorage, PixelFormat, ResetKind, SaveStateReader, SaveStateWriter, StepStats,
+    SystemDescriptor, SystemId,
 };
 #[cfg(feature = "native-jit")]
 use wasmulator_cpu_x86::NativeJitExecutor;
 #[cfg(feature = "jit-wasm")]
 use wasmulator_cpu_x86::WasmJitExecutor;
-use wasmulator_cpu_x86::{seg, BlockExecutor, DecodedBlockCache, X86Bus, X86Snapshot, X86State};
+use wasmulator_cpu_x86::{
+    seg, BlockExecutor, DecodedBlockCache, SegmentReg, X86Bus, X86Snapshot, X86State,
+};
 use wasmulator_runtime::{sha256, DOS_CHEAT_REGION_RAM};
 
 use crate::audio::DosAudioState;
@@ -33,7 +36,7 @@ use crate::bus::{
 };
 use crate::chipset::irq;
 use crate::cow::CowOverlayStats;
-use crate::hle_bios::init_hle_bios_and_boot;
+use crate::hle_bios::{init_hle_bios_and_boot, sync_kbd_fifo_to_bda};
 use crate::hle_dos::load_dos_executable;
 use crate::profile::{
     firmware_ids, firmware_sizes, media_slots, DosConfig, DosProfile, DOS_CONV_RAM_BYTES,
@@ -212,7 +215,12 @@ impl DosMachine {
     /// Applies complete [`DosConfig`] atomically. Returns `true` if profile or RAM changed
     /// (requiring a hardware reset & rewind clear).
     pub fn set_config(&mut self, config: DosConfig) -> bool {
-        let next = config.normalized();
+        #[allow(unused_mut)]
+        let mut next = config.normalized();
+        #[cfg(not(feature = "jit-wasm"))]
+        {
+            next.use_wasm_jit = false;
+        }
         let hw_changed = self.config.profile != next.profile || self.config.ram_mb != next.ram_mb;
         let video_changed = self.config.cga_composite != next.cga_composite;
 
@@ -256,10 +264,18 @@ impl DosMachine {
     }
 
     /// Enables or disables opt-in Stage 2A `jit-wasm` execution (default `false`).
+    /// Never disables Stage 2B Cranelift `native-jit` when `jit-wasm` is not compiled (`WH-13a`).
     pub fn set_use_wasm_jit(&mut self, enabled: bool) {
-        self.config.use_wasm_jit = enabled;
         #[cfg(feature = "jit-wasm")]
-        self.wasm_jit.set_enabled(enabled);
+        {
+            self.config.use_wasm_jit = enabled;
+            self.wasm_jit.set_enabled(enabled);
+        }
+        #[cfg(not(feature = "jit-wasm"))]
+        {
+            let _ = enabled;
+            self.config.use_wasm_jit = false;
+        }
     }
 
     /// Enables or disables Stage 2B Cranelift native JIT execution (native hosts only;
@@ -417,9 +433,8 @@ impl DosMachine {
         }
         #[cfg(not(feature = "jit-wasm"))]
         {
-            format!(
-                "{{\"enabled\":{},\"blocksCompiled\":0,\"blocksExecuted\":0,\"smcInvalidations\":0,\"bailouts\":0}}",
-                self.config.use_wasm_jit
+            String::from(
+                "{\"enabled\":false,\"blocksCompiled\":0,\"blocksExecuted\":0,\"smcInvalidations\":0,\"bailouts\":0}",
             )
         }
     }
@@ -430,6 +445,13 @@ impl DosMachine {
 
     pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
         self.bus.storage.load_cue_manifest(cue_text)?;
+        self.media_fingerprints[usize::from(media_slots::CDROM)] = sha256(cue_text.as_bytes());
+        Ok(())
+    }
+
+    /// Hot-swaps a multi-file `.cue`+`.bin` CD-ROM image without resetting guest RAM (`WH-05`).
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        self.bus.storage.swap_cue_manifest(cue_text)?;
         self.media_fingerprints[usize::from(media_slots::CDROM)] = sha256(cue_text.as_bytes());
         Ok(())
     }
@@ -490,15 +512,118 @@ impl DosMachine {
         sha256(&sample)
     }
 
+    /// Drains any hardware DMA SMC dirty pages (FDC / SB16 0xE2) into all active JIT/IR caches (`DOS-01`).
+    #[inline]
+    fn drain_dma_smc_dirty(&mut self) {
+        if !self.bus.has_dma_smc_dirty() {
+            return;
+        }
+        if self.bus.dma_smc_dirty_overflow {
+            self.invalidate_all_caches();
+        } else {
+            let count = usize::from(self.bus.dma_smc_dirty_count);
+            let pages = self.bus.dma_smc_dirty_pages;
+            for &page in pages.iter().take(count) {
+                self.invalidate_page(page);
+            }
+        }
+        self.bus.clear_dma_smc_dirty();
+    }
+
+    /// Computes event-driven sub-slice CPU quantum (`DOS-02`) balancing hardware accuracy
+    /// (PIT high-rate IRQs, `$61` 15.08 µs toggle, Gameport RC, AdLib 80 µs Timer 1, FDC DMA)
+    /// with peak Stage 1 / Stage 2 throughput.
+    #[inline]
+    fn next_subslice_quantum(&self, remaining: u32) -> u32 {
+        let base_q = match self.config.profile {
+            DosProfile::PcXt8086 => 256u32,
+            DosProfile::PcAt286 => 512u32,
+            DosProfile::Pc386Dx => 1024u32,
+        };
+        let mut q = remaining.min(base_q);
+        if self.bus.high_res_poll_cycles > 0 || self.bus.audio.opl_timer_running() {
+            q = q.min(32);
+        } else if self.bus.chipset.gameport.any_active() {
+            q = q.min(128);
+        } else if self.bus.storage.fdc_is_active() {
+            q = q.min(256);
+        }
+        let cpu_hz = self.config.profile.cpu_clock_hz();
+        let pit_next = self.bus.chipset.pit.cycles_until_ch0_irq(cpu_hz);
+        if pit_next < q {
+            q = pit_next.max(64).min(remaining);
+        }
+        let rtc_next = self.bus.chipset.cmos.cycles_until_periodic_irq(cpu_hz);
+        if rtc_next < q {
+            q = rtc_next.max(64).min(remaining);
+        }
+        q.max(1)
+    }
+
+    /// Runs `budget` CPU cycles using adaptive sub-slice scheduling + device stepping + SMC drain.
+    fn run_subslice_budget(
+        &mut self,
+        budget: u32,
+        vblank_start: Option<u32>,
+        frame_base: u32,
+    ) -> u32 {
+        let mut elapsed = 0u32;
+        while elapsed < budget {
+            let cur_pos = frame_base.saturating_add(elapsed);
+            let seg_rem = if let Some(vb) = vblank_start {
+                self.bus.video.in_vblank = cur_pos >= vb;
+                self.bus.video.in_hblank = ((cur_pos / 256) & 1) != 0;
+                if cur_pos < vb {
+                    (vb - cur_pos).min(budget - elapsed)
+                } else {
+                    budget - elapsed
+                }
+            } else {
+                budget - elapsed
+            };
+            let q = self.next_subslice_quantum(seg_rem);
+            self.bus.in_cpu_slice = true;
+            self.bus.yield_requested = false;
+            let executed = self.step_cpu_block(q);
+            self.bus.in_cpu_slice = false;
+            self.bus.yield_requested = false;
+
+            self.bus.step_devices(executed);
+            self.bus.commit_post_slice_events();
+            self.drain_dma_smc_dirty();
+            self.handle_soft_reset_if_pending();
+            elapsed = elapsed.saturating_add(executed.max(1));
+        }
+        elapsed
+    }
+
     fn handle_soft_reset_if_pending(&mut self) {
         if !self.bus.chipset.soft_reset_requested {
             return;
         }
         self.bus.chipset.soft_reset_requested = false;
+        self.bus.chipset.port_92 &= !0x01; // Clear Fast Reset bit 0 (`DOS-19`)
+        let shutdown_code = self.bus.chipset.cmos.ram[0x0F];
         self.cpu_state.reset();
         self.invalidate_all_caches();
         if self.bus.byo_bios.is_none() {
-            init_hle_bios_and_boot(&mut self.cpu_state, &mut self.bus);
+            if shutdown_code == 0x05 || shutdown_code == 0x0A {
+                // IBM PC/AT 286 PM->RM warm-return via BDA `0040:0067` (`DOS-19`)
+                self.bus.chipset.cmos.ram[0x0F] = 0x00;
+                if shutdown_code == 0x05 {
+                    self.bus.chipset.pic.write_master_cmd(0x20);
+                    self.bus.chipset.pic.write_slave_cmd(0x20);
+                }
+                let ret_ip = self.bus.peek_conv_ram16(0x0467);
+                let ret_cs = self.bus.peek_conv_ram16(0x0469);
+                self.cpu_state.segs[seg::CS] = SegmentReg::new_real_code(ret_cs);
+                self.cpu_state.segs[seg::DS] = SegmentReg::new_real(0);
+                self.cpu_state.segs[seg::ES] = SegmentReg::new_real(0);
+                self.cpu_state.segs[seg::SS] = SegmentReg::new_real(0);
+                self.cpu_state.eip = u32::from(ret_ip);
+            } else {
+                init_hle_bios_and_boot(&mut self.cpu_state, &mut self.bus);
+            }
         }
     }
 
@@ -524,6 +649,10 @@ impl DosMachine {
 }
 
 impl Machine for DosMachine {
+    fn inspector(&mut self) -> Option<&mut dyn DebugInspector> {
+        Some(self)
+    }
+
     fn descriptor(&self) -> &'static SystemDescriptor {
         let hz70 = self.bus.video.is_70hz_mode();
         match (self.config.profile, hz70) {
@@ -568,6 +697,7 @@ impl Machine for DosMachine {
         {
             self.bus.chipset.pic.raise_irq(irq::KEYBOARD);
         }
+        sync_kbd_fifo_to_bda(&mut self.bus);
         if self.bus.chipset.kbd.apply_mouse_input(ctx.input) {
             self.bus.chipset.pic.raise_irq(irq::PS2_MOUSE);
         }
@@ -576,25 +706,12 @@ impl Machine for DosMachine {
         }
         self.bus.chipset.gameport.apply_input(ctx.input);
 
-        // 2. Execute 1 video frame across 4 raster slices (3 active + 1 VBlank)
+        // 2. Execute 1 video frame using event-driven sub-slice scheduling (75% active + 25% VBlank)
         let fps_70 = self.bus.video.is_70hz_mode();
         let total_budget = self.config.profile.cycles_per_frame(fps_70);
-        let slice_budget = (total_budget / 4).max(1);
-        let mut total_cycles = 0u64;
-
-        for slice in 0..4u8 {
-            self.bus.video.in_vblank = slice == 3;
-            self.bus.video.in_hblank = (slice & 1) != 0;
-            let target = if slice == 3 {
-                total_budget.saturating_sub(slice_budget * 3)
-            } else {
-                slice_budget
-            };
-            let executed = self.step_cpu_block(target);
-            self.bus.step_devices(executed);
-            self.handle_soft_reset_if_pending();
-            total_cycles = total_cycles.wrapping_add(u64::from(executed));
-        }
+        let vblank_start = (total_budget * 3) / 4;
+        let executed = self.run_subslice_budget(total_budget, Some(vblank_start), 0);
+        let total_cycles = u64::from(executed);
 
         // Advance frame counters & deterministic MC146818 CMOS/RTC
         self.frame_number = self.frame_number.wrapping_add(1);
@@ -641,9 +758,7 @@ impl Machine for DosMachine {
                 hit_breakpoint: None,
             });
         }
-        let executed = self.step_cpu_block(cycles);
-        self.bus.step_devices(executed);
-        self.handle_soft_reset_if_pending();
+        let executed = self.run_subslice_budget(cycles, None, 0);
         Ok(StepStats {
             cycles_executed: executed,
             instructions_executed: (executed / 4).max(1),
@@ -668,7 +783,10 @@ impl Machine for DosMachine {
                 self.invalidate_page(self.cpu_state.dirty_pages[i]);
             }
         }
+        self.cpu_state.clear_dirty_pages();
         self.bus.step_devices(res.cycles);
+        self.bus.commit_post_slice_events();
+        self.drain_dma_smc_dirty();
         self.handle_soft_reset_if_pending();
 
         if let Some(p) = probe {

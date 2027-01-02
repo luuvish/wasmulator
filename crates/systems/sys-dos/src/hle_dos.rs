@@ -21,13 +21,21 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use wasmulator_cdrom_drive::USER_DATA_SIZE;
-use wasmulator_cpu_x86::{cr0, eflags, reg, seg, SegmentReg, X86Bus, X86State};
+use wasmulator_cdrom_drive::{TrackMode, USER_DATA_SIZE};
+use wasmulator_cpu_x86::{cr0, eflags, reg, seg, SegmentReg, SystemSegReg, X86Bus, X86State};
 
 use crate::bus::DosBus;
+use crate::chipset::to_bcd;
 use crate::hle_bios::{
-    bios_teletype_char, handle_int_10, reg8, set_iret_cf, stub_off, write_ivt, HLE_BIOS_SEG,
+    bda_kbd_clear, bda_kbd_peek, bda_kbd_pop, bios_teletype_char, handle_int_10, handle_int_13,
+    handle_int_14, handle_int_15, handle_int_16, handle_int_1a, reg8, set_iret_cf, stub_off,
+    write_ivt, HLE_BIOS_SEG,
 };
+
+/// Base segment of the DOS Environment MCB (`0x0F00` -> phys `0x0F000`, `512 B` below first PSP).
+pub const DOS_ENV_MCB_SEG: u16 = 0x0F00;
+/// Size of the DOS Environment MCB in paragraphs (`32 × 16 = 512 B`).
+pub const DOS_ENV_MCB_PARAS: u16 = 0x0020;
 
 /// Base segment of user program PSP & MCB pool (`0x1000` -> phys `0x10000`, `576 KiB` free below `0xA000`).
 pub const DOS_FIRST_PSP_SEG: u16 = 0x1000;
@@ -112,6 +120,9 @@ pub struct DosKernelState {
     pub ems_frame_map: [Option<u16>; 4],
     pub ems_saved_map: [Option<u16>; 4],
     pub ems_next_phys_page: u16,
+    /// Per-physical-page allocation bitset preventing live-page aliasing after `AH=45h` free (`DOS-16`).
+    #[serde(default)]
+    pub ems_page_used: Vec<bool>,
 
     // XMS 3.0
     pub xms_hma_allocated: bool,
@@ -119,6 +130,9 @@ pub struct DosKernelState {
     pub xms_blocks: BTreeMap<u16, XmsBlock>,
     pub xms_next_handle: u16,
     pub ext_alloc_cursor: usize,
+    /// Sorted, coalesced free `(offset, len)` ranges inside Extended RAM shared by XMS & DPMI (`DOS-16`).
+    #[serde(default)]
+    pub ext_free_ranges: Vec<(usize, usize)>,
 
     // DPMI 0.9
     pub dpmi_active: bool,
@@ -127,6 +141,12 @@ pub struct DosKernelState {
     pub dpmi_mem_blocks: BTreeMap<u32, DpmiMemBlock>,
     pub dpmi_next_mem_handle: u32,
     pub dpmi_pm_vectors: Vec<(u16, u32)>,
+    /// 256-bit bitset of PM interrupt vectors explicitly hooked by the DPMI client (`DOS-06`).
+    #[serde(default)]
+    pub dpmi_pm_hooked: [u64; 4],
+    /// Guard flag set during DPMI `AX=0300h` so `set_iret_cf`/`set_iret_zf` never touch IVT `[0000:0004]`.
+    #[serde(default)]
+    pub in_dpmi_rm_sim: bool,
 }
 
 impl Default for DosKernelState {
@@ -158,17 +178,21 @@ impl DosKernelState {
             ems_frame_map: [None; 4],
             ems_saved_map: [None; 4],
             ems_next_phys_page: 0,
+            ems_page_used: Vec::new(),
             xms_hma_allocated: false,
             xms_a20_count: 0,
             xms_blocks: BTreeMap::new(),
             xms_next_handle: 1,
             ext_alloc_cursor: XMS_DPMI_EXT_BASE,
+            ext_free_ranges: Vec::new(),
             dpmi_active: false,
             dpmi_32bit: false,
             dpmi_ldt_next_idx: 8,
             dpmi_mem_blocks: BTreeMap::new(),
             dpmi_next_mem_handle: 1,
             dpmi_pm_vectors: vec![(0, 0); 256],
+            dpmi_pm_hooked: [0; 4],
+            in_dpmi_rm_sim: false,
         }
     }
 
@@ -179,11 +203,85 @@ impl DosKernelState {
         // Reserve up to 1 MiB (64 × 16 KiB pages) at start of ext_ram for EMS 4.0 when available
         let ems_bytes = ext_ram_bytes.min(1024 * 1024);
         self.ems_total_pages = (ems_bytes / EMS_PAGE_BYTES) as u16;
-        self.ext_alloc_cursor = if ext_ram_bytes > XMS_DPMI_EXT_BASE {
-            XMS_DPMI_EXT_BASE
+        self.ems_page_used = vec![false; usize::from(self.ems_total_pages)];
+        if ext_ram_bytes > XMS_DPMI_EXT_BASE {
+            self.ext_alloc_cursor = XMS_DPMI_EXT_BASE;
+            self.ext_free_ranges = vec![(XMS_DPMI_EXT_BASE, ext_ram_bytes - XMS_DPMI_EXT_BASE)];
         } else {
-            ems_bytes
-        };
+            self.ext_alloc_cursor = ems_bytes;
+            self.ext_free_ranges.clear();
+        }
+    }
+
+    #[inline]
+    pub fn is_dpmi_pm_vector_hooked(&self, vec: u8) -> bool {
+        let word = usize::from(vec >> 6);
+        (self.dpmi_pm_hooked[word] & (1u64 << (vec & 63))) != 0
+    }
+
+    #[inline]
+    pub fn set_dpmi_pm_vector_hooked(&mut self, vec: u8, hooked: bool) {
+        let word = usize::from(vec >> 6);
+        let bit = 1u64 << (vec & 63);
+        if hooked {
+            self.dpmi_pm_hooked[word] |= bit;
+        } else {
+            self.dpmi_pm_hooked[word] &= !bit;
+        }
+    }
+
+    /// Allocates a 4 KiB-aligned region from Extended RAM free ranges (first-fit, zero leaks).
+    pub fn alloc_ext_ram(&mut self, bytes: usize) -> Option<(usize, usize)> {
+        let aligned = (bytes.saturating_add(4095)) & !4095;
+        if aligned == 0 {
+            return Some((XMS_DPMI_EXT_BASE, 0));
+        }
+        for i in 0..self.ext_free_ranges.len() {
+            let (off, len) = self.ext_free_ranges[i];
+            if len >= aligned {
+                if len == aligned {
+                    self.ext_free_ranges.remove(i);
+                } else {
+                    self.ext_free_ranges[i] = (off + aligned, len - aligned);
+                }
+                self.ext_alloc_cursor = self.ext_alloc_cursor.max(off + aligned);
+                return Some((off, aligned));
+            }
+        }
+        None
+    }
+
+    /// Frees a 4 KiB-aligned Extended RAM region back into coalesced free ranges.
+    pub fn free_ext_ram(&mut self, offset: usize, aligned_len: usize) {
+        if aligned_len == 0 {
+            return;
+        }
+        self.ext_free_ranges.push((offset, aligned_len));
+        self.ext_free_ranges.sort_by_key(|&(off, _)| off);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.ext_free_ranges.len());
+        for (off, len) in self.ext_free_ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.0.saturating_add(last.1) >= off {
+                    let end = last.0.saturating_add(last.1).max(off.saturating_add(len));
+                    last.1 = end.saturating_sub(last.0);
+                    continue;
+                }
+            }
+            merged.push((off, len));
+        }
+        self.ext_free_ranges = merged;
+    }
+
+    pub fn ext_ram_free_bytes(&self) -> usize {
+        self.ext_free_ranges.iter().map(|&(_, len)| len).sum()
+    }
+
+    pub fn ext_ram_largest_free_bytes(&self) -> usize {
+        self.ext_free_ranges
+            .iter()
+            .map(|&(_, len)| len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Inserts or replaces a file in the emulated `C:\` FAT VFS (normalized uppercase basename).
@@ -206,6 +304,10 @@ impl DosKernelState {
         let mut cur = DOS_FIRST_PSP_SEG;
         let mut largest_free = 0u16;
         for blk in &self.mem_blocks {
+            let blk_end = blk.start_seg.saturating_add(blk.paragraphs);
+            if blk_end <= cur {
+                continue;
+            }
             let gap = blk.start_seg.saturating_sub(cur);
             if gap >= paragraphs {
                 self.mem_blocks.push(DosMemBlock {
@@ -216,7 +318,7 @@ impl DosKernelState {
                 return Ok(cur);
             }
             largest_free = largest_free.max(gap);
-            cur = blk.start_seg.saturating_add(blk.paragraphs);
+            cur = cur.max(blk_end);
         }
         let tail = DOS_CONV_END_PARA.saturating_sub(cur);
         if tail >= paragraphs {
@@ -258,16 +360,37 @@ impl DosKernelState {
 }
 
 fn normalize_dos_path(raw: &str) -> String {
+    resolve_dos_path(raw, "")
+}
+
+/// Resolves a DOS path against `cwd` when relative (no leading `\` or `/`), normalizing `.` and `..`.
+fn resolve_dos_path(raw: &str, cwd: &str) -> String {
     let trimmed = raw.trim();
     let without_drive = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
         &trimmed[2..]
     } else {
         trimmed
     };
-    without_drive
-        .trim_start_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_ascii_uppercase()
+    let is_abs = without_drive.starts_with(['\\', '/']);
+    let mut parts: Vec<String> = Vec::new();
+    if !is_abs && !cwd.is_empty() {
+        for seg in cwd.split(['\\', '/']) {
+            if !seg.is_empty() {
+                parts.push(seg.to_ascii_uppercase());
+            }
+        }
+    }
+    for seg in without_drive.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg.to_ascii_uppercase());
+        }
+    }
+    parts.join("\\")
 }
 
 fn path_drive(raw: &str, default_drive: u8) -> u8 {
@@ -305,8 +428,33 @@ pub fn load_dos_executable(
     if bytes.is_empty() {
         return false;
     }
+    let env_seg = DOS_ENV_MCB_SEG;
+    let env_phys = u32::from(env_seg) << 4;
     let psp_seg = DOS_FIRST_PSP_SEG;
     let psp_phys = u32::from(psp_seg) << 4;
+
+    // Build MS-DOS Environment Block MCB (`PATH=C:\` + `BLASTER=A220 I5 D1 H5 T6` + program path)
+    for i in 0..(u32::from(DOS_ENV_MCB_PARAS) * 16) {
+        bus.write_conv_ram8(env_phys + i, 0);
+    }
+    let exec_name = bus
+        .storage
+        .exec_name
+        .as_deref()
+        .unwrap_or("APP.COM")
+        .to_ascii_uppercase();
+    let mut env_buf: Vec<u8> = Vec::with_capacity(128);
+    env_buf.extend_from_slice(b"PATH=C:\\\0");
+    env_buf.extend_from_slice(b"BLASTER=A220 I5 D1 H5 T6\0");
+    env_buf.push(0); // End of environment variables
+    env_buf.extend_from_slice(&1u16.to_le_bytes()); // Count of additional strings (DOS 3.0+)
+    env_buf.extend_from_slice(b"C:\\");
+    env_buf.extend_from_slice(exec_name.as_bytes());
+    env_buf.push(0);
+    let max_env = usize::from(DOS_ENV_MCB_PARAS) * 16;
+    for (i, &b) in env_buf.iter().take(max_env).enumerate() {
+        bus.write_conv_ram8(env_phys + i as u32, b);
+    }
 
     // Build 256-byte Program Segment Prefix (PSP)
     for i in 0..256u32 {
@@ -315,6 +463,7 @@ pub fn load_dos_executable(
     bus.write_conv_ram8(psp_phys, 0xCD); // INT 20h
     bus.write_conv_ram8(psp_phys + 1, 0x20);
     bus.write_conv_ram16(psp_phys + 2, DOS_CONV_END_PARA);
+    bus.write_conv_ram16(psp_phys + 0x2C, env_seg); // Environment block segment!
     bus.write_conv_ram8(psp_phys + 0x50, 0xCD); // INT 21h; RETF
     bus.write_conv_ram8(psp_phys + 0x51, 0x21);
     bus.write_conv_ram8(psp_phys + 0x52, 0xCB);
@@ -331,6 +480,13 @@ pub fn load_dos_executable(
     bus.dos.dta_off = 0x0080;
     bus.dos.terminated = false;
     bus.dos.mem_blocks.clear();
+    bus.dos.mem_blocks.push(DosMemBlock {
+        start_seg: env_seg,
+        paragraphs: DOS_ENV_MCB_PARAS,
+        owner_psp: psp_seg,
+    });
+
+    let max_free_paras = DOS_CONV_END_PARA - psp_seg;
 
     // Check for MZ / ZM `.EXE` header
     if bytes.len() >= 28 && (&bytes[0..2] == b"MZ" || &bytes[0..2] == b"ZM") {
@@ -339,6 +495,7 @@ pub fn load_dos_executable(
         let reloc_count = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let header_paras = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         let min_alloc = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let max_alloc = u16::from_le_bytes([bytes[12], bytes[13]]);
         let init_ss = u16::from_le_bytes([bytes[14], bytes[15]]);
         let init_sp = u16::from_le_bytes([bytes[16], bytes[17]]);
         let init_ip = u16::from_le_bytes([bytes[20], bytes[21]]);
@@ -383,13 +540,20 @@ pub fn load_dos_executable(
         }
 
         let img_paras = payload.len().div_ceil(16) as u16;
-        let total_paras = 0x10u16
-            .saturating_add(img_paras)
-            .saturating_add(min_alloc)
-            .min(DOS_CONV_END_PARA - psp_seg);
+        let base_paras = 0x10u16.saturating_add(img_paras);
+        let min_total = base_paras.saturating_add(min_alloc);
+        if min_total > max_free_paras {
+            return false;
+        }
+        let max_total = if max_alloc == 0xFFFF {
+            max_free_paras
+        } else {
+            base_paras.saturating_add(max_alloc).min(max_free_paras)
+        };
+        let alloc_paras = max_total.max(min_total);
         bus.dos.mem_blocks.push(DosMemBlock {
             start_seg: psp_seg,
-            paragraphs: total_paras.max(0x100),
+            paragraphs: alloc_paras,
             owner_psp: psp_seg,
         });
 
@@ -401,10 +565,11 @@ pub fn load_dos_executable(
         cpu.set_reg16(reg::AX, 0);
         cpu.eip = u32::from(init_ip);
         cpu.set_flag(eflags::IF, true);
+        cpu.mark_smc_all();
         return true;
     }
 
-    // Flat `.COM` executable loaded at `PSP:0100h`
+    // Flat `.COM` executable loaded at `PSP:0100h` (MS-DOS gives `.COM` all free conventional RAM!)
     let max_len = bytes.len().min(65_280);
     for (i, &b) in bytes.iter().take(max_len).enumerate() {
         bus.write_conv_ram8(psp_phys + 0x100 + i as u32, b);
@@ -413,7 +578,7 @@ pub fn load_dos_executable(
     bus.write_conv_ram16(psp_phys + 0xFFFE, 0x0000);
     bus.dos.mem_blocks.push(DosMemBlock {
         start_seg: psp_seg,
-        paragraphs: 0x1000, // 64 KiB for .COM program
+        paragraphs: max_free_paras,
         owner_psp: psp_seg,
     });
 
@@ -425,6 +590,7 @@ pub fn load_dos_executable(
     cpu.set_reg16(reg::AX, 0);
     cpu.eip = 0x0100;
     cpu.set_flag(eflags::IF, true);
+    cpu.mark_smc_all();
     true
 }
 
@@ -432,18 +598,44 @@ pub fn load_dos_executable(
 // INT 20h / INT 21h — Clean-Room MS-DOS 6.22 Kernel Services
 // ============================================================================
 
-pub fn handle_int_20(cpu: &mut X86State, bus: &mut DosBus) {
+/// Terminates the active DOS / DPMI program cleanly, exiting Protected Mode (`CR0 &= !PE`,
+/// restoring real-mode segments & IVT `IDTR`) so PIT IRQ 0 never triple-faults (`DOS-13`).
+fn terminate_dos_program(cpu: &mut X86State, bus: &mut DosBus, exit_code: u8) {
     bus.dos.terminated = true;
-    bus.dos.last_exit_code = 0;
-    // Park cleanly on HLT idle loop so machine remains responsive and deterministic
+    bus.dos.last_exit_code = exit_code;
+    if cpu.is_pm() || bus.dos.dpmi_active {
+        cpu.cr0 &= !(cr0::PE | cr0::PG);
+        cpu.eflags &= !eflags::VM;
+        cpu.cpl = 0;
+        cpu.idtr.base = 0x0000_0000;
+        cpu.idtr.limit = 0x03FF;
+        cpu.ldtr = SystemSegReg::empty();
+        cpu.tlb.flush_all();
+        bus.dos.dpmi_active = false;
+        bus.dos.dpmi_32bit = false;
+        bus.dos.dpmi_pm_hooked = [0; 4];
+    }
     cpu.segs[seg::CS] = SegmentReg::new_real_code(HLE_BIOS_SEG);
+    cpu.segs[seg::DS] = SegmentReg::new_real(0);
+    cpu.segs[seg::ES] = SegmentReg::new_real(0);
+    cpu.segs[seg::SS] = SegmentReg::new_real(0x0050);
+    cpu.segs[seg::FS] = SegmentReg::new_real(0);
+    cpu.segs[seg::GS] = SegmentReg::new_real(0);
+    cpu.set_reg32(reg::ESP, 0x0400);
     cpu.eip = u32::from(stub_off::HALT_IDLE_LOOP);
+    cpu.set_flag(eflags::IF, true);
+    cpu.mark_smc_all();
+}
+
+pub fn handle_int_20(cpu: &mut X86State, bus: &mut DosBus) {
+    terminate_dos_program(cpu, bus, 0);
 }
 
 pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
     let ah = cpu.reg8(reg8::AH);
     let al = cpu.reg8(reg8::AL);
-    let is_pm32 = cpu.is_pm() && !cpu.is_v86() && cpu.cs_is_32();
+    let is_pm = cpu.is_pm() && !cpu.is_v86();
+    let is_pm32 = is_pm && cpu.cs_is_32();
     let ds_dx = if is_pm32 {
         cpu.segs[seg::DS].base.wrapping_add(cpu.reg32(reg::EDX))
     } else {
@@ -453,13 +645,21 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
     };
 
     match ah {
-        0x00 => handle_int_20(cpu, bus),
+        0x00 => terminate_dos_program(cpu, bus, 0),
         0x01 | 0x07 | 0x08 => {
-            let word = bus.chipset.kbd.bios_key_fifo.pop_front().unwrap_or(0);
-            let ch = (word & 0xFF) as u8;
-            cpu.set_reg8(reg8::AL, ch);
-            if ah == 0x01 && ch != 0 {
-                bios_teletype_char(bus, ch, 0x07);
+            if let Some(word) = bda_kbd_pop(bus) {
+                let ch = (word & 0xFF) as u8;
+                cpu.set_reg8(reg8::AL, ch);
+                if ah == 0x01 && ch != 0 {
+                    bios_teletype_char(bus, ch, 0x07);
+                }
+            } else if !bus.dos.in_dpmi_rm_sim {
+                // Block cleanly via HLT rewind until a keystroke arrives in the BDA ring
+                cpu.eip = cpu.eip.wrapping_sub(2);
+                cpu.set_flag(eflags::IF, true);
+                cpu.halted = true;
+            } else {
+                cpu.set_reg8(reg8::AL, 0);
             }
         }
         0x02 => {
@@ -471,7 +671,7 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             // Direct Console I/O
             let dl = cpu.reg8(reg8::DL);
             if dl == 0xFF {
-                if let Some(word) = bus.chipset.kbd.bios_key_fifo.pop_front() {
+                if let Some(word) = bda_kbd_pop(bus) {
                     cpu.set_reg8(reg8::AL, (word & 0xFF) as u8);
                     crate::hle_bios::set_iret_zf(cpu, bus, false);
                 } else {
@@ -498,7 +698,7 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
         }
         0x0B => {
             // Check STDIN status
-            let ready = if bus.chipset.kbd.bios_key_fifo.is_empty() {
+            let ready = if bda_kbd_peek(bus).is_none() {
                 0x00
             } else {
                 0xFF
@@ -506,8 +706,15 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_reg8(reg8::AL, ready);
         }
         0x0C => {
-            bus.chipset.kbd.bios_key_fifo.clear();
+            bda_kbd_clear(bus);
             cpu.set_reg8(reg8::AL, 0);
+        }
+        0x0D | 0x2E | 0x54 => {
+            // Disk Reset / Set Verify / Get Verify Flag
+            if ah == 0x54 {
+                cpu.set_reg8(reg8::AL, 0);
+            }
+            set_iret_cf(cpu, bus, false);
         }
         0x0E => {
             // Select Default Drive
@@ -527,10 +734,15 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             bus.dos.dta_off = cpu.reg16(reg::DX);
         }
         0x25 => {
-            // Set Interrupt Vector (AL=vec, DS:DX=handler)
-            if is_pm32 {
-                bus.dos.dpmi_pm_vectors[usize::from(al)] =
-                    (cpu.segs[seg::DS].selector, cpu.reg32(reg::EDX));
+            // Set Interrupt Vector (AL=vec, DS:DX/EDX=handler)
+            if is_pm {
+                let sel = cpu.segs[seg::DS].selector;
+                let off = if is_pm32 {
+                    cpu.reg32(reg::EDX)
+                } else {
+                    u32::from(cpu.reg16(reg::DX))
+                };
+                set_dpmi_pm_vector(cpu, bus, al, sel, off);
             } else {
                 write_ivt(bus, al, cpu.segs[seg::DS].selector, cpu.reg16(reg::DX));
             }
@@ -574,22 +786,32 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             }
         }
         0x35 => {
-            // Get Interrupt Vector -> ES:BX
-            let off = bus.peek_conv_ram16(u32::from(al) * 4);
-            let seg_v = bus.peek_conv_ram16(u32::from(al) * 4 + 2);
-            cpu.segs[seg::ES] = SegmentReg::new_real(seg_v);
-            cpu.set_reg16(reg::BX, off);
+            // Get Interrupt Vector -> ES:BX (RM) or ES:EBX/BX (PM via dpmi_pm_vectors)
+            if is_pm {
+                let (sel, off) = bus.dos.dpmi_pm_vectors[usize::from(al)];
+                load_dpmi_selector_into_seg(cpu, bus, seg::ES, sel);
+                if is_pm32 {
+                    cpu.set_reg32(reg::EBX, off);
+                } else {
+                    cpu.set_reg16(reg::BX, off as u16);
+                }
+            } else {
+                let off = bus.peek_conv_ram16(u32::from(al) * 4);
+                let seg_v = bus.peek_conv_ram16(u32::from(al) * 4 + 2);
+                cpu.segs[seg::ES] = SegmentReg::new_real(seg_v);
+                cpu.set_reg16(reg::BX, off);
+            }
         }
         0x3B => {
-            // Change Directory
+            // Change Directory (supports absolute & relative paths)
             let raw = read_asciiz(bus, ds_dx, 128);
-            bus.dos.cwd = normalize_dos_path(&raw);
+            bus.dos.cwd = resolve_dos_path(&raw, &bus.dos.cwd);
             set_iret_cf(cpu, bus, false);
         }
         0x3C | 0x5B => {
-            // Create File (3Ch) / Create New File (5Bh)
+            // Create File (3Ch) / Create New File (5Bh) honoring `bus.dos.cwd`
             let raw = read_asciiz(bus, ds_dx, 128);
-            let key = normalize_dos_path(&raw);
+            let key = resolve_dos_path(&raw, &bus.dos.cwd);
             if ah == 0x5B && bus.dos.vfs_files.contains_key(&key) {
                 cpu.set_reg16(reg::AX, 0x50); // File exists
                 set_iret_cf(cpu, bus, true);
@@ -611,10 +833,10 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             set_iret_cf(cpu, bus, false);
         }
         0x3D => {
-            // Open Existing File (VFS C:\ or CD-ROM D:\ ISO-9660)
+            // Open Existing File (VFS C:\ or CD-ROM D:\ ISO-9660) honoring `bus.dos.cwd`
             let raw = read_asciiz(bus, ds_dx, 128);
             let drv = path_drive(&raw, bus.dos.current_drive);
-            let key = normalize_dos_path(&raw);
+            let key = resolve_dos_path(&raw, &bus.dos.cwd);
             if drv == 3 {
                 if let Some(iso_bytes) = bus.storage.read_cdrom_iso_file(&key) {
                     let h = bus.dos.next_handle;
@@ -689,6 +911,9 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             for (i, &b) in chunk.iter().enumerate() {
                 bus.write8(ds_dx.wrapping_add(i as u32), b);
             }
+            if avail > 0 {
+                cpu.mark_smc_range(ds_dx, avail as u32);
+            }
             if let Some(entry) = bus.dos.open_files.get_mut(&h) {
                 entry.pos += avail;
             }
@@ -755,9 +980,9 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             set_iret_cf(cpu, bus, false);
         }
         0x41 => {
-            // Delete File
+            // Delete File honoring `bus.dos.cwd`
             let raw = read_asciiz(bus, ds_dx, 128);
-            let key = normalize_dos_path(&raw);
+            let key = resolve_dos_path(&raw, &bus.dos.cwd);
             if bus.dos.vfs_files.remove(&key).is_some() {
                 set_iret_cf(cpu, bus, false);
             } else {
@@ -799,9 +1024,9 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             set_iret_cf(cpu, bus, false);
         }
         0x43 => {
-            // Get/Set File Attributes
+            // Get/Set File Attributes honoring `bus.dos.cwd`
             let raw = read_asciiz(bus, ds_dx, 128);
-            let key = normalize_dos_path(&raw);
+            let key = resolve_dos_path(&raw, &bus.dos.cwd);
             if bus.dos.vfs_files.contains_key(&key) {
                 cpu.set_reg16(reg::CX, 0x0020); // Archive
                 set_iret_cf(cpu, bus, false);
@@ -873,18 +1098,15 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             }
         }
         0x4C => {
-            // Terminate Program With Return Code (AL)
-            bus.dos.last_exit_code = al;
-            bus.dos.terminated = true;
-            cpu.segs[seg::CS] = SegmentReg::new_real_code(HLE_BIOS_SEG);
-            cpu.eip = u32::from(stub_off::HALT_IDLE_LOOP);
+            // Terminate Program With Return Code (AL) — exits PM cleanly when in DPMI!
+            terminate_dos_program(cpu, bus, al);
         }
         0x4D => {
             cpu.set_reg16(reg::AX, u16::from(bus.dos.last_exit_code));
         }
         0x4E => {
-            // FindFirst File
-            let pat = normalize_dos_path(&read_asciiz(bus, ds_dx, 128));
+            // FindFirst File honoring `bus.dos.cwd`
+            let pat = resolve_dos_path(&read_asciiz(bus, ds_dx, 128), &bus.dos.cwd);
             let matches: Vec<String> = bus
                 .dos
                 .vfs_files
@@ -903,12 +1125,12 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
         0x50 => bus.dos.psp_seg = cpu.reg16(reg::BX),
         0x51 | 0x62 => cpu.set_reg16(reg::BX, bus.dos.psp_seg),
         0x56 => {
-            // Rename File (DS:DX old, ES:DI new)
-            let old_k = normalize_dos_path(&read_asciiz(bus, ds_dx, 128));
+            // Rename File (DS:DX old, ES:DI new) honoring `bus.dos.cwd`
+            let old_k = resolve_dos_path(&read_asciiz(bus, ds_dx, 128), &bus.dos.cwd);
             let es_di = cpu.segs[seg::ES]
                 .base
                 .wrapping_add(u32::from(cpu.reg16(reg::DI)));
-            let new_k = normalize_dos_path(&read_asciiz(bus, es_di, 128));
+            let new_k = resolve_dos_path(&read_asciiz(bus, es_di, 128), &bus.dos.cwd);
             if let Some(data) = bus.dos.vfs_files.remove(&old_k) {
                 bus.dos.vfs_files.insert(new_k, data);
                 set_iret_cf(cpu, bus, false);
@@ -931,7 +1153,9 @@ pub fn handle_int_21(cpu: &mut X86State, bus: &mut DosBus) {
             set_iret_cf(cpu, bus, false);
         }
         _ => {
-            set_iret_cf(cpu, bus, false);
+            // Return CF=1 & Invalid Function (0x01) for unimplemented DOS functions (incl. 4Bh EXEC!)
+            cpu.set_reg16(reg::AX, 0x0001);
+            set_iret_cf(cpu, bus, true);
         }
     }
 }
@@ -1082,16 +1306,28 @@ pub fn handle_int_67(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_reg8(reg8::AH, 0x00);
         }
         0x42 => {
-            let used: usize = bus.dos.ems_handles.values().map(|h| h.pages.len()).sum();
-            let free = usize::from(bus.dos.ems_total_pages).saturating_sub(used) as u16;
+            let total = usize::from(bus.dos.ems_total_pages);
+            if bus.dos.ems_page_used.len() < total {
+                bus.dos.ems_page_used.resize(total, false);
+            }
+            let free = bus.dos.ems_page_used[..total]
+                .iter()
+                .filter(|&&used| !used)
+                .count() as u16;
             cpu.set_reg16(reg::BX, free);
             cpu.set_reg16(reg::DX, bus.dos.ems_total_pages);
             cpu.set_reg8(reg8::AH, 0x00);
         }
         0x43 => {
             let want = usize::from(cpu.reg16(reg::BX));
-            let used: usize = bus.dos.ems_handles.values().map(|h| h.pages.len()).sum();
-            let free = usize::from(bus.dos.ems_total_pages).saturating_sub(used);
+            let total = usize::from(bus.dos.ems_total_pages);
+            if bus.dos.ems_page_used.len() < total {
+                bus.dos.ems_page_used.resize(total, false);
+            }
+            let free = bus.dos.ems_page_used[..total]
+                .iter()
+                .filter(|&&used| !used)
+                .count();
             if want == 0 {
                 cpu.set_reg8(reg8::AH, 0x89);
                 return;
@@ -1101,10 +1337,14 @@ pub fn handle_int_67(cpu: &mut X86State, bus: &mut DosBus) {
                 return;
             }
             let mut pages = Vec::with_capacity(want);
-            for _ in 0..want {
-                let p = bus.dos.ems_next_phys_page % bus.dos.ems_total_pages.max(1);
-                bus.dos.ems_next_phys_page = bus.dos.ems_next_phys_page.wrapping_add(1);
-                pages.push(p);
+            for (idx, used) in bus.dos.ems_page_used[..total].iter_mut().enumerate() {
+                if !*used {
+                    *used = true;
+                    pages.push(idx as u16);
+                    if pages.len() == want {
+                        break;
+                    }
+                }
             }
             let h = bus.dos.ems_next_handle;
             bus.dos.ems_next_handle = bus.dos.ems_next_handle.wrapping_add(1).max(1);
@@ -1129,6 +1369,7 @@ pub fn handle_int_67(cpu: &mut X86State, bus: &mut DosBus) {
             }
             if logical == 0xFFFF {
                 bus.dos.ems_frame_map[slot] = None;
+                cpu.mark_smc_range(0x000D_0000 + (slot as u32) * 0x4000, 0x4000);
                 cpu.set_reg8(reg8::AH, 0x00);
                 return;
             }
@@ -1141,11 +1382,24 @@ pub fn handle_int_67(cpu: &mut X86State, bus: &mut DosBus) {
                 return;
             };
             bus.dos.ems_frame_map[slot] = Some(phys);
+            cpu.mark_smc_range(0x000D_0000 + (slot as u32) * 0x4000, 0x4000);
             cpu.set_reg8(reg8::AH, 0x00);
         }
         0x45 => {
             let handle = cpu.reg16(reg::DX);
-            if bus.dos.ems_handles.remove(&handle).is_some() {
+            if let Some(removed) = bus.dos.ems_handles.remove(&handle) {
+                for p in removed.pages {
+                    let pi = usize::from(p);
+                    if pi < bus.dos.ems_page_used.len() {
+                        bus.dos.ems_page_used[pi] = false;
+                    }
+                    for slot in &mut bus.dos.ems_frame_map {
+                        if *slot == Some(p) {
+                            *slot = None;
+                        }
+                    }
+                }
+                cpu.mark_smc_range(0x000D_0000, 0x10000);
                 cpu.set_reg8(reg8::AH, 0x00);
             } else {
                 cpu.set_reg8(reg8::AH, 0x83);
@@ -1161,6 +1415,7 @@ pub fn handle_int_67(cpu: &mut X86State, bus: &mut DosBus) {
         }
         0x48 => {
             bus.dos.ems_frame_map = bus.dos.ems_saved_map;
+            cpu.mark_smc_range(0x000D_0000, 0x10000);
             cpu.set_reg8(reg8::AH, 0x00);
         }
         0x4B => {
@@ -1267,19 +1522,19 @@ pub fn handle_xms_call(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_reg8(reg8::BL, 0);
         }
         0x08 | 0x88 => {
-            // Query Free Extended Memory (KiB)
-            let avail_kb = bus.ext_ram.len().saturating_sub(bus.dos.ext_alloc_cursor) / 1024;
+            // Query Free Extended Memory (KiB) from free-range allocator
+            let largest_kb = bus.dos.ext_ram_largest_free_bytes() / 1024;
+            let total_kb = bus.dos.ext_ram_free_bytes() / 1024;
             if ah == 0x88 {
-                cpu.set_reg32(reg::EAX, avail_kb as u32);
-                cpu.set_reg32(reg::EDX, avail_kb as u32);
+                cpu.set_reg32(reg::EAX, largest_kb as u32);
+                cpu.set_reg32(reg::EDX, total_kb as u32);
                 cpu.set_reg32(
                     reg::ECX,
                     (0x10_0000 + bus.ext_ram.len()).saturating_sub(1) as u32,
                 );
             } else {
-                let kb16 = avail_kb.min(65_535) as u16;
-                cpu.set_reg16(reg::AX, kb16);
-                cpu.set_reg16(reg::DX, kb16);
+                cpu.set_reg16(reg::AX, largest_kb.min(65_535) as u16);
+                cpu.set_reg16(reg::DX, total_kb.min(65_535) as u16);
             }
             cpu.set_reg8(reg8::BL, 0);
         }
@@ -1291,10 +1546,7 @@ pub fn handle_xms_call(cpu: &mut X86State, bus: &mut DosBus) {
                 usize::from(cpu.reg16(reg::DX))
             };
             let bytes = kb.saturating_mul(1024);
-            let aligned = (bytes + 4095) & !4095;
-            if bus.dos.ext_alloc_cursor.saturating_add(aligned) <= bus.ext_ram.len() {
-                let ext_offset = bus.dos.ext_alloc_cursor;
-                bus.dos.ext_alloc_cursor += aligned;
+            if let Some((ext_offset, _aligned)) = bus.dos.alloc_ext_ram(bytes) {
                 let h = bus.dos.xms_next_handle;
                 bus.dos.xms_next_handle = bus.dos.xms_next_handle.wrapping_add(1).max(1);
                 bus.dos.xms_blocks.insert(
@@ -1314,7 +1566,9 @@ pub fn handle_xms_call(cpu: &mut X86State, bus: &mut DosBus) {
         }
         0x0A => {
             let h = cpu.reg16(reg::DX);
-            if bus.dos.xms_blocks.remove(&h).is_some() {
+            if let Some(blk) = bus.dos.xms_blocks.remove(&h) {
+                let aligned = (blk.size_bytes.saturating_add(4095)) & !4095;
+                bus.dos.free_ext_ram(blk.ext_offset, aligned);
                 cpu.set_reg16(reg::AX, 1);
             } else {
                 cpu.set_reg16(reg::AX, 0);
@@ -1355,6 +1609,9 @@ pub fn handle_xms_call(cpu: &mut X86State, bus: &mut DosBus) {
             }
             for (i, &b) in tmp.iter().enumerate() {
                 bus.write_phys_raw8(d_phys.wrapping_add(i as u32), b);
+            }
+            if len > 0 {
+                cpu.mark_smc_range(d_phys, len as u32);
             }
             cpu.set_reg16(reg::AX, 1);
         }
@@ -1469,6 +1726,9 @@ fn handle_mscdex(cpu: &mut X86State, bus: &mut DosBus) {
                     bus.write8(dst.wrapping_add((i * USER_DATA_SIZE + j) as u32), b);
                 }
             }
+            if count > 0 {
+                cpu.mark_smc_range(dst, (count * USER_DATA_SIZE) as u32);
+            }
             cpu.set_reg16(reg::AX, 0);
             set_iret_cf(cpu, bus, false);
         }
@@ -1479,6 +1739,116 @@ fn handle_mscdex(cpu: &mut X86State, bus: &mut DosBus) {
                 .wrapping_add(u32::from(cpu.reg16(reg::BX)));
             let cmd = bus.read8(req + 2);
             match cmd {
+                0x03 => {
+                    // IOCTL Input (`req+14` = buffer off, `req+16` = buffer seg; `buf[0]` = subfunc)
+                    let buf_off = u32::from(bus.read16(req + 14));
+                    let buf_seg = u32::from(bus.read16(req + 16));
+                    let buf = (buf_seg << 4).wrapping_add(buf_off);
+                    let subfunc = bus.read8(buf);
+                    let mut status: u16 = 0x0100; // DONE
+                    match subfunc {
+                        0x06 => {
+                            // Device Status
+                            let st: u32 = if has_cd { 0x0000_0210 } else { 0x0000_0A11 };
+                            bus.write32(buf + 1, st);
+                        }
+                        0x07 => {
+                            // Return Sector Size (mode at +1 -> u16 size at +2)
+                            let sz: u16 = if bus.read8(buf + 1) == 1 { 2352 } else { 2048 };
+                            bus.write16(buf + 2, sz);
+                        }
+                        0x08 => {
+                            // Return Volume Size (total sectors)
+                            let total = bus
+                                .storage
+                                .cdrom
+                                .active_disc()
+                                .map(|d| d.total_sectors())
+                                .unwrap_or(0);
+                            bus.write32(buf + 1, total);
+                        }
+                        0x0A => {
+                            // Audio Disk Info (TOC header: +1=first track, +2=last track, +3..7=lead-out Red Book MSF)
+                            let info = bus.storage.cdrom.active_disc().ok().map(|disc| {
+                                let toc = disc.toc();
+                                (toc.first_track(), toc.last_track(), toc.total_sectors)
+                            });
+                            if let Some((first, last, total_sectors)) = info {
+                                bus.write8(buf + 1, first);
+                                bus.write8(buf + 2, last);
+                                bus.write32(buf + 3, lba_to_redbook_u32(total_sectors, true));
+                            } else {
+                                status = 0x8102; // Drive not ready
+                            }
+                        }
+                        0x0B => {
+                            // Audio Track Info (in +1=track num -> out +2..6=start Red Book MSF, +6=control byte)
+                            let trk_num = bus.read8(buf + 1);
+                            let disc_info = bus.storage.cdrom.active_disc().ok().map(|disc| {
+                                disc.toc()
+                                    .tracks()
+                                    .iter()
+                                    .find(|t| t.number == trk_num)
+                                    .map(|trk| {
+                                        let ctrl = if trk.mode == TrackMode::Audio {
+                                            0x00
+                                        } else {
+                                            0x40
+                                        };
+                                        (trk.index1_lba, ctrl)
+                                    })
+                            });
+                            match disc_info {
+                                Some(Some((index1_lba, ctrl))) => {
+                                    bus.write32(buf + 2, lba_to_redbook_u32(index1_lba, true));
+                                    bus.write8(buf + 6, ctrl);
+                                }
+                                Some(None) => {
+                                    status = 0x810C; // General failure / invalid track
+                                }
+                                None => {
+                                    status = 0x8102;
+                                }
+                            }
+                        }
+                        0x0C => {
+                            // Audio Q-Channel Info (current playback position)
+                            if let Ok(disc) = bus.storage.cdrom.active_disc() {
+                                let cur_lba = bus.storage.atapi.cdda_lba;
+                                let (ctrl, trk_num, rel_lba) = disc
+                                    .track_at_lba(cur_lba)
+                                    .map(|t| {
+                                        let c = if t.mode == TrackMode::Audio {
+                                            0x01
+                                        } else {
+                                            0x41
+                                        };
+                                        (c, t.number, cur_lba.saturating_sub(t.index1_lba))
+                                    })
+                                    .unwrap_or((0x01, disc.toc().first_track(), 0));
+                                let (rm, rs, rf) = lba_to_msf(rel_lba, false);
+                                let (am, as_, af) = lba_to_msf(cur_lba, true);
+                                bus.write8(buf + 1, ctrl);
+                                bus.write8(buf + 2, to_bcd(trk_num));
+                                bus.write8(buf + 3, 1); // Point/Index = 1
+                                bus.write8(buf + 4, rm);
+                                bus.write8(buf + 5, rs);
+                                bus.write8(buf + 6, rf);
+                                bus.write8(buf + 7, 0);
+                                bus.write8(buf + 8, am);
+                                bus.write8(buf + 9, as_);
+                                bus.write8(buf + 10, af);
+                            } else {
+                                status = 0x8102;
+                            }
+                        }
+                        _ => {
+                            status = 0x8103; // Unknown command
+                        }
+                    }
+                    cpu.mark_smc_range(buf, 16);
+                    bus.write16(req + 3, status);
+                }
                 0x84 => {
                     // PLAY AUDIO (addr_mode at +13, start at +14 u32, count at +18 u32)
                     let addr_mode = bus.read8(req + 13);
@@ -1517,6 +1887,25 @@ fn handle_mscdex(cpu: &mut X86State, bus: &mut DosBus) {
     }
 }
 
+#[inline]
+fn lba_to_msf(lba: u32, add_pregap: bool) -> (u8, u8, u8) {
+    let total = if add_pregap {
+        lba.saturating_add(150)
+    } else {
+        lba
+    };
+    let f = (total % 75) as u8;
+    let s = ((total / 75) % 60) as u8;
+    let m = (total / (75 * 60)).min(255) as u8;
+    (m, s, f)
+}
+
+#[inline]
+fn lba_to_redbook_u32(lba: u32, add_pregap: bool) -> u32 {
+    let (m, s, f) = lba_to_msf(lba, add_pregap);
+    u32::from(f) | (u32::from(s) << 8) | (u32::from(m) << 16)
+}
+
 // ============================================================================
 // DPMI 0.9 Real->Protected Mode Switch & Protected-Mode INT 31h / Traps
 // ============================================================================
@@ -1540,8 +1929,84 @@ fn write_x86_desc(bus: &mut DosBus, phys: u32, base: u32, limit: u32, access: u8
     }
 }
 
+/// Writes an 8-byte Protected-Mode IDT Interrupt Gate at `DPMI_IDT_PHYS + vec * 8` (`DOS-06`).
+fn write_dpmi_idt_gate(bus: &mut DosBus, vec: u8, sel: u16, off: u32, is_32bit: bool) {
+    let p = DPMI_IDT_PHYS + u32::from(vec) * 8;
+    let gate_type: u8 = if is_32bit { 0x8E } else { 0x86 };
+    let lo = (off & 0xFFFF) as u16;
+    let hi = (off >> 16) as u16;
+    let gate = [
+        (lo & 0xFF) as u8,
+        (lo >> 8) as u8,
+        (sel & 0xFF) as u8,
+        (sel >> 8) as u8,
+        0x00,
+        gate_type,
+        (hi & 0xFF) as u8,
+        (hi >> 8) as u8,
+    ];
+    for (i, &b) in gate.iter().enumerate() {
+        bus.write_phys_raw8(p + i as u32, b);
+    }
+}
+
+/// Sets a Protected-Mode interrupt vector in both `dpmi_pm_vectors` AND `DPMI_IDT_PHYS` (`DOS-06`).
+fn set_dpmi_pm_vector(cpu: &mut X86State, bus: &mut DosBus, vec: u8, sel: u16, off: u32) {
+    bus.dos.dpmi_pm_vectors[usize::from(vec)] = (sel, off);
+    bus.dos.set_dpmi_pm_vector_hooked(vec, true);
+    write_dpmi_idt_gate(bus, vec, sel, off, bus.dos.dpmi_32bit);
+    cpu.mark_smc_page(DPMI_IDT_PHYS);
+}
+
+/// Loads a Protected-Mode selector from GDT/LDT into `cpu.segs[seg_idx]` cleanly.
+fn load_dpmi_selector_into_seg(cpu: &mut X86State, bus: &DosBus, seg_idx: usize, sel: u16) {
+    let idx = u32::from(sel >> 3);
+    if idx == 0 {
+        cpu.segs[seg_idx] = SegmentReg {
+            selector: 0,
+            base: 0,
+            limit: 0,
+            access: 0,
+            gran: 0,
+            valid: false,
+        };
+        return;
+    }
+    let tbl = if (sel & 4) != 0 {
+        DPMI_LDT_PHYS
+    } else {
+        DPMI_GDT_PHYS
+    };
+    let p = tbl + idx * 8;
+    let lim_lo = u32::from(bus.peek_phys_raw8(p)) | (u32::from(bus.peek_phys_raw8(p + 1)) << 8);
+    let base = u32::from(bus.peek_phys_raw8(p + 2))
+        | (u32::from(bus.peek_phys_raw8(p + 3)) << 8)
+        | (u32::from(bus.peek_phys_raw8(p + 4)) << 16)
+        | (u32::from(bus.peek_phys_raw8(p + 7)) << 24);
+    let access = bus.peek_phys_raw8(p + 5);
+    let gran_byte = bus.peek_phys_raw8(p + 6);
+    let lim20 = lim_lo | (u32::from(gran_byte & 0x0F) << 16);
+    let limit = if (gran_byte & 0x80) != 0 {
+        (lim20 << 12) | 0xFFF
+    } else {
+        lim20
+    };
+    cpu.segs[seg_idx] = SegmentReg {
+        selector: sel,
+        base,
+        limit,
+        access,
+        gran: gran_byte & 0xF0,
+        valid: (access & 0x80) != 0,
+    };
+}
+
 /// Switches CPU cleanly from real mode into 16-bit or 32-bit DPMI 0.9 Protected Mode
 /// (`CALL FAR` to `HLE_BIOS_SEG:DPMI_SWITCH`, `AX bit 0 = 1` for 32-bit client).
+///
+/// Per DPMI 0.9 spec Section 5.2, the switch ALWAYS returns to the caller with a **16-bit**
+/// CS descriptor (`0x000C`, `D = 0`, 64 KiB limit); 32-bit clients then allocate/configure a
+/// 32-bit CS via `INT 31h 0000h..0009h` and far-jump into 32-bit code (`DOS-13`).
 pub fn handle_dpmi_enter_pm(cpu: &mut X86State, bus: &mut DosBus) {
     let is_32bit = (cpu.reg16(reg::AX) & 0x0001) != 0;
 
@@ -1567,87 +2032,60 @@ pub fn handle_dpmi_enter_pm(cpu: &mut X86State, bus: &mut DosBus) {
     // 0x08: Flat 32-bit code  (base 0, limit 4 GiB)
     // 0x10: Flat 32-bit data  (base 0, limit 4 GiB)
     // 0x18: LDT system desc   (base DPMI_LDT_PHYS, limit 0x0FFF = 512 entries)
+    // 0x20: 16-bit stub code  (base 0x000E_1800, limit 0xFFFF, D=0 for 16-bit DPMI IDT stubs)
     write_x86_desc(bus, DPMI_GDT_PHYS, 0, 0, 0, 0);
     write_x86_desc(bus, DPMI_GDT_PHYS + 0x08, 0, 0xF_FFFF, 0x9B, 0x0C);
     write_x86_desc(bus, DPMI_GDT_PHYS + 0x10, 0, 0xF_FFFF, 0x93, 0x0C);
     write_x86_desc(bus, DPMI_GDT_PHYS + 0x18, DPMI_LDT_PHYS, 0x0FFF, 0x82, 0x00);
+    write_x86_desc(bus, DPMI_GDT_PHYS + 0x20, 0x000E_1800, 0xFFFF, 0x9B, 0x00);
 
     // Populate LDT at DPMI_LDT_PHYS (0x000E_2000):
-    // 0x0C (idx 1, TI=1, RPL=0): caller CS (base = ret_cs<<4, 16-bit or 32-bit)
-    // 0x14 (idx 2, TI=1): caller DS (base = ds_base, flat 4G if 32-bit else 64K)
-    // 0x1C (idx 3, TI=1): caller SS (base = ss_base)
-    // 0x24 (idx 4, TI=1): PSP ES    (base = psp_base, 256 B..64K)
-    // 0x2C (idx 5, TI=1): Flat 4 GiB Data selector (base = 0, limit = 4 GiB)
-    let code_flags = if is_32bit { 0x0C } else { 0x00 };
-    let data_flags = if is_32bit { 0x0C } else { 0x00 };
-    let lim = if is_32bit { 0xF_FFFF } else { 0xFFFF };
-    write_x86_desc(
-        bus,
-        DPMI_LDT_PHYS + 0x08,
-        cs_orig_base,
-        lim,
-        0x9B,
-        code_flags,
-    );
-    write_x86_desc(bus, DPMI_LDT_PHYS + 0x10, ds_base, lim, 0x93, data_flags);
-    write_x86_desc(
-        bus,
-        DPMI_LDT_PHYS + 0x18,
-        ss_orig_base,
-        lim,
-        0x93,
-        data_flags,
-    );
+    // 0x0C (idx 1, TI=1, RPL=0): caller CS — ALWAYS 16-bit (`D=0`) per DPMI 0.9 spec!
+    // 0x14 (idx 2, TI=1): caller DS (16-bit 64 KiB)
+    // 0x1C (idx 3, TI=1): caller SS (16-bit 64 KiB)
+    // 0x24 (idx 4, TI=1): PSP ES    (base = psp_base, 64 KiB)
+    // 0x2C (idx 5, TI=1): Flat 4 GiB Data selector (base = 0, limit = 4 GiB, 32-bit)
+    write_x86_desc(bus, DPMI_LDT_PHYS + 0x08, cs_orig_base, 0xFFFF, 0x9B, 0x00);
+    write_x86_desc(bus, DPMI_LDT_PHYS + 0x10, ds_base, 0xFFFF, 0x93, 0x00);
+    write_x86_desc(bus, DPMI_LDT_PHYS + 0x18, ss_orig_base, 0xFFFF, 0x93, 0x00);
     write_x86_desc(bus, DPMI_LDT_PHYS + 0x20, psp_base, 0xFFFF, 0x93, 0x00);
     write_x86_desc(bus, DPMI_LDT_PHYS + 0x28, 0, 0xF_FFFF, 0x93, 0x0C);
 
     // Populate clean 256-entry Protected-Mode IDT at DPMI_IDT_PHYS (0x000E_1000) +
-    // PM IRQ EOI/IRET handlers at 0x000E_1800 (flat 32-bit CS = 0x0008, or 16-bit if !is_32bit)
-    // so hardware IRQs (PIT IRQ0, KBD IRQ1, SB16 IRQ5, etc.) never triple-fault in PM!
+    // PM IRQ EOI/IRET handlers at 0x000E_1800 so hardware IRQs never triple-fault in PM!
     let stub_iret_phys: u32 = 0x000E_1800;
     let stub_master_eoi_phys: u32 = 0x000E_1810;
     let stub_slave_eoi_phys: u32 = 0x000E_1820;
-    // Generic IRETD / IRET (`0xCF`)
     bus.write_phys_raw8(stub_iret_phys, 0xCF);
-    // Master PIC EOI: PUSH EAX; MOV AL, 0x20; OUT 0x20, AL; POP EAX; IRETD
     for (i, &b) in [0x50u8, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF]
         .iter()
         .enumerate()
     {
         bus.write_phys_raw8(stub_master_eoi_phys + i as u32, b);
     }
-    // Slave + Master PIC EOI: PUSH EAX; MOV AL, 0x20; OUT 0xA0, AL; OUT 0x20, AL; POP EAX; IRETD
     for (i, &b) in [0x50u8, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF]
         .iter()
         .enumerate()
     {
         bus.write_phys_raw8(stub_slave_eoi_phys + i as u32, b);
     }
-    let gate_type: u8 = if is_32bit { 0x8E } else { 0x86 }; // Present DPL0 32/16-bit Interrupt Gate
-    for vec in 0..256u32 {
-        let target = if (0x08..=0x0F).contains(&vec) {
+    let idt_sel: u16 = if is_32bit { 0x0008 } else { 0x0020 };
+    bus.dos.dpmi_pm_hooked = [0; 4];
+    for vec in 0..=255u8 {
+        let target_phys = if (0x08..=0x0F).contains(&vec) {
             stub_master_eoi_phys
         } else if (0x70..=0x77).contains(&vec) {
             stub_slave_eoi_phys
         } else {
             stub_iret_phys
         };
-        let p = DPMI_IDT_PHYS + vec * 8;
-        let lo = (target & 0xFFFF) as u16;
-        let hi = (target >> 16) as u16;
-        let gate = [
-            (lo & 0xFF) as u8,
-            (lo >> 8) as u8,
-            0x08, // GDT Flat 32-bit Code Selector
-            0x00,
-            0x00,
-            gate_type,
-            (hi & 0xFF) as u8,
-            (hi >> 8) as u8,
-        ];
-        for (i, &b) in gate.iter().enumerate() {
-            bus.write_phys_raw8(p + i as u32, b);
-        }
+        let target_off = if is_32bit {
+            target_phys
+        } else {
+            target_phys - 0x000E_1800
+        };
+        bus.dos.dpmi_pm_vectors[usize::from(vec)] = (idt_sel, target_off);
+        write_dpmi_idt_gate(bus, vec, idt_sel, target_off, is_32bit);
     }
 
     // Load GDTR / IDTR / LDTR and enable CR0.PE
@@ -1664,32 +2102,29 @@ pub fn handle_dpmi_enter_pm(cpu: &mut X86State, bus: &mut DosBus) {
     cpu.cpl = 0;
     cpu.gpr[reg::ESP] &= 0x0000_FFFF;
 
-    // Load PM segment caches cleanly (`gran` stores descriptor byte 6 upper nibble: G=0x80, D/B=0x40!)
-    let byte_limit = if is_32bit { u32::MAX } else { 0xFFFF };
-    let code_gran = code_flags << 4;
-    let data_gran = data_flags << 4;
+    // Load PM segment caches (`CS=0x000C` is 16-bit `gran=0x00` per DPMI 0.9!)
     cpu.segs[seg::CS] = SegmentReg {
-        selector: 0x000C, // LDT idx 1
+        selector: 0x000C, // LDT idx 1 (16-bit CS, D=0!)
         base: cs_orig_base,
-        limit: byte_limit,
+        limit: 0xFFFF,
         access: 0x9A,
-        gran: code_gran,
+        gran: 0x00,
         valid: true,
     };
     cpu.segs[seg::DS] = SegmentReg {
-        selector: 0x0014, // LDT idx 2
+        selector: 0x0014, // LDT idx 2 (16-bit DS)
         base: ds_base,
-        limit: byte_limit,
+        limit: 0xFFFF,
         access: 0x92,
-        gran: data_gran,
+        gran: 0x00,
         valid: true,
     };
     cpu.segs[seg::SS] = SegmentReg {
-        selector: 0x001C, // LDT idx 3
+        selector: 0x001C, // LDT idx 3 (16-bit SS)
         base: ss_orig_base,
-        limit: byte_limit,
+        limit: 0xFFFF,
         access: 0x92,
-        gran: data_gran,
+        gran: 0x00,
         valid: true,
     };
     cpu.segs[seg::ES] = SegmentReg {
@@ -1715,17 +2150,25 @@ pub fn handle_dpmi_enter_pm(cpu: &mut X86State, bus: &mut DosBus) {
     bus.dos.dpmi_ldt_next_idx = 6;
     cpu.eip = u32::from(ret_ip);
     cpu.set_flag(eflags::CF, false);
+    cpu.mark_smc_all();
 }
 
 /// Protected-mode software interrupt HLE hook (`X86Bus::on_pm_int`).
 ///
-/// Handles DPMI 0.9 (`INT 31h`), protected-mode VBE/Video (`INT 10h`), DOS (`INT 21h`),
-/// and Mouse (`INT 33h`) cleanly without requiring an external DOS extender binary!
+/// Skips HLE interception when the DPMI client has hooked `vector` via `AX=0205h` / PM `AH=25h`,
+/// allowing normal IDT delivery (`DOS-06`).
 pub fn handle_pm_int(vector: u8, cpu: &mut X86State, bus: &mut DosBus) -> bool {
     if !bus.dos.dpmi_active || bus.byo_bios.is_some() {
         return false;
     }
+    if bus.dos.is_dpmi_pm_vector_hooked(vector) {
+        return false;
+    }
     match vector {
+        0x20 => {
+            handle_int_20(cpu, bus);
+            true
+        }
         0x31 => {
             handle_dpmi_int31(cpu, bus);
             true
@@ -1889,6 +2332,16 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
         0x0100 => {
             // Allocate DOS Memory Block (BX = paras -> AX = real seg, DX = PM sel)
             let paras = cpu.reg16(reg::BX);
+            if paras == 0 {
+                cpu.set_reg16(reg::AX, 0x0008);
+                cpu.set_flag(eflags::CF, true);
+                return;
+            }
+            if bus.dos.dpmi_ldt_next_idx >= 511 {
+                cpu.set_reg16(reg::AX, 0x8011); // Descriptor unavailable
+                cpu.set_flag(eflags::CF, true);
+                return;
+            }
             let psp = bus.dos.psp_seg;
             match bus.dos.alloc_conv_mem(paras, psp) {
                 Ok(rm_seg) => {
@@ -1899,7 +2352,7 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
                         bus,
                         p,
                         u32::from(rm_seg) << 4,
-                        u32::from(paras) * 16 - 1,
+                        (u32::from(paras) * 16).saturating_sub(1),
                         0x92,
                         0x00,
                     );
@@ -1928,18 +2381,29 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
         0x0204 => {
             let (s, o) = bus.dos.dpmi_pm_vectors[usize::from(cpu.reg8(reg8::BL))];
             cpu.set_reg16(reg::CX, s);
-            cpu.set_reg32(reg::EDX, o);
+            if bus.dos.dpmi_32bit {
+                cpu.set_reg32(reg::EDX, o);
+            } else {
+                cpu.set_reg16(reg::DX, o as u16);
+            }
             cpu.set_flag(eflags::CF, false);
         }
         0x0205 => {
-            bus.dos.dpmi_pm_vectors[usize::from(cpu.reg8(reg8::BL))] =
-                (cpu.reg16(reg::CX), cpu.reg32(reg::EDX));
+            // Set Protected-Mode Interrupt Vector: writes 8-byte IDT gate at DPMI_IDT_PHYS + vec*8!
+            let vec = cpu.reg8(reg8::BL);
+            let sel = cpu.reg16(reg::CX);
+            let off = if bus.dos.dpmi_32bit {
+                cpu.reg32(reg::EDX)
+            } else {
+                u32::from(cpu.reg16(reg::DX))
+            };
+            set_dpmi_pm_vector(cpu, bus, vec, sel, off);
             cpu.set_flag(eflags::CF, false);
         }
         0x0300 => {
-            // Simulate Real-Mode Interrupt (BL = int num, ES:EDI = 50-byte RM call struct)
+            // Simulate Real-Mode Interrupt (BL = int num, ES:EDI/DI = 50-byte RM call struct)
             let int_num = cpu.reg8(reg8::BL);
-            let rm_ptr = cpu.segs[seg::ES].base.wrapping_add(if bus.dos.dpmi_32bit {
+            let rm_ptr = cpu.segs[seg::ES].base.wrapping_add(if cpu.cs_is_32() {
                 cpu.reg32(reg::EDI)
             } else {
                 u32::from(cpu.reg16(reg::DI))
@@ -1957,12 +2421,39 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
             rm_cpu.segs[seg::DS] = SegmentReg::new_real(bus.read16(rm_ptr + 36));
             rm_cpu.segs[seg::FS] = SegmentReg::new_real(bus.read16(rm_ptr + 38));
             rm_cpu.segs[seg::GS] = SegmentReg::new_real(bus.read16(rm_ptr + 40));
+            let rm_sp = bus.read16(rm_ptr + 46);
+            let rm_ss = bus.read16(rm_ptr + 48);
+            rm_cpu.set_reg16(reg::SP, rm_sp);
+            rm_cpu.segs[seg::SS] = SegmentReg::new_real(rm_ss);
 
+            // Prevent `set_iret_cf`/`set_iret_zf` from ever touching IVT `[0000:0004]`!
+            let prev_rm_sim = bus.dos.in_dpmi_rm_sim;
+            bus.dos.in_dpmi_rm_sim = true;
             match int_num {
                 0x10 => handle_int_10(&mut rm_cpu, bus),
+                0x11 => rm_cpu.set_reg16(reg::AX, bus.peek_conv_ram16(0x0410)),
+                0x12 => rm_cpu.set_reg16(reg::AX, bus.peek_conv_ram16(0x0413)),
+                0x13 => handle_int_13(&mut rm_cpu, bus),
+                0x14 => handle_int_14(&mut rm_cpu, bus),
+                0x15 => handle_int_15(&mut rm_cpu, bus),
+                0x16 => handle_int_16(&mut rm_cpu, bus),
+                0x17 => rm_cpu.set_reg8(reg8::AH, 0x90),
+                0x1A => handle_int_1a(&mut rm_cpu, bus),
                 0x21 => handle_int_21(&mut rm_cpu, bus),
+                0x2F => handle_int_2f(&mut rm_cpu, bus),
                 0x33 => handle_int_33(&mut rm_cpu, bus),
+                0x67 => handle_int_67(&mut rm_cpu, bus),
                 _ => {}
+            }
+            bus.dos.in_dpmi_rm_sim = prev_rm_sim;
+
+            // Propagate any SMC dirty pages written by the simulated RM interrupt onto the real CPU
+            if rm_cpu.dirty_overflow {
+                cpu.mark_smc_all();
+            } else {
+                for i in 0..usize::from(rm_cpu.dirty_page_count) {
+                    cpu.mark_smc_page(rm_cpu.dirty_pages[i]);
+                }
             }
 
             bus.write32(rm_ptr, rm_cpu.reg32(reg::EDI));
@@ -1987,16 +2478,18 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_flag(eflags::CF, false);
         }
         0x0500 => {
-            // Get Free Memory Information (ES:EDI 48-byte buffer)
-            let dst = cpu.segs[seg::ES].base.wrapping_add(if bus.dos.dpmi_32bit {
+            // Get Free Memory Information (ES:EDI 48-byte buffer) from free-range allocator
+            let dst = cpu.segs[seg::ES].base.wrapping_add(if cpu.cs_is_32() {
                 cpu.reg32(reg::EDI)
             } else {
                 u32::from(cpu.reg16(reg::DI))
             });
-            let free_bytes = bus.ext_ram.len().saturating_sub(bus.dos.ext_alloc_cursor) as u32;
+            let largest_bytes = bus.dos.ext_ram_largest_free_bytes() as u32;
+            let free_bytes = bus.dos.ext_ram_free_bytes() as u32;
             let free_pages = free_bytes / 4096;
-            bus.write32(dst, free_bytes);
-            bus.write32(dst + 4, free_pages);
+            let largest_pages = largest_bytes / 4096;
+            bus.write32(dst, largest_bytes);
+            bus.write32(dst + 4, largest_pages);
             bus.write32(dst + 8, free_pages);
             bus.write32(dst + 12, (bus.ext_ram.len() / 4096) as u32);
             bus.write32(dst + 16, free_pages);
@@ -2009,15 +2502,17 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
         0x0501 => {
             // Allocate Memory Block (`BX:CX` bytes -> `BX:CX` linear base, `SI:DI` handle)
             let size = (u32::from(cpu.reg16(reg::BX)) << 16) | u32::from(cpu.reg16(reg::CX));
-            let aligned = ((size as usize) + 4095) & !4095;
-            if aligned == 0 || bus.dos.ext_alloc_cursor.saturating_add(aligned) > bus.ext_ram.len()
-            {
-                cpu.set_reg16(reg::AX, 0x8013);
+            if size == 0 {
+                cpu.set_reg16(reg::AX, 0x8021);
                 cpu.set_flag(eflags::CF, true);
                 return;
             }
-            let phys = 0x0010_0000u32 + (bus.dos.ext_alloc_cursor as u32);
-            bus.dos.ext_alloc_cursor += aligned;
+            let Some((ext_off, _aligned)) = bus.dos.alloc_ext_ram(size as usize) else {
+                cpu.set_reg16(reg::AX, 0x8013);
+                cpu.set_flag(eflags::CF, true);
+                return;
+            };
+            let phys = 0x0010_0000u32 + (ext_off as u32);
             let h = bus.dos.dpmi_next_mem_handle;
             bus.dos.dpmi_next_mem_handle = bus.dos.dpmi_next_mem_handle.wrapping_add(1).max(1);
             bus.dos.dpmi_mem_blocks.insert(
@@ -2035,8 +2530,15 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
         }
         0x0502 => {
             let h = (u32::from(cpu.reg16(reg::SI)) << 16) | u32::from(cpu.reg16(reg::DI));
-            bus.dos.dpmi_mem_blocks.remove(&h);
-            cpu.set_flag(eflags::CF, false);
+            if let Some(blk) = bus.dos.dpmi_mem_blocks.remove(&h) {
+                let ext_off = blk.phys_base.saturating_sub(0x0010_0000) as usize;
+                let aligned = ((blk.size_bytes as usize).saturating_add(4095)) & !4095;
+                bus.dos.free_ext_ram(ext_off, aligned);
+                cpu.set_flag(eflags::CF, false);
+            } else {
+                cpu.set_reg16(reg::AX, 0x8023); // Invalid handle
+                cpu.set_flag(eflags::CF, true);
+            }
         }
         0x0600 | 0x0601 => {
             // Lock / Unlock Linear Region -> success
@@ -2047,7 +2549,8 @@ fn handle_dpmi_int31(cpu: &mut X86State, bus: &mut DosBus) {
             cpu.set_flag(eflags::CF, false);
         }
         _ => {
-            cpu.set_flag(eflags::CF, false);
+            cpu.set_reg16(reg::AX, 0x8001); // Unsupported DPMI function
+            cpu.set_flag(eflags::CF, true);
         }
     }
 }

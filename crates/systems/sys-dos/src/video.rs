@@ -294,9 +294,10 @@ impl DosVideo {
         ];
     }
 
-    /// Loads our clean-room CP437 8×8, 8×14, or 8×16 font into VGA Plane 2 character block `block` (`0..8`).
+    /// Loads our clean-room CP437 8×8, 8×14, or 8×16 font into VGA Plane 2 character block `block` (`0..8`)
+    /// using the authentic IBM VGA `SR03` Plane 2 block offset map (`((idx & 3) * 16384) + ((idx >> 2) * 8192)`).
     pub fn load_cp437_font_to_plane2(&mut self, char_height: u8, block: u8) {
-        let block_base = (usize::from(block & 7)) * 8192;
+        let block_base = vga_font_block_offset(block);
         for ch in 0..256usize {
             let glyph_off = block_base + ch * 32;
             match char_height {
@@ -557,7 +558,7 @@ impl DosVideo {
         self.active_width = w;
         self.active_height = h;
         if clear_vram {
-            let bytes = usize::from(w) * usize::from(h) * (usize::from(bpp) / 8);
+            let bytes = usize::from(w) * usize::from(h) * usize::from(bpp.div_ceil(8));
             self.vram[..bytes.min(DOS_VRAM_BYTES)].fill(0);
         }
         true
@@ -581,7 +582,11 @@ impl DosVideo {
         if self.is_vbe_enabled() {
             return VideoModeKind::VbeLinear;
         }
-        let is_gfx = (self.gc_regs[6] & 0x01) != 0 || (self.attr_regs[0x10] & 0x01) != 0;
+        let is_cga_aperture = ((self.gc_regs[6] >> 2) & 0x03) == 3;
+        let is_256 = (self.attr_regs[0x10] & 0x40) != 0 || (self.gc_regs[5] & 0x40) != 0;
+        let is_gfx = (self.gc_regs[6] & 0x01) != 0
+            || (self.attr_regs[0x10] & 0x01) != 0
+            || (is_cga_aperture && !is_256 && (self.cga_mode_ctrl & 0x02) != 0);
         if !is_gfx {
             return if self.crtc_regs[0x01] <= 45 {
                 VideoModeKind::Text40x25
@@ -589,7 +594,6 @@ impl DosVideo {
                 VideoModeKind::Text80x25
             };
         }
-        let is_256 = (self.attr_regs[0x10] & 0x40) != 0 || (self.gc_regs[5] & 0x40) != 0;
         if is_256 {
             let chain4 = (self.seq_regs[4] & 0x08) != 0;
             return if chain4 {
@@ -599,13 +603,27 @@ impl DosVideo {
             };
         }
         // CGA memory map ($B8000 = gc_regs[6] bits 3..2 == 3)
-        if ((self.gc_regs[6] >> 2) & 0x03) == 3 {
-            if (self.cga_mode_ctrl & 0x10) != 0 || self.bios_mode == 0x06 {
+        if is_cga_aperture {
+            if (self.cga_mode_ctrl & 0x10) != 0 {
                 return VideoModeKind::Cga640x200;
             }
             return VideoModeKind::Cga320x200;
         }
         VideoModeKind::EgaVgaPlanar16
+    }
+
+    /// Resolves a 4-bit 16-color attribute/pixel index through `AR00..0F`, `AR10` bit 7 (`P54S`),
+    /// `AR14` Color Select (`C76`/`C54`), and `dac_mask` into an 8-bit VGA DAC palette index.
+    #[inline]
+    fn resolve_vga_16color_dac_idx(&self, color4: usize) -> usize {
+        let pal = self.attr_regs[color4 & 0x0F];
+        let c76 = (self.attr_regs[0x14] & 0x0C) << 4;
+        let low6 = if (self.attr_regs[0x10] & 0x80) != 0 {
+            ((self.attr_regs[0x14] & 0x03) << 4) | (pal & 0x0F)
+        } else {
+            pal & 0x3F
+        };
+        usize::from((c76 | low6) & self.dac_mask)
     }
 
     /// Computes active VGA vertical display end scanlines from CRTC `CR12` + `CR07` overflow.
@@ -738,7 +756,29 @@ impl DosVideo {
                     self.crtc_regs[idx] = val;
                 }
             }
-            0x3D8 => self.cga_mode_ctrl = val,
+            0x3D8 => {
+                self.cga_mode_ctrl = val;
+                // Mirror CGA `$3D8` blink (bit 5) and graphics mode (bit 1) when in CGA aperture
+                if ((self.gc_regs[6] >> 2) & 0x03) == 3 && (self.attr_regs[0x10] & 0x40) == 0 {
+                    if (val & 0x20) != 0 {
+                        self.attr_regs[0x10] |= 0x08;
+                    } else {
+                        self.attr_regs[0x10] &= !0x08;
+                    }
+                    if (val & 0x02) != 0 {
+                        self.gc_regs[6] |= 0x01;
+                        self.attr_regs[0x10] |= 0x01;
+                    } else {
+                        self.gc_regs[6] &= !0x01;
+                        self.attr_regs[0x10] &= !0x01;
+                        if (val & 0x01) != 0 {
+                            self.crtc_regs[0x01] = 79;
+                        } else {
+                            self.crtc_regs[0x01] = 39;
+                        }
+                    }
+                }
+            }
             0x3D9 => self.cga_color_sel = val,
             0x3BA | 0x3DA => self.feature_ctrl = val,
             _ => {}
@@ -781,7 +821,7 @@ impl DosVideo {
                         self.active_width = w;
                         self.active_height = h;
                         if (val & 0x80) == 0 {
-                            let bpp = (self.vbe_regs[vbe_reg::BPP] / 8).max(1) as usize;
+                            let bpp = self.vbe_regs[vbe_reg::BPP].div_ceil(8).max(1) as usize;
                             let bytes = (usize::from(w) * usize::from(h) * bpp).min(DOS_VRAM_BYTES);
                             self.vram[..bytes].fill(0);
                         }
@@ -836,11 +876,6 @@ impl DosVideo {
         }
 
         let Some(win_off) = self.vga_window_offset(phys_addr) else {
-            // Allow direct $B8000 text/CGA reads even while GC6 points elsewhere if BIOS text active
-            if (0x000B_8000..0x000C_0000).contains(&phys_addr) {
-                let rel = (phys_addr - 0x000B_8000) as usize;
-                return self.read_vga_plane_byte(rel & 1, rel >> 1);
-            }
             return 0xFF;
         };
 
@@ -921,10 +956,7 @@ impl DosVideo {
         }
 
         let Some(win_off) = self.vga_window_offset(phys_addr) else {
-            if (0x000B_8000..0x000C_0000).contains(&phys_addr) {
-                let rel = (phys_addr - 0x000B_8000) as usize;
-                self.write_vga_plane_byte(rel & 1, rel >> 1, val);
-            }
+            // Drop writes outside the active GR06 aperture so $B8000 writes cannot corrupt Mode 13h/X VRAM
             return;
         };
 
@@ -995,9 +1027,10 @@ impl DosVideo {
                     (alu & bit_mask) | (latch & !bit_mask)
                 }
                 _ => {
-                    // Write Mode 3: rotated CPU data AND bit_mask forms effective mask for Set/Reset
+                    // Write Mode 3: Set/Reset passes through ALU before masking with (rotated CPU data & bit_mask)
                     let eff_mask = val.rotate_right(u32::from(rot_count)) & bit_mask;
-                    (sr_byte & eff_mask) | (latch & !eff_mask)
+                    let alu = apply_alu(sr_byte, latch);
+                    (alu & eff_mask) | (latch & !eff_mask)
                 }
             };
             self.write_vga_plane_byte(p, plane_off, out_byte);
@@ -1038,15 +1071,22 @@ impl DosVideo {
         }
     }
 
-    fn render_text_mode(&mut self, cols: usize) {
-        let char_h = usize::from((self.crtc_regs[0x09] & 0x1F) + 1).clamp(8, 16);
-        let rows = (400 / char_h).clamp(25, 50);
+    fn render_text_mode(&mut self, default_cols: usize) {
+        let char_h = usize::from((self.crtc_regs[0x09] & 0x1F) + 1);
+        let vde = usize::from(self.crtc_vde_lines());
+        let cr_cols = usize::from(self.crtc_regs[0x01]) + 1;
+        let cols = if cr_cols >= 20 { cr_cols } else { default_cols }
+            .clamp(1, (DOS_DISPLAY_MAX_WIDTH as usize) / 8);
+        let rows = (vde / char_h)
+            .max(1)
+            .min((DOS_DISPLAY_MAX_HEIGHT as usize) / char_h);
         let width = (cols * 8).min(DOS_DISPLAY_MAX_WIDTH as usize);
         let height = (rows * char_h).min(DOS_DISPLAY_MAX_HEIGHT as usize);
         self.active_width = width as u16;
         self.active_height = height as u16;
 
         let start_addr = self.crtc_start_addr();
+        let row_stride = (usize::from(self.crtc_regs[0x13]) * 2).max(cols);
         let cursor_pos =
             (usize::from(self.crtc_regs[0x0E]) << 8) | usize::from(self.crtc_regs[0x0F]);
         let cursor_start = usize::from(self.crtc_regs[0x0A] & 0x1F);
@@ -1055,23 +1095,25 @@ impl DosVideo {
         let blink_on = (self.blink_counter & 0x10) == 0;
         let blink_attr_enabled = (self.attr_regs[0x10] & 0x08) != 0;
 
-        // Font block select (SR03)
+        // Authentic IBM VGA SR03 font block offsets: ((idx & 3) * 16384) + ((idx >> 2) * 8192)
         let sr3 = self.seq_regs[3];
-        let font_a = (((sr3 & 0x10) >> 2) | (sr3 & 0x03)) as usize * 8192;
-        let font_b = (((sr3 & 0x20) >> 3) | ((sr3 >> 2) & 0x03)) as usize * 8192;
+        let idx_a = ((sr3 & 0x10) >> 2) | (sr3 & 0x03);
+        let idx_b = ((sr3 & 0x20) >> 3) | ((sr3 >> 2) & 0x03);
+        let font_a = vga_font_block_offset(idx_a);
+        let font_b = vga_font_block_offset(idx_b);
 
         for row in 0..rows {
             for col in 0..cols {
-                let cell_addr = (start_addr + row * cols + col) & 0x3FFF;
+                let cell_addr = (start_addr + row * row_stride + col) & 0x3FFF;
                 let ch = self.read_vga_plane_byte(0, cell_addr);
                 let attr = self.read_vga_plane_byte(1, cell_addr);
-                let fg_idx = usize::from(self.attr_regs[usize::from(attr & 0x0F)] & 0x3F);
+                let fg_idx = self.resolve_vga_16color_dac_idx(usize::from(attr & 0x0F));
                 let bg_raw = if blink_attr_enabled {
                     (attr >> 4) & 0x07
                 } else {
                     (attr >> 4) & 0x0F
                 };
-                let bg_idx = usize::from(self.attr_regs[usize::from(bg_raw)] & 0x3F);
+                let bg_idx = self.resolve_vga_16color_dac_idx(usize::from(bg_raw));
                 let fg = self.dac_rgba[fg_idx];
                 let bg = self.dac_rgba[bg_idx];
                 let char_blink_hide = blink_attr_enabled && (attr & 0x80) != 0 && !blink_on;
@@ -1088,7 +1130,7 @@ impl DosVideo {
                     let bits = if char_blink_hide {
                         0x00
                     } else {
-                        self.read_vga_plane_byte(2, glyph_off + sy)
+                        self.read_vga_plane_byte(2, glyph_off + (sy & 31))
                     };
                     let cursor_row = is_cursor && sy >= cursor_start && sy <= cursor_end;
                     let row_dst = (y * width + col * 8) * 4;
@@ -1120,6 +1162,7 @@ impl DosVideo {
         };
         let pal1 = (self.cga_color_sel & 0x20) != 0;
         let bw_mode = (self.cga_mode_ctrl & 0x04) != 0;
+        let video_en = (self.cga_mode_ctrl & 0x08) != 0;
         let pal = [
             CGA_RGB[bg_idx],
             CGA_RGB[(if bw_mode || pal1 { 3 } else { 2 }) + intensity],
@@ -1133,12 +1176,21 @@ impl DosVideo {
             CGA_RGB[(if bw_mode || pal1 { 7 } else { 6 }) + intensity],
         ];
 
+        if !video_en {
+            let blank = CGA_RGB[bg_idx];
+            for px in self.framebuffer[..width * height * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&blank);
+            }
+            return;
+        }
+
+        let start_bytes = (self.crtc_start_addr() * 2) & 0x1FFF;
         for y in 0..height {
             let bank_off = if (y & 1) != 0 { 0x2000 } else { 0x0000 };
-            let line_base = bank_off + (y >> 1) * 80;
+            let line_base = (start_bytes + (y >> 1) * 80) & 0x1FFF;
             let dst_row = y * width * 4;
             for bx in 0..80usize {
-                let cpu_off = line_base + bx;
+                let cpu_off = bank_off + ((line_base + bx) & 0x1FFF);
                 let byte = self.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1);
                 for p in 0..4usize {
                     let c = usize::from((byte >> (6 - p * 2)) & 0x03);
@@ -1160,6 +1212,14 @@ impl DosVideo {
 
         let fg = CGA_RGB[usize::from(self.cga_color_sel & 0x0F)];
         let bg = CGA_RGB[0];
+        if (self.cga_mode_ctrl & 0x08) == 0 {
+            for px in self.framebuffer[..width * height * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&bg);
+            }
+            return;
+        }
+
+        let start_bytes = (self.crtc_start_addr() * 2) & 0x1FFF;
 
         if self.cga_composite {
             // Mathematical NTSC composite artifact-color demodulator:
@@ -1168,9 +1228,9 @@ impl DosVideo {
             let mut luma_bits = [0u8; 640];
             for y in 0..height {
                 let bank_off = if (y & 1) != 0 { 0x2000 } else { 0x0000 };
-                let line_base = bank_off + (y >> 1) * 80;
+                let line_base = (start_bytes + (y >> 1) * 80) & 0x1FFF;
                 for bx in 0..80usize {
-                    let cpu_off = line_base + bx;
+                    let cpu_off = bank_off + ((line_base + bx) & 0x1FFF);
                     let byte = self.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1);
                     for bit in 0..8usize {
                         luma_bits[bx * 8 + bit] = (byte >> (7 - bit)) & 1;
@@ -1194,10 +1254,10 @@ impl DosVideo {
 
         for y in 0..height {
             let bank_off = if (y & 1) != 0 { 0x2000 } else { 0x0000 };
-            let line_base = bank_off + (y >> 1) * 80;
+            let line_base = (start_bytes + (y >> 1) * 80) & 0x1FFF;
             let dst_row = y * width * 4;
             for bx in 0..80usize {
-                let cpu_off = line_base + bx;
+                let cpu_off = bank_off + ((line_base + bx) & 0x1FFF);
                 let byte = self.read_vga_plane_byte(cpu_off & 1, cpu_off >> 1);
                 for bit in 0..8usize {
                     let px = if (byte & (0x80 >> bit)) != 0 { fg } else { bg };
@@ -1257,18 +1317,23 @@ impl DosVideo {
         let start_addr = self.crtc_start_addr();
         let pel_pan = usize::from(self.attr_regs[0x13] & 0x07);
         let plane_en = self.attr_regs[0x12] & 0x0F;
-        let line_cmp = usize::from(self.crtc_line_compare());
-        let split_y = if double_scan { line_cmp / 2 } else { line_cmp };
+        let split_scan = usize::from(self.crtc_line_compare()) + 1;
+        let split_y = if double_scan {
+            split_scan.div_ceil(2)
+        } else {
+            split_scan
+        };
+        let pan_compat = (self.attr_regs[0x10] & 0x20) != 0;
 
         let mut pal_rgba = [[0u8; 4]; 16];
         for (i, slot) in pal_rgba.iter_mut().enumerate() {
-            let dac_idx = usize::from(self.attr_regs[i] & 0x3F) & usize::from(self.dac_mask);
+            let dac_idx = self.resolve_vga_16color_dac_idx(i);
             *slot = self.dac_rgba[dac_idx];
         }
 
         for y in 0..height {
             let (line_addr, row_pan) = if y >= split_y {
-                ((y - split_y) * stride, 0)
+                ((y - split_y) * stride, if pan_compat { 0 } else { pel_pan })
             } else {
                 (start_addr + y * stride, pel_pan)
             };
@@ -1298,20 +1363,42 @@ impl DosVideo {
     }
 
     fn render_mode_13h(&mut self) {
-        let width = 320usize;
-        let height = 200usize;
-        self.active_width = 320;
-        self.active_height = 200;
+        let h_chars = usize::from(self.crtc_regs[0x01]) + 1;
+        let width = (h_chars * 8).clamp(320, DOS_DISPLAY_MAX_WIDTH as usize);
+        let raw_vde = usize::from(self.crtc_vde_lines());
+        let double_scan = (self.crtc_regs[0x09] & 0x80) != 0 || (self.crtc_regs[0x09] & 0x1F) == 1;
+        let height = if double_scan {
+            (raw_vde / 2).clamp(200, 240)
+        } else {
+            raw_vde.clamp(200, 480)
+        };
+        self.active_width = width as u16;
+        self.active_height = height as u16;
 
         let start_px = self.crtc_start_addr() * 4;
-        let stride_px = (usize::from(self.crtc_regs[0x13]) * 8).max(320);
+        let stride_px = (usize::from(self.crtc_regs[0x13]) * 8).max(width);
+        let pel_pan = usize::from((self.attr_regs[0x13] >> 1) & 0x03);
+        let split_scan = usize::from(self.crtc_line_compare()) + 1;
+        let split_y = if double_scan {
+            split_scan.div_ceil(2)
+        } else {
+            split_scan
+        };
+        let pan_compat = (self.attr_regs[0x10] & 0x20) != 0;
         let dac_mask = self.dac_mask;
 
         for y in 0..height {
-            let src_row = start_px + y * stride_px;
+            let (src_row, row_pan) = if y >= split_y {
+                (
+                    (y - split_y) * stride_px,
+                    if pan_compat { 0 } else { pel_pan },
+                )
+            } else {
+                (start_px + y * stride_px, pel_pan)
+            };
             let dst_row = y * width * 4;
             for x in 0..width {
-                let c = self.vram[(src_row + x) & 0x3FFFF] & dac_mask;
+                let c = self.vram[(src_row + x + row_pan) & 0x3FFFF] & dac_mask;
                 let px = self.dac_rgba[usize::from(c)];
                 let dst = dst_row + x * 4;
                 self.framebuffer[dst..dst + 4].copy_from_slice(&px);
@@ -1319,12 +1406,14 @@ impl DosVideo {
         }
     }
 
-    /// Renders unchained planar VGA Mode X (`320×200` / `320×240`) with full support for:
+    /// Renders unchained planar VGA Mode X (`320×200`, `320×240`, `360×240`, etc.) with full support for:
+    /// - Dynamic width from CRTC Horizontal Display End (`CR01`)
     /// - Page flipping via CRTC Start Address (`CR0C`/`CR0D`)
-    /// - Split-Screen Line Compare (`CR18` + `CR07` bit 4 + `CR09` bit 6)
+    /// - Split-Screen Line Compare (`line_cmp + 1` via `CR18` + `CR07` bit 4 + `CR09` bit 6)
     /// - Smooth horizontal pixel panning (`AR13` bits `2..1` = `0..3` pixel shift).
     fn render_mode_x(&mut self) {
-        let width = 320usize;
+        let h_chars = usize::from(self.crtc_regs[0x01]) + 1;
+        let width = (h_chars * 8).clamp(320, DOS_DISPLAY_MAX_WIDTH as usize);
         let raw_vde = usize::from(self.crtc_vde_lines());
         let double_scan = (self.crtc_regs[0x09] & 0x80) != 0 || (self.crtc_regs[0x09] & 0x1F) == 1;
         let height = if double_scan {
@@ -1339,10 +1428,14 @@ impl DosVideo {
         // Because vram is stored interleaved `(plane_off << 2) | plane`, consecutive pixels
         // are directly adjacent in `self.vram`!
         let start_px = self.crtc_start_addr() * 4;
-        let stride_px = (usize::from(self.crtc_regs[0x13]) * 8).max(320);
+        let stride_px = (usize::from(self.crtc_regs[0x13]) * 8).max(width);
         let pel_pan = usize::from((self.attr_regs[0x13] >> 1) & 0x03);
-        let line_cmp = usize::from(self.crtc_line_compare());
-        let split_y = if double_scan { line_cmp / 2 } else { line_cmp };
+        let split_scan = usize::from(self.crtc_line_compare()) + 1;
+        let split_y = if double_scan {
+            split_scan.div_ceil(2)
+        } else {
+            split_scan
+        };
         let pan_compat = (self.attr_regs[0x10] & 0x20) != 0;
         let dac_mask = self.dac_mask;
 
@@ -1387,6 +1480,25 @@ impl DosVideo {
                         let px = self.dac_rgba[usize::from(c)];
                         let dst = dst_row + x * 4;
                         self.framebuffer[dst..dst + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            15 => {
+                // 15-bit 5:5:5 RGB (VBE modes 0x110 / 0x113)
+                for y in 0..height {
+                    let src_row = ((y + y_off) * virt_w + x_off) * 2;
+                    let dst_row = y * width * 4;
+                    for x in 0..width {
+                        let idx = (src_row + x * 2) & (DOS_VRAM_BYTES - 2);
+                        let px16 = u16::from_le_bytes([self.vram[idx], self.vram[idx + 1]]);
+                        let r5 = ((px16 >> 10) & 0x1F) as u8;
+                        let g5 = ((px16 >> 5) & 0x1F) as u8;
+                        let b5 = (px16 & 0x1F) as u8;
+                        let dst = dst_row + x * 4;
+                        self.framebuffer[dst] = (r5 << 3) | (r5 >> 2);
+                        self.framebuffer[dst + 1] = (g5 << 3) | (g5 >> 2);
+                        self.framebuffer[dst + 2] = (b5 << 3) | (b5 >> 2);
+                        self.framebuffer[dst + 3] = 0xFF;
                     }
                 }
             }
@@ -1523,15 +1635,24 @@ impl DosVideo {
     }
 }
 
+/// Authentic IBM VGA Plane 2 character font block byte offset for 3-bit `SR03` block index `0..=7`.
+#[inline]
+pub const fn vga_font_block_offset(idx: u8) -> usize {
+    let i = idx & 7;
+    ((i & 3) as usize) * 16_384 + (((i >> 2) & 1) as usize) * 8_192
+}
+
 /// Resolves standard VESA VBE 2.0 mode number to `(width, height, bpp)`.
 pub const fn vbe_mode_geometry(mode: u16) -> Option<(u16, u16, u16)> {
     match mode & 0x01FF {
         0x100 => Some((640, 400, 8)),
         0x101 => Some((640, 480, 8)),
         0x103 => Some((800, 600, 8)),
-        0x110 | 0x111 => Some((640, 480, 16)),
+        0x110 => Some((640, 480, 15)),
+        0x111 => Some((640, 480, 16)),
         0x112 => Some((640, 480, 24)),
-        0x113 | 0x114 => Some((800, 600, 16)),
+        0x113 => Some((800, 600, 15)),
+        0x114 => Some((800, 600, 16)),
         0x115 => Some((800, 600, 24)),
         0x120 => Some((640, 480, 32)),
         0x121 => Some((800, 600, 32)),

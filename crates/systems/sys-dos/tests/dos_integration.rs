@@ -683,6 +683,7 @@ fn cow_vhd_footer_detection_and_wcov_roundtrip() {
     vhd[footer_off + 0x38..footer_off + 0x3A].copy_from_slice(&16u16.to_be_bytes()); // cyls
     vhd[footer_off + 0x3A] = 4; // heads
     vhd[footer_off + 0x3B] = 2; // spt
+    vhd[footer_off + 0x3C..footer_off + 0x40].copy_from_slice(&2u32.to_be_bytes()); // Fixed VHD
 
     let mut cow = CowBlockStorage::new(Box::new(MemoryBlockStorage::new_read_only(vhd.clone())));
     cow.write_at(512, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();

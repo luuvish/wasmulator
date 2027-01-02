@@ -78,6 +78,7 @@ impl WasmulatorDos {
             .machine_mut()
             .import_cow_overlay(slot_id, overlay_bytes)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.bridge_mut().clear_rewind();
         let _ = self.bridge_mut().memory_epoch();
         Ok(())
     }
@@ -116,6 +117,17 @@ impl WasmulatorDos {
         self.bridge_mut()
             .machine_mut()
             .load_cue_manifest(cue_text)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.bridge_mut().clear_rewind();
+        let _ = self.bridge_mut().memory_epoch();
+        Ok(())
+    }
+
+    /// Hot-swaps a `.cue` manifest against previously staged tracks on slot `3` without resetting guest RAM (`WH-05`).
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), JsValue> {
+        self.bridge_mut()
+            .machine_mut()
+            .swap_cue_manifest(cue_text)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let _ = self.bridge_mut().memory_epoch();
         Ok(())
@@ -165,6 +177,7 @@ impl WasmulatorDos {
             .machine_mut()
             .clear_firmware(slot_id)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.bridge_mut().clear_rewind();
         let _ = self.bridge_mut().memory_epoch();
         Ok(())
     }

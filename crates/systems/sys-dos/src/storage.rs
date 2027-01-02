@@ -74,6 +74,13 @@ pub fn probe_dos_hdd_geometry(storage: &mut dyn BlockStorage) -> Result<DosHddGe
     if total >= 1024 {
         let mut footer = [0u8; 512];
         if storage.read_exact_at(total - 512, &mut footer).is_ok() && &footer[0..8] == b"conectix" {
+            let disk_type =
+                u32::from_be_bytes([footer[0x3C], footer[0x3D], footer[0x3E], footer[0x3F]]);
+            if disk_type != 2 {
+                return Err(CoreError::InvalidMedia(format!(
+                    "unsupported VHD disk_type {disk_type} (only Fixed VHD disk_type=2 is supported)"
+                )));
+            }
             is_vhd = true;
             data_bytes = total - 512;
             // VHD footer CHS fields (big-endian at offset 0x38: u16 cyls, u8 heads, u8 spt)
@@ -117,6 +124,10 @@ pub struct IdeAtaController {
     pub writing: bool,
     pub write_lba: u64,
     pub write_sectors_left: u16,
+    #[serde(default)]
+    pub read_lba: u64,
+    #[serde(default)]
+    pub read_sectors_left: u16,
 }
 
 impl Default for IdeAtaController {
@@ -143,11 +154,38 @@ impl IdeAtaController {
             writing: false,
             write_lba: 0,
             write_sectors_left: 0,
+            read_lba: 0,
+            read_sectors_left: 0,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    #[inline]
+    pub const fn master_selected(&self) -> bool {
+        (self.drive_head & 0x10) == 0
+    }
+
+    fn update_taskfile_for_lba(&mut self, lba: u64, geom: &DosHddGeometry) {
+        if (self.drive_head & 0x40) != 0 {
+            self.sector_num = (lba & 0xFF) as u8;
+            self.cyl_lo = ((lba >> 8) & 0xFF) as u8;
+            self.cyl_hi = ((lba >> 16) & 0xFF) as u8;
+            self.drive_head = (self.drive_head & 0xF0) | (((lba >> 24) & 0x0F) as u8);
+        } else {
+            let spt = u64::from(geom.sectors_per_track.max(1));
+            let heads = u64::from(geom.heads.max(1));
+            let sec = (lba % spt) as u8 + 1;
+            let track = lba / spt;
+            let head = (track % heads) as u8;
+            let cyl = (track / heads) as u16;
+            self.sector_num = sec;
+            self.cyl_lo = (cyl & 0xFF) as u8;
+            self.cyl_hi = (cyl >> 8) as u8;
+            self.drive_head = (self.drive_head & 0xF0) | (head & 0x0F);
+        }
     }
 
     #[inline]
@@ -186,9 +224,18 @@ pub struct IdeAtapiController {
     pub packet_pos: usize,
     pub data_buf: Vec<u8>,
     pub data_pos: usize,
+    // SCSI sense state (`REQUEST SENSE` 0x03)
+    #[serde(default)]
+    pub sense_key: u8,
+    #[serde(default)]
+    pub asc: u8,
+    #[serde(default)]
+    pub ascq: u8,
     // Red Book CD-DA playback state
     pub cdda_playing: bool,
     pub cdda_paused: bool,
+    #[serde(default)]
+    pub cdda_completed: bool,
     pub cdda_lba: u32,
     pub cdda_end_lba: u32,
     pub cdda_sample_idx: usize,
@@ -208,8 +255,8 @@ impl IdeAtapiController {
             byte_count_lo: 0x14, // ATAPI signature 0xEB14
             byte_count_hi: 0xEB,
             drive_sel: 0xA0,
-            status: 0x50,
-            error: 0,
+            status: 0x00, // ATAPI DRDY is clear after reset
+            error: 0x01,
             dev_ctrl: 0,
             irq_pending: false,
             packet_phase: false,
@@ -217,8 +264,12 @@ impl IdeAtapiController {
             packet_pos: 0,
             data_buf: Vec::new(),
             data_pos: 0,
+            sense_key: 0,
+            asc: 0,
+            ascq: 0,
             cdda_playing: false,
             cdda_paused: false,
+            cdda_completed: false,
             cdda_lba: 0,
             cdda_end_lba: 0,
             cdda_sample_idx: CDDA_STEREO_SAMPLES_PER_SECTOR,
@@ -227,6 +278,11 @@ impl IdeAtapiController {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    #[inline]
+    pub const fn master_selected(&self) -> bool {
+        (self.drive_sel & 0x10) == 0
     }
 }
 
@@ -237,6 +293,8 @@ pub struct DosStorageState {
     pub fdc_dor: u8,
     pub fdc_ccr: u8,
     pub fdc_irq_prev: bool,
+    #[serde(default)]
+    pub fdc_cycle_accum: u64,
     pub hdd_geom: Option<DosHddGeometry>,
     pub ide: IdeAtaController,
     pub atapi: IdeAtapiController,
@@ -251,7 +309,8 @@ pub struct DosStorage {
     pub fdc_dor: u8,
     pub fdc_ccr: u8,
     pub fdc_irq_prev: bool,
-    pub fdd_raw_cache: [Option<Vec<u8>>; 2],
+    pub fdc_cycle_accum: u64,
+    /// Mirrored per-drive dirty flags (kept synced with `Upd765::drive_dirty`).
     pub fdd_dirty: [bool; 2],
 
     pub hdd: Option<CowBlockStorage>,
@@ -285,7 +344,7 @@ impl DosStorage {
             fdc_dor: 0x0C, // DMA/IRQ enabled, controller out of reset
             fdc_ccr: 0x00, // 500 kbps HD
             fdc_irq_prev: false,
-            fdd_raw_cache: [None, None],
+            fdc_cycle_accum: 0,
             fdd_dirty: [false, false],
             hdd: None,
             hdd_geom: None,
@@ -305,9 +364,23 @@ impl DosStorage {
         self.fdc_dor = 0x0C;
         self.fdc_ccr = 0x00;
         self.fdc_irq_prev = false;
+        self.fdc_cycle_accum = 0;
         self.ide.reset();
         self.atapi.reset();
         self.last_disk_status = 0;
+    }
+
+    /// Synchronizes `self.fdd_dirty` from live `Upd765::drive_dirty`.
+    #[inline]
+    pub fn sync_fdd_dirty(&mut self) {
+        self.fdd_dirty[0] = self.fdc.drive_dirty(0);
+        self.fdd_dirty[1] = self.fdc.drive_dirty(1);
+    }
+
+    /// Returns `true` when the uPD765A FDC is out of reset and executing a command or seek.
+    #[inline]
+    pub fn fdc_is_active(&self) -> bool {
+        (self.fdc_dor & 0x04) != 0 && (self.fdc.read_msr() & 0x1F) != 0
     }
 
     // ========================================================================
@@ -317,32 +390,30 @@ impl DosStorage {
     pub fn mount_fdd(
         &mut self,
         drive: usize,
-        mut storage: Box<dyn BlockStorage>,
+        storage: Box<dyn BlockStorage>,
     ) -> Result<(), CoreError> {
         if drive >= 2 {
             return Err(CoreError::InvalidSlot(drive as u8));
         }
-        let raw = storage.read_all()?;
-        if raw.is_empty() {
+        if storage.is_empty() {
             return Err(CoreError::InvalidMedia(String::from(
                 "DOS floppy image is empty",
             )));
         }
-        self.fdd_raw_cache[drive] = Some(raw.clone());
-        self.fdd_dirty[drive] = false;
-        let mem = Box::new(MemoryBlockStorage::new_writable(raw));
+        // Share ONE live `BlockStorage` inside `Upd765` (preserving host file backing & HW/HLE sync!)
         self.fdc
-            .mount_pc_disk(drive, mem)
+            .mount_pc_disk(drive, storage)
             .map_err(|e| CoreError::InvalidMedia(e.to_string()))?;
         self.fdc.set_motor(drive, true);
+        self.fdd_dirty[drive] = self.fdc.drive_dirty(drive);
         Ok(())
     }
 
     pub fn eject_fdd(&mut self, drive: usize) {
         if drive < 2 {
             let _ = self.fdc.flush_drive(drive);
+            self.fdc.clear_drive_dirty(drive);
             let _ = self.fdc.eject_disk(drive);
-            self.fdd_raw_cache[drive] = None;
             self.fdd_dirty[drive] = false;
         }
     }
@@ -361,7 +432,12 @@ impl DosStorage {
         self.ide.reset();
     }
 
-    pub fn mount_cdrom(&mut self, storage: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+    pub fn mount_cdrom(&mut self, mut storage: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+        if storage_looks_like_cue_text(storage.as_mut()) {
+            return Err(CoreError::InvalidMedia(String::from(
+                "standalone .cue sheet requires companion .bin track files (use mount_cue_track + load_cue_manifest)",
+            )));
+        }
         let disc = OpenedDisc::open_auto(storage)
             .map_err(|e| CoreError::InvalidMedia(format!("invalid DOS CD-ROM image: {e}")))?;
         self.cdrom = DiscTray::with_disc(Box::new(disc));
@@ -369,12 +445,18 @@ impl DosStorage {
         Ok(())
     }
 
-    pub fn swap_cdrom(&mut self, storage: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+    pub fn swap_cdrom(&mut self, mut storage: Box<dyn BlockStorage>) -> Result<(), CoreError> {
+        if storage_looks_like_cue_text(storage.as_mut()) {
+            return Err(CoreError::InvalidMedia(String::from(
+                "standalone .cue sheet requires companion .bin track files (use mount_cue_track + swap_cue_manifest)",
+            )));
+        }
         let disc = OpenedDisc::open_auto(storage)
             .map_err(|e| CoreError::InvalidMedia(format!("invalid DOS CD-ROM image: {e}")))?;
         self.cdrom.mount_hot_swap(Box::new(disc));
         self.atapi.cdda_playing = false;
         self.atapi.cdda_paused = false;
+        self.atapi.cdda_completed = false;
         Ok(())
     }
 
@@ -383,10 +465,13 @@ impl DosStorage {
         self.staged_cue_tracks.insert(key, bytes);
     }
 
-    pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+    fn open_staged_cue_disc(&mut self, cue_text: &str) -> Result<OpenedDisc, CoreError> {
         let sheet = parse_cue(cue_text)
             .map_err(|e| CoreError::InvalidMedia(format!("invalid .cue sheet: {e}")))?;
-        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(sheet.files.len());
+
+        // Resolve and verify all referenced tracks before draining `staged_cue_tracks`.
+        let mut resolved_keys: Vec<String> = Vec::with_capacity(sheet.files.len());
+        let mut use_counts: BTreeMap<String, usize> = BTreeMap::new();
         for f in &sheet.files {
             let base = f
                 .filename
@@ -394,20 +479,55 @@ impl DosStorage {
                 .next()
                 .unwrap_or(&f.filename)
                 .to_ascii_lowercase();
-            let bytes = self
-                .staged_cue_tracks
-                .get(&base)
-                .or_else(|| self.staged_cue_tracks.get(&f.filename.to_ascii_lowercase()))
-                .ok_or_else(|| {
-                    CoreError::InvalidMedia(format!("missing staged .cue track '{}'", f.filename))
-                })?
-                .clone();
+            let full = f.filename.to_ascii_lowercase();
+            let key = if self.staged_cue_tracks.contains_key(&base) {
+                base
+            } else if self.staged_cue_tracks.contains_key(&full) {
+                full
+            } else {
+                return Err(CoreError::InvalidMedia(format!(
+                    "missing staged .cue track '{}'",
+                    f.filename
+                )));
+            };
+            *use_counts.entry(key.clone()).or_insert(0) += 1;
+            resolved_keys.push(key);
+        }
+
+        // Drain staged track buffers via `core::mem::take` so WASM linear memory isn't doubled!
+        let mut staged = core::mem::take(&mut self.staged_cue_tracks);
+        let mut files: Vec<Box<dyn BlockStorage>> = Vec::with_capacity(resolved_keys.len());
+        for key in resolved_keys {
+            let rem = use_counts.get_mut(&key).map(|c| {
+                *c = c.saturating_sub(1);
+                *c
+            });
+            let bytes = if rem == Some(0) {
+                staged.remove(&key).unwrap_or_default()
+            } else {
+                staged.get(&key).cloned().unwrap_or_default()
+            };
             files.push(Box::new(MemoryBlockStorage::new_read_only(bytes)));
         }
-        let disc = OpenedDisc::open_cue(cue_text, files)
-            .map_err(|e| CoreError::InvalidMedia(format!("failed to open .cue disc: {e}")))?;
+
+        OpenedDisc::open_cue(cue_text, files)
+            .map_err(|e| CoreError::InvalidMedia(format!("failed to open .cue disc: {e}")))
+    }
+
+    pub fn load_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        let disc = self.open_staged_cue_disc(cue_text)?;
         self.cdrom = DiscTray::with_disc(Box::new(disc));
         self.atapi.reset();
+        Ok(())
+    }
+
+    /// Hot-swaps a multi-file `.cue`+`.bin` disc without resetting ATAPI/guest RAM state.
+    pub fn swap_cue_manifest(&mut self, cue_text: &str) -> Result<(), CoreError> {
+        let disc = self.open_staged_cue_disc(cue_text)?;
+        self.cdrom.mount_hot_swap(Box::new(disc));
+        self.atapi.cdda_playing = false;
+        self.atapi.cdda_paused = false;
+        self.atapi.cdda_completed = false;
         Ok(())
     }
 
@@ -436,8 +556,8 @@ impl DosStorage {
 
     pub fn is_slot_dirty(&self, slot_id: u8) -> bool {
         match slot_id {
-            media_slots::FDD_A => self.fdd_dirty[0] || self.fdc.is_drive_dirty(0),
-            media_slots::FDD_B => self.fdd_dirty[1] || self.fdc.is_drive_dirty(1),
+            media_slots::FDD_A => self.fdc.drive_dirty(0) || self.fdd_dirty[0],
+            media_slots::FDD_B => self.fdc.drive_dirty(1) || self.fdd_dirty[1],
             media_slots::HDD_C => self.hdd.as_ref().is_some_and(BlockStorage::is_dirty),
             _ => false,
         }
@@ -450,7 +570,15 @@ impl DosStorage {
     }
 
     pub fn flush_all(&mut self) -> Result<(), CoreError> {
-        let _ = self.fdc.flush();
+        for drive in 0..2 {
+            if self.fdc.is_disk_mounted(drive) {
+                self.fdc
+                    .flush_drive(drive)
+                    .map_err(|e| CoreError::InvalidState(e.to_string()))?;
+                self.fdc.clear_drive_dirty(drive);
+                self.fdd_dirty[drive] = false;
+            }
+        }
         if let Some(hdd) = &mut self.hdd {
             hdd.flush()?;
         }
@@ -462,8 +590,10 @@ impl DosStorage {
             return Vec::new();
         }
         let _ = self.fdc.flush_drive(drive);
+        let bytes = self.fdc.export_drive_image(drive).unwrap_or_default();
+        self.fdc.clear_drive_dirty(drive);
         self.fdd_dirty[drive] = false;
-        self.fdd_raw_cache[drive].clone().unwrap_or_default()
+        bytes
     }
 
     pub fn hdd_cow_stats(&self) -> CowOverlayStats {
@@ -493,8 +623,20 @@ impl DosStorage {
     pub fn read_fdc_port(&mut self, port: u16) -> u8 {
         match port {
             0x3F2 => self.fdc_dor,
-            0x3F4 => self.fdc.read_msr(),
-            0x3F5 => self.fdc.read_data(),
+            0x3F4 => {
+                if (self.fdc_dor & 0x04) == 0 {
+                    0x00 // Controller held in reset
+                } else {
+                    self.fdc.read_msr()
+                }
+            }
+            0x3F5 => {
+                if (self.fdc_dor & 0x04) == 0 {
+                    0x00
+                } else {
+                    self.fdc.read_data()
+                }
+            }
             0x3F7 => {
                 let drv = usize::from(self.fdc_dor & 0x03);
                 if drv < 2 && self.fdc.disk_changed(drv) {
@@ -510,16 +652,25 @@ impl DosStorage {
     pub fn write_fdc_port(&mut self, port: u16, val: u8) {
         match port {
             0x3F2 => {
-                let prev_reset = (self.fdc_dor & 0x04) == 0;
+                let was_reset = (self.fdc_dor & 0x04) == 0;
                 let now_reset = (val & 0x04) == 0;
                 self.fdc_dor = val;
-                if now_reset || prev_reset {
+                if now_reset {
+                    // Hold controller in reset while DOR bit 2 == 0
                     self.fdc.reset();
+                } else if was_reset {
+                    // DOR bit 2 transitioned 0 -> 1: hardware /RESET release fires IRQ 6 + 4x 0xC0..=0xC3!
+                    self.fdc.hardware_reset();
                 }
                 self.fdc.set_motor(0, (val & 0x10) != 0);
                 self.fdc.set_motor(1, (val & 0x20) != 0);
             }
-            0x3F5 => self.fdc.write_data(val),
+            0x3F5 => {
+                if (self.fdc_dor & 0x04) != 0 {
+                    self.fdc.write_data(val);
+                    self.sync_fdd_dirty();
+                }
+            }
             0x3F7 => self.fdc_ccr = val & 0x03,
             _ => {}
         }
@@ -529,7 +680,8 @@ impl DosStorage {
         self.fdc.drive_geometry(drive).unwrap_or(GEOM_DOS_1440K)
     }
 
-    /// Reads `count` 512-byte sectors from FDD `drive` (`0` or `1`) at CHS `(cyl, head, sec_1based)`.
+    /// Reads `count` sectors from FDD `drive` (`0` or `1`) at CHS `(cyl, head, sec_1based)`
+    /// directly from the live `BlockStorage` inside `Upd765`.
     pub fn fdd_read_chs(
         &mut self,
         drive: usize,
@@ -544,31 +696,45 @@ impl DosStorage {
             return Err(0x80);
         }
         let geom = self.fdd_geometry(drive);
-        let Some(raw) = &self.fdd_raw_cache[drive] else {
-            self.last_disk_status = 0x80;
-            return Err(0x80);
-        };
-        if sec_1based == 0 || head >= geom.sides || cyl >= u16::from(geom.tracks) {
+        if sec_1based == 0
+            || sec_1based > geom.sectors_per_track
+            || head >= geom.sides
+            || cyl >= u16::from(geom.tracks)
+        {
             self.last_disk_status = 0x04; // Sector not found
             return Err(0x04);
         }
         let sec_size = usize::from(geom.sector_size);
-        let lba = ((usize::from(cyl) * usize::from(geom.sides)) + usize::from(head))
-            * usize::from(geom.sectors_per_track)
-            + usize::from(sec_1based - 1);
-        let byte_off = lba * sec_size;
-        let to_read = (count * sec_size).min(out.len());
-        if byte_off + to_read > raw.len() {
+        let spt = usize::from(geom.sectors_per_track);
+        let sides = usize::from(geom.sides);
+        let total_secs = usize::from(geom.tracks) * sides * spt;
+        let start_lba =
+            ((usize::from(cyl) * sides) + usize::from(head)) * spt + usize::from(sec_1based - 1);
+        let max_by_buf = out.len() / sec_size;
+        let sectors_to_read = count.min(max_by_buf);
+        if start_lba + sectors_to_read > total_secs {
             self.last_disk_status = 0x04;
             return Err(0x04);
         }
-        out[..to_read].copy_from_slice(&raw[byte_off..byte_off + to_read]);
+        for k in 0..sectors_to_read {
+            let lba = start_lba + k;
+            let s = (lba % spt) as u8 + 1;
+            let track_side = lba / spt;
+            let h = (track_side % sides) as u8;
+            let c = (track_side / sides) as u8;
+            self.fdc
+                .read_drive_chs(drive, c, h, s, &mut out[k * sec_size..(k + 1) * sec_size])
+                .map_err(|_| {
+                    self.last_disk_status = 0x04;
+                    0x04u8
+                })?;
+        }
         self.last_disk_status = 0;
-        Ok(to_read)
+        Ok(sectors_to_read * sec_size)
     }
 
-    /// Writes `count` 512-byte sectors to FDD `drive` (`0` or `1`) at CHS `(cyl, head, sec_1based)`,
-    /// updating both the mounted `Upd765` drive and exportable raw cache cleanly.
+    /// Writes `count` sectors to FDD `drive` (`0` or `1`) at CHS `(cyl, head, sec_1based)`
+    /// directly into the live `BlockStorage` inside `Upd765` (100% synced with hardware FDC!).
     pub fn fdd_write_chs(
         &mut self,
         drive: usize,
@@ -587,34 +753,42 @@ impl DosStorage {
             return Err(0x03);
         }
         let geom = self.fdd_geometry(drive);
-        if sec_1based == 0 || head >= geom.sides || cyl >= u16::from(geom.tracks) {
+        if sec_1based == 0
+            || sec_1based > geom.sectors_per_track
+            || head >= geom.sides
+            || cyl >= u16::from(geom.tracks)
+        {
             self.last_disk_status = 0x04;
             return Err(0x04);
         }
         let sec_size = usize::from(geom.sector_size);
-        let lba = ((usize::from(cyl) * usize::from(geom.sides)) + usize::from(head))
-            * usize::from(geom.sectors_per_track)
-            + usize::from(sec_1based - 1);
-        let byte_off = lba * sec_size;
-        let to_write = (count * sec_size).min(data.len());
-        let Some(raw) = &mut self.fdd_raw_cache[drive] else {
-            self.last_disk_status = 0x80;
-            return Err(0x80);
-        };
-        if byte_off + to_write > raw.len() {
+        let spt = usize::from(geom.sectors_per_track);
+        let sides = usize::from(geom.sides);
+        let total_secs = usize::from(geom.tracks) * sides * spt;
+        let start_lba =
+            ((usize::from(cyl) * sides) + usize::from(head)) * spt + usize::from(sec_1based - 1);
+        let max_by_buf = data.len() / sec_size;
+        let sectors_to_write = count.min(max_by_buf);
+        if start_lba + sectors_to_write > total_secs {
             self.last_disk_status = 0x04;
             return Err(0x04);
         }
-        raw[byte_off..byte_off + to_write].copy_from_slice(&data[..to_write]);
-        self.fdd_dirty[drive] = true;
-        // Re-sync into Upd765 backing storage so hardware FDC reads observe HLE writes too
-        let updated = raw.clone();
-        let _ = self
-            .fdc
-            .mount_pc_disk(drive, Box::new(MemoryBlockStorage::new_writable(updated)));
-        self.fdc.set_motor(drive, true);
+        for k in 0..sectors_to_write {
+            let lba = start_lba + k;
+            let s = (lba % spt) as u8 + 1;
+            let track_side = lba / spt;
+            let h = (track_side % sides) as u8;
+            let c = (track_side / sides) as u8;
+            self.fdc
+                .write_drive_chs(drive, c, h, s, &data[k * sec_size..(k + 1) * sec_size])
+                .map_err(|_| {
+                    self.last_disk_status = 0x04;
+                    0x04u8
+                })?;
+        }
+        self.fdd_dirty[drive] = self.fdc.drive_dirty(drive);
         self.last_disk_status = 0;
-        Ok(to_write)
+        Ok(sectors_to_write * sec_size)
     }
 
     // ========================================================================
@@ -679,9 +853,22 @@ impl DosStorage {
     }
 
     pub fn read_ide_port8(&mut self, port: u16) -> u8 {
+        let present = self.hdd.is_some() && self.ide.master_selected();
         match port {
-            0x1F0 => self.ide_read_data_byte(),
-            0x1F1 => self.ide.error,
+            0x1F0 => {
+                if present {
+                    self.ide_read_data_byte()
+                } else {
+                    0xFF
+                }
+            }
+            0x1F1 => {
+                if present {
+                    self.ide.error
+                } else {
+                    0x00
+                }
+            }
             0x1F2 => self.ide.sector_count,
             0x1F3 => self.ide.sector_num,
             0x1F4 => self.ide.cyl_lo,
@@ -689,14 +876,14 @@ impl DosStorage {
             0x1F6 => self.ide.drive_head,
             0x1F7 => {
                 self.ide.irq_pending = false;
-                if self.hdd.is_some() {
+                if present {
                     self.ide.status
                 } else {
                     0x00
                 }
             }
             0x3F6 => {
-                if self.hdd.is_some() {
+                if present {
                     self.ide.status
                 } else {
                     0x00
@@ -708,8 +895,8 @@ impl DosStorage {
 
     pub fn read_ide_port16(&mut self, port: u16) -> u16 {
         if port == 0x1F0 {
-            let lo = self.ide_read_data_byte();
-            let hi = self.ide_read_data_byte();
+            let lo = self.read_ide_port8(0x1F0);
+            let hi = self.read_ide_port8(0x1F0);
             u16::from_le_bytes([lo, hi])
         } else {
             u16::from(self.read_ide_port8(port))
@@ -721,7 +908,34 @@ impl DosStorage {
             let b = self.ide.data_buf[self.ide.data_pos];
             self.ide.data_pos += 1;
             if self.ide.data_pos >= self.ide.data_buf.len() {
-                self.ide.status = 0x50; // DRDY | DSC, DRQ clear
+                if self.ide.read_sectors_left > 0 {
+                    self.ide.read_sectors_left -= 1;
+                    self.ide.sector_count = self.ide.sector_count.wrapping_sub(1);
+                    if self.ide.read_sectors_left > 0 {
+                        let next_lba = self.ide.read_lba.saturating_add(1);
+                        self.ide.read_lba = next_lba;
+                        if let Some(geom) = self.hdd_geom {
+                            self.ide.update_taskfile_for_lba(next_lba, &geom);
+                        }
+                        let mut sec = vec![0u8; 512];
+                        if self.hdd_read_lba(next_lba, 1, &mut sec).is_ok() {
+                            self.ide.data_buf = sec;
+                            self.ide.data_pos = 0;
+                            self.ide.status = 0x58; // DRDY | DSC | DRQ
+                            if (self.ide.dev_ctrl & 0x02) == 0 {
+                                self.ide.irq_pending = true;
+                            }
+                        } else {
+                            self.ide.read_sectors_left = 0;
+                            self.ide.status = 0x51;
+                            self.ide.error = 0x10;
+                        }
+                    } else {
+                        self.ide.status = 0x50; // DRDY | DSC, DRQ clear
+                    }
+                } else {
+                    self.ide.status = 0x50; // DRDY | DSC, DRQ clear
+                }
             }
             b
         } else {
@@ -761,28 +975,39 @@ impl DosStorage {
     }
 
     fn ide_write_data_byte(&mut self, val: u8) {
-        if !self.ide.writing {
+        if !self.ide.writing || !self.ide.master_selected() {
             return;
         }
         self.ide.data_buf.push(val);
         if self.ide.data_buf.len() >= 512 {
-            let sec = self.ide.data_buf.clone();
-            self.ide.data_buf.clear();
+            let sec = core::mem::take(&mut self.ide.data_buf);
             let lba = self.ide.write_lba;
             let _ = self.hdd_write_lba(lba, 1, &sec);
-            self.ide.write_lba = lba.saturating_add(1);
             self.ide.write_sectors_left = self.ide.write_sectors_left.saturating_sub(1);
-            if self.ide.write_sectors_left == 0 {
+            self.ide.sector_count = self.ide.sector_count.wrapping_sub(1);
+            if self.ide.write_sectors_left > 0 {
+                let next_lba = lba.saturating_add(1);
+                self.ide.write_lba = next_lba;
+                if let Some(geom) = self.hdd_geom {
+                    self.ide.update_taskfile_for_lba(next_lba, &geom);
+                }
+                self.ide.status = 0x58; // DRDY | DSC | DRQ ready for next 512 B sector
+            } else {
                 self.ide.writing = false;
                 self.ide.status = 0x50;
-                if (self.ide.dev_ctrl & 0x02) == 0 {
-                    self.ide.irq_pending = true;
-                }
+            }
+            // ATA PIO raises IRQ 14 once after EVERY 512 B sector!
+            if (self.ide.dev_ctrl & 0x02) == 0 {
+                self.ide.irq_pending = true;
             }
         }
     }
 
     fn ide_execute_cmd(&mut self, cmd: u8) {
+        // Gate all Primary IDE commands on Master bit (no phantom Slave!)
+        if !self.ide.master_selected() {
+            return;
+        }
         let Some(geom) = self.hdd_geom else {
             self.ide.status = 0x51; // ERR
             self.ide.error = 0x04; // ABRT
@@ -795,19 +1020,22 @@ impl DosStorage {
         };
         self.ide.error = 0;
         self.ide.writing = false;
+        self.ide.read_sectors_left = 0;
 
         match cmd {
             0x20 | 0x21 => {
-                // READ SECTORS
+                // READ SECTORS (multi-sector PIO: 1 sector + 1 IRQ 14 per 512 B!)
                 let Some(lba) = self.ide.current_lba(&geom) else {
                     self.ide.status = 0x51;
                     self.ide.error = 0x10;
                     return;
                 };
-                let mut buf = vec![0u8; count * 512];
-                if self.hdd_read_lba(lba, count, &mut buf).is_ok() {
+                let mut buf = vec![0u8; 512];
+                if self.hdd_read_lba(lba, 1, &mut buf).is_ok() {
                     self.ide.data_buf = buf;
                     self.ide.data_pos = 0;
+                    self.ide.read_lba = lba;
+                    self.ide.read_sectors_left = count as u16;
                     self.ide.status = 0x58; // DRDY | DSC | DRQ
                     if (self.ide.dev_ctrl & 0x02) == 0 {
                         self.ide.irq_pending = true;
@@ -818,7 +1046,7 @@ impl DosStorage {
                 }
             }
             0x30 | 0x31 => {
-                // WRITE SECTORS
+                // WRITE SECTORS (multi-sector PIO: 1 IRQ 14 per completed 512 B sector)
                 let Some(lba) = self.ide.current_lba(&geom) else {
                     self.ide.status = 0x51;
                     self.ide.error = 0x10;
@@ -875,23 +1103,49 @@ impl DosStorage {
     // ========================================================================
 
     pub fn read_atapi_port8(&mut self, port: u16) -> u8 {
+        let master = self.atapi.master_selected();
         match port {
-            0x170 => self.atapi_read_data_byte(),
-            0x171 => self.atapi.error,
+            0x170 => {
+                if master {
+                    self.atapi_read_data_byte()
+                } else {
+                    0xFF
+                }
+            }
+            0x171 => {
+                if master {
+                    self.atapi.error
+                } else {
+                    0x00
+                }
+            }
             0x172 => self.atapi.int_reason,
-            0x174 => self.atapi.byte_count_lo,
-            0x175 => self.atapi.byte_count_hi,
+            0x174 => {
+                if master {
+                    self.atapi.byte_count_lo
+                } else {
+                    0x00
+                }
+            }
+            0x175 => {
+                if master {
+                    self.atapi.byte_count_hi
+                } else {
+                    0x00
+                }
+            }
             0x176 => self.atapi.drive_sel,
             0x177 => {
                 self.atapi.irq_pending = false;
-                if self.cdrom.has_disc() {
+                // Keep Master ATAPI CD-ROM visible even when tray is empty; Slave returns 0x00!
+                if master {
                     self.atapi.status
                 } else {
                     0x00
                 }
             }
             0x376 => {
-                if self.cdrom.has_disc() {
+                if master {
                     self.atapi.status
                 } else {
                     0x00
@@ -903,8 +1157,8 @@ impl DosStorage {
 
     pub fn read_atapi_port16(&mut self, port: u16) -> u16 {
         if port == 0x170 {
-            let lo = self.atapi_read_data_byte();
-            let hi = self.atapi_read_data_byte();
+            let lo = self.read_atapi_port8(0x170);
+            let hi = self.read_atapi_port8(0x170);
             u16::from_le_bytes([lo, hi])
         } else {
             u16::from(self.read_atapi_port8(port))
@@ -933,7 +1187,18 @@ impl DosStorage {
             0x175 => self.atapi.byte_count_hi = val,
             0x176 => self.atapi.drive_sel = val,
             0x177 => self.atapi_execute_ata_cmd(val),
-            0x376 => self.atapi.dev_ctrl = val,
+            0x376 => {
+                let prev_srst = (self.atapi.dev_ctrl & 0x04) != 0;
+                self.atapi.dev_ctrl = val;
+                if prev_srst && (val & 0x04) == 0 {
+                    self.atapi.byte_count_lo = 0x14;
+                    self.atapi.byte_count_hi = 0xEB;
+                    self.atapi.int_reason = 0x01;
+                    self.atapi.status = 0x00;
+                    self.atapi.error = 0x01;
+                    self.atapi.packet_phase = false;
+                }
+            }
             _ => {}
         }
     }
@@ -949,13 +1214,21 @@ impl DosStorage {
     }
 
     fn atapi_execute_ata_cmd(&mut self, cmd: u8) {
+        if !self.atapi.master_selected() {
+            return;
+        }
         match cmd {
             0x08 => {
-                // ATAPI DEVICE RESET
+                // ATAPI DEVICE RESET: signature 0x14/0xEB and status = 0x00 (DRDY clear!)
                 self.atapi.byte_count_lo = 0x14;
                 self.atapi.byte_count_hi = 0xEB;
-                self.atapi.status = 0x50;
+                self.atapi.int_reason = 0x01;
+                self.atapi.status = 0x00;
                 self.atapi.error = 0x01;
+                self.atapi.packet_phase = false;
+                self.atapi.packet_pos = 0;
+                self.atapi.data_buf.clear();
+                self.atapi.data_pos = 0;
             }
             0xA0 => {
                 // PACKET
@@ -977,7 +1250,16 @@ impl DosStorage {
                 self.atapi.byte_count_lo = 0x00;
                 self.atapi.byte_count_hi = 0x02;
                 self.atapi.status = 0x58;
-                self.atapi.irq_pending = true;
+                if (self.atapi.dev_ctrl & 0x02) == 0 {
+                    self.atapi.irq_pending = true;
+                }
+            }
+            0xEC => {
+                // ATA IDENTIFY DEVICE on ATAPI aborts with signature 0x14/0xEB
+                self.atapi.byte_count_lo = 0x14;
+                self.atapi.byte_count_hi = 0xEB;
+                self.atapi.status = 0x51;
+                self.atapi.error = 0x04;
             }
             _ => {
                 self.atapi.status = 0x51;
@@ -986,8 +1268,24 @@ impl DosStorage {
         }
     }
 
+    fn set_atapi_sense(&mut self, key: u8, asc: u8, ascq: u8) {
+        self.atapi.sense_key = key;
+        self.atapi.asc = asc;
+        self.atapi.ascq = ascq;
+        self.atapi.error = ((key & 0x0F) << 4) | 0x04;
+        self.atapi.status = 0x51; // DRDY | DSC | ERR
+        self.atapi.int_reason = 0x03;
+    }
+
+    fn clear_atapi_sense(&mut self) {
+        self.atapi.sense_key = 0;
+        self.atapi.asc = 0;
+        self.atapi.ascq = 0;
+        self.atapi.error = 0;
+    }
+
     fn atapi_write_packet_byte(&mut self, val: u8) {
-        if !self.atapi.packet_phase {
+        if !self.atapi.packet_phase || !self.atapi.master_selected() {
             return;
         }
         self.atapi.packet_buf[self.atapi.packet_pos] = val;
@@ -1003,8 +1301,28 @@ impl DosStorage {
         match pkt[0] {
             0x00 => {
                 // TEST UNIT READY
-                self.atapi.status = if self.cdrom.has_disc() { 0x50 } else { 0x51 };
-                self.atapi.int_reason = 0x03;
+                if self.cdrom.has_disc() {
+                    self.clear_atapi_sense();
+                    self.atapi.status = 0x50;
+                    self.atapi.int_reason = 0x03;
+                } else {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00); // NOT READY / MEDIUM NOT PRESENT
+                }
+            }
+            0x03 => {
+                // REQUEST SENSE
+                let mut resp = vec![0u8; 18];
+                resp[0] = 0x70; // Current error, fixed format
+                resp[2] = self.atapi.sense_key & 0x0F;
+                resp[7] = 10; // Additional sense length
+                resp[12] = self.atapi.asc;
+                resp[13] = self.atapi.ascq;
+                self.clear_atapi_sense();
+                let alloc_len = usize::from(pkt[4]);
+                if alloc_len > 0 && alloc_len < resp.len() {
+                    resp.truncate(alloc_len);
+                }
+                self.set_atapi_response(resp);
             }
             0x12 => {
                 // INQUIRY
@@ -1014,55 +1332,177 @@ impl DosStorage {
                 resp[4] = 31;
                 resp[8..16].copy_from_slice(b"WASMULTR");
                 resp[16..32].copy_from_slice(b"DOS ATAPI CDROM ");
+                let alloc_len = usize::from(pkt[4]);
+                if alloc_len > 0 && alloc_len < resp.len() {
+                    resp.truncate(alloc_len);
+                }
+                self.clear_atapi_sense();
                 self.set_atapi_response(resp);
             }
             0x25 => {
                 // READ CAPACITY(10)
-                let total = self
-                    .cdrom
-                    .active_disc()
-                    .map(|d| d.total_sectors().saturating_sub(1))
-                    .unwrap_or(0);
-                let mut resp = Vec::with_capacity(8);
-                resp.extend_from_slice(&total.to_be_bytes());
-                resp.extend_from_slice(&(USER_DATA_SIZE as u32).to_be_bytes());
-                self.set_atapi_response(resp);
+                if !self.cdrom.has_disc() {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00);
+                } else {
+                    let total = self
+                        .cdrom
+                        .active_disc()
+                        .map(|d| d.total_sectors().saturating_sub(1))
+                        .unwrap_or(0);
+                    let mut resp = Vec::with_capacity(8);
+                    resp.extend_from_slice(&total.to_be_bytes());
+                    resp.extend_from_slice(&(USER_DATA_SIZE as u32).to_be_bytes());
+                    self.clear_atapi_sense();
+                    self.set_atapi_response(resp);
+                }
             }
             0x28 => {
                 // READ(10)
-                let lba = u32::from_be_bytes([pkt[2], pkt[3], pkt[4], pkt[5]]);
-                let blocks = usize::from(u16::from_be_bytes([pkt[7], pkt[8]])).min(32);
-                let mut out = vec![0u8; blocks * USER_DATA_SIZE];
-                for i in 0..blocks {
-                    let mut sec = [0u8; USER_DATA_SIZE];
-                    if self
-                        .cdrom
-                        .read_sector_data(lba.saturating_add(i as u32), &mut sec)
-                        .is_ok()
-                    {
-                        out[i * USER_DATA_SIZE..(i + 1) * USER_DATA_SIZE].copy_from_slice(&sec);
+                if !self.cdrom.has_disc() {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00);
+                } else {
+                    let lba = u32::from_be_bytes([pkt[2], pkt[3], pkt[4], pkt[5]]);
+                    let blocks = usize::from(u16::from_be_bytes([pkt[7], pkt[8]])).min(32);
+                    let mut out = vec![0u8; blocks * USER_DATA_SIZE];
+                    for i in 0..blocks {
+                        let mut sec = [0u8; USER_DATA_SIZE];
+                        if self
+                            .cdrom
+                            .read_sector_data(lba.saturating_add(i as u32), &mut sec)
+                            .is_ok()
+                        {
+                            out[i * USER_DATA_SIZE..(i + 1) * USER_DATA_SIZE].copy_from_slice(&sec);
+                        }
+                    }
+                    self.clear_atapi_sense();
+                    self.set_atapi_response(out);
+                }
+            }
+            0x42 => {
+                // READ SUB-CHANNEL (CD Current Position format 0x01)
+                if !self.cdrom.has_disc() {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00);
+                } else {
+                    let msf = (pkt[1] & 0x02) != 0;
+                    let subq = (pkt[2] & 0x40) != 0;
+                    let alloc_len = usize::from(u16::from_be_bytes([pkt[7], pkt[8]]));
+                    let audio_status = if self.atapi.cdda_playing {
+                        if self.atapi.cdda_paused {
+                            0x12
+                        } else {
+                            0x11
+                        }
+                    } else if self.atapi.cdda_completed {
+                        0x13
+                    } else {
+                        0x15
+                    };
+                    let mut resp = if subq {
+                        let mut r = vec![0u8; 16];
+                        r[1] = audio_status;
+                        r[2..4].copy_from_slice(&12u16.to_be_bytes());
+                        r[4] = 0x01; // CD Current Position
+                        let cur_lba = self.atapi.cdda_lba;
+                        let (adr_ctrl, trk_num, rel_lba) = self
+                            .cdrom
+                            .active_disc()
+                            .ok()
+                            .and_then(|d| d.track_at_lba(cur_lba))
+                            .map(|t| {
+                                let ac = if t.mode == TrackMode::Audio {
+                                    0x10
+                                } else {
+                                    0x14
+                                };
+                                (ac, t.number, cur_lba.saturating_sub(t.index1_lba))
+                            })
+                            .unwrap_or((0x10, 1, 0));
+                        r[5] = adr_ctrl;
+                        r[6] = trk_num;
+                        r[7] = 1; // index 1
+                        r[8..12].copy_from_slice(&encode_scsi_addr(cur_lba, msf, true));
+                        r[12..16].copy_from_slice(&encode_scsi_addr(rel_lba, msf, false));
+                        r
+                    } else {
+                        vec![0x00, audio_status, 0x00, 0x00]
+                    };
+                    if alloc_len > 0 && alloc_len < resp.len() {
+                        resp.truncate(alloc_len);
+                    }
+                    self.clear_atapi_sense();
+                    self.set_atapi_response(resp);
+                }
+            }
+            0x43 => {
+                // READ TOC / PMA / ATIP
+                let Ok(disc) = self.cdrom.active_disc() else {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00);
+                    if (self.atapi.dev_ctrl & 0x02) == 0 {
+                        self.atapi.irq_pending = true;
+                    }
+                    return;
+                };
+                let msf = (pkt[1] & 0x02) != 0;
+                let start_track = pkt[6];
+                let alloc_len = usize::from(u16::from_be_bytes([pkt[7], pkt[8]]));
+                let toc = disc.toc();
+                let mut entries: Vec<[u8; 8]> = Vec::new();
+                for trk in toc.tracks() {
+                    if start_track == 0 || trk.number >= start_track {
+                        let ac = if trk.mode == TrackMode::Audio {
+                            0x10
+                        } else {
+                            0x14
+                        };
+                        let addr = encode_scsi_addr(trk.index1_lba, msf, true);
+                        entries.push([
+                            0x00, ac, trk.number, 0x00, addr[0], addr[1], addr[2], addr[3],
+                        ]);
                     }
                 }
-                self.set_atapi_response(out);
+                // Lead-Out descriptor (`0xAA`)
+                let lo_addr = encode_scsi_addr(toc.total_sectors, msf, true);
+                entries.push([
+                    0x00, 0x10, 0xAA, 0x00, lo_addr[0], lo_addr[1], lo_addr[2], lo_addr[3],
+                ]);
+                let data_len = (2 + entries.len() * 8) as u16;
+                let mut resp = Vec::with_capacity(4 + entries.len() * 8);
+                resp.extend_from_slice(&data_len.to_be_bytes());
+                resp.push(toc.first_track());
+                resp.push(toc.last_track());
+                for e in entries {
+                    resp.extend_from_slice(&e);
+                }
+                if alloc_len > 0 && alloc_len < resp.len() {
+                    resp.truncate(alloc_len);
+                }
+                self.clear_atapi_sense();
+                self.set_atapi_response(resp);
             }
             0x47 => {
                 // PLAY AUDIO MSF
-                let start_lba =
-                    (u32::from(pkt[3]) * 60 + u32::from(pkt[4])) * 75 + u32::from(pkt[5]);
-                let end_lba = (u32::from(pkt[6]) * 60 + u32::from(pkt[7])) * 75 + u32::from(pkt[8]);
-                self.start_cdda(start_lba.saturating_sub(150), end_lba.saturating_sub(150));
-                self.atapi.status = 0x50;
-                self.atapi.int_reason = 0x03;
+                if !self.cdrom.has_disc() {
+                    self.set_atapi_sense(0x02, 0x3A, 0x00);
+                } else {
+                    let start_lba =
+                        (u32::from(pkt[3]) * 60 + u32::from(pkt[4])) * 75 + u32::from(pkt[5]);
+                    let end_lba =
+                        (u32::from(pkt[6]) * 60 + u32::from(pkt[7])) * 75 + u32::from(pkt[8]);
+                    self.start_cdda(start_lba.saturating_sub(150), end_lba.saturating_sub(150));
+                    self.clear_atapi_sense();
+                    self.atapi.status = 0x50;
+                    self.atapi.int_reason = 0x03;
+                }
             }
             0x4B => {
                 // PAUSE / RESUME
                 self.atapi.cdda_paused = (pkt[8] & 1) == 0;
+                self.clear_atapi_sense();
                 self.atapi.status = 0x50;
                 self.atapi.int_reason = 0x03;
             }
             _ => {
-                self.atapi.status = 0x50;
-                self.atapi.int_reason = 0x03;
+                self.set_atapi_sense(0x05, 0x20, 0x00); // ILLEGAL REQUEST / INVALID COMMAND
             }
         }
         if (self.atapi.dev_ctrl & 0x02) == 0 {
@@ -1091,6 +1531,7 @@ impl DosStorage {
         self.atapi.cdda_sample_idx = CDDA_STEREO_SAMPLES_PER_SECTOR;
         self.atapi.cdda_playing = true;
         self.atapi.cdda_paused = false;
+        self.atapi.cdda_completed = false;
     }
 
     pub fn stop_cdda(&mut self) {
@@ -1107,6 +1548,7 @@ impl DosStorage {
         if self.atapi.cdda_sample_idx >= CDDA_STEREO_SAMPLES_PER_SECTOR {
             if self.atapi.cdda_lba >= self.atapi.cdda_end_lba {
                 self.atapi.cdda_playing = false;
+                self.atapi.cdda_completed = true;
                 return (0.0, 0.0);
             }
             let mut raw = [0u8; RAW_SECTOR_SIZE];
@@ -1146,6 +1588,7 @@ impl DosStorage {
             fdc_dor: self.fdc_dor,
             fdc_ccr: self.fdc_ccr,
             fdc_irq_prev: self.fdc_irq_prev,
+            fdc_cycle_accum: self.fdc_cycle_accum,
             hdd_geom: self.hdd_geom,
             ide: self.ide.clone(),
             atapi: self.atapi.clone(),
@@ -1162,13 +1605,80 @@ impl DosStorage {
         self.fdc_dor = st.fdc_dor;
         self.fdc_ccr = st.fdc_ccr;
         self.fdc_irq_prev = st.fdc_irq_prev;
+        self.fdc_cycle_accum = st.fdc_cycle_accum;
         self.hdd_geom = st.hdd_geom;
         self.ide = st.ide.clone();
         self.atapi = st.atapi.clone();
         self.last_disk_status = st.last_disk_status;
         self.exec_name = st.exec_name.clone();
         self.exec_bytes = st.exec_bytes.clone();
-        self.atapi.cdda_sample_idx = CDDA_STEREO_SAMPLES_PER_SECTOR;
+        self.sync_fdd_dirty();
+
+        // Preserve `cdda_sample_idx` and re-decode the currently active CD-DA sector for bit-exact split-run audio!
+        if (self.atapi.cdda_playing || self.atapi.cdda_paused)
+            && self.atapi.cdda_sample_idx < CDDA_STEREO_SAMPLES_PER_SECTOR
+        {
+            let cur_lba = self.atapi.cdda_lba.saturating_sub(1);
+            let mut raw = [0u8; RAW_SECTOR_SIZE];
+            let ok = self
+                .cdrom
+                .active_disc()
+                .ok()
+                .and_then(|d| d.track_at_lba(cur_lba))
+                .is_none_or(|t| t.mode == TrackMode::Audio)
+                && self.cdrom.read_sector_2352(cur_lba, &mut raw).is_ok();
+            if ok {
+                decode_cdda_sector_stereo(&raw, &mut self.cdda_sector_pcm);
+            } else {
+                self.cdda_sector_pcm.fill((0, 0));
+                self.atapi.cdda_sample_idx = CDDA_STEREO_SAMPLES_PER_SECTOR;
+            }
+        }
         Ok(())
     }
+}
+
+#[inline]
+fn encode_scsi_addr(lba: u32, msf: bool, add_pregap: bool) -> [u8; 4] {
+    if msf {
+        let total = if add_pregap {
+            lba.saturating_add(150)
+        } else {
+            lba
+        };
+        let f = (total % 75) as u8;
+        let s = ((total / 75) % 60) as u8;
+        let m = (total / (75 * 60)).min(255) as u8;
+        [0x00, m, s, f]
+    } else {
+        lba.to_be_bytes()
+    }
+}
+
+/// Detects standalone `.cue` text sheets so `mount_cdrom`/`swap_cdrom` never silently treat a
+/// 2048-byte-multiple `.cue` file as a raw ISO image (`WH-14b`).
+fn storage_looks_like_cue_text(storage: &mut dyn BlockStorage) -> bool {
+    let len = storage.len();
+    if len == 0 || len > 65_536 {
+        return false;
+    }
+    let mut sample = vec![0u8; (len as usize).min(4096)];
+    if storage.read_at(0, &mut sample).is_err() {
+        return false;
+    }
+    let trimmed = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&sample);
+    let Ok(text) = core::str::from_utf8(trimmed) else {
+        return false;
+    };
+    let mut has_file = false;
+    let mut has_track = false;
+    for line in text.lines() {
+        let up = line.trim_start().to_ascii_uppercase();
+        if up.starts_with("FILE ") {
+            has_file = true;
+        } else if up.starts_with("TRACK ") {
+            has_track = true;
+        }
+    }
+    has_file && has_track
 }

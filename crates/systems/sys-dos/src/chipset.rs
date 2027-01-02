@@ -287,6 +287,24 @@ pub struct PitChannel {
     pub output: bool,
     pub gate: bool,
     pub armed: bool,
+    /// Read-Back status bit 6: `true` after control/count write until count loads into CE.
+    #[serde(default)]
+    pub null_count: bool,
+    /// Pending initial count transfer from CR -> CE on next PIT clock pulse (Intel 8254).
+    #[serde(default)]
+    pub initial_load: bool,
+    /// Mode 2/3 deferred reload pending until next terminal count.
+    #[serde(default)]
+    pub reload_pending: bool,
+    /// Mode 0/1/4/5 one-shot terminal event already fired (counter continues free-running wrap).
+    #[serde(default)]
+    pub tc_fired: bool,
+    /// Mode 3 odd-reload half-period tracking (`true` while in low half after falling edge).
+    #[serde(default)]
+    pub sq_low_half: bool,
+    /// Mode 4/5 strobe low pulse active for 1 tick.
+    #[serde(default)]
+    pub strobe_low: bool,
 }
 
 impl Default for PitChannel {
@@ -310,18 +328,81 @@ impl PitChannel {
             read_hi: false,
             write_hi: false,
             write_lo_buf: 0,
-            output: true,
+            output: mode != 0,
             gate,
             armed: true,
+            null_count: false,
+            initial_load: false,
+            reload_pending: false,
+            tc_fired: false,
+            sq_low_half: false,
+            strobe_low: false,
         }
     }
 
     #[inline]
+    pub const fn bcd_to_u32(val: u16) -> u32 {
+        let d0 = (val & 0x000F) as u32;
+        let d1 = ((val >> 4) & 0x000F) as u32;
+        let d2 = ((val >> 8) & 0x000F) as u32;
+        let d3 = ((val >> 12) & 0x000F) as u32;
+        d3 * 1000 + d2 * 100 + d1 * 10 + d0
+    }
+
+    #[inline]
+    pub const fn u32_to_bcd(val: u32) -> u16 {
+        let v = val % 10_000;
+        let d3 = (v / 1000) as u16;
+        let d2 = ((v / 100) % 10) as u16;
+        let d1 = ((v / 10) % 10) as u16;
+        let d0 = (v % 10) as u16;
+        (d3 << 12) | (d2 << 8) | (d1 << 4) | d0
+    }
+
+    #[inline]
     pub const fn effective_reload(&self) -> u32 {
-        if self.reload == 0 {
+        if self.bcd {
+            if self.reload == 0 {
+                10_000
+            } else {
+                let v = Self::bcd_to_u32(self.reload);
+                if v == 0 {
+                    10_000
+                } else {
+                    v
+                }
+            }
+        } else if self.reload == 0 {
             65_536
         } else {
             self.reload as u32
+        }
+    }
+
+    #[inline]
+    const fn count_modulus(&self) -> u32 {
+        if self.bcd {
+            10_000
+        } else {
+            65_536
+        }
+    }
+
+    #[inline]
+    const fn decode_count(&self, raw: u16) -> u32 {
+        if self.bcd {
+            Self::bcd_to_u32(raw)
+        } else {
+            raw as u32
+        }
+    }
+
+    #[inline]
+    const fn encode_count(&self, val: u32) -> u16 {
+        if self.bcd {
+            Self::u32_to_bcd(val)
+        } else {
+            (val & 0xFFFF) as u16
         }
     }
 
@@ -331,6 +412,48 @@ impl PitChannel {
             None => 18,
             Some(0) => 1,
             Some(f) => f,
+        }
+    }
+
+    /// Updates the channel's GATE input pin (handling rising-edge triggers in Modes 1, 2, 3, 5).
+    pub fn set_gate(&mut self, new_gate: bool) {
+        let rising = !self.gate && new_gate;
+        self.gate = new_gate;
+        match self.mode {
+            1 => {
+                if rising {
+                    self.counter = self.reload;
+                    self.null_count = false;
+                    self.initial_load = false;
+                    self.reload_pending = false;
+                    self.armed = true;
+                    self.output = false;
+                    self.tc_fired = false;
+                }
+            }
+            2 | 3 => {
+                if !new_gate {
+                    self.output = true;
+                } else if rising {
+                    self.counter = self.reload;
+                    self.null_count = false;
+                    self.initial_load = false;
+                    self.reload_pending = false;
+                    self.armed = true;
+                    self.sq_low_half = false;
+                }
+            }
+            5 if rising => {
+                self.counter = self.reload;
+                self.null_count = false;
+                self.initial_load = false;
+                self.reload_pending = false;
+                self.armed = true;
+                self.output = true;
+                self.tc_fired = false;
+                self.strobe_low = false;
+            }
+            _ => {}
         }
     }
 
@@ -366,36 +489,82 @@ impl PitChannel {
         }
     }
 
+    fn finish_count_load(&mut self, new_reload: u16) {
+        self.reload = new_reload;
+        match self.mode {
+            0 => {
+                // Mode 0: OUT low immediately; CR -> CE loads on next clock pulse (NULL COUNT=1 until then)
+                self.null_count = true;
+                self.initial_load = true;
+                self.reload_pending = false;
+                self.armed = true;
+                self.output = false;
+                self.tc_fired = false;
+            }
+            1 => {
+                // Mode 1: wait for GATE rising edge before loading CE & starting one-shot
+                self.null_count = true;
+                self.initial_load = false;
+                self.reload_pending = true;
+            }
+            2 | 3 => {
+                if !self.armed {
+                    // Initial load after control word: CR -> CE transfers on next clock pulse
+                    self.null_count = true;
+                    self.initial_load = true;
+                    self.reload_pending = false;
+                    self.armed = true;
+                    self.output = true;
+                    self.sq_low_half = false;
+                } else {
+                    // Already running: defer reload until next terminal count!
+                    self.reload_pending = true;
+                    self.null_count = true;
+                }
+            }
+            4 => {
+                // Mode 4: software triggered strobe, CR -> CE transfers on next clock pulse
+                self.null_count = true;
+                self.initial_load = true;
+                self.reload_pending = false;
+                self.armed = true;
+                self.output = true;
+                self.tc_fired = false;
+                self.strobe_low = false;
+            }
+            5 => {
+                // Mode 5: hardware triggered strobe, wait for GATE rising edge
+                self.null_count = true;
+                self.initial_load = false;
+                self.reload_pending = true;
+            }
+            _ => {
+                self.counter = new_reload;
+                self.null_count = false;
+                self.initial_load = false;
+                self.armed = true;
+            }
+        }
+    }
+
     pub fn write_data(&mut self, val: u8) {
         match self.access_mode {
-            1 => {
-                self.reload = u16::from(val);
-                self.counter = self.reload;
-                self.armed = true;
-                if self.mode == 0 {
-                    self.output = false;
-                }
-            }
-            2 => {
-                self.reload = u16::from(val) << 8;
-                self.counter = self.reload;
-                self.armed = true;
-                if self.mode == 0 {
-                    self.output = false;
-                }
-            }
+            1 => self.finish_count_load(u16::from(val)),
+            2 => self.finish_count_load(u16::from(val) << 8),
             _ => {
                 if !self.write_hi {
                     self.write_lo_buf = val;
                     self.write_hi = true;
+                    // Mode 0: writing LSB stops counting immediately until MSB arrives
+                    if self.mode == 0 {
+                        self.armed = false;
+                        self.output = false;
+                        self.null_count = true;
+                    }
                 } else {
                     self.write_hi = false;
-                    self.reload = u16::from_le_bytes([self.write_lo_buf, val]);
-                    self.counter = self.reload;
-                    self.armed = true;
-                    if self.mode == 0 {
-                        self.output = false;
-                    }
+                    let reload = u16::from_le_bytes([self.write_lo_buf, val]);
+                    self.finish_count_load(reload);
                 }
             }
         }
@@ -404,7 +573,9 @@ impl PitChannel {
     fn latch_status(&mut self) {
         if !self.status_valid {
             let out_bit = if self.output { 0x80 } else { 0x00 };
+            let null_bit = if self.null_count { 0x40 } else { 0x00 };
             self.status_latched = out_bit
+                | null_bit
                 | ((self.access_mode & 3) << 4)
                 | ((self.mode & 7) << 1)
                 | u8::from(self.bcd);
@@ -420,43 +591,168 @@ impl PitChannel {
         }
     }
 
+    /// Estimates remaining PIT ticks until next rising edge / IRQ event on this channel.
+    pub fn ticks_until_next_event(&self) -> u32 {
+        let gate_ok = matches!(self.mode, 1 | 5) || self.gate;
+        if !self.armed || !gate_ok {
+            return u32::MAX;
+        }
+        let modulus = self.count_modulus();
+        let cur_raw = self.decode_count(self.counter);
+        let cur = if cur_raw == 0 { modulus } else { cur_raw };
+        match self.mode {
+            0 | 1 | 4 | 5 => {
+                if self.tc_fired {
+                    u32::MAX
+                } else {
+                    cur.max(1)
+                }
+            }
+            2 => cur.max(1),
+            3 => {
+                // Mode 3 decrements by 2 per tick; rising edge happens at end of low half
+                let cur_even = cur & !1;
+                let half_ticks = (cur_even / 2).max(1);
+                if self.sq_low_half {
+                    half_ticks
+                } else {
+                    let period = self.effective_reload().max(2);
+                    half_ticks.saturating_add((period / 2).max(1))
+                }
+            }
+            _ => cur.max(1),
+        }
+    }
+
     /// Advances counter by `ticks` of 1.193182 MHz PIT clock. Returns `true` if a rising
     /// output/terminal event occurred (used to trigger IRQ 0 on Ch0).
-    pub fn step_ticks(&mut self, ticks: u32) -> bool {
-        if ticks == 0 || !self.gate || !self.armed {
+    pub fn step_ticks(&mut self, mut ticks: u32) -> bool {
+        let gate_ok = matches!(self.mode, 1 | 5) || self.gate;
+        if ticks == 0 || !gate_ok || !self.armed {
             return false;
         }
-        let period = self.effective_reload();
-        let cur = if self.counter == 0 {
-            period
-        } else {
-            u32::from(self.counter)
-        };
-        if ticks < cur {
-            self.counter = (cur - ticks) as u16;
-            if self.mode == 3 {
-                self.output = u32::from(self.counter) > (period >> 1);
+        if self.initial_load {
+            // Intel 8254: first clock pulse transfers CR -> CE and clears NULL COUNT (bit 6).
+            self.counter = if self.mode == 3 {
+                let eff = self.effective_reload();
+                self.encode_count(eff & !1)
+            } else {
+                self.reload
+            };
+            self.initial_load = false;
+            self.null_count = false;
+            ticks -= 1;
+            if ticks == 0 {
+                return false;
             }
-            return false;
         }
-        let rem = (ticks - cur) % period;
+        let modulus = self.count_modulus();
         match self.mode {
-            0 | 4 => {
-                self.output = true;
-                self.armed = false;
-                self.counter = 0;
+            0 | 1 => {
+                // Mode 0 (Interrupt on TC) / Mode 1 (Hardware One-Shot):
+                // Decrements by 1; on crossing 0 sets OUT=true once, then wraps 0 -> 0xFFFF (0x9999 BCD)
+                // and continues counting free-running!
+                let cur_raw = self.decode_count(self.counter);
+                let dist_to_zero = if cur_raw == 0 { modulus } else { cur_raw };
+                let mut fired = false;
+                if !self.tc_fired && ticks >= dist_to_zero {
+                    self.output = true;
+                    self.tc_fired = true;
+                    fired = true;
+                }
+                let next = (cur_raw + modulus - (ticks % modulus)) % modulus;
+                self.counter = self.encode_count(next);
+                fired
+            }
+            2 => {
+                // Mode 2 (Rate Generator): counts down to 1, pulses low 1 tick, reloads at TC -> rising edge!
+                let cur_raw = self.decode_count(self.counter);
+                let cur = if cur_raw == 0 { modulus } else { cur_raw };
+                if ticks < cur {
+                    let next = cur - ticks;
+                    self.counter = self.encode_count(next % modulus);
+                    self.output = next != 1;
+                    return false;
+                }
+                // Crossed TC at least once -> consume any deferred reload!
+                self.null_count = false;
+                self.reload_pending = false;
+                let period = self.effective_reload().max(2);
+                let rem = (ticks - cur) % period;
+                let next = period - rem;
+                self.counter = self.encode_count(next % modulus);
+                self.output = next != 1;
                 true
             }
-            _ => {
-                let next = period - rem;
-                self.counter = if next >= 65_536 { 0 } else { next as u16 };
-                if self.mode == 3 {
-                    self.output = next > (period >> 1);
-                } else {
+            3 => {
+                // Mode 3 (Square Wave Generator): decrements by 2 per PIT tick!
+                // Full period = N ticks (high for ceil(N/2), low for floor(N/2)), rising edge on low->high.
+                let mut rem = ticks;
+                let mut rising = false;
+                let mut cur_val = self.decode_count(self.counter);
+                if cur_val == 0 {
+                    cur_val = self.effective_reload();
+                }
+
+                // Fast-forward full periods if `rem` is large and no deferred reload pending
+                let period = self.effective_reload().max(2);
+                if !self.reload_pending && rem > period * 2 {
+                    let skip_periods = (rem - period) / period;
+                    rem -= skip_periods * period;
+                    rising = true;
+                }
+
+                while rem > 0 {
+                    let eff = self.effective_reload().max(2);
+                    let cur_even = (cur_val & !1).max(2);
+                    let half_ticks = if !self.sq_low_half && (eff & 1) != 0 {
+                        // Odd N: high half is (N+1)/2 ticks (1 extra tick before toggling low)
+                        (cur_even / 2) + 1
+                    } else {
+                        cur_even / 2
+                    };
+                    if rem < half_ticks {
+                        let dec = rem * 2;
+                        cur_val = cur_even.saturating_sub(dec);
+                        rem = 0;
+                    } else {
+                        rem -= half_ticks;
+                        self.sq_low_half = !self.sq_low_half;
+                        self.output = !self.sq_low_half;
+                        if !self.sq_low_half {
+                            // Low -> High transition = rising edge (IRQ 0)!
+                            rising = true;
+                        }
+                        // Reload on every half-period boundary (honors deferred reload!)
+                        self.null_count = false;
+                        self.reload_pending = false;
+                        let new_eff = self.effective_reload().max(2);
+                        cur_val = new_eff & !1;
+                    }
+                }
+                self.counter = self.encode_count(cur_val % modulus);
+                rising
+            }
+            4 | 5 => {
+                // Mode 4 (Software Strobe) / Mode 5 (Hardware Strobe):
+                // Counts down by 1; strobes OUT low for 1 tick at TC, then high, wrapping to 0xFFFF/0x9999!
+                let cur_raw = self.decode_count(self.counter);
+                let dist_to_zero = if cur_raw == 0 { modulus } else { cur_raw };
+                let mut fired = false;
+                if !self.tc_fired && ticks >= dist_to_zero {
+                    self.tc_fired = true;
+                    fired = true;
+                    self.strobe_low = ticks == dist_to_zero;
+                    self.output = !self.strobe_low;
+                } else if self.strobe_low {
+                    self.strobe_low = false;
                     self.output = true;
                 }
-                true
+                let next = (cur_raw + modulus - (ticks % modulus)) % modulus;
+                self.counter = self.encode_count(next);
+                fired
             }
+            _ => false,
         }
     }
 }
@@ -541,13 +837,41 @@ impl Pit8254 {
                     ch.read_hi = false;
                     ch.write_hi = false;
                     ch.output = mode != 0;
+                    ch.armed = false;
+                    ch.null_count = true;
+                    ch.reload_pending = false;
+                    ch.tc_fired = false;
+                    ch.sq_low_half = false;
+                    ch.strobe_low = false;
                 }
             }
         }
     }
 
+    /// Returns an upper bound on CPU cycles until PIT Ch0 next triggers IRQ 0.
+    pub fn cycles_until_ch0_irq(&self, cpu_clock_hz: u32) -> u32 {
+        let ticks = self.ch[0].ticks_until_next_event();
+        if ticks == u32::MAX || cpu_clock_hz == 0 {
+            return u32::MAX;
+        }
+        let num = u64::from(ticks).saturating_mul(u64::from(cpu_clock_hz));
+        let cyc = num.div_ceil(u64::from(DOS_PIT_CLOCK_HZ));
+        cyc.min(u64::from(u32::MAX)) as u32
+    }
+
     /// Steps PIT by `cpu_cycles` at `cpu_clock_hz`. Returns `true` if Ch0 fired IRQ 0.
     pub fn step_cpu_cycles(&mut self, cpu_cycles: u32, cpu_clock_hz: u32) -> bool {
+        self.step_cpu_cycles_masked(cpu_cycles, cpu_clock_hz, 0)
+    }
+
+    /// Steps PIT by `cpu_cycles`, optionally skipping channel ticks for channels in `skip_mask`
+    /// (used when a channel was freshly reloaded at the end of a CPU sub-slice).
+    pub fn step_cpu_cycles_masked(
+        &mut self,
+        cpu_cycles: u32,
+        cpu_clock_hz: u32,
+        skip_mask: u8,
+    ) -> bool {
         if cpu_cycles == 0 || cpu_clock_hz == 0 {
             return false;
         }
@@ -558,9 +882,17 @@ impl Pit8254 {
             return false;
         }
 
-        let irq0 = self.ch[0].step_ticks(ticks);
-        let _ = self.ch[1].step_ticks(ticks);
-        let _ = self.ch[2].step_ticks(ticks);
+        let irq0 = if (skip_mask & 0x01) == 0 {
+            self.ch[0].step_ticks(ticks)
+        } else {
+            false
+        };
+        if (skip_mask & 0x02) == 0 {
+            let _ = self.ch[1].step_ticks(ticks);
+        }
+        if (skip_mask & 0x04) == 0 {
+            let _ = self.ch[2].step_ticks(ticks);
+        }
 
         self.refresh_accum = self.refresh_accum.wrapping_add(ticks);
         if self.refresh_accum >= 18 {
@@ -644,6 +976,7 @@ impl DmaChannel {
                 self.cur_count = self.base_count;
             } else {
                 self.cur_count = 0xFFFF;
+                self.masked = true;
             }
             true
         } else {
@@ -669,6 +1002,10 @@ impl Default for Dma8237Controller {
 }
 
 impl Dma8237Controller {
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        (self.command & 0x04) == 0
+    }
     pub const fn new() -> Self {
         let mut ch = [DmaChannel {
             base_addr: 0,
@@ -855,6 +1192,8 @@ pub struct CmosRtc {
     pub minute: u8,
     pub second: u8,
     pub frame_accum: u32,
+    #[serde(default)]
+    pub periodic_accum: u64,
 }
 
 impl Default for CmosRtc {
@@ -877,6 +1216,7 @@ impl CmosRtc {
             minute: 0,
             second: 0,
             frame_accum: 0,
+            periodic_accum: 0,
         };
         rtc.init_defaults(profile, ram_mb);
         rtc
@@ -952,7 +1292,16 @@ impl CmosRtc {
     fn sync_time_to_ram(&mut self) {
         self.ram[0x00] = self.encode_field(self.second);
         self.ram[0x02] = self.encode_field(self.minute);
-        self.ram[0x04] = self.encode_field(self.hour);
+        self.ram[0x04] = if (self.ram[0x0B] & 0x02) != 0 {
+            self.encode_field(self.hour)
+        } else {
+            let pm = self.hour >= 12;
+            let h12 = match self.hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            self.encode_field(h12) | if pm { 0x80 } else { 0x00 }
+        };
         self.ram[0x06] = self.encode_field(self.weekday);
         self.ram[0x07] = self.encode_field(self.day);
         self.ram[0x08] = self.encode_field(self.month);
@@ -960,8 +1309,55 @@ impl CmosRtc {
         self.ram[0x32] = to_bcd((self.year / 100) as u8);
     }
 
+    /// Periodic interrupt frequency in Hz configured by Status Register A (`0x0A`) bits `3..0`.
+    #[inline]
+    pub fn periodic_rate_hz(&self) -> u32 {
+        match self.ram[0x0A] & 0x0F {
+            0 => 0,
+            1 => 256,
+            2 => 128,
+            rs => 32_768u32 >> (rs - 1),
+        }
+    }
+
+    /// Returns CPU cycles until next periodic IRQ 8 when `PIE` (`Reg B` bit 6) is enabled.
+    pub fn cycles_until_periodic_irq(&self, cpu_clock_hz: u32) -> u32 {
+        if (self.ram[0x0B] & 0x40) == 0 || cpu_clock_hz == 0 {
+            return u32::MAX;
+        }
+        let rate = self.periodic_rate_hz();
+        if rate == 0 {
+            return u32::MAX;
+        }
+        let rem = u64::from(cpu_clock_hz).saturating_sub(self.periodic_accum);
+        rem.div_ceil(u64::from(rate)).clamp(1, u64::from(u32::MAX)) as u32
+    }
+
+    /// Steps MC146818 periodic divider from CPU cycles; sets Reg C `PF` (`0x40`) and returns `true`
+    /// (with `IRQF | PF = 0xC0`) when `PIE` (`Reg B` bit 6) is enabled to trigger IRQ 8.
+    pub fn step_cpu_cycles(&mut self, cpu_cycles: u32, cpu_clock_hz: u32) -> bool {
+        let rate = self.periodic_rate_hz();
+        if rate == 0 || cpu_cycles == 0 || cpu_clock_hz == 0 {
+            return false;
+        }
+        let total = self.periodic_accum + u64::from(cpu_cycles) * u64::from(rate);
+        let ticks = total / u64::from(cpu_clock_hz);
+        self.periodic_accum = total % u64::from(cpu_clock_hz);
+        if ticks > 0 {
+            self.ram[0x0C] |= 0x40; // PF
+            if (self.ram[0x0B] & 0x40) != 0 {
+                self.ram[0x0C] |= 0x80; // IRQF | PF = 0xC0
+                return true;
+            }
+        }
+        false
+    }
+
     /// Advances deterministic clock by 1 video frame (`fps` frames per second).
     pub fn tick_frame(&mut self, fps: u32) {
+        if (self.ram[0x0B] & 0x80) != 0 {
+            return; // SET bit freezes RTC updates
+        }
         self.frame_accum = self.frame_accum.wrapping_add(1);
         if self.frame_accum < fps.max(1) {
             return;
@@ -990,6 +1386,10 @@ impl CmosRtc {
                 }
             }
         }
+        self.ram[0x0C] |= 0x10; // UF
+        if (self.ram[0x0B] & 0x10) != 0 {
+            self.ram[0x0C] |= 0x80; // IRQF
+        }
         self.sync_time_to_ram();
     }
 
@@ -1016,13 +1416,30 @@ impl CmosRtc {
         match idx {
             0x00 => self.second = self.decode_field(val).min(59),
             0x02 => self.minute = self.decode_field(val).min(59),
-            0x04 => self.hour = self.decode_field(val).min(23),
+            0x04 => {
+                if (self.ram[0x0B] & 0x02) != 0 {
+                    self.hour = self.decode_field(val).min(23);
+                } else {
+                    let pm = (val & 0x80) != 0;
+                    let h12 = self.decode_field(val & 0x7F).clamp(1, 12);
+                    self.hour = match (pm, h12) {
+                        (false, 12) => 0,
+                        (false, h) => h,
+                        (true, 12) => 12,
+                        (true, h) => h + 12,
+                    };
+                }
+            }
             0x06 => self.weekday = self.decode_field(val).clamp(1, 7),
             0x07 => self.day = self.decode_field(val).clamp(1, 31),
             0x08 => self.month = self.decode_field(val).clamp(1, 12),
             0x09 => {
                 let cen = (self.year / 100) * 100;
                 self.year = cen + u16::from(self.decode_field(val).min(99));
+            }
+            0x0B => {
+                // Live resync time registers when BCD/Binary or 12/24-hr mode changes
+                self.sync_time_to_ram();
             }
             0x32 => {
                 let yr = self.year % 100;
@@ -1338,6 +1755,46 @@ pub const fn set1_to_ascii(sc: u8, shift: bool, ctrl: bool, extended: bool) -> u
     }
 }
 
+/// Full Set 1 scan code to ASCII translation honoring Shift, Ctrl, Alt, Caps Lock, and Num Lock.
+pub const fn set1_to_ascii_full(
+    sc: u8,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    caps_lock: bool,
+    num_lock: bool,
+    extended: bool,
+) -> u8 {
+    if alt {
+        return 0x00;
+    }
+    if !extended {
+        if !ctrl && (num_lock ^ shift) {
+            let np = match sc {
+                0x47 => b'7',
+                0x48 => b'8',
+                0x49 => b'9',
+                0x4B => b'4',
+                0x4C => b'5',
+                0x4D => b'6',
+                0x4F => b'1',
+                0x50 => b'2',
+                0x51 => b'3',
+                0x52 => b'0',
+                0x53 => b'.',
+                _ => 0,
+            };
+            if np != 0 {
+                return np;
+            }
+        }
+        let is_letter = matches!(sc, 0x10..=0x19 | 0x1E..=0x26 | 0x2C..=0x32);
+        let eff_shift = if is_letter { shift ^ caps_lock } else { shift };
+        return set1_to_ascii(sc, eff_shift, ctrl, false);
+    }
+    set1_to_ascii(sc, shift, ctrl, true)
+}
+
 /// Output queue entry in i8042 (`data`, `is_aux_mouse`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct I8042Byte {
@@ -1508,7 +1965,17 @@ impl I8042Controller {
                     } else if sc == 0x46 {
                         self.shift_flags ^= 0x0010; // Scroll Lock
                     }
-                    let ascii = set1_to_ascii(sc, lshift || rshift, lctrl || rctrl, ext);
+                    let caps_lock = (self.shift_flags & 0x0040) != 0;
+                    let num_lock = (self.shift_flags & 0x0020) != 0;
+                    let ascii = set1_to_ascii_full(
+                        sc,
+                        lshift || rshift,
+                        lctrl || rctrl,
+                        lalt || ralt,
+                        caps_lock,
+                        num_lock,
+                        ext,
+                    );
                     let is_modifier = matches!(sc, 0x2A | 0x36 | 0x1D | 0x38 | 0x3A | 0x45 | 0x46);
                     if !is_modifier && self.bios_key_fifo.len() < 32 {
                         let word = (u16::from(sc) << 8) | u16::from(ascii);
@@ -1583,6 +2050,24 @@ impl I8042Controller {
             self.last_is_aux = front.aux;
         }
         self.last_data
+    }
+
+    /// Returns the next IRQ line (`irq::KEYBOARD` or `irq::PS2_MOUSE`) that should be re-asserted
+    /// when additional bytes remain queued in the i8042 output buffer after reading `$60`.
+    #[inline]
+    pub fn next_irq_after_read(&self) -> Option<u8> {
+        let front = self.queue.front()?;
+        if front.aux {
+            if (self.cmd_byte & 0x02) != 0 {
+                Some(irq::PS2_MOUSE)
+            } else {
+                None
+            }
+        } else if (self.cmd_byte & 0x01) != 0 {
+            Some(irq::KEYBOARD)
+        } else {
+            None
+        }
     }
 
     pub fn write_cmd(&mut self, val: u8, a20_enabled: &mut bool, soft_reset: &mut bool) {
@@ -1734,6 +2219,8 @@ pub struct Uart16550 {
     pub divisor_hi: u8,
     pub has_serial_mouse: bool,
     pub prev_mouse_buttons: u8,
+    #[serde(default)]
+    pub thre_irq_pending: bool,
 }
 
 impl Uart16550 {
@@ -1751,6 +2238,7 @@ impl Uart16550 {
             divisor_hi: 0x00,
             has_serial_mouse,
             prev_mouse_buttons: 0,
+            thre_irq_pending: false,
         }
     }
 
@@ -1760,8 +2248,18 @@ impl Uart16550 {
     }
 
     #[inline]
-    pub fn irq_pending(&self) -> bool {
+    pub fn rx_irq_pending(&self) -> bool {
         (self.ier & 0x01) != 0 && !self.rx_fifo.is_empty()
+    }
+
+    #[inline]
+    pub fn thre_irq_active(&self) -> bool {
+        (self.ier & 0x02) != 0 && self.thre_irq_pending
+    }
+
+    #[inline]
+    pub fn irq_pending(&self) -> bool {
+        self.rx_irq_pending() || self.thre_irq_active()
     }
 
     fn push_rx(&mut self, b: u8) {
@@ -1820,9 +2318,10 @@ impl Uart16550 {
             }
             2 => {
                 let fifo_bits = if (self.fcr & 0x01) != 0 { 0xC0 } else { 0x00 };
-                if self.irq_pending() {
+                if self.rx_irq_pending() {
                     fifo_bits | 0x04 // Received Data Available
-                } else if (self.ier & 0x02) != 0 {
+                } else if self.thre_irq_active() {
+                    self.thre_irq_pending = false; // Reading IIR clears THRE interrupt
                     fifo_bits | 0x02 // THR Empty
                 } else {
                     fifo_bits | 0x01 // No IRQ pending
@@ -1846,9 +2345,13 @@ impl Uart16550 {
             0 => {
                 if dlab {
                     self.divisor_lo = val;
-                } else if (self.mcr & 0x10) != 0 {
-                    // Loopback diagnostic mode
-                    self.push_rx(val);
+                } else {
+                    if (self.mcr & 0x10) != 0 {
+                        // Loopback diagnostic mode
+                        self.push_rx(val);
+                    }
+                    // THR empties immediately -> arm THRE IRQ if IER bit 1 enabled
+                    self.thre_irq_pending = (self.ier & 0x02) != 0;
                     return self.irq_pending();
                 }
             }
@@ -1856,7 +2359,13 @@ impl Uart16550 {
                 if dlab {
                     self.divisor_hi = val;
                 } else {
+                    let prev_thre = (self.ier & 0x02) != 0;
                     self.ier = val & 0x0F;
+                    if !prev_thre && (self.ier & 0x02) != 0 {
+                        self.thre_irq_pending = true;
+                    } else if (self.ier & 0x02) == 0 {
+                        self.thre_irq_pending = false;
+                    }
                     return self.irq_pending();
                 }
             }
@@ -1869,11 +2378,11 @@ impl Uart16550 {
             }
             3 => self.lcr = val,
             4 => {
-                let prev_rts = (self.mcr & 0x02) != 0;
-                let next_rts = (val & 0x02) != 0;
+                let prev_both = (self.mcr & 0x03) == 0x03;
+                let next_both = (val & 0x03) == 0x03;
                 self.mcr = val & 0x1F;
-                // Microsoft Serial Mouse sends 'M' (0x4D) identification on RTS rising edge
-                if self.has_serial_mouse && !prev_rts && next_rts && (val & 0x01) != 0 {
+                // Microsoft Serial Mouse sends 'M' (0x4D) on either RTS or DTR rising edge when both high
+                if self.has_serial_mouse && !prev_both && next_both {
                     self.rx_fifo.clear();
                     self.push_rx(b'M');
                     return self.irq_pending();
@@ -1963,6 +2472,11 @@ impl Gameport {
     }
 
     #[inline]
+    pub fn any_active(&self) -> bool {
+        self.timers[0] > 0 || self.timers[1] > 0 || self.timers[2] > 0 || self.timers[3] > 0
+    }
+
+    #[inline]
     pub fn step_cycles(&mut self, cycles: u32) {
         for t in &mut self.timers {
             *t = t.saturating_sub(cycles);
@@ -2017,7 +2531,6 @@ pub struct DosChipset {
 
 impl DosChipset {
     pub fn new(profile: DosProfile, ram_mb: u8) -> Self {
-        let a20 = profile.has_a20_gate();
         Self {
             pic: DualPic::new(),
             pit: Pit8254::new(),
@@ -2027,8 +2540,8 @@ impl DosChipset {
             com1: Uart16550::new(true),
             com2: Uart16550::new(false),
             gameport: Gameport::new(),
-            a20_enabled: a20,
-            port_92: if a20 { 0x02 } else { 0x00 },
+            a20_enabled: false,
+            port_92: 0x00,
             soft_reset_requested: false,
         }
     }
@@ -2042,8 +2555,8 @@ impl DosChipset {
         self.com1.reset();
         self.com2.reset();
         self.gameport.reset();
-        self.a20_enabled = profile.has_a20_gate();
-        self.port_92 = if self.a20_enabled { 0x02 } else { 0x00 };
+        self.a20_enabled = false;
+        self.port_92 = 0x00;
         self.soft_reset_requested = false;
     }
 

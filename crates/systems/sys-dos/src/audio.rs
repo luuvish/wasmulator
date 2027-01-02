@@ -15,7 +15,9 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use wasmulator_core_api::{AudioSink, CANONICAL_SAMPLE_RATE_HZ};
 use wasmulator_runtime::{DrcConfig, DrcResampler, DrcResamplerSnapshot};
-use wasmulator_sound_opl4::{Opl4, Opl4SaveState, SAMPLE_RATE_HZ as OPL_SAMPLE_RATE_HZ};
+use wasmulator_sound_opl4::{
+    Opl4, Opl4SaveState, PC_OPL3_SAMPLE_RATE_HZ, SAMPLE_RATE_HZ as OPL_SAMPLE_RATE_HZ,
+};
 
 /// Internal native mix sample rate (`44,100 Hz`, exact match for OPL3 FM and Red Book CD-DA).
 pub const DOS_AUDIO_NATIVE_RATE_HZ: u32 = OPL_SAMPLE_RATE_HZ;
@@ -69,6 +71,15 @@ pub struct Sb16Dsp {
     pub test_reg: u8,
     pub e2_value: u8,
     pub e2_count: u8,
+    /// Pending 1-byte DMA write value for SB16 `0xE2` DMA Identification command.
+    #[serde(default)]
+    pub e2_dma_pending: Option<u8>,
+    /// True when `sample_rate_hz` was set via legacy `0x40` Time Constant (byte rate = 2x stereo frame rate).
+    #[serde(default)]
+    pub rate_from_time_constant: bool,
+    /// Remaining silence samples for SB16 `0x80` Silence DAC command before raising IRQ 8.
+    #[serde(default)]
+    pub silence_remaining: u32,
 
     pub mixer_idx: u8,
     pub mixer_regs: Vec<u8>,
@@ -131,6 +142,9 @@ impl Sb16Dsp {
             test_reg: 0,
             e2_value: 0xAA,
             e2_count: 0,
+            e2_dma_pending: None,
+            rate_from_time_constant: false,
+            silence_remaining: 0,
             mixer_idx: 0,
             mixer_regs,
             phase_accum: 0,
@@ -149,10 +163,12 @@ impl Sb16Dsp {
         self.cmd_active = 0;
         self.cmd_expected_args = 0;
         self.cmd_arg_pos = 0;
+        self.speaker_on = true;
         self.dma_active = false;
         self.dma_paused = false;
         self.dma_mode = SbDmaMode::Idle;
         self.dma_remaining = 0;
+        self.silence_remaining = 0;
         self.irq8_pending = false;
         self.irq16_pending = false;
         self.adpcm_ref = 0x80;
@@ -161,6 +177,7 @@ impl Sb16Dsp {
         self.adpcm_sub_left = 0;
         self.e2_value = 0xAA;
         self.e2_count = 0;
+        self.e2_dma_pending = None;
         self.last_l = 0.0;
         self.last_r = 0.0;
     }
@@ -177,6 +194,32 @@ impl Sb16Dsp {
             0x04 => 7,
             0x08 => 10,
             _ => 5,
+        }
+    }
+
+    /// Returns the configured 8-bit DMA1 channel (`0`, `1`, or `3`) decoded from CT1745 Mixer `0x81`.
+    #[inline]
+    pub fn configured_dma8_channel(&self) -> usize {
+        let r = self.mixer_regs[0x81];
+        if (r & 0x08) != 0 {
+            3
+        } else if (r & 0x01) != 0 {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Returns the configured 16-bit DMA2 channel index (`1`=Ch5, `2`=Ch6, `3`=Ch7) from Mixer `0x81`.
+    #[inline]
+    pub fn configured_dma16_channel(&self) -> usize {
+        let r = self.mixer_regs[0x81];
+        if (r & 0x80) != 0 {
+            3
+        } else if (r & 0x40) != 0 {
+            2
+        } else {
+            1
         }
     }
 
@@ -224,6 +267,12 @@ impl Sb16Dsp {
     pub fn write_mixer(&mut self, val: u8) {
         let idx = usize::from(self.mixer_idx);
         if idx == 0x00 {
+            // Reset all volume, stereo/filter (`0x0E`), and legacy SB Pro registers while keeping IRQ/DMA (`0x80`/`0x81`)
+            self.mixer_regs[0x04] = 0xCC;
+            self.mixer_regs[0x0E] = 0x00;
+            self.mixer_regs[0x22] = 0xCC;
+            self.mixer_regs[0x26] = 0xCC;
+            self.mixer_regs[0x28] = 0xCC;
             self.mixer_regs[0x30] = 0xC0;
             self.mixer_regs[0x31] = 0xC0;
             self.mixer_regs[0x32] = 0xC0;
@@ -232,6 +281,7 @@ impl Sb16Dsp {
             self.mixer_regs[0x35] = 0xC0;
             self.mixer_regs[0x36] = 0xC0;
             self.mixer_regs[0x37] = 0xC0;
+            self.mixer_regs[0x3B] = 0xC0;
             return;
         }
         self.mixer_regs[idx] = val;
@@ -331,9 +381,15 @@ impl Sb16Dsp {
                 self.last_r = s;
             }
             0x14 => {
-                // 8-bit Single-Cycle DMA PCM
+                // 8-bit Single-Cycle DMA PCM (stereo if SB Pro mixer 0x0E bit 1 set)
                 let len = u32::from(u16::from_le_bytes([args[0], args[1]])) + 1;
-                self.start_dma(SbDmaMode::Pcm8Mono, len, false, false, false);
+                let stereo = (self.mixer_regs[0x0E] & 0x02) != 0;
+                let mode = if stereo {
+                    SbDmaMode::Pcm8Stereo
+                } else {
+                    SbDmaMode::Pcm8Mono
+                };
+                self.start_dma(mode, len, false, false, false);
             }
             0x16 | 0x17 => {
                 let len = u32::from(u16::from_le_bytes([args[0], args[1]])) + 1;
@@ -361,14 +417,16 @@ impl Sb16Dsp {
             }
             0x20 => self.read_buf.push_back(0x80), // Direct ADC silence
             0x40 => {
-                // Set Time Constant: rate = 1_000_000 / (256 - tc)
+                // Set Time Constant: byte rate = 1_000_000 / (256 - tc)
                 let denom = (256u32).saturating_sub(u32::from(args[0])).max(1);
                 self.sample_rate_hz = (1_000_000 / denom).clamp(4_000, 48_000);
+                self.rate_from_time_constant = true;
             }
             0x41 | 0x42 => {
-                // SB16 Set Output / Input Sample Rate (big-endian u16!)
+                // SB16 Set Output / Input Sample Rate (big-endian u16, direct frame rate!)
                 let hz = u32::from(u16::from_be_bytes([args[0], args[1]]));
                 self.sample_rate_hz = hz.clamp(4_000, 48_000);
+                self.rate_from_time_constant = false;
             }
             0x48 => {
                 self.block_size = u16::from_le_bytes([args[0], args[1]]);
@@ -399,10 +457,13 @@ impl Sb16Dsp {
                 self.start_dma(mode, len, true, false, false);
             }
             0x80 => {
-                // Silence DAC for (len + 1) samples -> immediately trigger 8-bit IRQ when done
+                // Silence DAC for (len + 1) samples, then trigger 8-bit IRQ
+                let len = u32::from(u16::from_le_bytes([args[0], args[1]])) + 1;
+                self.dma_active = false;
+                self.dma_mode = SbDmaMode::Idle;
+                self.silence_remaining = len;
                 self.last_l = 0.0;
                 self.last_r = 0.0;
-                self.irq8_pending = true;
             }
             0xB0..=0xCF => {
                 // SB16 generic DMA command:
@@ -452,6 +513,7 @@ impl Sb16Dsp {
                 }
                 self.e2_value = self.e2_value.wrapping_add(0x96);
                 self.e2_count = self.e2_count.wrapping_add(1);
+                self.e2_dma_pending = Some(self.e2_value);
             }
             0xE4 => self.test_reg = args[0],
             0xE8 => self.read_buf.push_back(self.test_reg),
@@ -477,6 +539,7 @@ impl Sb16Dsp {
         self.is_16bit_dma = is_16bit;
         self.dma_active = true;
         self.dma_paused = false;
+        self.silence_remaining = 0;
     }
 
     /// Steps 1 native `44,100 Hz` sample tick, pulling PCM bytes via static closure `pull_dma`
@@ -486,8 +549,27 @@ impl Sb16Dsp {
     where
         F: FnMut(bool) -> Option<u16>,
     {
-        if self.dma_active && !self.dma_paused {
+        if self.silence_remaining > 0 {
             self.phase_accum += u64::from(self.sample_rate_hz);
+            while self.phase_accum >= u64::from(DOS_AUDIO_NATIVE_RATE_HZ) {
+                self.phase_accum -= u64::from(DOS_AUDIO_NATIVE_RATE_HZ);
+                self.silence_remaining = self.silence_remaining.saturating_sub(1);
+                if self.silence_remaining == 0 {
+                    self.irq8_pending = true;
+                    break;
+                }
+            }
+        } else if self.dma_active && !self.dma_paused {
+            let eff_rate = if self.rate_from_time_constant
+                && matches!(
+                    self.dma_mode,
+                    SbDmaMode::Pcm8Stereo | SbDmaMode::Pcm16Stereo
+                ) {
+                (self.sample_rate_hz / 2).max(1)
+            } else {
+                self.sample_rate_hz
+            };
+            self.phase_accum += u64::from(eff_rate);
             while self.phase_accum >= u64::from(DOS_AUDIO_NATIVE_RATE_HZ) {
                 self.phase_accum -= u64::from(DOS_AUDIO_NATIVE_RATE_HZ);
                 self.consume_dma_frame(&mut pull_dma);
@@ -756,6 +838,16 @@ pub struct DosAudioState {
     pub speaker_phase: u64,
     pub speaker_high: bool,
     pub cycle_rem: u64,
+    #[serde(default)]
+    pub opl_cycle_rem: u64,
+    #[serde(default)]
+    pub opl_prev_stereo: (i16, i16),
+    #[serde(default)]
+    pub opl_cur_stereo: (i16, i16),
+    #[serde(default)]
+    pub opl_fm1_latch: u8,
+    #[serde(default)]
+    pub opl_timers_active: u8,
     pub hp_prev_in_l: f32,
     pub hp_prev_in_r: f32,
     pub hp_prev_out_l: f32,
@@ -812,6 +904,11 @@ pub struct DosAudio {
     speaker_phase: u64,
     speaker_high: bool,
     cycle_rem: u64,
+    opl_cycle_rem: u64,
+    opl_prev_stereo: (i16, i16),
+    opl_cur_stereo: (i16, i16),
+    opl_fm1_latch: u8,
+    opl_timers_active: u8,
     hp_prev_in_l: f32,
     hp_prev_in_r: f32,
     hp_prev_out_l: f32,
@@ -829,8 +926,8 @@ impl Default for DosAudio {
 impl DosAudio {
     pub fn new() -> Self {
         Self {
-            // 4 KiB minimum unused PCM SRAM keeps SaveStates ultra-lean (DOS uses FM OPL2/OPL3 only).
-            opl: Opl4::with_sram_size(4096),
+            // Authentic IBM PC 49,716 Hz (14.31818 MHz / 288) OPL2/OPL3 FM + minimal 4 KiB unused SRAM.
+            opl: Opl4::new_pc_opl3(),
             sb16: Sb16Dsp::new(),
             mpu401: Mpu401Stub::new(),
             speaker_gate: false,
@@ -839,6 +936,11 @@ impl DosAudio {
             speaker_phase: 0,
             speaker_high: false,
             cycle_rem: 0,
+            opl_cycle_rem: 0,
+            opl_prev_stereo: (0, 0),
+            opl_cur_stereo: (0, 0),
+            opl_fm1_latch: 0,
+            opl_timers_active: 0,
             hp_prev_in_l: 0.0,
             hp_prev_in_r: 0.0,
             hp_prev_out_l: 0.0,
@@ -853,6 +955,7 @@ impl DosAudio {
 
     pub fn reset(&mut self) {
         self.opl.reset();
+        self.opl.set_sample_rate_hz(PC_OPL3_SAMPLE_RATE_HZ);
         self.sb16.reset();
         self.mpu401.reset();
         self.speaker_gate = false;
@@ -861,12 +964,37 @@ impl DosAudio {
         self.speaker_phase = 0;
         self.speaker_high = false;
         self.cycle_rem = 0;
+        self.opl_cycle_rem = 0;
+        self.opl_prev_stereo = (0, 0);
+        self.opl_cur_stereo = (0, 0);
+        self.opl_fm1_latch = 0;
+        self.opl_timers_active = 0;
         self.hp_prev_in_l = 0.0;
         self.hp_prev_in_r = 0.0;
         self.hp_prev_out_l = 0.0;
         self.hp_prev_out_r = 0.0;
         self.resampler.reset();
         self.sample_buf.clear();
+    }
+
+    /// Returns `true` when OPL Timer 1 or Timer 2 is currently running and has not yet overflowed.
+    #[inline]
+    pub fn opl_timer_running(&self) -> bool {
+        self.opl_timers_active != 0 && (self.opl.read_status() & 0x60) == 0
+    }
+
+    /// Returns `true` if the currently latched FM1 register is Timer Control (`0x04`).
+    #[inline]
+    pub const fn is_fm1_timer_ctrl_latched(&self) -> bool {
+        self.opl_fm1_latch == 0x04
+    }
+
+    /// Applies an OPL FM1 reg `0x04` timer control write directly (used for deferred slice-end start).
+    pub fn apply_opl_timer_ctrl(&mut self, val: u8) {
+        if (val & 0x80) == 0 {
+            self.opl_timers_active = val & 0x03;
+        }
+        self.opl.write_fm_register(0, 0x04, val);
     }
 
     /// Reads AdLib (`$388..=$38B`), SB16 (`$220..=$22F`), or MPU-401 (`$330/$331`).
@@ -889,8 +1017,16 @@ impl DosAudio {
     /// Writes AdLib (`$388..=$38B`), SB16 (`$220..=$22F`), or MPU-401 (`$330/$331`).
     pub fn write_port(&mut self, port: u16, val: u8) {
         match port {
-            0x220 | 0x228 | 0x388 => self.opl.write_fm1_address(val),
-            0x221 | 0x229 | 0x389 => self.opl.write_fm1_data(val),
+            0x220 | 0x228 | 0x388 => {
+                self.opl_fm1_latch = val;
+                self.opl.write_fm1_address(val);
+            }
+            0x221 | 0x229 | 0x389 => {
+                if self.opl_fm1_latch == 0x04 && (val & 0x80) == 0 {
+                    self.opl_timers_active = val & 0x03;
+                }
+                self.opl.write_fm1_data(val);
+            }
             0x222 | 0x38A => self.opl.write_fm2_address(val),
             0x223 | 0x38B => self.opl.write_fm2_data(val),
             0x224 => self.sb16.mixer_idx = val,
@@ -903,7 +1039,19 @@ impl DosAudio {
         }
     }
 
-    /// Steps OPL2/OPL3 FM, SB16 DMA DSP, PIT PC Speaker, and CD-DA by `cpu_cycles` at `cpu_clock_hz`.
+    #[inline]
+    fn step_opl_by_cpu_cycles(&mut self, cycles: u64, cpu_hz_u64: u64) {
+        let total = self.opl_cycle_rem + cycles * u64::from(PC_OPL3_SAMPLE_RATE_HZ);
+        let opl_samples = total / cpu_hz_u64;
+        self.opl_cycle_rem = total % cpu_hz_u64;
+        for _ in 0..opl_samples {
+            self.opl_prev_stereo = self.opl_cur_stereo;
+            self.opl_cur_stereo = self.opl.clock_sample_at_pc_rate();
+        }
+    }
+
+    /// Steps OPL2/OPL3 FM (at authentic IBM PC `49,716 Hz`, resampled cleanly into the `44,100 Hz` mix),
+    /// SB16 DMA DSP, PIT PC Speaker, and CD-DA by `cpu_cycles` at `cpu_clock_hz`.
     pub fn step_cpu_cycles<FDma, FCdda>(
         &mut self,
         cpu_cycles: u32,
@@ -917,24 +1065,35 @@ impl DosAudio {
         if cpu_cycles == 0 || cpu_clock_hz == 0 {
             return;
         }
-        let total = self.cycle_rem + u64::from(cpu_cycles) * u64::from(DOS_AUDIO_NATIVE_RATE_HZ);
-        let samples = (total / u64::from(cpu_clock_hz)) as usize;
-        self.cycle_rem = total % u64::from(cpu_clock_hz);
-        if samples == 0 {
-            return;
-        }
+        let cpu_hz_u64 = u64::from(cpu_clock_hz);
+        let rate_u64 = u64::from(DOS_AUDIO_NATIVE_RATE_HZ);
+        let inv_cpu_hz = 1.0f32 / (cpu_hz_u64 as f32);
 
         let (master_l, master_r) = self.sb16.master_gains();
         let (fm_l_gain, fm_r_gain) = self.sb16.fm_gains();
         let (cd_l_gain, cd_r_gain) = self.sb16.cd_gains();
         let spk_freq = u64::from(self.speaker_freq_hz.clamp(20, 20_000));
-        let rate_u64 = u64::from(DOS_AUDIO_NATIVE_RATE_HZ);
 
-        for _ in 0..samples {
-            // 1. OPL2/OPL3 FM (44.1 kHz stereo)
-            let (fm_i16_l, fm_i16_r) = self.opl.clock_sample();
-            let fm_l = (f32::from(fm_i16_l) / 32_768.0) * fm_l_gain * 0.55;
-            let fm_r = (f32::from(fm_i16_r) / 32_768.0) * fm_r_gain * 0.55;
+        let mut rem_cpu = u64::from(cpu_cycles);
+        while rem_cpu > 0 {
+            let need_for_mix = cpu_hz_u64.saturating_sub(self.cycle_rem).div_ceil(rate_u64);
+            if rem_cpu < need_for_mix {
+                self.step_opl_by_cpu_cycles(rem_cpu, cpu_hz_u64);
+                self.cycle_rem += rem_cpu * rate_u64;
+                break;
+            }
+            self.step_opl_by_cpu_cycles(need_for_mix, cpu_hz_u64);
+            self.cycle_rem = self.cycle_rem + need_for_mix * rate_u64 - cpu_hz_u64;
+            rem_cpu -= need_for_mix;
+
+            // 1. OPL2/OPL3 FM clocked at authentic IBM PC 49,716 Hz, linearly resampled into 44.1 kHz
+            let frac = (self.opl_cycle_rem as f32) * inv_cpu_hz;
+            let fm_interp_l = f32::from(self.opl_prev_stereo.0)
+                + (f32::from(self.opl_cur_stereo.0) - f32::from(self.opl_prev_stereo.0)) * frac;
+            let fm_interp_r = f32::from(self.opl_prev_stereo.1)
+                + (f32::from(self.opl_cur_stereo.1) - f32::from(self.opl_prev_stereo.1)) * frac;
+            let fm_l = (fm_interp_l / 32_768.0) * fm_l_gain * 0.55;
+            let fm_r = (fm_interp_r / 32_768.0) * fm_r_gain * 0.55;
 
             // 2. Sound Blaster 16 DMA DSP
             let (sb_l, sb_r) = self.sb16.step_sample(&mut pull_sb_dma);
@@ -1016,6 +1175,11 @@ impl DosAudio {
             speaker_phase: self.speaker_phase,
             speaker_high: self.speaker_high,
             cycle_rem: self.cycle_rem,
+            opl_cycle_rem: self.opl_cycle_rem,
+            opl_prev_stereo: self.opl_prev_stereo,
+            opl_cur_stereo: self.opl_cur_stereo,
+            opl_fm1_latch: self.opl_fm1_latch,
+            opl_timers_active: self.opl_timers_active,
             hp_prev_in_l: self.hp_prev_in_l,
             hp_prev_in_r: self.hp_prev_in_r,
             hp_prev_out_l: self.hp_prev_out_l,
@@ -1035,6 +1199,11 @@ impl DosAudio {
         self.speaker_phase = st.speaker_phase;
         self.speaker_high = st.speaker_high;
         self.cycle_rem = st.cycle_rem;
+        self.opl_cycle_rem = st.opl_cycle_rem;
+        self.opl_prev_stereo = st.opl_prev_stereo;
+        self.opl_cur_stereo = st.opl_cur_stereo;
+        self.opl_fm1_latch = st.opl_fm1_latch;
+        self.opl_timers_active = st.opl_timers_active;
         self.hp_prev_in_l = st.hp_prev_in_l;
         self.hp_prev_in_r = st.hp_prev_in_r;
         self.hp_prev_out_l = st.hp_prev_out_l;

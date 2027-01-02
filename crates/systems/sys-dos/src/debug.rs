@@ -270,16 +270,28 @@ impl DebugInspector for DosMachine {
             }
             2 => {
                 let n = slice_write(&mut self.bus.conv_ram, off, data);
-                for a in (off..off + n).step_by(4096) {
-                    self.bus.mark_phys_page_dirty(a as u32);
+                if n > 0 {
+                    let start_page = off & !4095;
+                    let end_page = (off + n - 1) & !4095;
+                    let mut a = start_page;
+                    while a <= end_page {
+                        self.bus.mark_phys_page_dirty(a as u32);
+                        a += 4096;
+                    }
                 }
                 n
             }
             3 => {
                 let n = slice_write(&mut self.bus.ext_ram, off, data);
-                for a in (off..off + n).step_by(4096) {
-                    self.bus.mark_ext_chunk_touched(a);
-                    self.bus.mark_phys_page_dirty((0x0010_0000 + a) as u32);
+                if n > 0 {
+                    let start_page = off & !4095;
+                    let end_page = (off + n - 1) & !4095;
+                    let mut a = start_page;
+                    while a <= end_page {
+                        self.bus.mark_ext_chunk_touched(a);
+                        self.bus.mark_phys_page_dirty((0x0010_0000 + a) as u32);
+                        a += 4096;
+                    }
                 }
                 n
             }

@@ -515,11 +515,47 @@ pub fn build_smoke_386dx_vbe2_dpmi_com() -> Vec<u8> {
     a.emit(&[0x89, 0x3E, 0x40, 0x00]); // MOV [0x0040], DI
     a.emit(&[0x8C, 0x06, 0x42, 0x00]); // MOV [0x0042], ES
 
-    // 4. Enter 32-bit DPMI Protected Mode (`AX = 0x0001`, `CALL FAR [0x0040]`)!
+    // 4. Enter 32-bit-capable DPMI Protected Mode (`AX = 0x0001`, `CALL FAR [0x0040]`)!
+    // Per DPMI 0.9 spec, entry returns in 16-bit CS (`D=0`) so we allocate a 32-bit CS
+    // descriptor via `INT 31h 0000h/0006h/0007h/0008h/0009h` and far-jump into 32-bit code!
     a.mov_ax_imm16(0x0001);
     a.emit(&[0xFF, 0x1E, 0x40, 0x00]); // CALL FAR [0x0040]
 
-    // === NOW EXECUTING IN 32-BIT PROTECTED MODE (DPMI 0.9)! ===
+    // === 16-BIT PROTECTED MODE DPMI 0.9 ENTRY STUB (`CS = 0x000C, D = 0`) ===
+    a.mov_ax_imm16(0x0000); // DPMI Allocate LDT Descriptors
+    a.mov_cx_imm16(0x0001);
+    a.int(0x31);
+    a.emit(&[0x89, 0xC6]); // MOV SI, AX (sel32)
+
+    a.mov_ax_imm16(0x0006); // DPMI Get Segment Base Address (BX = CS -> CX:DX)
+    a.emit(&[0x8C, 0xCB]); // MOV BX, CS
+    a.int(0x31);
+
+    a.mov_ax_imm16(0x0007); // DPMI Set Segment Base Address (BX = sel32, CX:DX)
+    a.emit(&[0x89, 0xF3]); // MOV BX, SI
+    a.int(0x31);
+
+    a.mov_ax_imm16(0x0008); // DPMI Set Segment Limit = 0x0000_FFFF
+    a.emit(&[0x89, 0xF3]); // MOV BX, SI
+    a.mov_cx_imm16(0x0000);
+    a.mov_dx_imm16(0xFFFF);
+    a.int(0x31);
+
+    a.mov_ax_imm16(0x0009); // DPMI Set Access Rights: CL=0x9A (Code R/X), CH=0x40 (D=1 32-bit!)
+    a.emit(&[0x89, 0xF3]); // MOV BX, SI
+    a.mov_cx_imm16(0x409A);
+    a.int(0x31);
+
+    // Store far pointer [pm32_ip16, sel32] at DS:[0x0044] and JMP FAR [0x0044]
+    let pm32_ip_patch = a.pos() + 4;
+    a.emit(&[0xC7, 0x06, 0x44, 0x00, 0x00, 0x00]); // MOV WORD PTR [0x0044], pm32_ip
+    a.emit(&[0x89, 0x36, 0x46, 0x00]); // MOV [0x0046], SI
+    a.emit(&[0xFF, 0x2E, 0x44, 0x00]); // JMP FAR [0x0044]
+
+    let pm32_entry_ip = (0x0100 + a.pos()) as u16;
+    a.buf[pm32_ip_patch..pm32_ip_patch + 2].copy_from_slice(&pm32_entry_ip.to_le_bytes());
+
+    // === NOW EXECUTING IN 32-BIT PROTECTED MODE (`D = 1`, DPMI 0.9)! ===
     // 5. Execute real 80387 x87 FPU math: FINIT; FLD1; FLD1; FADD ST(0),ST(1); FADD -> 3.0 -> FISTP [0x0048]
     a.emit(&[0xDB, 0xE3]); // FNINIT
     a.emit(&[0xD9, 0xE8]); // FLD1
