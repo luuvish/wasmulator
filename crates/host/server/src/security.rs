@@ -396,7 +396,7 @@ impl JailedDir {
     }
 
     /// Validates lexical safety of a client-supplied relative path and returns clean components.
-    fn validate_rel_components(rel: &str) -> Result<Vec<String>, ServerError> {
+    pub(crate) fn validate_rel_components(rel: &str) -> Result<Vec<String>, ServerError> {
         if rel.is_empty() {
             return Err(ServerError::Security(String::from("empty relative path")));
         }

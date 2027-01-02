@@ -5809,7 +5809,7 @@ impl TuiApp {
             open_x68k_disk_storage(path, true)
         } else if is_pc88 {
             open_pc88_disk_storage(path, true)
-        } else if is_pc98 || is_dos || is_fmtowns {
+        } else if is_pc98 {
             open_media_storage(path)
         } else {
             open_media_storage_for_slot(path, true, true)
@@ -8488,7 +8488,7 @@ pub fn map_crossterm_to_fmtowns_scancode(code: KeyCode) -> Option<(u8, bool)> {
         KeyCode::Left => (0x4F, false),
         KeyCode::Down => (0x50, false),
         KeyCode::Right => (0x51, false),
-        KeyCode::CapsLock => (0x55, false),
+        KeyCode::CapsLock => (0x54, false),
         KeyCode::F(1) => (0x5D, false),
         KeyCode::F(2) => (0x5E, false),
         KeyCode::F(3) => (0x5F, false),
@@ -9078,6 +9078,51 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .unwrap();
         assert!(app.status_message.contains("Cassette rewound: block 0/3"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sys-fmtowns")]
+    #[test]
+    fn fmtowns_tui_capslock_scancode_and_writable_floppy_swap() {
+        use crate::factory::FmTownsCliMachine;
+        use wasmulator_fmtowns::{build_synthetic_floppy_bin, FmTownsMachine};
+
+        // WH-18: FM Towns CapsLock maps to `0x54` (CAPS), never `0x55` (KANA).
+        assert_eq!(
+            map_crossterm_to_fmtowns_scancode(KeyCode::CapsLock),
+            Some((0x54, false))
+        );
+
+        // WH-03d: TUI `swap_or_eject_floppy` opens FM Towns FDD0 writable (`RW`), not write-protected.
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-tui-fmtowns-fdd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fdd_path = tmp.join("fmtowns_rw.fdi");
+        std::fs::write(&fdd_path, build_synthetic_floppy_bin()).unwrap();
+
+        let mut app = TuiApp::new(
+            Box::new(FmTownsCliMachine(FmTownsMachine::new())),
+            String::from("fmtowns.iso"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+
+        app.swap_or_eject_floppy(fmtowns_media_slots::FDD0, fdd_path.to_str().unwrap());
+        assert!(
+            app.status_message.contains("Swapped FDD0 (RW)"),
+            "expected writable swap status, got '{}'",
+            app.status_message
+        );
+        let ft = downcast_fmtowns(&*app.machine).unwrap();
+        assert!(ft.bus().storage.fdc.is_disk_mounted(0));
+        assert!(
+            !ft.bus().storage.fdc.is_write_protected(0),
+            "TUI FM Towns FDD0 swap must mount writable (not write-protected)"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

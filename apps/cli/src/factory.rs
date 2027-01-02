@@ -4933,10 +4933,13 @@ pub fn mount_launch_assets(
                 }
                 continue;
             }
-            if matches!(
-                slot_id,
-                dos_media_slots::FDD_A | dos_media_slots::FDD_B | dos_media_slots::EXEC
-            ) {
+            if matches!(slot_id, dos_media_slots::FDD_A | dos_media_slots::FDD_B) {
+                let storage =
+                    open_media_storage_for_slot(path, true, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == dos_media_slots::EXEC {
                 let storage = open_media_storage(path)?;
                 machine.mount_media(slot_id, storage)?;
                 continue;
@@ -4984,7 +4987,8 @@ pub fn mount_launch_assets(
                 slot_id,
                 fmtowns_media_slots::FDD0 | fmtowns_media_slots::FDD1
             ) {
-                let storage = open_media_storage(path)?;
+                let storage =
+                    open_media_storage_for_slot(path, true, config.writable_file_backing)?;
                 machine.mount_media(slot_id, storage)?;
                 continue;
             }
@@ -5142,12 +5146,24 @@ pub fn mount_launch_assets(
         }
     }
 
-    // 5. On MSX, PC-8801, Sharp X68000/X68030, and PC-98, perform a clean hard reset after all
-    //    firmware, multi-slot media, and CoW/SRAM overlays are mounted so sessions start cleanly.
+    // 5. On MSX, PC-8801, Sharp X68000/X68030, PC-98, DOS, and FM Towns, perform a clean hard
+    //    reset after all firmware, multi-slot media, and CoW/SRAM/CMOS overlays are mounted so
+    //    sessions boot cleanly from the mounted assets. Skip a redundant reset only when DOS
+    //    direct EXEC (slot 4, sorted last) already triggered a post-mount hard reset.
+    let dos_mounted_exec = config.system == SystemId::Dos
+        && media_bindings
+            .iter()
+            .any(|&(s, _)| s == dos_media_slots::EXEC);
     if matches!(
         config.system,
-        SystemId::Msx | SystemId::Pc88 | SystemId::X68k | SystemId::Pc98
-    ) {
+        SystemId::Msx
+            | SystemId::Pc88
+            | SystemId::X68k
+            | SystemId::Pc98
+            | SystemId::Dos
+            | SystemId::FmTowns
+    ) && !dos_mounted_exec
+    {
         machine.reset(ResetKind::Hard);
     }
 
@@ -8290,5 +8306,193 @@ mod tests {
         assert_eq!(store.write_at(0, b"OK").unwrap(), 2);
         assert_eq!(store.len(), 2);
         assert_eq!(store.read_all().unwrap(), b"OK");
+    }
+
+    #[cfg(all(feature = "sys-dos", feature = "sys-fmtowns"))]
+    #[test]
+    fn mount_launch_assets_resets_dos_and_fmtowns_for_byo_bios_hdd_wcov_and_writable_fdds() {
+        use wasmulator_core_api::Machine;
+        use wasmulator_dos::{
+            build_hle_bios_rom as build_dos_bios_rom, build_smoke_vga_mode13h_sb16_com,
+            build_synthetic_smoke_fdd_image as build_dos_fdd,
+            build_synthetic_smoke_hdd_image as build_dos_hdd,
+        };
+        use wasmulator_fmtowns::{
+            build_hle_bios_rom as build_fmtowns_bios_rom, build_synthetic_floppy_bin,
+            build_synthetic_scsi_hdi,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("wasmulator-cli-wh03d-wh07-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let factory = DefaultMachineFactory;
+
+        // 1. WH-07 + WH-03d (DOS): BYO `dos-bios` + writable FDD_A boots directly at F000:FFF0.
+        let dos_bios_path = dir.join("custom_dos_bios.bin");
+        let mut custom_dos_bios = build_dos_bios_rom();
+        // Custom reset vector at F000:FFF0: MOV AX, 0x1337; HLT
+        custom_dos_bios[0xFFF0..0xFFF4].copy_from_slice(&[0xB8, 0x37, 0x13, 0xF4]);
+        fs::write(&dos_bios_path, &custom_dos_bios).unwrap();
+
+        let dos_fdd_path = dir.join("dos_rw.ima");
+        fs::write(&dos_fdd_path, build_dos_fdd()).unwrap();
+
+        let mut dos_bios_cfg = MachineLaunchConfig::new(SystemId::Dos, Some(dos_fdd_path.clone()));
+        dos_bios_cfg.bios_slots = vec![(String::from("dos-bios"), dos_bios_path)];
+        let mut dos_bios_m = factory.create(&dos_bios_cfg).unwrap();
+        mount_launch_assets(&mut *dos_bios_m, &dos_bios_cfg).unwrap();
+        {
+            let dos = downcast_dos(dos_bios_m.as_ref()).unwrap();
+            assert!(!dos.bus().storage.fdc.is_write_protected(0));
+            let regs = dos_bios_m.inspector().unwrap().read_registers(0);
+            let eip = regs.iter().find(|r| r.name == "EIP").unwrap().value;
+            let cs = regs.iter().find(|r| r.name == "CS").unwrap().value;
+            assert_eq!(cs, 0xF000, "BYO dos-bios must reset CS to 0xF000");
+            assert_eq!(eip, 0xFFF0, "BYO dos-bios must reset EIP to 0xFFF0");
+        }
+
+        // 2. WH-07 (DOS): HDD_C + WCOV overlay boots overlaid MBR at 0000:7C00 after post-mount reset.
+        let dos_hdd_path = dir.join("dos_base.vhd");
+        let base_dos_hdd = build_dos_hdd();
+        fs::write(&dos_hdd_path, &base_dos_hdd).unwrap();
+
+        let mut seed_dos = DosMachine::new();
+        seed_dos
+            .mount_media(
+                dos_media_slots::HDD_C,
+                Box::new(MemoryBlockStorage::new_read_only(base_dos_hdd)),
+            )
+            .unwrap();
+        let mut custom_mbr = [0u8; 512];
+        // Distinct marker instructions: MOV AX, 0xBEEF; HLT
+        custom_mbr[0..4].copy_from_slice(&[0xB8, 0xEF, 0xBE, 0xF4]);
+        custom_mbr[510] = 0x55;
+        custom_mbr[511] = 0xAA;
+        seed_dos
+            .bus_mut()
+            .storage
+            .hdd_write_lba(0, 1, &custom_mbr)
+            .unwrap();
+        let dos_wcov = seed_dos.export_cow_overlay(dos_media_slots::HDD_C);
+        assert!(!dos_wcov.is_empty());
+        let dos_wcov_path = cow_sidecar_path(&dos_hdd_path);
+        fs::write(&dos_wcov_path, &dos_wcov).unwrap();
+
+        let dos_hdd_cfg = MachineLaunchConfig::new(SystemId::Dos, Some(dos_hdd_path));
+        let mut dos_hdd_m = factory.create(&dos_hdd_cfg).unwrap();
+        mount_launch_assets(&mut *dos_hdd_m, &dos_hdd_cfg).unwrap();
+        {
+            let regs = dos_hdd_m.inspector().unwrap().read_registers(0);
+            let cs = regs.iter().find(|r| r.name == "CS").unwrap().value;
+            let eip = regs.iter().find(|r| r.name == "EIP").unwrap().value;
+            assert_eq!(
+                (cs, eip),
+                (0x0000, 0x7C00),
+                "DOS HDD+WCOV must boot MBR at 0000:7C00"
+            );
+            let mut mbr_probe = [0u8; 4];
+            dos_hdd_m
+                .inspector()
+                .unwrap()
+                .read_memory(0, 0x7C00, &mut mbr_probe);
+            assert_eq!(
+                mbr_probe,
+                [0xB8, 0xEF, 0xBE, 0xF4],
+                "DOS post-mount reset must load WCOV-overlaid MBR bytes into 0x7C00"
+            );
+        }
+
+        // 3. WH-07 (DOS): Direct EXEC (slot 4) boot is preserved cleanly.
+        let com_path = dir.join("direct_exec.com");
+        fs::write(&com_path, build_smoke_vga_mode13h_sb16_com()).unwrap();
+        let dos_exec_cfg = MachineLaunchConfig::new(SystemId::Dos, Some(com_path));
+        let mut dos_exec_m = factory.create(&dos_exec_cfg).unwrap();
+        mount_launch_assets(&mut *dos_exec_m, &dos_exec_cfg).unwrap();
+        {
+            let regs = dos_exec_m.inspector().unwrap().read_registers(0);
+            let eip = regs.iter().find(|r| r.name == "EIP").unwrap().value;
+            assert_eq!(
+                eip, 0x0100,
+                "DOS direct .com EXEC must preserve CS:0100 entry point"
+            );
+        }
+
+        // 4. WH-07 + WH-03d (FM Towns): BYO `fmtowns-sys` + writable FDD0 resets cleanly to F000:FFF0.
+        let ft_sys_path = dir.join("custom_fmt_sys.rom");
+        fs::write(&ft_sys_path, build_fmtowns_bios_rom()).unwrap();
+        let ft_fdd_path = dir.join("fmtowns_rw.fdi");
+        fs::write(&ft_fdd_path, build_synthetic_floppy_bin()).unwrap();
+
+        let mut ft_bios_cfg =
+            MachineLaunchConfig::new(SystemId::FmTowns, Some(ft_fdd_path.clone()));
+        ft_bios_cfg.bios_slots = vec![(String::from("fmtowns-sys"), ft_sys_path)];
+        let mut ft_bios_m = factory.create(&ft_bios_cfg).unwrap();
+        mount_launch_assets(&mut *ft_bios_m, &ft_bios_cfg).unwrap();
+        {
+            let ft = downcast_fmtowns(ft_bios_m.as_ref()).unwrap();
+            assert!(ft.bus().storage.fdc.is_disk_mounted(0));
+            assert!(
+                !ft.bus().storage.fdc.is_write_protected(0),
+                "CLI FM Towns FDD0 must mount writable (not write-protected)"
+            );
+            let regs = ft_bios_m.inspector().unwrap().read_registers(0);
+            let cs = regs.iter().find(|r| r.name == "CS").unwrap().value;
+            let eip = regs.iter().find(|r| r.name == "EIP").unwrap().value;
+            assert_eq!(cs, 0xF000, "BYO fmtowns-sys must reset CS to 0xF000");
+            assert_eq!(eip, 0xFFF0, "BYO fmtowns-sys must reset EIP to 0xFFF0");
+        }
+
+        // 5. WH-07 (FM Towns): SCSI HDD0 + WCOV overlay boots overlaid IPL4 sector at B000:0004.
+        let ft_hdd_path = dir.join("towns_base.hd0");
+        let base_ft_hdd = build_synthetic_scsi_hdi();
+        fs::write(&ft_hdd_path, &base_ft_hdd).unwrap();
+
+        let mut seed_ft = FmTownsMachine::new();
+        seed_ft
+            .mount_media(
+                fmtowns_media_slots::HDD0,
+                Box::new(MemoryBlockStorage::new_read_only(base_ft_hdd)),
+            )
+            .unwrap();
+        let mut custom_ipl = [0u8; 512];
+        custom_ipl[0..4].copy_from_slice(b"IPL4");
+        custom_ipl[4..8].copy_from_slice(&[0xB8, 0xCA, 0xFE, 0xF4]);
+        seed_ft
+            .bus_mut()
+            .storage
+            .scsi
+            .write_sectors(0, &custom_ipl)
+            .unwrap();
+        let ft_wcov = seed_ft.export_cow_overlay(fmtowns_media_slots::HDD0);
+        assert!(!ft_wcov.is_empty());
+        let ft_wcov_path = cow_sidecar_path(&ft_hdd_path);
+        fs::write(&ft_wcov_path, &ft_wcov).unwrap();
+
+        let ft_hdd_cfg = MachineLaunchConfig::new(SystemId::FmTowns, Some(ft_hdd_path));
+        let mut ft_hdd_m = factory.create(&ft_hdd_cfg).unwrap();
+        mount_launch_assets(&mut *ft_hdd_m, &ft_hdd_cfg).unwrap();
+        {
+            let regs = ft_hdd_m.inspector().unwrap().read_registers(0);
+            let cs = regs.iter().find(|r| r.name == "CS").unwrap().value;
+            let eip = regs.iter().find(|r| r.name == "EIP").unwrap().value;
+            assert_eq!(
+                (cs, eip),
+                (0xB000, 0x0004),
+                "FM Towns HDD0+WCOV with IPL4 must boot at B000:0004"
+            );
+            let mut ipl_probe = [0u8; 8];
+            ft_hdd_m
+                .inspector()
+                .unwrap()
+                .read_memory(0, 0x000B_0000, &mut ipl_probe);
+            assert_eq!(
+                &ipl_probe,
+                &[b'I', b'P', b'L', b'4', 0xB8, 0xCA, 0xFE, 0xF4],
+                "FM Towns post-mount reset must load WCOV-overlaid IPL4 sector into 0xB0000"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

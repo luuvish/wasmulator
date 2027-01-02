@@ -3391,6 +3391,41 @@ fn probe_chd_is_dc(path: &Path) -> bool {
     buf[..n].windows(4).any(|w| w == b"CHGD")
 }
 
+/// Probes an existing `.exe` file's header for PlayStation 1 `PS-X EXE` magic (`"PS-X EXE"` at
+/// offset 0) so PS1 homebrew executables are not misrouted to MS-DOS.
+fn probe_exe_is_psx(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == b"PS-X EXE"
+}
+
+/// Returns `true` if a 2048-byte ISO9660 Primary Volume Descriptor identifies a PSP UMD disc.
+fn pvd_is_psp(pvd: &[u8; 2048]) -> bool {
+    if &pvd[1..6] != b"CD001" {
+        return false;
+    }
+    pvd[8..40]
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"PSP GAME"))
+        || pvd[40..72]
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"PSP_GAME"))
+}
+
+/// Returns `true` if a 2048-byte ISO9660 Primary Volume Descriptor identifies a PS1 optical disc.
+fn pvd_is_psx(pvd: &[u8; 2048]) -> bool {
+    if &pvd[1..6] != b"CD001" || pvd_is_psp(pvd) {
+        return false;
+    }
+    pvd[8..40]
+        .windows(11)
+        .any(|w| w.eq_ignore_ascii_case(b"PLAYSTATION"))
+        || pvd[1024..1032].eq_ignore_ascii_case(b"CD-XA001")
+}
+
 /// Probes an existing `.iso` file's ISO9660 Primary Volume Descriptor (sector 16) to distinguish
 /// PS1 optical discs (`PLAYSTATION` / `CD-XA001`) from PSP UMD ISOs without scanning the file.
 fn probe_iso_is_psx(path: &Path) -> bool {
@@ -3411,23 +3446,29 @@ fn probe_iso_is_psx(path: &Path) -> bool {
     if f.read_exact(&mut pvd).is_err() {
         return false;
     }
-    if &pvd[1..6] != b"CD001" {
+    pvd_is_psx(&pvd)
+}
+
+/// Probes an existing `.iso` file's ISO9660 Primary Volume Descriptor (sector 16) for PSP UMD IDs.
+fn probe_iso_is_psp(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len < 17 * 2048 {
         return false;
     }
-    let sys_id = &pvd[8..40];
-    let has_psp = sys_id
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"PSP GAME"))
-        || pvd[40..72]
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"PSP_GAME"));
-    if has_psp {
+    if f.seek(SeekFrom::Start(16 * 2048)).is_err() {
         return false;
     }
-    sys_id
-        .windows(11)
-        .any(|w| w.eq_ignore_ascii_case(b"PLAYSTATION"))
-        || pvd[1024..1032].eq_ignore_ascii_case(b"CD-XA001")
+    let mut pvd = [0u8; 2048];
+    if f.read_exact(&mut pvd).is_err() {
+        return false;
+    }
+    pvd_is_psp(&pvd)
 }
 
 /// Probes an existing `.iso` or `.bin` file's header for a Sega Mega-CD / Sega CD disc signature
@@ -3485,7 +3526,8 @@ fn probe_cue_is_mcd(path: &Path) -> bool {
 }
 
 /// Probes an existing `.iso` or `.bin` file for a Fujitsu FM Towns bootable disc signature
-/// (`IPL4` in sector 0 or `FM TOWNS` / `FM-TOWNS` / `TOWNS` in ISO9660 PVD at sector 16).
+/// (`IPL4` in sector 0 or `FM TOWNS` / `FM-TOWNS` / System ID `TOWNS` in ISO9660 PVD at sector 16),
+/// yielding immediately if the PVD identifies a PSX or PSP disc.
 fn probe_sector0_is_fmtowns(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -3501,25 +3543,32 @@ fn probe_sector0_is_fmtowns(path: &Path) -> bool {
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
-    for pvd_offset in [16 * 2048u64, 16 * 2352 + 16] {
+    for pvd_offset in [16 * 2048u64, 16 * 2352 + 16, 16 * 2352 + 24] {
         if len < pvd_offset + 2048 {
             continue;
         }
         if f.seek(SeekFrom::Start(pvd_offset)).is_err() {
             continue;
         }
-        let mut pvd = [0u8; 128];
+        let mut pvd = [0u8; 2048];
         if f.read_exact(&mut pvd).is_err() {
             continue;
         }
         if &pvd[1..6] == b"CD001" {
-            let id_block = &pvd[8..72];
-            if id_block
-                .windows(8)
-                .any(|w| w.eq_ignore_ascii_case(b"FM TOWNS") || w.eq_ignore_ascii_case(b"FM-TOWNS"))
-                || id_block
-                    .windows(5)
-                    .any(|w| w.eq_ignore_ascii_case(b"TOWNS"))
+            // Never steal PSX/PSP discs even if their volume label mentions "TOWNS" (e.g. "DOWNTOWN").
+            if pvd_is_psx(&pvd) || pvd_is_psp(&pvd) {
+                return false;
+            }
+            let sys_id = &pvd[8..40];
+            let vol_id = &pvd[40..72];
+            let has_explicit_fm_towns = |slice: &[u8]| {
+                slice.windows(8).any(|w| {
+                    w.eq_ignore_ascii_case(b"FM TOWNS") || w.eq_ignore_ascii_case(b"FM-TOWNS")
+                })
+            };
+            if has_explicit_fm_towns(sys_id)
+                || has_explicit_fm_towns(vol_id)
+                || sys_id.windows(5).any(|w| w.eq_ignore_ascii_case(b"TOWNS"))
             {
                 return true;
             }
@@ -3562,14 +3611,15 @@ fn probe_cue_is_fmtowns(path: &Path) -> bool {
     false
 }
 
-/// Returns `true` when the filename contains an explicit FM Towns hint (`fmtowns` / `towns`)
-/// used to disambiguate shared floppy/HDD extensions (`.fdi`, `.hdi`, `.d88`) from PC-98/PC-88.
+/// Returns `true` when the filename contains an explicit FM Towns hint
+/// (`fmtowns` / `fm_towns` / `fm-towns`) used to disambiguate shared floppy/HDD extensions
+/// (`.fdi`, `.hdi`, `.d88`) from PC-98/PC-88 without stealing unrelated titles like `downtown.fdi`.
 fn filename_hints_fmtowns(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .is_some_and(|name| {
             let lc = name.to_ascii_lowercase();
-            lc.contains("fmtowns") || lc.contains("towns")
+            lc.contains("fmtowns") || lc.contains("fm_towns") || lc.contains("fm-towns")
         })
 }
 
@@ -3635,10 +3685,12 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
             Some(SystemId::Saturn)
         } else if probe_sector0_is_mcd(path) {
             Some(SystemId::Mcd)
-        } else if probe_sector0_is_fmtowns(path) {
-            Some(SystemId::FmTowns)
         } else if probe_iso_is_psx(path) {
             Some(SystemId::Psx)
+        } else if probe_iso_is_psp(path) {
+            Some(SystemId::Psp)
+        } else if probe_sector0_is_fmtowns(path) {
+            Some(SystemId::FmTowns)
         } else {
             Some(SystemId::Psp)
         }
@@ -3726,8 +3778,13 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::Ngp)
     } else if ext.eq_ignore_ascii_case("vb") || ext.eq_ignore_ascii_case("vboy") {
         Some(SystemId::Vb)
+    } else if ext.eq_ignore_ascii_case("exe") {
+        if probe_exe_is_psx(path) {
+            Some(SystemId::Psx)
+        } else {
+            Some(SystemId::Dos)
+        }
     } else if ext.eq_ignore_ascii_case("com")
-        || ext.eq_ignore_ascii_case("exe")
         || ext.eq_ignore_ascii_case("ima")
         || ext.eq_ignore_ascii_case("vhd")
         || ext.eq_ignore_ascii_case("img")
@@ -7204,7 +7261,12 @@ mod tests {
             ("towns.cmos", SystemId::FmTowns),
             ("fmtowns_boot.fdi", SystemId::FmTowns),
             ("fmtowns_hdd.hdi", SystemId::FmTowns),
-            ("towns_disk.d88", SystemId::FmTowns),
+            ("fm_towns_disk.d88", SystemId::FmTowns),
+            ("fm-towns-disk.fdi", SystemId::FmTowns),
+            ("downtown.fdi", SystemId::Pc98),
+            ("downtown.hdi", SystemId::Pc98),
+            ("downtown.d88", SystemId::Pc88),
+            ("towns_disk.d88", SystemId::Pc88),
             ("pc98_boot.fdi", SystemId::Pc98),
             ("pc88_disk.d88", SystemId::Pc88),
         ] {
@@ -7438,5 +7500,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn autodetect_preserves_psx_exe_psx_psp_downtown_discs_and_pc98_downtown_floppies() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator-cli-autodetect-wh09-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. PS-X EXE magic in `.exe` routes to PSX, while MZ `.exe` routes to DOS.
+        let psx_exe = dir.join("psx_demo.exe");
+        let mut psx_bytes = vec![0u8; 2048];
+        psx_bytes[..8].copy_from_slice(b"PS-X EXE");
+        std::fs::write(&psx_exe, &psx_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&psx_exe), Some(SystemId::Psx));
+
+        let dos_exe = dir.join("dos_demo.exe");
+        let mut dos_bytes = vec![0u8; 512];
+        dos_bytes[..2].copy_from_slice(b"MZ");
+        std::fs::write(&dos_exe, &dos_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&dos_exe), Some(SystemId::Dos));
+
+        let write_iso_pvd = |path: &Path, sys_id: &[u8], vol_id: &[u8], cd_xa: bool| {
+            let mut iso = vec![0u8; 17 * 2048];
+            let pvd = &mut iso[16 * 2048..17 * 2048];
+            pvd[0] = 0x01;
+            pvd[1..6].copy_from_slice(b"CD001");
+            pvd[6] = 0x01;
+            pvd[8..8 + sys_id.len()].copy_from_slice(sys_id);
+            pvd[40..40 + vol_id.len()].copy_from_slice(vol_id);
+            if cd_xa {
+                pvd[1024..1032].copy_from_slice(b"CD-XA001");
+            }
+            std::fs::write(path, &iso).unwrap();
+        };
+
+        // 2. PSX ISO with `"DOWNTOWN"` in Volume ID MUST stay PSX (never stolen by FM Towns).
+        let psx_downtown_iso = dir.join("psx_downtown.iso");
+        write_iso_pvd(&psx_downtown_iso, b"PLAYSTATION", b"DOWNTOWN_RACER", true);
+        assert_eq!(
+            infer_system_from_path(&psx_downtown_iso),
+            Some(SystemId::Psx)
+        );
+
+        // 3. PSX `.cue` referencing a `.bin` with `"DOWNTOWN"` in Volume ID MUST stay PSX.
+        let psx_downtown_bin = dir.join("psx_downtown.bin");
+        write_iso_pvd(&psx_downtown_bin, b"PLAYSTATION", b"DOWNTOWN_RACER", true);
+        let psx_downtown_cue = dir.join("psx_downtown.cue");
+        std::fs::write(
+            &psx_downtown_cue,
+            "FILE \"psx_downtown.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        assert_eq!(
+            infer_system_from_path(&psx_downtown_cue),
+            Some(SystemId::Psx)
+        );
+
+        // 4. PSP ISO with `"DOWNTOWN"` in Volume ID MUST stay PSP.
+        let psp_downtown_iso = dir.join("psp_downtown.iso");
+        write_iso_pvd(&psp_downtown_iso, b"PSP GAME", b"DOWNTOWN_PSP", false);
+        assert_eq!(
+            infer_system_from_path(&psp_downtown_iso),
+            Some(SystemId::Psp)
+        );
+
+        // 5. Generic ISO with bare `"DOWNTOWN"` only in Volume ID MUST NOT match FM Towns.
+        let generic_downtown_iso = dir.join("generic_downtown.iso");
+        write_iso_pvd(&generic_downtown_iso, b"ISO_GENERIC", b"DOWNTOWN", false);
+        assert_eq!(
+            infer_system_from_path(&generic_downtown_iso),
+            Some(SystemId::Psp)
+        );
+
+        // 6. Real FM Towns ISO with `"FM TOWNS"` or `"TOWNS"` in System ID `[8..40]` still matches FM Towns.
+        let fmtowns_iso = dir.join("genuine_fmtowns.iso");
+        write_iso_pvd(&fmtowns_iso, b"FM TOWNS", b"DEMO_DISC", false);
+        assert_eq!(
+            infer_system_from_path(&fmtowns_iso),
+            Some(SystemId::FmTowns)
+        );
+        let fmtowns_sys_iso = dir.join("sys_towns.iso");
+        write_iso_pvd(&fmtowns_sys_iso, b"TOWNS_OS", b"BOOT_DISC", false);
+        assert_eq!(
+            infer_system_from_path(&fmtowns_sys_iso),
+            Some(SystemId::FmTowns)
+        );
+
+        // 7. PC-98 / PC-88 `"downtown"` floppies/HDDs MUST NOT be stolen by FM Towns.
+        assert_eq!(
+            infer_system_from_path(Path::new("downtown.fdi")),
+            Some(SystemId::Pc98)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("downtown.hdi")),
+            Some(SystemId::Pc98)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("downtown.d88")),
+            Some(SystemId::Pc88)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("fm_towns_boot.fdi")),
+            Some(SystemId::FmTowns)
+        );
+        assert_eq!(
+            infer_system_from_path(Path::new("fm-towns-boot.hdi")),
+            Some(SystemId::FmTowns)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

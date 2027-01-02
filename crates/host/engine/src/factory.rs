@@ -1772,16 +1772,17 @@ pub fn apply_dos_runtime_config(
         let prev = dos.config();
         let next_profile = parsed_profile.unwrap_or(prev.profile);
         let next_ram = next_profile.clamp_ram_mb(update.ram_mb.unwrap_or(prev.ram_mb));
-        let next_wasm_jit = update.use_wasm_jit.unwrap_or(prev.use_wasm_jit);
+        let next_wasm_jit = if dos.native_jit_enabled() {
+            false
+        } else {
+            update.use_wasm_jit.unwrap_or(prev.use_wasm_jit)
+        };
         let next = DosConfig {
             profile: next_profile,
             ram_mb: next_ram,
             cga_composite: update.cga_composite.unwrap_or(prev.cga_composite),
             use_wasm_jit: next_wasm_jit,
         };
-        if next_wasm_jit {
-            dos.set_native_jit_enabled(false);
-        }
         let clear_rewind = dos.set_config(next);
         return Ok(Some(snapshot_dos_machine(dos, clear_rewind)));
     }
@@ -1860,6 +1861,28 @@ pub fn dos_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
         return Some(dos.cow_stats_json());
     }
     let _ = machine;
+    None
+}
+
+/// Returns whether floppy drive `drive` (`0` or `1`) is currently write-protected on a live
+/// [`DosMachine`] or [`FmTownsMachine`], or `None` for other systems / unmounted drives.
+#[must_use]
+pub fn fdd_is_write_protected(machine: &dyn NativeMachine, drive: usize) -> Option<bool> {
+    #[cfg(feature = "sys-dos")]
+    if let Some(dos) = machine.as_any().downcast_ref::<DosMachine>() {
+        if drive < 2 && dos.bus().storage.fdc.is_disk_mounted(drive) {
+            return Some(dos.bus().storage.fdc.is_write_protected(drive));
+        }
+        return None;
+    }
+    #[cfg(feature = "sys-fmtowns")]
+    if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
+        if drive < 2 && ft.bus().storage.fdc.is_disk_mounted(drive) {
+            return Some(ft.bus().storage.fdc.is_write_protected(drive));
+        }
+        return None;
+    }
+    let _ = (machine, drive);
     None
 }
 
@@ -1974,17 +1997,21 @@ pub fn apply_fmtowns_runtime_config(
         let prev = ft.config();
         let next_profile = parsed_profile.unwrap_or(prev.profile);
         let next_ram = next_profile.clamp_ram_mb(update.ram_mb.unwrap_or(prev.ram_mb));
-        let next_wasm_jit = update.use_wasm_jit.unwrap_or(prev.use_wasm_jit);
+        #[cfg(feature = "native-jit")]
+        let native_jit_active = ft.native_jit_enabled();
+        #[cfg(not(feature = "native-jit"))]
+        let native_jit_active = false;
+        let next_wasm_jit = if native_jit_active {
+            false
+        } else {
+            update.use_wasm_jit.unwrap_or(prev.use_wasm_jit)
+        };
         let next = FmTownsConfig {
             profile: next_profile,
             ram_mb: next_ram,
             scanline_mode: parsed_scanlines.unwrap_or(prev.scanline_mode),
             use_wasm_jit: next_wasm_jit,
         };
-        #[cfg(feature = "native-jit")]
-        if next_wasm_jit {
-            ft.set_native_jit_enabled(false);
-        }
         let clear_rewind = ft.set_config(next);
         return Ok(Some(snapshot_fmtowns_machine(ft, clear_rewind)));
     }
@@ -3429,7 +3456,12 @@ pub fn create_native_machine_with_jit(
                         .dos_ram_mb
                         .unwrap_or_else(|| profile.default_ram_mb()),
                 );
-                let use_wasm_jit = params.dos_wasm_jit.or(params.use_wasm_jit).unwrap_or(false);
+                let enable_native_jit = prefer_cranelift && native_jit_supported();
+                let use_wasm_jit = if enable_native_jit {
+                    false
+                } else {
+                    params.dos_wasm_jit.or(params.use_wasm_jit).unwrap_or(false)
+                };
                 let cfg = DosConfig {
                     profile,
                     ram_mb,
@@ -3439,7 +3471,7 @@ pub fn create_native_machine_with_jit(
                 #[allow(unused_mut)]
                 let mut machine = DosMachine::with_config(cfg);
                 #[cfg(feature = "native-jit")]
-                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                if enable_native_jit {
                     machine.set_native_jit_enabled(true);
                 }
                 Ok(Box::new(machine))
@@ -3468,10 +3500,15 @@ pub fn create_native_machine_with_jit(
                     .as_deref()
                     .map(FmTownsScanlineMode::from_slug)
                     .unwrap_or(FmTownsScanlineMode::Off);
-                let use_wasm_jit = params
-                    .fmtowns_wasm_jit
-                    .or(params.use_wasm_jit)
-                    .unwrap_or(false);
+                let enable_native_jit = prefer_cranelift && native_jit_supported();
+                let use_wasm_jit = if enable_native_jit {
+                    false
+                } else {
+                    params
+                        .fmtowns_wasm_jit
+                        .or(params.use_wasm_jit)
+                        .unwrap_or(false)
+                };
                 let cfg = FmTownsConfig {
                     profile,
                     ram_mb,
@@ -3481,7 +3518,7 @@ pub fn create_native_machine_with_jit(
                 #[allow(unused_mut)]
                 let mut machine = FmTownsMachine::with_config(cfg);
                 #[cfg(feature = "native-jit")]
-                if prefer_cranelift && native_jit_supported() && !use_wasm_jit {
+                if enable_native_jit {
                     machine.set_native_jit_enabled(true);
                 }
                 Ok(Box::new(machine))
@@ -3754,6 +3791,124 @@ where
     }
 
     let _ = (machine, system, cue_text, &mut open_track);
+    Ok(false)
+}
+
+/// Companion track opener closure used by [`M3uDiscSource::CueSheet`].
+pub type CueTrackOpener<'a> = Box<dyn FnMut(&str) -> Result<Box<dyn BlockStorage>, String> + 'a>;
+
+/// Resolved backing source for a single entry inside a multi-disc `.m3u` playlist.
+pub enum M3uDiscSource<'a> {
+    /// Single-file optical image (`.iso`, `.bin`, `.chd`) opened via [`BlockStorage`].
+    SingleFile(Box<dyn BlockStorage>),
+    /// Multi-track `.cue` sheet with its UTF-8 text and a jailed companion track opener.
+    CueSheet {
+        cue_text: String,
+        open_track: CueTrackOpener<'a>,
+    },
+}
+
+/// Mounts a multi-disc `.m3u` playlist into a Mega-CD, PSX, or Saturn [`NativeMachine`],
+/// resolving every playlist entry through `open_entry`.
+///
+/// Returns `Ok(true)` if handled as an `.m3u` playlist for `system`, or `Ok(false)` if
+/// `system` does not support `.m3u` multi-disc mounting.
+pub fn mount_m3u_playlist<'a, F, E>(
+    machine: &mut dyn NativeMachine,
+    system: SystemId,
+    m3u_text: &str,
+    mut open_entry: F,
+) -> Result<bool, NativeEngineError>
+where
+    F: FnMut(&str) -> Result<M3uDiscSource<'a>, E>,
+    E: std::fmt::Display,
+{
+    #[cfg(any(feature = "sys-mcd", feature = "sys-psx", feature = "sys-saturn"))]
+    if matches!(system, SystemId::Mcd | SystemId::Psx | SystemId::Saturn) {
+        let playlist = wasmulator_cdrom_drive::parse_m3u(m3u_text);
+        if playlist.entries.is_empty() {
+            return Err(NativeEngineError::Media(String::from(
+                "empty .m3u playlist",
+            )));
+        }
+
+        let mut discs: Vec<Box<dyn wasmulator_cdrom_drive::CdImage>> =
+            Vec::with_capacity(playlist.entries.len());
+        for entry in &playlist.entries {
+            let source = open_entry(entry).map_err(|e| {
+                NativeEngineError::Media(format!("failed to open .m3u entry '{entry}': {e}"))
+            })?;
+            let disc: Box<dyn wasmulator_cdrom_drive::CdImage> = match source {
+                M3uDiscSource::SingleFile(storage) => {
+                    let opened =
+                        wasmulator_cdrom_drive::OpenedDisc::open_auto(storage).map_err(|e| {
+                            NativeEngineError::Media(format!(
+                                "failed to open .m3u disc '{entry}': {e}"
+                            ))
+                        })?;
+                    Box::new(opened)
+                }
+                M3uDiscSource::CueSheet {
+                    cue_text,
+                    mut open_track,
+                } => {
+                    let sheet = wasmulator_cdrom_drive::parse_cue(&cue_text).map_err(|e| {
+                        NativeEngineError::Media(format!(
+                            "invalid .cue sheet '{entry}' in .m3u: {e}"
+                        ))
+                    })?;
+                    let files = open_cue_track_files(&sheet, &mut *open_track)?;
+                    let opened = wasmulator_cdrom_drive::OpenedDisc::open_cue(&cue_text, files)
+                        .map_err(|e| {
+                            NativeEngineError::Media(format!(
+                                "failed to open .cue '{entry}' in .m3u: {e}"
+                            ))
+                        })?;
+                    Box::new(opened)
+                }
+            };
+            discs.push(disc);
+        }
+
+        match system {
+            #[cfg(feature = "sys-mcd")]
+            SystemId::Mcd => {
+                if let Some(mcd) = machine.as_any_mut().downcast_mut::<McdMachine>() {
+                    mcd.mount_multi_disc(discs)?;
+                    return Ok(true);
+                }
+            }
+            #[cfg(feature = "sys-psx")]
+            SystemId::Psx => {
+                if let Some(psx) = machine.as_any_mut().downcast_mut::<PsxMachine>() {
+                    let mut iter = discs.into_iter();
+                    if let Some(first) = iter.next() {
+                        psx.mount_opened_disc(first)?;
+                        for extra in iter {
+                            psx.bus_mut().cdrom.tray.add_disc(extra);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            #[cfg(feature = "sys-saturn")]
+            SystemId::Saturn => {
+                if let Some(saturn) = machine.as_any_mut().downcast_mut::<SaturnMachine>() {
+                    let mut iter = discs.into_iter();
+                    if let Some(first) = iter.next() {
+                        saturn.mount_disc_image(first, false)?;
+                        for extra in iter {
+                            saturn.bus_mut().cdblock.tray.add_disc(extra);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let _ = (machine, system, m3u_text, &mut open_entry);
     Ok(false)
 }
 

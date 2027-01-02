@@ -3047,11 +3047,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else if is_pc98 {
         " [Space]PC98-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
     } else if is_dos && app.keyboard_capture {
-        " [F6/Ctrl+K]Exit KB-Cap [Ctrl]CTRL [Alt]ALT [Pause]Break [F12]CGA-Comp [Ctrl+C]Quit"
+        " [F6/Ctrl+K]Exit KB-Cap [Ctrl]CTRL [Alt]ALT [Pause]Break [Ctrl+C]Quit"
     } else if is_dos {
         " [Space]DOS-Space [p/F2]Pause [F6]KB-Cap [F8/S+F8]FDD-A/B [F12]CGA-Comp [F5/F9]State [?]Help [q]Quit"
     } else if is_fmtowns && app.keyboard_capture {
-        " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]ALT [F12]Scan [Ctrl+C]Quit"
+        " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]ALT [Ctrl+C]Quit"
     } else if is_fmtowns {
         " [Space]Towns-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
     } else if is_pc88 && app.keyboard_capture {
@@ -3642,6 +3642,50 @@ mod tests {
             assert!(render_screen(&dc_app).contains("[MMU/TLB]"));
             dc_app.cycle_dc_reg_bank();
             assert!(render_screen(&dc_app).contains("CPU: ARM7DI (AICA) [ARM7DI]"));
+        }
+
+        #[cfg(feature = "sys-dos")]
+        {
+            let mut dos_app = TuiApp::new(
+                Box::new(crate::factory::DosCliMachine(
+                    wasmulator_dos::DosMachine::new(),
+                )),
+                String::from("dos.com"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            let normal = render_screen(&dos_app);
+            assert!(normal.contains("[F12]CGA-Comp"));
+            dos_app.keyboard_capture = true;
+            let capture = render_screen(&dos_app);
+            assert!(
+                !capture.contains("[F12]CGA-Comp"),
+                "DOS keyboard capture footer hint must omit [F12]CGA-Comp"
+            );
+        }
+
+        #[cfg(feature = "sys-fmtowns")]
+        {
+            let mut ft_app = TuiApp::new(
+                Box::new(crate::factory::FmTownsCliMachine(
+                    wasmulator_fmtowns::FmTownsMachine::new(),
+                )),
+                String::from("fmtowns.iso"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            let normal = render_screen(&ft_app);
+            assert!(normal.contains("[F12]Scan"));
+            ft_app.keyboard_capture = true;
+            let capture = render_screen(&ft_app);
+            assert!(
+                !capture.contains("[F12]Scan"),
+                "FM Towns keyboard capture footer hint must omit [F12]Scan"
+            );
         }
     }
 }

@@ -30,12 +30,13 @@ use wasmulator_native_engine::{
     inspect_neogeo_runtime_config, inspect_ngp_runtime_config, inspect_saturn_runtime_config,
     inspect_sega32x_runtime_config, inspect_vb_runtime_config, inspect_ws_runtime_config,
     load_staged_cue_manifest, machine_inspector, mount_cue_disc, mount_gdi_disc,
-    mount_synthetic_smoke, native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path,
-    stage_cue_track, CpsRuntimeConfigUpdate, DcRuntimeConfigUpdate, DosRuntimeConfigUpdate,
-    FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, McdRuntimeConfigUpdate,
-    N64RuntimeConfigUpdate, NativeMachine, NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate,
-    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate,
-    WsRuntimeConfigUpdate, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+    mount_m3u_playlist, mount_synthetic_smoke, native_jit_supported, resolve_jit_backend,
+    resolve_media_slot_for_path, stage_cue_track, CpsRuntimeConfigUpdate, DcRuntimeConfigUpdate,
+    DosRuntimeConfigUpdate, FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams,
+    M3uDiscSource, McdRuntimeConfigUpdate, N64RuntimeConfigUpdate, NativeMachine,
+    NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate, SaturnRuntimeConfigUpdate,
+    Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate, WsRuntimeConfigUpdate,
+    DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 use wasmulator_renderer_wgpu::{BuiltInPostShader, GpuBackendKind, HostWgpuRenderer};
 use wasmulator_runtime::{
@@ -703,7 +704,13 @@ impl ServerSession {
                 if target.is_file() {
                     let bytes = std::fs::read(&target)?;
                     if !bytes.is_empty() {
-                        let _ = import_dos_cow_overlay(machine.as_mut(), 2, &bytes)?;
+                        if let Err(err) = import_dos_cow_overlay(machine.as_mut(), 2, &bytes) {
+                            eprintln!(
+                                "warning: ignoring corrupt/mismatched DOS WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                                target.display()
+                            );
+                            let _ = import_dos_cow_overlay(machine.as_mut(), 2, &[]);
+                        }
                     }
                 }
                 self.dos_cow_save_path = Some(target);
@@ -717,7 +724,13 @@ impl ServerSession {
                 if target.is_file() {
                     let bytes = std::fs::read(&target)?;
                     if !bytes.is_empty() {
-                        let _ = import_fmtowns_cow_overlay(machine.as_mut(), 3, &bytes)?;
+                        if let Err(err) = import_fmtowns_cow_overlay(machine.as_mut(), 3, &bytes) {
+                            eprintln!(
+                                "warning: ignoring corrupt/mismatched FM Towns WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                                target.display()
+                            );
+                            let _ = import_fmtowns_cow_overlay(machine.as_mut(), 3, &[]);
+                        }
                     }
                 }
                 self.fmtowns_cow_save_path = Some(target);
@@ -801,6 +814,59 @@ impl ServerSession {
                     .open_jailed_cue_track(&canonical, track_filename)
             })? {
                 return Ok(());
+            }
+        }
+
+        if ext == "m3u" {
+            let m3u_text = std::fs::read_to_string(&canonical)?;
+            let mut security_err: Option<ServerError> = None;
+            let mount_res = mount_m3u_playlist(machine, system, &m3u_text, |entry_rel| {
+                let entry_canonical = match self
+                    .media_manager
+                    .resolve_jailed_playlist_entry(&canonical, entry_rel)
+                {
+                    Ok(p) => p,
+                    Err(err @ ServerError::Security(_)) => {
+                        let msg = err.to_string();
+                        security_err = Some(err);
+                        return Err(msg);
+                    }
+                    Err(err) => return Err(err.to_string()),
+                };
+                let entry_ext = entry_canonical
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if entry_ext == "cue" {
+                    let cue_text = std::fs::read_to_string(&entry_canonical)
+                        .map_err(|e| format!("failed to read '{entry_rel}': {e}"))?;
+                    let media_mgr = &self.media_manager;
+                    Ok(M3uDiscSource::CueSheet {
+                        cue_text,
+                        open_track: Box::new(move |track_filename| {
+                            media_mgr
+                                .open_jailed_cue_track(&entry_canonical, track_filename)
+                                .map_err(|e| e.to_string())
+                        }),
+                    })
+                } else {
+                    let entry_storage = self
+                        .media_manager
+                        .open_jailed_canonical_rom(&entry_canonical)
+                        .map_err(|e| e.to_string())?;
+                    Ok(M3uDiscSource::SingleFile(entry_storage))
+                }
+            });
+            match mount_res {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(err) => {
+                    if let Some(sec) = security_err {
+                        return Err(sec);
+                    }
+                    return Err(ServerError::Engine(err));
+                }
             }
         }
 
@@ -1820,19 +1886,24 @@ impl ServerSession {
                     }
                 })
                 .and_then(|v| v.as_bool()),
-            use_wasm_jit: params
-                .get("dosWasmJit")
-                .or_else(|| params.get("dos_wasm_jit"))
-                .or_else(|| {
-                    if self.active_system == Some(SystemId::Dos) {
-                        params
-                            .get("useWasmJit")
-                            .or_else(|| params.get("use_wasm_jit"))
-                    } else {
-                        None
-                    }
-                })
-                .and_then(|v| v.as_bool()),
+            // Browser-only `useWasmJit` must never disable Cranelift native JIT on Local Native Server.
+            use_wasm_jit: if self.jit_backend == JitBackendKind::Cranelift {
+                None
+            } else {
+                params
+                    .get("dosWasmJit")
+                    .or_else(|| params.get("dos_wasm_jit"))
+                    .or_else(|| {
+                        if self.active_system == Some(SystemId::Dos) {
+                            params
+                                .get("useWasmJit")
+                                .or_else(|| params.get("use_wasm_jit"))
+                        } else {
+                            None
+                        }
+                    })
+                    .and_then(|v| v.as_bool())
+            },
         };
 
         // Parse Fujitsu FM Towns runtime config RPC fields (locked #12 keys:
@@ -1878,19 +1949,24 @@ impl ServerSession {
                 })
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            use_wasm_jit: params
-                .get("fmtownsWasmJit")
-                .or_else(|| params.get("fmtowns_wasm_jit"))
-                .or_else(|| {
-                    if self.active_system == Some(SystemId::FmTowns) {
-                        params
-                            .get("useWasmJit")
-                            .or_else(|| params.get("use_wasm_jit"))
-                    } else {
-                        None
-                    }
-                })
-                .and_then(|v| v.as_bool()),
+            // Browser-only `useWasmJit` must never disable Cranelift native JIT on Local Native Server.
+            use_wasm_jit: if self.jit_backend == JitBackendKind::Cranelift {
+                None
+            } else {
+                params
+                    .get("fmtownsWasmJit")
+                    .or_else(|| params.get("fmtowns_wasm_jit"))
+                    .or_else(|| {
+                        if self.active_system == Some(SystemId::FmTowns) {
+                            params
+                                .get("useWasmJit")
+                                .or_else(|| params.get("use_wasm_jit"))
+                        } else {
+                            None
+                        }
+                    })
+                    .and_then(|v| v.as_bool())
+            },
         };
 
         // Parse Sega Mega-CD runtime config RPC fields (locked #12 keys:
@@ -3146,10 +3222,19 @@ impl ServerSession {
                 if !switched_system && is_primary_slot {
                     self.flush_persistent();
                 }
-                self.machine
-                    .as_mut()
-                    .expect("machine verified loaded")
-                    .mount_media(slot_id, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+                let machine = self.machine.as_mut().expect("machine verified loaded");
+                let slot_writable = machine
+                    .descriptor()
+                    .media_slots
+                    .iter()
+                    .find(|s| s.slot_id == slot_id)
+                    .is_some_and(|s| s.writable);
+                let storage = if slot_writable {
+                    MemoryBlockStorage::new_writable(bytes)
+                } else {
+                    MemoryBlockStorage::new_read_only(bytes)
+                };
+                machine.mount_media(slot_id, Box::new(storage))?;
                 if !switched_system && is_primary_slot {
                     self.rewind.clear();
                 }
@@ -3212,16 +3297,21 @@ impl ServerSession {
         &mut self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, ServerError> {
-        let machine = self
-            .machine
-            .as_mut()
-            .ok_or_else(|| ServerError::Session(String::from("no system loaded")))?;
+        if self.machine.is_none() {
+            return Err(ServerError::Session(String::from("no system loaded")));
+        }
         let slot_id = params
             .get("slotId")
             .or_else(|| params.get("slot_id"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u8;
-        machine.eject_media(slot_id)?;
+        self.flush_persistent();
+        self.machine
+            .as_mut()
+            .expect("machine verified loaded")
+            .eject_media(slot_id)?;
+        self.rewind.clear();
+        self.encoder.reset_all_displays();
         self.cached_3d_frame = None;
         Ok(serde_json::json!({
             "ejected": true,
@@ -6260,5 +6350,527 @@ mod tests {
 
         session.flush_persistent();
         let _ = std::fs::remove_dir_all(&saves_dir);
+    }
+
+    #[cfg(all(feature = "sys-dos", feature = "sys-fmtowns"))]
+    #[test]
+    fn mount_drag_media_inline_opens_writable_fdd_slots_without_write_protect() {
+        use wasmulator_native_engine::fdd_is_write_protected;
+
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+
+        // 1. FM Towns FDD0 (slot 1): 1.23 MiB 2HD image (`77*2*8*1024`) must mount writable.
+        let (ft_load, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "fmtowns", "syntheticSmoke": true }),
+        ));
+        assert!(ft_load.ok, "FM Towns load failed: {:?}", ft_load.error);
+
+        let mut ft_fdd = vec![0u8; 77 * 2 * 8 * 1024];
+        ft_fdd[0..4].copy_from_slice(b"IPL4");
+        ft_fdd[0x0B..0x0D].copy_from_slice(&1024u16.to_le_bytes());
+        ft_fdd[0x0D] = 1;
+        ft_fdd[0x0E..0x10].copy_from_slice(&1u16.to_le_bytes());
+        ft_fdd[0x10] = 2;
+        ft_fdd[0x11..0x13].copy_from_slice(&192u16.to_le_bytes());
+        ft_fdd[0x13..0x15].copy_from_slice(&1232u16.to_le_bytes());
+        ft_fdd[0x15] = 0xFE;
+        ft_fdd[0x16..0x18].copy_from_slice(&2u16.to_le_bytes());
+        ft_fdd[0x18..0x1A].copy_from_slice(&8u16.to_le_bytes());
+        ft_fdd[0x1A..0x1C].copy_from_slice(&2u16.to_le_bytes());
+        ft_fdd[510] = 0x55;
+        ft_fdd[511] = 0xAA;
+
+        let (ft_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "slotId": 1,
+                "fileName": "fmtowns_boot.fdi",
+                "dataBase64": BASE64_STD.encode(&ft_fdd),
+            }),
+        ));
+        assert!(
+            ft_mount.ok,
+            "FM Towns inline FDD0 mount failed: {:?}",
+            ft_mount.error
+        );
+        assert_eq!(
+            fdd_is_write_protected(session.machine.as_ref().unwrap().as_ref(), 0),
+            Some(false),
+            "FM Towns FDD0 mounted via inline drag must be writable (not write-protected)"
+        );
+
+        // 2. DOS FDD_A (slot 0): 1.44 MiB 3.5" image (`80*2*18*512`) must mount writable.
+        let (dos_load, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "dos", "syntheticSmoke": true }),
+        ));
+        assert!(dos_load.ok, "DOS load failed: {:?}", dos_load.error);
+
+        let mut dos_fdd = vec![0u8; 80 * 2 * 18 * 512];
+        dos_fdd[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        dos_fdd[0x0D] = 1;
+        dos_fdd[0x0E..0x10].copy_from_slice(&1u16.to_le_bytes());
+        dos_fdd[0x10] = 2;
+        dos_fdd[0x11..0x13].copy_from_slice(&224u16.to_le_bytes());
+        dos_fdd[0x13..0x15].copy_from_slice(&2880u16.to_le_bytes());
+        dos_fdd[0x15] = 0xF0;
+        dos_fdd[0x16..0x18].copy_from_slice(&9u16.to_le_bytes());
+        dos_fdd[0x18..0x1A].copy_from_slice(&18u16.to_le_bytes());
+        dos_fdd[0x1A..0x1C].copy_from_slice(&2u16.to_le_bytes());
+        dos_fdd[510] = 0x55;
+        dos_fdd[511] = 0xAA;
+
+        let (dos_mount, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "dos_boot.ima",
+                "dataBase64": BASE64_STD.encode(&dos_fdd),
+            }),
+        ));
+        assert!(
+            dos_mount.ok,
+            "DOS inline FDD_A mount failed: {:?}",
+            dos_mount.error
+        );
+        assert_eq!(
+            fdd_is_write_protected(session.machine.as_ref().unwrap().as_ref(), 0),
+            Some(false),
+            "DOS FDD_A mounted via inline drag must be writable (not write-protected)"
+        );
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn eject_media_flushes_persistent_clears_rewind_and_resets_video_encoder() {
+        let saves_dir = std::env::temp_dir().join(format!(
+            "wasmulator_session_eject_discipline_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&saves_dir);
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let media_manager = ServerMediaManager::from_paths(None, Some(&saves_dir), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        let bram_path = saves_dir.join("eject-bram.brm");
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "mcd",
+                "syntheticSmoke": true,
+                "savePath": "eject-bram.brm",
+            }),
+        ));
+        assert!(load_resp.ok, "MCD load failed: {:?}", load_resp.error);
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({ "rewindStride": 1 }),
+        ));
+        assert!(cfg_resp.ok);
+
+        for seq in 1..=6u32 {
+            session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_688,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+        }
+        assert!(
+            !bram_path.exists(),
+            "deferred Mega-CD BRAM file should remain unflushed until eject_media flushes persistent storage"
+        );
+        let (rw_before, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert!(
+            rw_before.result.unwrap()["framesRewindable"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "rewind buffer must hold snapshots before eject_media"
+        );
+
+        let (eject_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 0 }),
+        ));
+        assert!(eject_resp.ok, "eject_media failed: {:?}", eject_resp.error);
+        assert!(
+            bram_path.is_file(),
+            "op_eject_media must flush persistent storage before ejecting media"
+        );
+        assert_eq!(std::fs::read(&bram_path).unwrap().len(), 8192);
+
+        let (rw_after, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::RewindOp,
+            serde_json::json!({ "action": "stats" }),
+        ));
+        assert_eq!(
+            rw_after.result.unwrap()["framesRewindable"],
+            0,
+            "op_eject_media must clear rewind buffer so zero stale frames remain"
+        );
+
+        let msgs_after = session
+            .step_input_packet(InputPacket {
+                input_seq: 7,
+                client_ts_us: 7 * 16_688,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let first_video = msgs_after
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("expected video frame after eject_media");
+        assert!(
+            first_video.is_keyframe,
+            "op_eject_media must reset video encoder so next frame emits a keyframe"
+        );
+
+        let _ = std::fs::remove_dir_all(&saves_dir);
+    }
+
+    #[cfg(feature = "sys-mcd")]
+    #[test]
+    fn jailed_mcd_m3u_playlist_mounts_multi_disc_and_rejects_escapes() {
+        let root =
+            std::env::temp_dir().join(format!("wasmulator_session_mcd_m3u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let roms_dir = root.join("roms");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&roms_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let build_min_mcd_iso = |region: &[u8; 16]| -> Vec<u8> {
+            let mut iso = vec![0u8; 16 * 2048];
+            iso[0x00..0x10].copy_from_slice(b"SEGADISCSYSTEM  ");
+            iso[0x10..0x20].copy_from_slice(b"WASMULATOR_M3U  ");
+            iso[0x30..0x34].copy_from_slice(&0x0000_0800u32.to_be_bytes());
+            iso[0x34..0x38].copy_from_slice(&0x0000_0020u32.to_be_bytes());
+            iso[0x40..0x44].copy_from_slice(&0x0000_1000u32.to_be_bytes());
+            iso[0x44..0x48].copy_from_slice(&0x0000_0020u32.to_be_bytes());
+            iso[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+            iso[0x1F0..0x200].copy_from_slice(region);
+            // Minimal 68k idle loops at LBA 1 (IP) and LBA 2 (SP): NOP; BRA.S -4
+            iso[0x0800..0x0804].copy_from_slice(&[0x4E, 0x71, 0x60, 0xFC]);
+            iso[0x1000..0x1004].copy_from_slice(&[0x4E, 0x71, 0x60, 0xFC]);
+            iso
+        };
+
+        let disc1 = build_min_mcd_iso(b"U               ");
+        let disc2 = build_min_mcd_iso(b"E               ");
+        std::fs::write(roms_dir.join("disc1.bin"), &disc1).unwrap();
+        std::fs::write(
+            roms_dir.join("disc1.cue"),
+            "FILE \"disc1.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        std::fs::write(roms_dir.join("disc2.iso"), &disc2).unwrap();
+        std::fs::write(
+            roms_dir.join("game.m3u"),
+            "# Mega-CD 2-disc playlist\ndisc1.cue\ndisc2.iso\n",
+        )
+        .unwrap();
+        std::fs::write(outside_dir.join("secret.iso"), &disc1).unwrap();
+        std::fs::write(
+            roms_dir.join("escape_dotdot.m3u"),
+            "../outside/secret.iso\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside_dir.join("secret.iso"),
+                roms_dir.join("escape_link.iso"),
+            )
+            .unwrap();
+            std::fs::write(roms_dir.join("escape_symlink.m3u"), "escape_link.iso\n").unwrap();
+        }
+
+        let media_manager = ServerMediaManager::from_paths(Some(&roms_dir), None, None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        let (ok_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "mcd", "path": "game.m3u" }),
+        ));
+        assert!(
+            ok_resp.ok,
+            "jailed MCD .m3u boot failed: {:?}",
+            ok_resp.error
+        );
+        let msgs = session
+            .step_input_packet(InputPacket {
+                input_seq: 1,
+                client_ts_us: 16_688,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+
+        // Parent traversal (`../`) inside .m3u MUST be rejected!
+        let (bad_dotdot, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "mcd", "path": "escape_dotdot.m3u" }),
+        ));
+        assert!(!bad_dotdot.ok, "../ escape in .m3u must be rejected");
+        assert!(
+            bad_dotdot
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("security"),
+            "expected security error for ../ in .m3u, got {:?}",
+            bad_dotdot.error
+        );
+
+        // Symlink escape inside .m3u MUST be rejected!
+        #[cfg(unix)]
+        {
+            let (bad_sym, _) = session.handle_control_req(&ControlReqPayload::new(
+                3,
+                ControlOp::LoadSystem,
+                serde_json::json!({ "system": "mcd", "path": "escape_symlink.m3u" }),
+            ));
+            assert!(!bad_sym.ok, "symlink escape in .m3u must be rejected");
+            assert!(
+                bad_sym
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("security"),
+                "expected security error for symlink escape in .m3u, got {:?}",
+                bad_sym.error
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(feature = "sys-dos", feature = "sys-fmtowns"))]
+    #[test]
+    fn load_system_recovers_gracefully_from_corrupt_wcov_overlay() {
+        let root = std::env::temp_dir().join(format!(
+            "wasmulator_session_corrupt_wcov_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let roms_dir = root.join("roms");
+        let saves_dir = root.join("saves");
+        std::fs::create_dir_all(&roms_dir).unwrap();
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        // Build minimal valid DOS HDD (`.vhd` raw 512*64) & FM Towns SCSI HDD (`.hd0` 4096 + 256K).
+        let mut dos_hdd = vec![0u8; 64 * 512];
+        dos_hdd[510] = 0x55;
+        dos_hdd[511] = 0xAA;
+        std::fs::write(roms_dir.join("drivec.vhd"), &dos_hdd).unwrap();
+
+        let mut ft_hdd = vec![0u8; 4096 + 256 * 1024];
+        ft_hdd[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        ft_hdd[12..16].copy_from_slice(&(256 * 1024u32).to_le_bytes());
+        ft_hdd[16..20].copy_from_slice(&512u32.to_le_bytes());
+        ft_hdd[20..24].copy_from_slice(&32u32.to_le_bytes());
+        ft_hdd[24..28].copy_from_slice(&4u32.to_le_bytes());
+        ft_hdd[28..32].copy_from_slice(&4u32.to_le_bytes());
+        ft_hdd[4096 + 510] = 0x55;
+        ft_hdd[4096 + 511] = 0xAA;
+        std::fs::write(roms_dir.join("towns.hd0"), &ft_hdd).unwrap();
+
+        // Seed deliberately corrupt `.wcov` files in `--saves-dir`.
+        std::fs::write(
+            saves_dir.join("dos_corrupt.wcov"),
+            b"NOT_A_VALID_WCOV_HEADER_12345",
+        )
+        .unwrap();
+        std::fs::write(
+            saves_dir.join("ft_corrupt.wcov"),
+            b"WCOV\xFF\xFF\xFF\xFFbad-crc-and-truncated",
+        )
+        .unwrap();
+
+        let media_manager =
+            ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        // 1. DOS must recover cleanly from corrupt `.wcov` without aborting `load_system`.
+        let (dos_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "dos",
+                "path": "drivec.vhd",
+                "savePath": "dos_corrupt.wcov",
+            }),
+        ));
+        assert!(
+            dos_resp.ok,
+            "DOS load_system must recover from corrupt .wcov: {:?}",
+            dos_resp.error
+        );
+        let dos_stats = wasmulator_native_engine::dos_cow_stats_json(
+            session.machine.as_ref().unwrap().as_ref(),
+        )
+        .unwrap();
+        assert!(dos_stats.contains("\"mounted\":true"));
+        assert!(dos_stats.contains("\"dirtyBlocks\":0"));
+
+        // 2. FM Towns must recover cleanly from corrupt `.wcov` without aborting `load_system`.
+        let (ft_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "fmtowns",
+                "path": "towns.hd0",
+                "savePath": "ft_corrupt.wcov",
+            }),
+        ));
+        assert!(
+            ft_resp.ok,
+            "FM Towns load_system must recover from corrupt .wcov: {:?}",
+            ft_resp.error
+        );
+        let ft_stats = wasmulator_native_engine::fmtowns_cow_stats_json(
+            session.machine.as_ref().unwrap().as_ref(),
+        )
+        .unwrap();
+        assert!(ft_stats.contains("\"mounted\":true"));
+        assert!(ft_stats.contains("\"dirtyBlocks\":0"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(feature = "sys-dos", feature = "sys-fmtowns"))]
+    #[test]
+    fn set_config_browser_use_wasm_jit_does_not_disable_cranelift_native_jit() {
+        let expected_native_jit = cfg!(feature = "native-jit") && native_jit_supported();
+
+        // 1. Default server with Cranelift enabled (`prefer_cranelift: true`):
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: true,
+            ..Default::default()
+        });
+
+        let (dos_load, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "dos",
+                "syntheticSmoke": true,
+                "useWasmJit": true,
+            }),
+        ));
+        assert!(dos_load.ok, "DOS load failed: {:?}", dos_load.error);
+
+        let (dos_cfg_on, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "dosProfile": "pc386dx",
+                "useWasmJit": true,
+            }),
+        ));
+        assert!(dos_cfg_on.ok);
+        let dos_snap_on = &dos_cfg_on.result.unwrap()["dosConfig"];
+        assert_eq!(dos_snap_on["nativeJitEnabled"], expected_native_jit);
+        assert_eq!(dos_snap_on["useWasmJit"], false);
+
+        let (dos_cfg_off, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::SetConfig,
+            serde_json::json!({ "useWasmJit": false }),
+        ));
+        assert!(dos_cfg_off.ok);
+        assert_eq!(
+            dos_cfg_off.result.unwrap()["dosConfig"]["nativeJitEnabled"],
+            expected_native_jit
+        );
+
+        let (ft_load, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "fmtowns",
+                "syntheticSmoke": true,
+                "useWasmJit": true,
+            }),
+        ));
+        assert!(ft_load.ok, "FM Towns load failed: {:?}", ft_load.error);
+
+        let (ft_cfg_on, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "fmtownsScanlineMode": "15khz",
+                "useWasmJit": true,
+            }),
+        ));
+        assert!(ft_cfg_on.ok);
+        let ft_snap_on = &ft_cfg_on.result.unwrap()["fmtownsConfig"];
+        assert_eq!(ft_snap_on["nativeJitEnabled"], expected_native_jit);
+        assert_eq!(ft_snap_on["useWasmJit"], false);
+
+        // 2. Server started with `--no-native-jit` (`prefer_cranelift: false`):
+        let mut no_jit = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            ..Default::default()
+        });
+        let (dos_no_jit, _) = no_jit.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({ "system": "dos", "syntheticSmoke": true }),
+        ));
+        assert!(dos_no_jit.ok);
+        let (dos_no_jit_cfg, _) = no_jit.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({ "dosCgaComposite": true }),
+        ));
+        assert!(dos_no_jit_cfg.ok);
+        assert_eq!(
+            dos_no_jit_cfg.result.unwrap()["dosConfig"]["nativeJitEnabled"],
+            false
+        );
     }
 }

@@ -812,6 +812,24 @@ function buildSyntheticNgpByoBios() {
   return bios;
 }
 
+function buildSyntheticMcdIso(regionCode = "U               ") {
+  const iso = Buffer.alloc(16 * 2048, 0);
+  iso.write("SEGADISCSYSTEM  ", 0x00, "latin1");
+  iso.write("WASMULATOR_M3U  ", 0x10, "latin1");
+  iso.writeUInt32BE(0x00000800, 0x30); // IP LBA 1
+  iso.writeUInt32BE(0x00000020, 0x34); // IP size
+  iso.writeUInt32BE(0x00001000, 0x40); // SP LBA 2
+  iso.writeUInt32BE(0x00000020, 0x44); // SP size
+  iso.write("SEGA MEGA DRIVE ", 0x100, "latin1");
+  iso.write(regionCode.padEnd(16, " ").slice(0, 16), 0x1f0, "latin1");
+  // Minimal 68k idle loops at IP (LBA 1) and SP (LBA 2): NOP; BRA.S -4
+  iso.writeUInt16BE(0x4e71, 0x0800);
+  iso.writeUInt16BE(0x60fc, 0x0802);
+  iso.writeUInt16BE(0x4e71, 0x1000);
+  iso.writeUInt16BE(0x60fc, 0x1002);
+  return iso;
+}
+
 // ---------------------------------------------------------------------------
 // Fixture & Subprocess Harness
 // ---------------------------------------------------------------------------
@@ -850,6 +868,7 @@ function createServerFixture(prefix) {
     romsDir,
     savesDir,
     webDir,
+    outsideDir,
     nesRom,
     cleanup() {
       fs.rmSync(root, { recursive: true, force: true });
@@ -1013,6 +1032,8 @@ async function runFullServerConformance({
     mcdUsRgbaSha256: "",
     mcdEuPalDimensions: null,
     mcdEuPalRgbaSha256: "",
+    mcdM3uDimensions: null,
+    mcdM3uRgbaSha256: "",
   };
 
   // =========================================================================
@@ -2248,6 +2269,88 @@ async function runFullServerConformance({
       .update(mcdEuFb.rgba)
       .digest("hex");
 
+    // 15b. Jailed Mega-CD `.m3u` multi-disc playlist boot + traversal/symlink escape rejection
+    const mcdDisc1 = buildSyntheticMcdIso("U               ");
+    const mcdDisc2 = buildSyntheticMcdIso("E               ");
+    fs.writeFileSync(path.join(fixture.romsDir, "mcd_disc1.bin"), mcdDisc1);
+    fs.writeFileSync(
+      path.join(fixture.romsDir, "mcd_disc1.cue"),
+      'FILE "mcd_disc1.bin" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n',
+    );
+    fs.writeFileSync(path.join(fixture.romsDir, "mcd_disc2.iso"), mcdDisc2);
+    fs.writeFileSync(
+      path.join(fixture.romsDir, "mcd_multidisc.m3u"),
+      "# Mega-CD multi-disc playlist\nmcd_disc1.cue\nmcd_disc2.iso\n",
+    );
+    fs.writeFileSync(path.join(fixture.outsideDir, "outside_mcd.iso"), mcdDisc1);
+    fs.writeFileSync(
+      path.join(fixture.romsDir, "mcd_escape_dotdot.m3u"),
+      "../outside/outside_mcd.iso\n",
+    );
+    if (process.platform !== "win32") {
+      fs.symlinkSync(
+        path.join(fixture.outsideDir, "outside_mcd.iso"),
+        path.join(fixture.romsDir, "escape_mcd_link.iso"),
+      );
+      fs.writeFileSync(
+        path.join(fixture.romsDir, "mcd_escape_symlink.m3u"),
+        "escape_mcd_link.iso\n",
+      );
+    }
+
+    const mcdM3uDotDot = await callControl("load_system", {
+      system: "mcd",
+      path: "mcd_escape_dotdot.m3u",
+    });
+    assert.equal(
+      mcdM3uDotDot.ok,
+      false,
+      "../ path traversal inside jailed Mega-CD .m3u must be rejected",
+    );
+    if (process.platform !== "win32") {
+      const mcdM3uSymlink = await callControl("load_system", {
+        system: "mcd",
+        path: "mcd_escape_symlink.m3u",
+      });
+      assert.equal(
+        mcdM3uSymlink.ok,
+        false,
+        "symlink escape inside jailed Mega-CD .m3u must be rejected",
+      );
+    }
+
+    const loadMcdM3u = await callControl("load_system", {
+      system: "mcd",
+      path: "mcd_multidisc.m3u",
+    });
+    assert.equal(
+      loadMcdM3u.ok,
+      true,
+      `Jailed Mega-CD .m3u load_system failed: ${loadMcdM3u.error}`,
+    );
+    assert.equal(loadMcdM3u.result.system, "mcd");
+    let mcdM3uFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(45 + i, (45 + i) * 16688));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "MCD .m3u boot must emit keyframe");
+      }
+      mcdM3uFb = tierA.apply(vMsg.payload);
+      assert.ok(mcdM3uFb.width >= 256 && mcdM3uFb.height >= 224);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.mcdM3uDimensions = `${mcdM3uFb.width}x${mcdM3uFb.height}`;
+    summary.mcdM3uRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(mcdM3uFb.rgba)
+      .digest("hex");
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -2661,6 +2764,13 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.mcdEuPalRgbaSha256,
           napiSummary.mcdEuPalRgbaSha256,
           "Mega-CD EU PAL Bob RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.mcdM3uDimensions);
+        assert.equal(rustSummary.mcdM3uDimensions, napiSummary.mcdM3uDimensions);
+        assert.equal(
+          rustSummary.mcdM3uRgbaSha256,
+          napiSummary.mcdM3uRgbaSha256,
+          "Mega-CD jailed .m3u RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

@@ -339,6 +339,58 @@ impl ServerMediaManager {
         Ok(Box::new(lru))
     }
 
+    /// Resolves a relative disc entry listed inside a jailed `.m3u` playlist strictly within
+    /// `--roms-dir`, rejecting `..` traversal, absolute/drive/backslash paths, and symlink escapes.
+    pub fn resolve_jailed_playlist_entry(
+        &self,
+        playlist_canonical: &Path,
+        entry_rel: &str,
+    ) -> Result<PathBuf, ServerError> {
+        let jail = self.roms_dir.as_ref().ok_or_else(|| {
+            ServerError::Security(String::from("--roms-dir is not configured on this server"))
+        })?;
+        let playlist_parent = playlist_canonical.parent().unwrap_or_else(|| jail.root());
+        let rel_parent = playlist_parent.strip_prefix(jail.root()).map_err(|_| {
+            ServerError::Security(String::from("playlist parent outside jailed --roms-dir"))
+        })?;
+        // Validate the playlist entry itself BEFORE joining with `rel_parent` so leading `/`,
+        // drive prefixes, backslashes, or `..` components are always rejected.
+        let entry_parts = JailedDir::validate_rel_components(entry_rel.trim())?;
+        let joined_entry = entry_parts.join("/");
+        let rel_str = if rel_parent.as_os_str().is_empty() {
+            joined_entry
+        } else {
+            format!(
+                "{}/{joined_entry}",
+                rel_parent.to_string_lossy().replace('\\', "/")
+            )
+        };
+        let canonical = jail.resolve_existing(&rel_str)?;
+        if !canonical.is_file() {
+            return Err(ServerError::Session(format!(
+                ".m3u playlist entry '{entry_rel}' is not a regular file"
+            )));
+        }
+        Ok(canonical)
+    }
+
+    /// Opens an already-canonicalized jailed ROM path inside `--roms-dir` as a 0-copy 64 KiB LRU.
+    pub fn open_jailed_canonical_rom(
+        &self,
+        canonical: &Path,
+    ) -> Result<Box<dyn BlockStorage>, ServerError> {
+        let jail = self.roms_dir.as_ref().ok_or_else(|| {
+            ServerError::Security(String::from("--roms-dir is not configured on this server"))
+        })?;
+        if !canonical.starts_with(jail.root()) {
+            return Err(ServerError::Security(String::from(
+                "resolved ROM path escapes jailed --roms-dir",
+            )));
+        }
+        let lru = open_host_file_lru(canonical, self.lru_cache_blocks)?;
+        Ok(Box::new(lru))
+    }
+
     /// Opens or defers a jailed persistent save file inside `--saves-dir`.
     pub fn open_jailed_save(&self, rel_path: &str) -> Result<Box<dyn BlockStorage>, ServerError> {
         let jail = self.saves_dir.as_ref().ok_or_else(|| {
