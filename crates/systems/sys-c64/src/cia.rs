@@ -55,6 +55,7 @@ pub struct Cia6526 {
     pub cra: u8,
     ta_delay_count: u8,
     ta_load_delay: u8,
+    ta_reload_pending: bool,
     ta_pb6_toggle: bool,
     ta_pb6_pulse: bool,
 
@@ -64,6 +65,7 @@ pub struct Cia6526 {
     pub crb: u8,
     tb_delay_count: u8,
     tb_load_delay: u8,
+    tb_reload_pending: bool,
     tb_pb7_toggle: bool,
     tb_pb7_pulse: bool,
 
@@ -114,6 +116,7 @@ impl Cia6526 {
             cra: 0x00,
             ta_delay_count: 0,
             ta_load_delay: 0,
+            ta_reload_pending: false,
             ta_pb6_toggle: false,
             ta_pb6_pulse: false,
             tb: 0xFFFF,
@@ -121,6 +124,7 @@ impl Cia6526 {
             crb: 0x00,
             tb_delay_count: 0,
             tb_load_delay: 0,
+            tb_reload_pending: false,
             tb_pb7_toggle: false,
             tb_pb7_pulse: false,
             tod: [0x00, 0x00, 0x00, 0x01],
@@ -158,6 +162,7 @@ impl Cia6526 {
         self.cra = 0x00;
         self.ta_delay_count = 0;
         self.ta_load_delay = 0;
+        self.ta_reload_pending = false;
         self.ta_pb6_toggle = false;
         self.ta_pb6_pulse = false;
         self.tb = 0xFFFF;
@@ -165,6 +170,7 @@ impl Cia6526 {
         self.crb = 0x00;
         self.tb_delay_count = 0;
         self.tb_load_delay = 0;
+        self.tb_reload_pending = false;
         self.tb_pb7_toggle = false;
         self.tb_pb7_pulse = false;
         self.tod = [0x00, 0x00, 0x00, 0x01]; // 01:00:00.0 AM
@@ -258,7 +264,9 @@ impl Cia6526 {
     /// Side-effect-free register peek for debugging/disassembly.
     pub fn peek(&self, addr: u8, ext_pa: u8, ext_pb: u8) -> u8 {
         match addr & 0x0F {
-            reg::PRA => (self.pra & self.ddra) | (ext_pa & !self.ddra),
+            // MOS 6526 Port A reads external pin voltage directly where active-low joystick/
+            // keyboard switches pull weak NMOS high outputs low: `(PRA | !DDRA) & ext_pa`.
+            reg::PRA => (self.pra | !self.ddra) & ext_pa,
             reg::PRB => {
                 let mut val = (self.prb & self.ddrb) | (ext_pb & !self.ddrb);
                 if (self.cra & 0x02) != 0 {
@@ -366,6 +374,7 @@ impl Cia6526 {
                 self.ta_latch = (self.ta_latch & 0x00FF) | (u16::from(val) << 8);
                 if (self.cra & 0x01) == 0 {
                     self.ta = self.ta_latch;
+                    self.ta_reload_pending = false;
                 }
             }
             reg::TB_LO => {
@@ -375,6 +384,7 @@ impl Cia6526 {
                 self.tb_latch = (self.tb_latch & 0x00FF) | (u16::from(val) << 8);
                 if (self.crb & 0x01) == 0 {
                     self.tb = self.tb_latch;
+                    self.tb_reload_pending = false;
                 }
             }
             reg::TOD_10THS => {
@@ -440,11 +450,13 @@ impl Cia6526 {
                 let now_running = (val & 0x01) != 0;
                 if !was_running && now_running {
                     self.ta_pb6_toggle = true;
-                    // 1-cycle start latency on MOS 6526.
-                    self.ta_delay_count = 1;
+                    // Real MOS 6526 has a 2-cycle start pipeline before first decrement.
+                    self.ta_delay_count = 2;
+                } else if was_running && !now_running {
+                    self.ta_delay_count = 0;
                 }
                 if (val & 0x10) != 0 {
-                    // Force load strobe
+                    // Force load strobe (reloads counter on next Φ2 cycle)
                     self.ta_load_delay = 1;
                 }
                 if (val & 0x40) != (self.cra & 0x40) {
@@ -460,7 +472,9 @@ impl Cia6526 {
                 let now_running = (val & 0x01) != 0;
                 if !was_running && now_running {
                     self.tb_pb7_toggle = true;
-                    self.tb_delay_count = 1;
+                    self.tb_delay_count = 2;
+                } else if was_running && !now_running {
+                    self.tb_delay_count = 0;
                 }
                 if (val & 0x10) != 0 {
                     self.tb_load_delay = 1;
@@ -484,6 +498,8 @@ impl Cia6526 {
             || self.tb_load_delay > 0
             || self.ta_delay_count > 0
             || self.tb_delay_count > 0
+            || self.ta_reload_pending
+            || self.tb_reload_pending
             || self.ta_pb6_pulse
             || self.tb_pb7_pulse
         {
@@ -564,33 +580,37 @@ impl Cia6526 {
         } else {
             false
         };
+        let ta_was_delayed = self.ta_delay_count > 0;
+        if ta_was_delayed {
+            self.ta_delay_count -= 1;
+        }
 
         let mut ta_underflow = false;
-        if ta_force_load {
+        if ta_force_load || self.ta_reload_pending {
             self.ta = self.ta_latch;
-        } else if (self.cra & 0x01) != 0 {
-            if self.ta_delay_count > 0 {
-                self.ta_delay_count -= 1;
-            } else if (self.cra & 0x20) == 0 {
-                // Clocked by Φ2
+            self.ta_reload_pending = false;
+        } else if (self.cra & 0x01) != 0 && !ta_was_delayed && (self.cra & 0x20) == 0 {
+            // Clocked by Φ2
+            if self.ta == 0 {
+                ta_underflow = true;
+            } else {
+                self.ta -= 1;
                 if self.ta == 0 {
                     ta_underflow = true;
-                } else {
-                    self.ta -= 1;
-                    if self.ta == 0 {
-                        ta_underflow = true;
-                    }
                 }
             }
         }
 
         if ta_underflow {
-            self.ta = self.ta_latch;
+            // Hold `ta == 0` on the underflow cycle and reload `ta_latch` on the next Φ2 cycle
+            // for exact real-hardware `N + 1` continuous period.
+            self.ta_reload_pending = true;
             self.ta_pb6_pulse = true;
             self.ta_pb6_toggle = !self.ta_pb6_toggle;
             if (self.cra & 0x08) != 0 {
-                // One-shot mode stops timer
+                // One-shot mode stops timer (pending reload still reloads latch next cycle)
                 self.cra &= !0x01;
+                self.ta_delay_count = 0;
             }
             self.trigger_icr(icr_bits::TA);
 
@@ -622,41 +642,43 @@ impl Cia6526 {
         } else {
             false
         };
+        let tb_was_delayed = self.tb_delay_count > 0;
+        if tb_was_delayed {
+            self.tb_delay_count -= 1;
+        }
 
         let mut tb_underflow = false;
-        if tb_force_load {
+        if tb_force_load || self.tb_reload_pending {
             self.tb = self.tb_latch;
-        } else if (self.crb & 0x01) != 0 {
-            if self.tb_delay_count > 0 {
-                self.tb_delay_count -= 1;
-            } else {
-                let mode = (self.crb >> 5) & 0x03;
-                let tb_clocked = match mode {
-                    0 => true,                         // Φ2
-                    1 => false,                        // CNT rising edge
-                    2 => ta_underflow,                 // Cascaded TA underflows
-                    3 => ta_underflow && self.cnt_pin, // TA underflows while CNT high
-                    _ => false,
-                };
-                if tb_clocked {
+            self.tb_reload_pending = false;
+        } else if (self.crb & 0x01) != 0 && !tb_was_delayed {
+            let mode = (self.crb >> 5) & 0x03;
+            let tb_clocked = match mode {
+                0 => true,                         // Φ2
+                1 => false,                        // CNT rising edge
+                2 => ta_underflow,                 // Cascaded TA underflows
+                3 => ta_underflow && self.cnt_pin, // TA underflows while CNT high
+                _ => false,
+            };
+            if tb_clocked {
+                if self.tb == 0 {
+                    tb_underflow = true;
+                } else {
+                    self.tb -= 1;
                     if self.tb == 0 {
                         tb_underflow = true;
-                    } else {
-                        self.tb -= 1;
-                        if self.tb == 0 {
-                            tb_underflow = true;
-                        }
                     }
                 }
             }
         }
 
         if tb_underflow {
-            self.tb = self.tb_latch;
+            self.tb_reload_pending = true;
             self.tb_pb7_pulse = true;
             self.tb_pb7_toggle = !self.tb_pb7_toggle;
             if (self.crb & 0x08) != 0 {
                 self.crb &= !0x01;
+                self.tb_delay_count = 0;
             }
             self.trigger_icr(icr_bits::TB);
         }
@@ -941,6 +963,102 @@ mod tests {
             }
             cia_batch.step_cycles(chunk, 985_248, 50);
             assert_eq!(cia_single, cia_batch);
+        }
+    }
+
+    #[test]
+    fn cia_c64_03_pra_reads_external_pins_when_ddra_ff() {
+        // C64-03: Standard Kernal leaves DDRA=$FF, PRA=$FF; Joystick Port 2 active-low switches
+        // must still pull PRA bits low via `(PRA | !DDRA) & ext_pa`.
+        let mut cia = Cia6526::new();
+        cia.write(reg::DDRA, 0xFF);
+        cia.write(reg::PRA, 0xFF);
+        // Port 2 Fire (bit 4) + Up (bit 0) pulled low -> ext_pa = 0xEE
+        assert_eq!(cia.read(reg::PRA, 0xEE, 0xFF), 0xEE);
+        // Driven-low output bit 1 (`PRA = 0xFD`) stays 0 even when ext_pa = 0xFF
+        cia.write(reg::PRA, 0xFD);
+        assert_eq!(cia.read(reg::PRA, 0xFF, 0xFF), 0xFD);
+        // Driven-low bit 1 + external-low bit 4 -> both 0
+        assert_eq!(cia.read(reg::PRA, 0xEF, 0xFF), 0xED);
+    }
+
+    #[test]
+    fn cia_c64_05_timer_n_plus_1_period_and_start_pipeline_bit_exact() {
+        // 1. Continuous period = N + 1 cycles: latch = 1 -> underflow every 2 cycles,
+        //    and counter reads 0x0000 on the underflow cycle before reloading on the next cycle.
+        let mut cia = Cia6526::new();
+        cia.write(reg::TA_LO, 1);
+        cia.write(reg::TA_HI, 0);
+        cia.write(reg::CRA, 0x11); // Force-load + start
+                                   // Cycle 1: force load -> ta=1; Cycle 2: start delay -> ta=1
+        cia.step_cycle(985_248, 50);
+        assert_eq!(cia.ta, 1);
+        cia.step_cycle(985_248, 50);
+        assert_eq!(cia.ta, 1);
+        // Cycle 3: decrement 1 -> 0 (underflow #1, ta observable as 0!)
+        cia.step_cycle(985_248, 50);
+        assert_eq!(cia.ta, 0);
+        assert_ne!(cia.icr_data & icr_bits::TA, 0);
+        let _ = cia.read(reg::ICR, 0xFF, 0xFF);
+        // Cycle 4: reload phase -> ta=1, no underflow
+        cia.step_cycle(985_248, 50);
+        assert_eq!(cia.ta, 1);
+        assert_eq!(cia.icr_data & icr_bits::TA, 0);
+        // Cycle 5: decrement 1 -> 0 (underflow #2: exact 2-cycle period = N + 1!)
+        cia.step_cycle(985_248, 50);
+        assert_eq!(cia.ta, 0);
+        assert_ne!(cia.icr_data & icr_bits::TA, 0);
+
+        // 2. PAL frame lock ($4CC7 = 19,655) fires every exact 19,656 cycles
+        let mut pal_cia = Cia6526::new();
+        pal_cia.write(reg::TA_LO, 0xC7);
+        pal_cia.write(reg::TA_HI, 0x4C);
+        pal_cia.write(reg::CRA, 0x11);
+        let mut underflows = Vec::new();
+        for cyc in 1..=60_000u32 {
+            pal_cia.step_cycle(985_248, 50);
+            if (pal_cia.icr_data & icr_bits::TA) != 0 {
+                underflows.push(cyc);
+                let _ = pal_cia.read(reg::ICR, 0xFF, 0xFF);
+            }
+        }
+        assert!(underflows.len() >= 3);
+        assert_eq!(underflows[1] - underflows[0], 19_656);
+        assert_eq!(underflows[2] - underflows[1], 19_656);
+
+        // 3. CRA=$01 (start without force-load) has 2-cycle start delay before first decrement
+        let mut d_cia = Cia6526::new();
+        d_cia.write(reg::TA_LO, 10);
+        d_cia.write(reg::TA_HI, 0); // Stopped -> loads ta = 10
+        assert_eq!(d_cia.ta, 10);
+        d_cia.write(reg::CRA, 0x01); // Start without force-load
+        d_cia.step_cycle(985_248, 50);
+        assert_eq!(d_cia.ta, 10, "cycle 1 after CRA=$01 must not decrement");
+        d_cia.step_cycle(985_248, 50);
+        assert_eq!(d_cia.ta, 10, "cycle 2 after CRA=$01 must not decrement");
+        d_cia.step_cycle(985_248, 50);
+        assert_eq!(d_cia.ta, 9, "cycle 3 after CRA=$01 is first decrement");
+        d_cia.step_cycle(985_248, 50);
+        assert_eq!(d_cia.ta, 8);
+
+        // 4. Bit-exactness between step_cycles and step_cycle across CRA=$01, latch=1, & reload phase
+        let mut s = Cia6526::new();
+        let mut b = Cia6526::new();
+        for c in [&mut s, &mut b] {
+            c.write(reg::TA_LO, 1);
+            c.write(reg::TA_HI, 0);
+            c.write(reg::TB_LO, 3);
+            c.write(reg::TB_HI, 0);
+            c.write(reg::ICR, 0x80 | icr_bits::TA | icr_bits::TB);
+            c.write(reg::CRB, 0x41); // TB cascaded on TA, start without force-load
+            c.write(reg::CRA, 0x01); // TA start without force-load
+        }
+        for &chunk in &[1u32, 1, 1, 2, 3, 5, 7, 11, 25, 100] {
+            for _ in 0..chunk {
+                s.step_cycle(985_248, 50);
+            }
+            b.step_cycles(chunk, 985_248, 50);
+            assert_eq!(s, b);
         }
     }
 }

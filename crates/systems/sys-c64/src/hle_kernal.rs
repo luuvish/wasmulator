@@ -162,6 +162,10 @@ pub fn build_hle_kernal_rom() -> [u8; KERNAL_ROM_BYTES] {
         0xEA,
     ]);
 
+    // Default BRK handler (`CBINV` `$0316/$0317 = $FE66`): restore regs and RTI via `$EA81`
+    // so `BRK` never slides through NOPs back into `$FF48` and overflows the stack.
+    put_jmp(&mut rom, 0xFE66, 0xEA81);
+
     // Hardware RESET entry at `$FCE2`: SEI; CLD; LDX #$FF; TXS; JMP $F000
     let fce2 = usize::from(0xFCE2u16 - 0xE000);
     rom[fce2..fce2 + 8].copy_from_slice(&[

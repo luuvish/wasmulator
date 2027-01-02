@@ -23,7 +23,7 @@ use wasmulator_sound_sid::SidModel;
 
 use crate::bus::{C64Bus, C64BusState, C64_RAM_BYTES};
 use crate::cart::CRT_MAGIC;
-use crate::hle_kernal::{build_hle_basic_rom, build_hle_kernal_rom};
+use crate::hle_kernal::{build_hle_basic_rom, build_hle_kernal_rom, hle_trap};
 use crate::petscii_font::build_clean_room_chargen;
 use crate::profile::{firmware_ids, firmware_sizes, media_slots, C64Config, C64Region};
 use crate::smoke_rom::{
@@ -195,9 +195,45 @@ impl C64Machine {
     /// Exports live persistent bytes for writable media slots (`1=DISK8`, `4=EASYFLASH`).
     pub fn export_media_bytes(&mut self, slot_id: u8) -> Vec<u8> {
         match slot_id {
-            media_slots::DISK8 => self.bus.disk.export_bytes(),
+            media_slots::DISK8 => {
+                self.bus.drive1541.flush_gcr_writes(&mut self.bus.disk);
+                self.bus.disk.export_bytes()
+            }
             media_slots::EASYFLASH | media_slots::CARTRIDGE => self.bus.cart.export_easyflash_crt(),
             _ => Vec::new(),
+        }
+    }
+
+    // ---- Datasette Cassette Transport Controls (shared by Web WASM `WasmulatorC64` & CLI) ----
+
+    /// Rewinds the mounted `.tap`/`.t64` datasette tape to the start.
+    pub fn cassette_rewind(&mut self) {
+        self.bus.tape.rewind();
+    }
+
+    /// Fast-forwards the mounted `.tap`/`.t64` datasette tape to the next block/entry.
+    pub fn cassette_fast_forward(&mut self) {
+        self.bus.tape.fast_forward();
+    }
+
+    /// Seeks the mounted `.tap`/`.t64` datasette tape to `offset` (block index or byte offset).
+    pub fn cassette_seek(&mut self, offset: u32) {
+        self.bus.tape.seek(offset);
+    }
+
+    /// Returns JSON datasette deck status matching `apps/web/src/abi/wasm-loader.ts`'s `CassetteStatus`.
+    pub fn cassette_status_json(&self) -> String {
+        let motor_on = (self.bus.effective_cpu_port() & 0x20) == 0;
+        self.bus.tape.status_json(motor_on)
+    }
+
+    /// Synchronizes enabled CPU #1 (1541) execute breakpoints onto [`C64Bus`].
+    pub(crate) fn sync_drive1541_breakpoints(&mut self) {
+        self.bus.drive1541_bp_pcs.clear();
+        for bp in &self.breakpoints {
+            if bp.enabled && bp.cpu_id == 1 && matches!(bp.kind, BreakpointKind::Execute) {
+                self.bus.drive1541_bp_pcs.push((bp.id, bp.addr as u16));
+            }
         }
     }
 
@@ -215,7 +251,7 @@ impl C64Machine {
             *self.bus.chargen_rom = build_clean_room_chargen();
             self.bus.has_byo_chargen = false;
         } else if key.eq_ignore_ascii_case(firmware_ids::DRIVE_1541) {
-            self.bus.drive1541.set_byo_rom(None, &self.bus.disk);
+            self.bus.drive1541.set_byo_rom(None, &mut self.bus.disk);
         } else {
             return Err(CoreError::InvalidState(format!(
                 "unknown C64 firmware slot '{slot_id}'"
@@ -305,7 +341,50 @@ impl C64Machine {
         }
     }
 
-    /// Executes one MOS 6510 instruction (checking HLE Kernal traps and propagating IRQ/NMI).
+    /// Injects mounted `.prg` or `.t64` media once a BYO Kernal + BASIC finishes cold boot
+    /// and enters the `READY` / keyboard input loop (`$A483`/`$E5CD`, or `$A474`/`$F060` with HLE BASIC).
+    #[cold]
+    #[inline(never)]
+    fn maybe_inject_byo_prg(&mut self) -> bool {
+        let at_ready = self.cpu.pc == 0xA483
+            || self.cpu.pc == 0xE5CD
+            || (!self.bus.has_byo_basic
+                && (self.cpu.pc == 0xA474 || self.cpu.pc == hle_trap::READY_IDLE));
+        if !at_ready {
+            return false;
+        }
+        self.bus.pending_byo_prg_inject = false;
+        let prg_opt = self.bus.prg.clone().or_else(|| {
+            self.bus
+                .tape
+                .t64_entries
+                .get(self.bus.tape.t64_index)
+                .or_else(|| self.bus.tape.t64_entries.first())
+                .cloned()
+                .map(|e| PrgImage {
+                    load_addr: e.start_addr,
+                    payload: e.data,
+                })
+        });
+        let Some(prg) = prg_opt else {
+            return false;
+        };
+        let entry = self.bus.inject_prg_into_ram(&prg);
+        if prg.detect_basic_sys_entry().is_some() || prg.load_addr != 0x0801 {
+            self.cpu.pc = entry;
+            return true;
+        }
+        // Pure BASIC program at `$0801` under BYO Kernal/BASIC: queue `RUN\r` in Kernal key buffer (`$0277`, len `$C6`)
+        for (i, &ch) in b"RUN\r".iter().enumerate() {
+            self.bus.ram[0x0277 + i] = ch;
+        }
+        self.bus.ram[0x00C6] = 4;
+        self.bus.dirty_pages[0] |= 1u64 << 0;
+        false
+    }
+
+    /// Executes one MOS 6510 instruction (checking HLE Kernal traps and BYO `.prg`/`.t64` boot;
+    /// IRQ/NMI/AEC lines are sampled cycle-exactly by `Cpu6502` via `Bus6502::poll_{irq,nmi}_line`).
     #[inline]
     fn step_cpu_instruction(&mut self) -> u32 {
         if !self.bus.has_byo_kernal
@@ -314,18 +393,10 @@ impl C64Machine {
         {
             return 1;
         }
-        self.cpu.set_irq_line(self.bus.irq_pending());
-        self.cpu.set_nmi_line(self.bus.nmi_line());
-        if self.bus.take_nmi_edge() {
-            self.cpu.trigger_nmi();
+        if self.bus.pending_byo_prg_inject && self.maybe_inject_byo_prg() {
+            return 1;
         }
-        let cyc = self.cpu.step_exact(&mut self.bus);
-        self.cpu.set_irq_line(self.bus.irq_pending());
-        self.cpu.set_nmi_line(self.bus.nmi_line());
-        if self.bus.take_nmi_edge() {
-            self.cpu.trigger_nmi();
-        }
-        cyc
+        self.cpu.step_exact(&mut self.bus)
     }
 
     fn setup_builtin_smoke_if_needed(&mut self) {
@@ -488,6 +559,9 @@ impl Machine for C64Machine {
         let mut instrs = 0u32;
         let mut frame_completed = false;
         let mut hit_bp = None;
+        self.bus.drive1541_hit_bp = None;
+        self.bus.check_drive1541_breakpoints =
+            self.config.true_drive_1541 && !self.bus.drive1541_bp_pcs.is_empty();
 
         while cycles < max_cycles {
             let pc = u32::from(self.cpu.pc);
@@ -500,9 +574,25 @@ impl Machine for C64Machine {
                 hit_bp = Some(bp.id);
                 break;
             }
+            if self.bus.check_drive1541_breakpoints {
+                let dpc = self.bus.drive1541.cpu.pc;
+                if let Some(&(bp_id, _)) = self
+                    .bus
+                    .drive1541_bp_pcs
+                    .iter()
+                    .find(|&&(_, addr)| addr == dpc)
+                {
+                    hit_bp = Some(bp_id);
+                    break;
+                }
+            }
             let c = self.step_cpu_instruction();
             cycles = cycles.saturating_add(c);
             instrs = instrs.saturating_add(1);
+            if let Some(bp_id) = self.bus.drive1541_hit_bp.take() {
+                hit_bp = Some(bp_id);
+                break;
+            }
             if self.bus.vic.frame_complete {
                 self.bus.vic.frame_complete = false;
                 frame_completed = true;
@@ -513,6 +603,7 @@ impl Machine for C64Machine {
                 break;
             }
         }
+        self.bus.check_drive1541_breakpoints = false;
         self.bus.flush_all();
         let _ = self.bus.audio.flush_to_sink(ctx.audio, ctx.drc_fill_ratio);
 
@@ -548,7 +639,11 @@ impl Machine for C64Machine {
                 flags: u32::from(trace.p),
             });
         }
+        self.bus.drive1541_hit_bp = None;
+        self.bus.check_drive1541_breakpoints =
+            self.config.true_drive_1541 && !self.bus.drive1541_bp_pcs.is_empty();
         let c = self.step_cpu_instruction();
+        self.bus.check_drive1541_breakpoints = false;
         self.bus.flush_all();
         let frame_completed = if self.bus.vic.frame_complete {
             self.bus.vic.frame_complete = false;
@@ -561,15 +656,32 @@ impl Machine for C64Machine {
             false
         };
         let hit_breakpoint = self
-            .breakpoints
-            .iter()
-            .find(|bp| {
-                bp.enabled
-                    && bp.cpu_id == 0
-                    && matches!(bp.kind, BreakpointKind::Execute)
-                    && bp.addr == u32::from(self.cpu.pc)
+            .bus
+            .drive1541_hit_bp
+            .take()
+            .or_else(|| {
+                self.breakpoints
+                    .iter()
+                    .find(|bp| {
+                        bp.enabled
+                            && bp.cpu_id == 0
+                            && matches!(bp.kind, BreakpointKind::Execute)
+                            && bp.addr == u32::from(self.cpu.pc)
+                    })
+                    .map(|bp| bp.id)
             })
-            .map(|bp| bp.id);
+            .or_else(|| {
+                if self.config.true_drive_1541 {
+                    let dpc = self.bus.drive1541.cpu.pc;
+                    self.bus
+                        .drive1541_bp_pcs
+                        .iter()
+                        .find(|&&(_, addr)| addr == dpc)
+                        .map(|&(id, _)| id)
+                } else {
+                    None
+                }
+            });
 
         Ok(StepStats {
             cycles_executed: c,
@@ -720,7 +832,9 @@ impl Machine for C64Machine {
                     data.len()
                 )));
             }
-            self.bus.drive1541.set_byo_rom(Some(data), &self.bus.disk);
+            self.bus
+                .drive1541
+                .set_byo_rom(Some(data), &mut self.bus.disk);
         } else {
             return Err(CoreError::InvalidState(format!(
                 "unknown C64 firmware slot '{slot_id}'"
@@ -747,7 +861,7 @@ impl Machine for C64Machine {
         writer.write_section_serde("BUS", 1, &bus_state)?;
         // Persist live framebuffer indices so an immediate load+present is bit-exact too
         writer.write_section_bytes("FB", 1, &self.bus.vic.fb_indices[..])?;
-        if self.bus.disk.dirty {
+        if self.bus.disk.dirty || self.bus.disk.mutated_since_mount {
             writer.write_section_bytes("DISK", 1, &self.bus.disk.data)?;
         }
         Ok(())
@@ -787,8 +901,13 @@ impl Machine for C64Machine {
             if disk_bytes.len() == self.bus.disk.data.len() {
                 self.bus.disk.data.copy_from_slice(disk_bytes);
                 self.bus.disk.dirty = true;
+                self.bus.disk.sync_from_data();
                 self.bus.drive1541.gcr_track.clear();
             }
+        } else if self.bus.disk.dirty || self.bus.disk.mutated_since_mount {
+            // Rewinding across a `.d64`/`.g64` write to a clean snapshot reverts the disk image!
+            self.bus.disk.restore_original();
+            self.bus.drive1541.gcr_track.clear();
         }
         Ok(())
     }
@@ -824,6 +943,7 @@ impl Machine for C64Machine {
     }
 
     fn flush_persistent_storage(&mut self) -> Result<(), CoreError> {
+        self.bus.drive1541.flush_gcr_writes(&mut self.bus.disk);
         self.bus.disk.flush_persistent_storage()?;
         self.bus.cart.flush_persistent_storage()?;
         Ok(())

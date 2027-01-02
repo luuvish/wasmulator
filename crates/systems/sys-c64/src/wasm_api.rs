@@ -117,6 +117,26 @@ impl WasmulatorC64 {
         self.bridge_mut().machine_mut().export_media_bytes(slot_id)
     }
 
+    /// Rewinds the mounted `.tap`/`.t64` datasette tape to the start.
+    pub fn cassette_rewind(&mut self) {
+        self.bridge_mut().machine_mut().cassette_rewind();
+    }
+
+    /// Fast-forwards the mounted `.tap`/`.t64` datasette tape to the next block/entry.
+    pub fn cassette_fast_forward(&mut self) {
+        self.bridge_mut().machine_mut().cassette_fast_forward();
+    }
+
+    /// Seeks the mounted `.tap`/`.t64` datasette tape to `offset` (block index or byte offset).
+    pub fn cassette_seek(&mut self, offset: u32) {
+        self.bridge_mut().machine_mut().cassette_seek(offset);
+    }
+
+    /// Returns JSON datasette status matching `apps/web/src/abi/wasm-loader.ts`'s `CassetteStatus`.
+    pub fn cassette_status_json(&self) -> String {
+        self.bridge().machine().cassette_status_json()
+    }
+
     /// Clears an optional local BYO firmware slot (`"c64-kernal"`, `"c64-basic"`, `"c64-chargen"`,
     /// `"c64-1541"`), reverting seamlessly to clean-room HLE / embedded PETSCII font and clearing
     /// rewind history.

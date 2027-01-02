@@ -82,8 +82,10 @@ impl Am29f040Chip {
         }
     }
 
-    /// Processes a flash write command; returns `true` if flash contents were mutated.
-    pub fn write(&mut self, bank: u8, offset: u16, val: u8) -> bool {
+    /// Processes a flash write command; returns a 64-bit bitmask of mutated 8 KiB banks
+    /// (`0` if unchanged, `1 << b` on Byte Program, mutated banks in `0xFF << sector_start` on
+    /// Sector Erase, and mutated banks across `0..64` on Chip Erase).
+    pub fn write(&mut self, bank: u8, offset: u16, val: u8) -> u64 {
         let b = usize::from(bank & 0x3F);
         let off = usize::from(offset & 0x1FFF);
         let cmd_addr = off & 0x07FF;
@@ -93,7 +95,7 @@ impl Am29f040Chip {
                 if cmd_addr == 0x555 && val == 0xAA {
                     self.state = FlashState::Unlock1;
                 }
-                false
+                0
             }
             FlashState::Unlock1 => {
                 if cmd_addr == 0x2AA && val == 0x55 {
@@ -101,7 +103,7 @@ impl Am29f040Chip {
                 } else {
                     self.state = FlashState::ReadArray;
                 }
-                false
+                0
             }
             FlashState::Unlock2 => {
                 if cmd_addr == 0x555 {
@@ -115,21 +117,25 @@ impl Am29f040Chip {
                 } else {
                     self.state = FlashState::ReadArray;
                 }
-                false
+                0
             }
             FlashState::Program => {
                 let idx = b * CART_BANK_BYTES + off;
-                let changed = if let Some(cell) = self.data.get_mut(idx) {
+                let dirty_mask = if let Some(cell) = self.data.get_mut(idx) {
                     let next = *cell & val; // Flash programming can only clear 1 -> 0
                     let diff = next != *cell;
                     *cell = next;
                     self.bank_present_mask |= 1u64 << b;
-                    diff
+                    if diff {
+                        1u64 << b
+                    } else {
+                        0
+                    }
                 } else {
-                    false
+                    0
                 };
                 self.state = FlashState::ReadArray;
-                changed
+                dirty_mask
             }
             FlashState::EraseSetup => {
                 if cmd_addr == 0x555 && val == 0xAA {
@@ -137,7 +143,7 @@ impl Am29f040Chip {
                 } else {
                     self.state = FlashState::ReadArray;
                 }
-                false
+                0
             }
             FlashState::EraseUnlock1 => {
                 if cmd_addr == 0x2AA && val == 0x55 {
@@ -145,37 +151,41 @@ impl Am29f040Chip {
                 } else {
                     self.state = FlashState::ReadArray;
                 }
-                false
+                0
             }
             FlashState::EraseUnlock2 => {
-                let mut changed = false;
+                let mut dirty_mask = 0u64;
                 if cmd_addr == 0x555 && val == 0x10 {
-                    // Chip erase: fill all 512 KiB with 0xFF
-                    if self.data.iter().any(|&x| x != 0xFF) {
-                        self.data.fill(0xFF);
-                        changed = true;
+                    // Chip erase: fill all 64 banks (512 KiB) with 0xFF and mark every mutated bank dirty
+                    for bk in 0..EASYFLASH_BANKS {
+                        let start = bk * CART_BANK_BYTES;
+                        let end = start + CART_BANK_BYTES;
+                        if self.data[start..end].iter().any(|&x| x != 0xFF) {
+                            self.data[start..end].fill(0xFF);
+                            dirty_mask |= 1u64 << bk;
+                        }
                     }
                 } else if val == 0x30 {
-                    // Sector erase: 64 KiB = 8 banks aligned
+                    // Sector erase: 64 KiB = 8 aligned banks
                     let sector_bank_start =
                         (b / AM29F040_BANKS_PER_SECTOR) * AM29F040_BANKS_PER_SECTOR;
-                    let start = sector_bank_start * CART_BANK_BYTES;
-                    let end = start + AM29F040_BANKS_PER_SECTOR * CART_BANK_BYTES;
-                    for cell in &mut self.data[start..end] {
-                        if *cell != 0xFF {
-                            *cell = 0xFF;
-                            changed = true;
+                    for bk in sector_bank_start..sector_bank_start + AM29F040_BANKS_PER_SECTOR {
+                        let start = bk * CART_BANK_BYTES;
+                        let end = start + CART_BANK_BYTES;
+                        if self.data[start..end].iter().any(|&x| x != 0xFF) {
+                            self.data[start..end].fill(0xFF);
+                            dirty_mask |= 1u64 << bk;
                         }
                     }
                 }
                 self.state = FlashState::ReadArray;
-                changed
+                dirty_mask
             }
             FlashState::Autoselect => {
                 if val == 0xF0 {
                     self.state = FlashState::ReadArray;
                 }
-                false
+                0
             }
         }
     }
@@ -224,6 +234,11 @@ pub struct C64Cartridge {
     /// EasyFlash ROML & ROMH AM29F040 chips (allocated only when `hw_type == EASYFLASH`).
     pub ef_roml: Option<Am29f040Chip>,
     pub ef_romh: Option<Am29f040Chip>,
+    /// Pristine mounted EasyFlash flash snapshots so SaveState/Rewind reverts mutated banks cleanly.
+    ef_orig_roml: Option<Vec<u8>>,
+    ef_orig_romh: Option<Vec<u8>>,
+    ef_orig_present_l: u64,
+    ef_orig_present_h: u64,
     /// Tracks which EasyFlash banks were mutated since mount (for compact SaveStates).
     pub ef_dirty_mask_l: u64,
     pub ef_dirty_mask_h: u64,
@@ -257,6 +272,10 @@ impl C64Cartridge {
             ram: Vec::new(),
             ef_roml: None,
             ef_romh: None,
+            ef_orig_roml: None,
+            ef_orig_romh: None,
+            ef_orig_present_l: 0,
+            ef_orig_present_h: 0,
             ef_dirty_mask_l: 0,
             ef_dirty_mask_h: 0,
             dirty: false,
@@ -294,7 +313,12 @@ impl C64Cartridge {
                 self.exrom = false;
                 self.game = true;
             }
-            hw_type::OCEAN | hw_type::MAGIC_DESK => {
+            hw_type::OCEAN => {
+                // Ocean Type 1 preserves hardwired .crt EXROM/GAME (8K GAME=1 vs 16K GAME=0)
+                self.exrom = self.initial_exrom;
+                self.game = self.initial_game;
+            }
+            hw_type::MAGIC_DESK => {
                 self.exrom = false;
                 self.game = true;
             }
@@ -327,6 +351,18 @@ impl C64Cartridge {
         }
 
         let hw = u16::from_be_bytes([bytes[22], bytes[23]]);
+        match hw {
+            hw_type::STANDARD
+            | hw_type::ACTION_REPLAY
+            | hw_type::OCEAN
+            | hw_type::MAGIC_DESK
+            | hw_type::EASYFLASH => {}
+            _ => {
+                return Err(CoreError::InvalidMedia(format!(
+                    "unsupported C64 .crt hardware type {hw}"
+                )));
+            }
+        }
         let exrom = bytes[24] != 0;
         let game = bytes[25] != 0;
         let raw_name = &bytes[32..64];
@@ -378,24 +414,27 @@ impl C64Cartridge {
             if hw == hw_type::EASYFLASH {
                 let b = bank & 0x3F;
                 let base = b * CART_BANK_BYTES;
-                if load_addr == 0x8000 {
+                let start = usize::from(load_addr & 0x1FFF);
+                if (0x8000..=0x9FFF).contains(&load_addr) {
                     if let Some(chip) = &mut cart.ef_roml {
-                        let copy_len = payload.len().min(CART_BANK_BYTES);
-                        chip.data[base..base + copy_len].copy_from_slice(&payload[..copy_len]);
+                        let copy_len = payload.len().min(CART_BANK_BYTES - start);
+                        chip.data[base + start..base + start + copy_len]
+                            .copy_from_slice(&payload[..copy_len]);
                         chip.bank_present_mask |= 1u64 << b;
                     }
                 } else {
-                    // `$A000` or `$E000` -> ROMH chip
+                    // `$A000..$BFFF` or `$E000..$FFFF` -> ROMH chip
                     if let Some(chip) = &mut cart.ef_romh {
-                        let copy_len = payload.len().min(CART_BANK_BYTES);
-                        chip.data[base..base + copy_len].copy_from_slice(&payload[..copy_len]);
+                        let copy_len = payload.len().min(CART_BANK_BYTES - start);
+                        chip.data[base + start..base + start + copy_len]
+                            .copy_from_slice(&payload[..copy_len]);
                         chip.bank_present_mask |= 1u64 << b;
                     }
                 }
             } else {
                 // Standard / Ocean / Magic Desk / Action Replay
-                if load_addr == 0x8000 {
-                    if payload.len() > CART_BANK_BYTES {
+                if (0x8000..=0x9FFF).contains(&load_addr) {
+                    if load_addr == 0x8000 && payload.len() > CART_BANK_BYTES {
                         // 16 KiB single CHIP packet spanning $8000..$BFFF
                         if cart.roml_banks.len() <= bank {
                             cart.roml_banks.resize(bank + 1, [0xFF; CART_BANK_BYTES]);
@@ -411,16 +450,27 @@ impl C64Cartridge {
                         if cart.roml_banks.len() <= bank {
                             cart.roml_banks.resize(bank + 1, [0xFF; CART_BANK_BYTES]);
                         }
-                        let copy_len = payload.len().min(CART_BANK_BYTES);
-                        cart.roml_banks[bank][..copy_len].copy_from_slice(&payload[..copy_len]);
+                        let start = usize::from(load_addr & 0x1FFF);
+                        let copy_len = payload.len().min(CART_BANK_BYTES - start);
+                        cart.roml_banks[bank][start..start + copy_len]
+                            .copy_from_slice(&payload[..copy_len]);
                     }
                 } else {
-                    // `$A000` or `$E000` -> ROMH
+                    // `$A000..$BFFF` or `$E000..$FFFF` -> ROMH (respect `load_addr & 0x1FFF` for 4K `$F000` Ultimax)
                     if cart.romh_banks.len() <= bank {
                         cart.romh_banks.resize(bank + 1, [0xFF; CART_BANK_BYTES]);
                     }
-                    let copy_len = payload.len().min(CART_BANK_BYTES);
-                    cart.romh_banks[bank][..copy_len].copy_from_slice(&payload[..copy_len]);
+                    let start = usize::from(load_addr & 0x1FFF);
+                    let copy_len = payload.len().min(CART_BANK_BYTES - start);
+                    cart.romh_banks[bank][start..start + copy_len]
+                        .copy_from_slice(&payload[..copy_len]);
+                    // Real 4 KiB Ultimax ROMs at `$F000` leave A12 unconnected, mirroring `$F000..$FFFF` at `$E000..$EFFF`
+                    if load_addr == 0xF000
+                        && copy_len == 0x1000
+                        && cart.romh_banks[bank][..0x1000].iter().all(|&b| b == 0xFF)
+                    {
+                        cart.romh_banks[bank][..0x1000].copy_from_slice(&payload[..0x1000]);
+                    }
                 }
             }
 
@@ -433,6 +483,17 @@ impl C64Cartridge {
             )));
         }
 
+        if hw == hw_type::EASYFLASH {
+            if let Some(chip) = &cart.ef_roml {
+                cart.ef_orig_roml = Some(chip.data.clone());
+                cart.ef_orig_present_l = chip.bank_present_mask;
+            }
+            if let Some(chip) = &cart.ef_romh {
+                cart.ef_orig_romh = Some(chip.data.clone());
+                cart.ef_orig_present_h = chip.bank_present_mask;
+            }
+        }
+
         cart.reset();
         *self = cart;
         Ok(())
@@ -442,6 +503,15 @@ impl C64Cartridge {
     #[inline]
     pub const fn is_easyflash(&self) -> bool {
         self.mounted && self.hw_type == hw_type::EASYFLASH
+    }
+
+    /// True if Action Replay Cartridge RAM is currently mapped for CPU writes at `$8000..=$9FFF`.
+    #[inline]
+    pub const fn is_action_replay_ram_writable(&self) -> bool {
+        self.mounted
+            && !self.disabled
+            && self.hw_type == hw_type::ACTION_REPLAY
+            && (self.control_reg & 0x20) != 0
     }
 
     /// Read from `ROML` (`$8000..=$9FFF`, `offset = addr & 0x1FFF`).
@@ -483,9 +553,15 @@ impl C64Cartridge {
                 .as_ref()
                 .map_or(0xFF, |c| c.read(self.bank, offset)),
             hw_type::OCEAN => {
-                // Ocean mirrors bank into ROMH if only roml_banks populated
+                // Ocean 16K mode (e.g. 256K: banks 0..15 in ROML, banks 16..31 in ROMH) maps
+                // upper half banks into `$A000..=$BFFF`; 128K single-ROM mirrors ROML into ROMH.
                 if !self.romh_banks.is_empty() {
-                    let b = usize::from(self.bank) % self.romh_banks.len();
+                    let half = self.roml_banks.len();
+                    let b = if half > 0 && self.romh_banks.len() == half * 2 {
+                        half + (usize::from(self.bank) % half)
+                    } else {
+                        usize::from(self.bank) % self.romh_banks.len()
+                    };
                     self.romh_banks[b][off]
                 } else if !self.roml_banks.is_empty() {
                     let b = usize::from(self.bank) % self.roml_banks.len();
@@ -516,8 +592,9 @@ impl C64Cartridge {
         match self.hw_type {
             hw_type::EASYFLASH => {
                 if let Some(chip) = &mut self.ef_roml {
-                    if chip.write(self.bank, offset, val) {
-                        self.ef_dirty_mask_l |= 1u64 << (self.bank & 0x3F);
+                    let dirty_mask = chip.write(self.bank, offset, val);
+                    if dirty_mask != 0 {
+                        self.ef_dirty_mask_l |= dirty_mask;
                         self.dirty = true;
                     }
                 }
@@ -539,28 +616,21 @@ impl C64Cartridge {
         }
         if self.hw_type == hw_type::EASYFLASH {
             if let Some(chip) = &mut self.ef_romh {
-                if chip.write(self.bank, offset, val) {
-                    self.ef_dirty_mask_h |= 1u64 << (self.bank & 0x3F);
+                let dirty_mask = chip.write(self.bank, offset, val);
+                if dirty_mask != 0 {
+                    self.ef_dirty_mask_h |= dirty_mask;
                     self.dirty = true;
                 }
             }
         }
     }
 
-    /// Read from Expansion Port `I/O1` (`$DE00..=$DEFF`).
+    /// Read from Expansion Port `I/O1` (`$DE00..=$DEFF`); returns `None` when unmapped or
+    /// write-only (EasyFlash & Action Replay V5/V6 `IO1` are write-only -> VIC-II open bus).
     #[inline]
-    pub fn read_io1(&self, offset: u8) -> u8 {
-        if !self.mounted || self.disabled {
-            return 0xFF;
-        }
-        match self.hw_type {
-            hw_type::ACTION_REPLAY => self.read_roml(0x1E00 | u16::from(offset)),
-            hw_type::EASYFLASH => match offset & 0x02 {
-                0x00 => self.bank,
-                _ => self.control_reg,
-            },
-            _ => 0xFF,
-        }
+    pub fn read_io1(&self, _offset: u8) -> Option<u8> {
+        // None of Standard/Action Replay/Ocean/Magic Desk/EasyFlash drive the data bus on IO1 read.
+        None
     }
 
     /// Write to Expansion Port `I/O1` (`$DE00..=$DEFF`).
@@ -585,9 +655,8 @@ impl C64Cartridge {
                 }
             }
             hw_type::OCEAN => {
+                // Ocean Type 1 software writes `$80 | bank`; EXROM and GAME remain hardwired!
                 self.bank = val & 0x3F;
-                self.exrom = false;
-                self.game = (val & 0x80) != 0;
             }
             hw_type::MAGIC_DESK => {
                 self.bank = val & 0x3F;
@@ -614,25 +683,27 @@ impl C64Cartridge {
         }
     }
 
-    /// Read from Expansion Port `I/O2` (`$DF00..=$DFFF`).
+    /// Read from Expansion Port `I/O2` (`$DF00..=$DFFF`); returns `None` when unmapped (open bus).
     #[inline]
-    pub fn read_io2(&self, offset: u8) -> u8 {
+    pub fn read_io2(&self, offset: u8) -> Option<u8> {
         if !self.mounted || self.disabled {
-            return 0xFF;
+            return None;
         }
         match self.hw_type {
-            hw_type::EASYFLASH => self.ram.get(usize::from(offset)).copied().unwrap_or(0xFF),
+            hw_type::EASYFLASH => Some(self.ram.get(usize::from(offset)).copied().unwrap_or(0xFF)),
             hw_type::ACTION_REPLAY => {
                 if (self.control_reg & 0x20) != 0 {
-                    self.ram
-                        .get(0x1F00 | usize::from(offset))
-                        .copied()
-                        .unwrap_or(0xFF)
+                    Some(
+                        self.ram
+                            .get(0x1F00 | usize::from(offset))
+                            .copied()
+                            .unwrap_or(0xFF),
+                    )
                 } else {
-                    self.read_roml(0x1F00 | u16::from(offset))
+                    Some(self.read_roml(0x1F00 | u16::from(offset)))
                 }
             }
-            _ => 0xFF,
+            _ => None,
         }
     }
 
@@ -781,11 +852,36 @@ impl C64Cartridge {
             self.ram = s.ram.clone();
         }
         if let Some(roml) = &mut self.ef_roml {
+            // Revert any banks mutated after this snapshot back to pristine original mount bytes
+            if let Some(orig) = &self.ef_orig_roml {
+                let mut m = self.ef_dirty_mask_l;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let base = b * CART_BANK_BYTES;
+                    roml.data[base..base + CART_BANK_BYTES]
+                        .copy_from_slice(&orig[base..base + CART_BANK_BYTES]);
+                }
+            }
+            roml.bank_present_mask = self.ef_orig_present_l;
             roml.state = s.ef_roml_state;
         }
         if let Some(romh) = &mut self.ef_romh {
+            if let Some(orig) = &self.ef_orig_romh {
+                let mut m = self.ef_dirty_mask_h;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let base = b * CART_BANK_BYTES;
+                    romh.data[base..base + CART_BANK_BYTES]
+                        .copy_from_slice(&orig[base..base + CART_BANK_BYTES]);
+                }
+            }
+            romh.bank_present_mask = self.ef_orig_present_h;
             romh.state = s.ef_romh_state;
         }
+        self.ef_dirty_mask_l = 0;
+        self.ef_dirty_mask_h = 0;
         for (is_romh, b, data) in &s.ef_dirty_banks {
             let bank = usize::from(*b & 0x3F);
             let base = bank * CART_BANK_BYTES;
@@ -883,5 +979,128 @@ mod tests {
         reloaded.write_roml(0x02AA, 0x55);
         reloaded.write_roml(0x0000, 0x30);
         assert_eq!(reloaded.read_roml(0x0010), 0xFF);
+    }
+
+    #[test]
+    fn c64_13_14_15_23_cart_open_bus_erase_rewind_4k_ultimax_ocean_and_hw_validation() {
+        // C64-23: Unsupported .crt hw_type (e.g. Final Cartridge III = 3, Epyx = 10) must return InvalidMedia
+        let mut bad_crt = vec![0u8; 64];
+        bad_crt[0..16].copy_from_slice(CRT_MAGIC);
+        bad_crt[16..20].copy_from_slice(&64u32.to_be_bytes());
+        bad_crt[22..24].copy_from_slice(&3u16.to_be_bytes()); // FC3 unsupported
+        append_chip_packet(&mut bad_crt, 0, 0x8000, &[0xEA; CART_BANK_BYTES]);
+        let mut bad_cart = C64Cartridge::empty();
+        assert!(matches!(
+            bad_cart.load_crt(&bad_crt, None),
+            Err(CoreError::InvalidMedia(_))
+        ));
+
+        // C64-15a: 4 KiB Ultimax .crt loaded at $F000 places vectors at ROMH offset $1FFC/$1FFD
+        let mut ult4k = vec![0u8; 64];
+        ult4k[0..16].copy_from_slice(CRT_MAGIC);
+        ult4k[16..20].copy_from_slice(&64u32.to_be_bytes());
+        ult4k[22..24].copy_from_slice(&hw_type::STANDARD.to_be_bytes());
+        ult4k[24] = 1; // EXROM=1
+        ult4k[25] = 0; // GAME=0 (Ultimax)
+        let mut rom4k = [0xEAu8; 4096];
+        rom4k[0x0FFC] = 0x34;
+        rom4k[0x0FFD] = 0xF1;
+        append_chip_packet(&mut ult4k, 0, 0xF000, &rom4k);
+        let mut c4k = C64Cartridge::empty();
+        c4k.load_crt(&ult4k, None).unwrap();
+        assert_eq!(c4k.read_romh(0x1FFC), 0x34);
+        assert_eq!(c4k.read_romh(0x1FFD), 0xF1);
+        // Mirror at $E000..$EFFF also valid
+        assert_eq!(c4k.read_romh(0x0FFC), 0x34);
+
+        // C64-15b: Ocean Type 1 256K 16K mode (EXROM=0, GAME=0, banks 0..15 ROML, 16..31 ROMH)
+        let mut ocean256 = vec![0u8; 64];
+        ocean256[0..16].copy_from_slice(CRT_MAGIC);
+        ocean256[16..20].copy_from_slice(&64u32.to_be_bytes());
+        ocean256[22..24].copy_from_slice(&hw_type::OCEAN.to_be_bytes());
+        ocean256[24] = 0; // EXROM=0
+        ocean256[25] = 0; // GAME=0 (16K)
+        for b in 0u16..16 {
+            append_chip_packet(&mut ocean256, b, 0x8000, &[b as u8; CART_BANK_BYTES]);
+        }
+        for b in 16u16..32 {
+            append_chip_packet(&mut ocean256, b, 0xA000, &[b as u8; CART_BANK_BYTES]);
+        }
+        let mut cocean = C64Cartridge::empty();
+        cocean.load_crt(&ocean256, None).unwrap();
+        assert!(!cocean.exrom && !cocean.game, "16K Ocean must keep GAME=0");
+        // Real Ocean software writes `$80 | bank`; GAME must remain 0 and ROMH must read banks 16..31
+        cocean.write_io1(0, 0x80 | 3);
+        assert!(!cocean.game, "writing $80|bank must NOT unmap Ocean ROMH");
+        assert_eq!(cocean.read_roml(0), 3);
+        assert_eq!(cocean.read_romh(0), 19);
+        cocean.write_io1(0, 0x80 | 20);
+        assert_eq!(cocean.read_romh(0), 20);
+
+        // C64-13: EasyFlash IO1 is write-only (returns None for VIC open bus), IO2 is readable RAM
+        let mut ef_rom0 = [0xAAu8; CART_BANK_BYTES];
+        ef_rom0[0] = 0x11;
+        let mut ef_crt = make_easyflash_crt("EF-ERASE", &ef_rom0);
+        append_chip_packet(&mut ef_crt, 0, 0x8000, &[0x55; CART_BANK_BYTES]);
+        append_chip_packet(&mut ef_crt, 1, 0x8000, &[0x66; CART_BANK_BYTES]);
+        append_chip_packet(&mut ef_crt, 5, 0x8000, &[0x77; CART_BANK_BYTES]);
+        append_chip_packet(&mut ef_crt, 9, 0x8000, &[0x88; CART_BANK_BYTES]);
+        let mut ef = C64Cartridge::empty();
+        ef.load_crt(&ef_crt, None).unwrap();
+        assert_eq!(
+            ef.read_io1(0),
+            None,
+            "EasyFlash $DE00 must be open bus on read"
+        );
+        assert_eq!(
+            ef.read_io1(2),
+            None,
+            "EasyFlash $DE02 must be open bus on read"
+        );
+        ef.write_io2(0x10, 0x5C);
+        assert_eq!(ef.read_io2(0x10), Some(0x5C));
+
+        // C64-14: Snapshot before erase -> Sector Erase on Sector 0 (banks 0..7) marks ALL erased banks dirty
+        let pre_erase_state = ef.save_state();
+        ef.write_io1(0, 0);
+        ef.write_roml(0x0555, 0xAA);
+        ef.write_roml(0x02AA, 0x55);
+        ef.write_roml(0x0555, 0x80);
+        ef.write_roml(0x0555, 0xAA);
+        ef.write_roml(0x02AA, 0x55);
+        ef.write_roml(0x0000, 0x30);
+        assert_eq!(
+            ef.ef_dirty_mask_l & ((1 << 0) | (1 << 1) | (1 << 5)),
+            (1 << 0) | (1 << 1) | (1 << 5)
+        );
+        assert_eq!(
+            ef.ef_dirty_mask_l & (1 << 9),
+            0,
+            "sector 1 bank 9 untouched"
+        );
+
+        let post_erase_state = ef.save_state();
+        // Rewind to pre-erase snapshot: banks 0, 1, 5 MUST revert to original mounted bytes!
+        ef.load_state(&pre_erase_state);
+        ef.write_io1(0, 0);
+        assert_eq!(ef.read_roml(0), 0x55);
+        ef.write_io1(0, 1);
+        assert_eq!(ef.read_roml(0), 0x66);
+        ef.write_io1(0, 5);
+        assert_eq!(ef.read_roml(0), 0x77);
+        assert!(!ef.dirty);
+
+        // Reload post-erase snapshot: ALL 3 erased banks in sector 0 must be 0xFF!
+        ef.load_state(&post_erase_state);
+        for bk in [0u8, 1, 5] {
+            ef.write_io1(0, bk);
+            assert_eq!(
+                ef.read_roml(0),
+                0xFF,
+                "bank {bk} must stay erased after SaveState load"
+            );
+        }
+        ef.write_io1(0, 9);
+        assert_eq!(ef.read_roml(0), 0x88);
     }
 }

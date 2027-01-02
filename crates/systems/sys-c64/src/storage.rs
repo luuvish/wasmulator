@@ -30,6 +30,37 @@ const GCR_ENCODE_NIBBLE: [u8; 16] = [
     0x0A, 0x0B, 0x12, 0x13, 0x0E, 0x0F, 0x16, 0x17, 0x09, 0x19, 0x1A, 0x1B, 0x0D, 0x1D, 0x1E, 0x15,
 ];
 
+/// Inverse 5-bit -> 4-bit GCR decoding table (`0xFF` = invalid GCR symbol).
+const GCR_DECODE_NIBBLE: [u8; 32] = {
+    let mut lut = [0xFFu8; 32];
+    let mut i = 0usize;
+    while i < 16 {
+        lut[GCR_ENCODE_NIBBLE[i] as usize] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+/// Decodes 5 GCR bytes into 4 raw bytes; returns `None` if any 5-bit symbol is invalid.
+fn decode_gcr_quint(src: [u8; 5]) -> Option<[u8; 4]> {
+    let bits: u64 = (u64::from(src[0]) << 32)
+        | (u64::from(src[1]) << 24)
+        | (u64::from(src[2]) << 16)
+        | (u64::from(src[3]) << 8)
+        | u64::from(src[4]);
+    let mut out = [0u8; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let shift = 30 - i * 10;
+        let hi = GCR_DECODE_NIBBLE[((bits >> (shift + 5)) & 0x1F) as usize];
+        let lo = GCR_DECODE_NIBBLE[((bits >> shift) & 0x1F) as usize];
+        if hi == 0xFF || lo == 0xFF {
+            return None;
+        }
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 /// Returns the number of 256-byte sectors on 1541 track `track` (`1..=40`).
 #[inline]
 pub const fn d64_sectors_per_track(track: u8) -> u8 {
@@ -92,8 +123,12 @@ pub struct DiskImage {
     pub is_g64: bool,
     pub max_tracks: u8,
     pub data: Vec<u8>,
+    /// Pristine original bytes at mount time so Rewind cleanly reverts post-snapshot disk writes.
+    original_data: Vec<u8>,
     pub g64_tracks: Vec<Vec<u8>>,
     pub dirty: bool,
+    /// Remains `true` even after `flush_persistent_storage()` so Rewind to pre-write states reverts cleanly.
+    pub mutated_since_mount: bool,
     pub write_protected: bool,
     backing_storage: Option<Box<dyn BlockStorage>>,
 }
@@ -110,11 +145,64 @@ impl DiskImage {
             is_g64: false,
             max_tracks: 0,
             data: Vec::new(),
+            original_data: Vec::new(),
             g64_tracks: Vec::new(),
             dirty: false,
+            mutated_since_mount: false,
             write_protected: false,
             backing_storage: None,
         }
+    }
+
+    fn parse_g64_tracks(bytes: &[u8]) -> Vec<Vec<u8>> {
+        if bytes.len() < 12 || &bytes[0..8] != b"GCR-1541" {
+            return Vec::new();
+        }
+        let num_tracks = usize::from(bytes[9]).min(84);
+        let mut g64_tracks = Vec::with_capacity(num_tracks);
+        for ht in 0..num_tracks {
+            let off_pos = 12 + ht * 4;
+            if off_pos + 4 > bytes.len() {
+                g64_tracks.push(Vec::new());
+                continue;
+            }
+            let trk_off = u32::from_le_bytes([
+                bytes[off_pos],
+                bytes[off_pos + 1],
+                bytes[off_pos + 2],
+                bytes[off_pos + 3],
+            ]) as usize;
+            if trk_off == 0 || trk_off + 2 > bytes.len() {
+                g64_tracks.push(Vec::new());
+            } else {
+                let trk_len = u16::from_le_bytes([bytes[trk_off], bytes[trk_off + 1]]) as usize;
+                let end = (trk_off + 2 + trk_len).min(bytes.len());
+                g64_tracks.push(bytes[trk_off + 2..end].to_vec());
+            }
+        }
+        g64_tracks
+    }
+
+    /// Reverts the mounted disk back to its pristine mount-time bytes (for deterministic Rewind).
+    pub fn restore_original(&mut self) {
+        if self.original_data.is_empty() {
+            return;
+        }
+        self.data.clear();
+        self.data.extend_from_slice(&self.original_data);
+        if self.is_g64 {
+            self.g64_tracks = Self::parse_g64_tracks(&self.data);
+        }
+        self.dirty = false;
+        self.mutated_since_mount = false;
+    }
+
+    /// Re-parses `g64_tracks` after loading raw bytes from a SaveState `"DISK"` section.
+    pub fn sync_from_data(&mut self) {
+        if self.is_g64 {
+            self.g64_tracks = Self::parse_g64_tracks(&self.data);
+        }
+        self.mutated_since_mount = true;
     }
 
     #[inline]
@@ -175,33 +263,16 @@ impl DiskImage {
     ) -> Result<Self, CoreError> {
         if bytes.len() >= 12 && &bytes[0..8] == b"GCR-1541" {
             let num_tracks = usize::from(bytes[9]).min(84);
-            let mut g64_tracks = Vec::with_capacity(num_tracks);
-            for ht in 0..num_tracks {
-                let off_pos = 12 + ht * 4;
-                if off_pos + 4 > bytes.len() {
-                    g64_tracks.push(Vec::new());
-                    continue;
-                }
-                let trk_off = u32::from_le_bytes([
-                    bytes[off_pos],
-                    bytes[off_pos + 1],
-                    bytes[off_pos + 2],
-                    bytes[off_pos + 3],
-                ]) as usize;
-                if trk_off == 0 || trk_off + 2 > bytes.len() {
-                    g64_tracks.push(Vec::new());
-                } else {
-                    let trk_len = u16::from_le_bytes([bytes[trk_off], bytes[trk_off + 1]]) as usize;
-                    let end = (trk_off + 2 + trk_len).min(bytes.len());
-                    g64_tracks.push(bytes[trk_off + 2..end].to_vec());
-                }
-            }
+            let g64_tracks = Self::parse_g64_tracks(&bytes);
+            let original_data = bytes.clone();
             return Ok(Self {
                 is_g64: true,
                 max_tracks: (num_tracks / 2).max(35) as u8,
                 data: bytes,
+                original_data,
                 g64_tracks,
                 dirty: false,
+                mutated_since_mount: false,
                 write_protected,
                 backing_storage: backing,
             });
@@ -218,12 +289,15 @@ impl DiskImage {
             )));
         };
 
+        let original_data = bytes.clone();
         Ok(Self {
             is_g64: false,
             max_tracks,
             data: bytes,
+            original_data,
             g64_tracks: Vec::new(),
             dirty: false,
+            mutated_since_mount: false,
             write_protected,
             backing_storage: backing,
         })
@@ -249,7 +323,131 @@ impl DiskImage {
         }
         self.data[off..off + 256].copy_from_slice(src);
         self.dirty = true;
+        self.mutated_since_mount = true;
         true
+    }
+
+    /// Commits modified raw GCR track bytes from the 1541 write head back to `.g64` or `.d64`.
+    pub fn commit_gcr_track(&mut self, half_track: u8, gcr: &[u8]) {
+        if self.write_protected || self.data.is_empty() || gcr.is_empty() {
+            return;
+        }
+        if self.is_g64 {
+            let ht = usize::from(half_track);
+            if ht < self.g64_tracks.len() {
+                self.g64_tracks[ht] = gcr.to_vec();
+                let off_pos = 12 + ht * 4;
+                if off_pos + 4 <= self.data.len() {
+                    let trk_off = u32::from_le_bytes([
+                        self.data[off_pos],
+                        self.data[off_pos + 1],
+                        self.data[off_pos + 2],
+                        self.data[off_pos + 3],
+                    ]) as usize;
+                    if trk_off != 0 && trk_off + 2 <= self.data.len() {
+                        let avail = self.data.len() - (trk_off + 2);
+                        let copy_len = gcr.len().min(avail);
+                        self.data[trk_off..trk_off + 2]
+                            .copy_from_slice(&(copy_len as u16).to_le_bytes());
+                        self.data[trk_off + 2..trk_off + 2 + copy_len]
+                            .copy_from_slice(&gcr[..copy_len]);
+                    }
+                }
+                self.dirty = true;
+                self.mutated_since_mount = true;
+            }
+            return;
+        }
+
+        // Decode valid GCR header + data blocks back into `.d64` sectors for `track`.
+        let track = (half_track / 2) + 1;
+        let spt = d64_sectors_per_track(track);
+        if spt == 0 || track > self.max_tracks {
+            return;
+        }
+        // Scan bit-stream (duplicated once to handle wrap-around across index hole)
+        let total_bits = gcr.len() * 8;
+        let get_bit = |bit_idx: usize| -> u8 {
+            let idx = bit_idx % total_bits;
+            (gcr[idx >> 3] >> (7 - (idx & 7))) & 1
+        };
+        let read_byte = |start_bit: usize| -> u8 {
+            let mut b = 0u8;
+            for k in 0..8 {
+                b = (b << 1) | get_bit(start_bit + k);
+            }
+            b
+        };
+        let mut bit = 0usize;
+        let mut ones = 0u32;
+        let mut last_header_sector: Option<u8> = None;
+        while bit < total_bits + 256 {
+            let b = get_bit(bit);
+            bit += 1;
+            if b == 1 {
+                ones += 1;
+                continue;
+            }
+            if ones >= 10 {
+                // First `0` bit after >=10 consecutive `1`s starts the first aligned GCR byte!
+                let start = bit - 1;
+                let mut q0 = [0u8; 5];
+                for (k, slot) in q0.iter_mut().enumerate() {
+                    *slot = read_byte(start + k * 8);
+                }
+                if let Some(raw0) = decode_gcr_quint(q0) {
+                    if raw0[0] == 0x08 {
+                        // Sector header: `[0x08, csum, sector, track]`, then `[id2, id1, 0x0F, 0x0F]`
+                        let mut q1 = [0u8; 5];
+                        for (k, slot) in q1.iter_mut().enumerate() {
+                            *slot = read_byte(start + 40 + k * 8);
+                        }
+                        if let Some(raw1) = decode_gcr_quint(q1) {
+                            let csum = raw0[1];
+                            let sec = raw0[2];
+                            let trk = raw0[3];
+                            if trk == track && sec < spt && csum == (sec ^ trk ^ raw1[0] ^ raw1[1])
+                            {
+                                last_header_sector = Some(sec);
+                            }
+                        }
+                        bit = start + 80;
+                    } else if raw0[0] == 0x07 {
+                        // Sector data block: 65 GCR quints = 260 raw bytes (`0x07` + 256B + csum + 0 + 0)
+                        if let Some(sec) = last_header_sector.take() {
+                            let mut block = [0u8; 260];
+                            block[0..4].copy_from_slice(&raw0);
+                            let mut ok = true;
+                            for q_idx in 1..65usize {
+                                let mut q = [0u8; 5];
+                                for (k, slot) in q.iter_mut().enumerate() {
+                                    *slot = read_byte(start + q_idx * 40 + k * 8);
+                                }
+                                if let Some(raw) = decode_gcr_quint(q) {
+                                    block[q_idx * 4..q_idx * 4 + 4].copy_from_slice(&raw);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let mut xor_sum = 0u8;
+                                for &byte in &block[1..257] {
+                                    xor_sum ^= byte;
+                                }
+                                if xor_sum == block[257] {
+                                    let mut sec_buf = [0u8; 256];
+                                    sec_buf.copy_from_slice(&block[1..257]);
+                                    self.write_sector(track, sec, &sec_buf);
+                                }
+                            }
+                            bit = start + 65 * 40;
+                        }
+                    }
+                }
+            }
+            ones = 0;
+        }
     }
 
     /// Generates raw GCR track bytes for `half_track` (`0..84`) for cycle-synced 1541 head reads.
@@ -332,8 +530,41 @@ impl DiskImage {
                     self.data[entry + 2] = ((bitmap >> 8) & 0xFF) as u8;
                     self.data[entry + 3] = ((bitmap >> 16) & 0xFF) as u8;
                     self.dirty = true;
+                    self.mutated_since_mount = true;
                     return Some((track, sec));
                 }
+            }
+        }
+        None
+    }
+
+    /// Allocates a Track 18 directory sector via the Track 18 BAM using 1541 +3 interleave.
+    fn allocate_dir_sector(&mut self, prev_sector: u8) -> Option<u8> {
+        let bam_off = d64_sector_offset(18, 0, self.max_tracks)?;
+        let entry = bam_off + 4 + 17 * 4;
+        if self.data[entry] == 0 {
+            return None;
+        }
+        let spt = d64_sectors_per_track(18);
+        let mut bitmap = u32::from(self.data[entry + 1])
+            | (u32::from(self.data[entry + 2]) << 8)
+            | (u32::from(self.data[entry + 3]) << 16);
+        let start = (prev_sector + 3) % spt;
+        for step in 0..spt {
+            let sec = (start + step) % spt;
+            if sec == 0 {
+                // Sector 0 is the BAM itself, never a directory sector.
+                continue;
+            }
+            if (bitmap & (1u32 << sec)) != 0 {
+                bitmap &= !(1u32 << sec);
+                self.data[entry] = self.data[entry].saturating_sub(1);
+                self.data[entry + 1] = (bitmap & 0xFF) as u8;
+                self.data[entry + 2] = ((bitmap >> 8) & 0xFF) as u8;
+                self.data[entry + 3] = ((bitmap >> 16) & 0xFF) as u8;
+                self.dirty = true;
+                self.mutated_since_mount = true;
+                return Some(sec);
             }
         }
         None
@@ -357,11 +588,12 @@ impl DiskImage {
             self.data[entry + 2] = ((bitmap >> 8) & 0xFF) as u8;
             self.data[entry + 3] = ((bitmap >> 16) & 0xFF) as u8;
             self.dirty = true;
+            self.mutated_since_mount = true;
         }
     }
 
     /// Matches a CBM DOS filename pattern (supports `*` and `?` wildcards).
-    fn match_cbm_name(entry_name: &[u8], pattern: &str) -> bool {
+    pub(crate) fn match_cbm_name(entry_name: &[u8], pattern: &str) -> bool {
         let mut pat = pattern.trim();
         if let Some(rest) = pat.strip_prefix("0:") {
             pat = rest;
@@ -561,12 +793,29 @@ impl DiskImage {
         };
         if let Some(rest) = name.strip_prefix("0:") {
             name = rest;
+        } else if overwrite {
+            if let Some(rest) = name.strip_prefix(':') {
+                name = rest;
+            }
         }
         if name.is_empty() {
             return Err(String::from("empty filename"));
         }
-        if overwrite {
-            let _ = self.scratch_file(name);
+        let canonical_name: String = name
+            .chars()
+            .take(16)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let exists = self
+            .list_entries()
+            .iter()
+            .any(|(existing, ..)| existing.eq_ignore_ascii_case(&canonical_name));
+        if exists {
+            if overwrite {
+                let _ = self.scratch_file(&canonical_name);
+            } else {
+                return Err(String::from("63, FILE EXISTS,00,00"));
+            }
         }
 
         // Allocate sectors for payload (254 bytes per sector)
@@ -601,7 +850,7 @@ impl DiskImage {
             self.write_sector(t, s, &sec_buf);
         }
 
-        // Insert directory entry in Track 18 Sector 1+
+        // Insert directory entry in Track 18 Sector 1+ (allocating new dir sectors via Track 18 BAM +3 interleave)
         let mut dir_t = 18u8;
         let mut dir_s = 1u8;
         let mut placed = false;
@@ -616,13 +865,14 @@ impl DiskImage {
                     self.data[base + 3] = chain[0].0;
                     self.data[base + 4] = chain[0].1;
                     self.data[base + 5..base + 21].fill(0xA0);
-                    for (idx, &b) in name.as_bytes().iter().take(16).enumerate() {
-                        self.data[base + 5 + idx] = b.to_ascii_uppercase();
+                    for (idx, &b) in canonical_name.as_bytes().iter().take(16).enumerate() {
+                        self.data[base + 5 + idx] = b;
                     }
                     let blocks = (chain.len() as u16).to_le_bytes();
                     self.data[base + 30] = blocks[0];
                     self.data[base + 31] = blocks[1];
                     self.dirty = true;
+                    self.mutated_since_mount = true;
                     placed = true;
                     break;
                 }
@@ -633,9 +883,8 @@ impl DiskImage {
             let nt = self.data[dir_off];
             let ns = self.data[dir_off + 1];
             if nt == 0 {
-                // Allocate next directory sector on Track 18
-                if dir_s + 1 < d64_sectors_per_track(18) {
-                    let next_s = dir_s + 1;
+                // Allocate next directory sector on Track 18 via BAM with +3 interleave
+                if let Some(next_s) = self.allocate_dir_sector(dir_s) {
                     self.data[dir_off] = 18;
                     self.data[dir_off + 1] = next_s;
                     if let Some(next_off) = d64_sector_offset(18, next_s, self.max_tracks) {
@@ -653,6 +902,10 @@ impl DiskImage {
         }
 
         if !placed {
+            // Roll back all allocated payload sectors in BAM so Directory Full never leaks blocks!
+            for &(t, s) in &chain {
+                self.free_sector_in_bam(t, s);
+            }
             return Err(String::from("72, DIRECTORY FULL,00,00"));
         }
         Ok(())
@@ -683,6 +936,7 @@ impl DiskImage {
                     let mut fs = self.data[base + 4];
                     self.data[base + 2] = 0x00;
                     self.dirty = true;
+                    self.mutated_since_mount = true;
                     scratched = scratched.saturating_add(1);
                     let mut g = 0u16;
                     while ft != 0 && g < 768 {
@@ -746,10 +1000,13 @@ pub struct Via6522 {
     pub ddrb: u8,
     pub t1c: u16,
     pub t1l: u16,
-    pub t1_running: bool,
+    pub t1_irq_armed: bool,
+    t1_reload_pending: bool,
+    t1_just_loaded: bool,
     pub t2c: u16,
     pub t2l_lo: u8,
-    pub t2_running: bool,
+    pub t2_irq_armed: bool,
+    t2_just_loaded: bool,
     pub sr: u8,
     pub acr: u8,
     pub pcr: u8,
@@ -773,10 +1030,13 @@ impl Via6522 {
             ddrb: 0,
             t1c: 0xFFFF,
             t1l: 0xFFFF,
-            t1_running: false,
+            t1_irq_armed: false,
+            t1_reload_pending: false,
+            t1_just_loaded: false,
             t2c: 0xFFFF,
             t2l_lo: 0xFF,
-            t2_running: false,
+            t2_irq_armed: false,
+            t2_just_loaded: false,
             sr: 0,
             acr: 0,
             pcr: 0,
@@ -867,7 +1127,9 @@ impl Via6522 {
             0x05 => {
                 self.t1l = (self.t1l & 0x00FF) | (u16::from(val) << 8);
                 self.t1c = self.t1l;
-                self.t1_running = true;
+                self.t1_irq_armed = true;
+                self.t1_reload_pending = false;
+                self.t1_just_loaded = true;
                 self.ifr &= !0x40;
             }
             0x07 => {
@@ -877,7 +1139,8 @@ impl Via6522 {
             0x08 => self.t2l_lo = val,
             0x09 => {
                 self.t2c = (u16::from(val) << 8) | u16::from(self.t2l_lo);
-                self.t2_running = true;
+                self.t2_irq_armed = true;
+                self.t2_just_loaded = true;
                 self.ifr &= !0x20;
             }
             0x0A => {
@@ -901,22 +1164,38 @@ impl Via6522 {
 
     #[inline]
     pub fn step_cycle(&mut self) {
-        if self.t1_running {
-            if self.t1c == 0 {
+        // Real MOS 6522 T1 always free-runs; continuous period = `T1L + 2` cycles
+        // (`N -> ... -> 0 -> 0xFFFF (IRQ) -> reload N`), while one-shot disarms IRQ and keeps counting.
+        if self.t1_just_loaded {
+            self.t1_just_loaded = false;
+        } else if self.t1_reload_pending {
+            self.t1c = self.t1l;
+            self.t1_reload_pending = false;
+        } else if self.t1c == 0 {
+            self.t1c = 0xFFFF;
+            if self.t1_irq_armed {
                 self.ifr |= 0x40;
-                self.t1c = self.t1l;
                 if (self.acr & 0x40) == 0 {
-                    self.t1_running = false;
+                    self.t1_irq_armed = false;
                 }
-            } else {
-                self.t1c -= 1;
             }
+            if (self.acr & 0x40) != 0 {
+                self.t1_reload_pending = true;
+            }
+        } else {
+            self.t1c -= 1;
         }
-        if self.t2_running && (self.acr & 0x20) == 0 {
-            if self.t2c == 0 {
-                self.ifr |= 0x20;
-                self.t2_running = false;
+
+        // Real MOS 6522 T2 always free-runs in timed mode (`ACR bit 5 == 0`), disarming IRQ after one-shot.
+        if (self.acr & 0x20) == 0 {
+            if self.t2_just_loaded {
+                self.t2_just_loaded = false;
+            } else if self.t2c == 0 {
                 self.t2c = 0xFFFF;
+                if self.t2_irq_armed {
+                    self.ifr |= 0x20;
+                    self.t2_irq_armed = false;
+                }
             } else {
                 self.t2c -= 1;
             }
@@ -983,20 +1262,26 @@ struct Drive1541Bus<'a> {
     stepper_phase: &'a mut u8,
     gcr_track: &'a mut Vec<u8>,
     gcr_pos: &'a mut usize,
+    gcr_bit_pos: &'a mut u8,
+    gcr_shift: &'a mut u16,
+    gcr_byte_bits: &'a mut u8,
     gcr_byte: &'a mut u8,
+    gcr_track_dirty: &'a mut bool,
     byte_ready: &'a mut bool,
     sync_found: &'a mut bool,
     gcr_bit_accum: &'a mut u16,
-    disk: &'a DiskImage,
+    disk: &'a mut DiskImage,
     cpu_set_v: &'a mut bool,
 }
 
 impl Drive1541Bus<'_> {
     #[inline]
     fn via1_ext_pb(&self) -> u8 {
-        let drive_clk_low = (self.via1.orb & self.via1.ddrb & 0x08) != 0;
-        let drive_data_out = (self.via1.orb & self.via1.ddrb & 0x02) != 0;
-        let atn_ack = (self.via1.orb & self.via1.ddrb & 0x10) != 0;
+        // Real 1541 VIA1 PB1/PB3/PB4 pull high via internal pull-ups when configured as inputs (`port_b_out`)
+        let pb_out = self.via1.port_b_out();
+        let drive_clk_low = (pb_out & 0x08) != 0;
+        let drive_data_out = (pb_out & 0x02) != 0;
+        let atn_ack = (pb_out & 0x10) != 0;
         // Hardware 1541 XOR gate: if ATN != ATN_ACK, drive pulls DATA low automatically!
         let drive_data_low = drive_data_out || (self.c64_atn_low != atn_ack);
         let bus_clk_low = self.c64_clk_low || drive_clk_low;
@@ -1028,6 +1313,13 @@ impl Drive1541Bus<'_> {
         pb
     }
 
+    fn flush_dirty_gcr_track(&mut self) {
+        if *self.gcr_track_dirty {
+            *self.gcr_track_dirty = false;
+            self.disk.commit_gcr_track(*self.half_track, self.gcr_track);
+        }
+    }
+
     fn step_hardware_cycle(&mut self) {
         self.via1.set_ca1(self.c64_atn_low);
         self.via1.step_cycle();
@@ -1039,26 +1331,80 @@ impl Drive1541Bus<'_> {
             if self.gcr_track.is_empty() {
                 *self.gcr_track = self.disk.build_gcr_track(*self.half_track);
                 *self.gcr_pos = 0;
+                *self.gcr_bit_pos = 0;
+                *self.gcr_shift = 0;
+                *self.gcr_byte_bits = 0;
             }
+            // Bitcell period in quarter-cycles: zone 3=13 (26 cyc/byte), 2=14 (28), 1=15 (30), 0=16 (32)
             let zone = (self.via2.orb >> 5) & 0x03;
-            let cycles_per_byte: u16 = match zone {
-                3 => 26,
-                2 => 28,
-                1 => 30,
-                _ => 32,
+            let qcyc_per_bit: u16 = match zone {
+                3 => 13,
+                2 => 14,
+                1 => 15,
+                _ => 16,
             };
-            *self.gcr_bit_accum = self.gcr_bit_accum.wrapping_add(1);
-            if *self.gcr_bit_accum >= cycles_per_byte {
-                *self.gcr_bit_accum = 0;
-                if !self.gcr_track.is_empty() {
-                    let b = self.gcr_track[*self.gcr_pos % self.gcr_track.len()];
-                    *self.gcr_pos = (*self.gcr_pos + 1) % self.gcr_track.len();
-                    *self.gcr_byte = b;
-                    *self.sync_found = b == 0xFF;
-                    *self.byte_ready = true;
-                    // SOE (VIA2 CA2 output high: PCR bits 3..1 == 111) sets 6502 Overflow flag V
-                    if (self.via2.pcr & 0x0E) == 0x0E {
-                        *self.cpu_set_v = true;
+            let write_mode = (self.via2.pcr & 0xE0) == 0xC0; // CB2 low = GCR write mode
+            if !write_mode && *self.gcr_track_dirty {
+                self.flush_dirty_gcr_track();
+            }
+
+            *self.gcr_bit_accum = self.gcr_bit_accum.wrapping_add(4);
+            while *self.gcr_bit_accum >= qcyc_per_bit {
+                *self.gcr_bit_accum -= qcyc_per_bit;
+                let track_len = self.gcr_track.len();
+                if track_len == 0 {
+                    break;
+                }
+                let pos = *self.gcr_pos % track_len;
+                let bit_idx = *self.gcr_bit_pos & 7;
+                if write_mode {
+                    // GCR head write mode: shift VIA2 ORA bits onto the magnetic track
+                    if !self.disk.write_protected {
+                        let out_bit = (self.via2.ora >> (7 - bit_idx)) & 1;
+                        let mask = 1u8 << (7 - bit_idx);
+                        if out_bit != 0 {
+                            self.gcr_track[pos] |= mask;
+                        } else {
+                            self.gcr_track[pos] &= !mask;
+                        }
+                        *self.gcr_track_dirty = true;
+                    }
+                    *self.sync_found = false;
+                    *self.gcr_bit_pos = bit_idx + 1;
+                    if *self.gcr_bit_pos >= 8 {
+                        *self.gcr_bit_pos = 0;
+                        *self.gcr_pos = (pos + 1) % track_len;
+                        *self.byte_ready = true;
+                        if (self.via2.pcr & 0x0E) == 0x0E {
+                            *self.cpu_set_v = true;
+                        }
+                    }
+                } else {
+                    // GCR head read mode: 10-bit shift register detects >=10 consecutive `1` bits
+                    // for `/SYNC` (active low), resetting the byte bit counter and suppressing
+                    // `byte_ready` / 6502 `V` (`SOE`) throughout SYNC!
+                    let in_bit = u16::from((self.gcr_track[pos] >> (7 - bit_idx)) & 1);
+                    *self.gcr_bit_pos = bit_idx + 1;
+                    if *self.gcr_bit_pos >= 8 {
+                        *self.gcr_bit_pos = 0;
+                        *self.gcr_pos = (pos + 1) % track_len;
+                    }
+                    *self.gcr_shift = ((*self.gcr_shift << 1) | in_bit) & 0x03FF;
+                    let in_sync = *self.gcr_shift == 0x03FF;
+                    *self.sync_found = in_sync;
+                    if in_sync {
+                        *self.gcr_byte_bits = 0;
+                    } else {
+                        *self.gcr_byte_bits += 1;
+                        if *self.gcr_byte_bits >= 8 {
+                            *self.gcr_byte_bits = 0;
+                            *self.gcr_byte = (*self.gcr_shift & 0xFF) as u8;
+                            *self.byte_ready = true;
+                            // SOE (VIA2 CA2 output high: PCR bits 3..1 == 111) sets 6502 Overflow flag V
+                            if (self.via2.pcr & 0x0E) == 0x0E {
+                                *self.cpu_set_v = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1069,6 +1415,11 @@ impl Drive1541Bus<'_> {
 impl Bus6502 for Drive1541Bus<'_> {
     fn on_cycle(&mut self) {
         self.step_hardware_cycle();
+    }
+
+    #[inline]
+    fn poll_irq_line(&self) -> Option<bool> {
+        Some(self.via1.irq_out() || self.via2.irq_out())
     }
 
     fn read(&mut self, addr: u16) -> u8 {
@@ -1085,7 +1436,8 @@ impl Bus6502 for Drive1541Bus<'_> {
                 }
                 self.via2.read((addr & 0x0F) as u8, *self.gcr_byte, pb)
             }
-            0x8000..=0xFFFF => {
+            // Real 1541 maps 16 KiB DOS ROM strictly at `$C000..=$FFFF` (`$8000..=$BFFF` is open bus)
+            0xC000..=0xFFFF => {
                 let off = usize::from(addr & 0x3FFF);
                 self.rom.get(off).copied().unwrap_or(0xFF)
             }
@@ -1099,15 +1451,22 @@ impl Bus6502 for Drive1541Bus<'_> {
             0x1800..=0x1BFF => self.via1.write((addr & 0x0F) as u8, val),
             0x1C00..=0x1FFF => {
                 let r = (addr & 0x0F) as u8;
+                let prev_write = (self.via2.pcr & 0xE0) == 0xC0;
                 self.via2.write(r, val);
+                let now_write = (self.via2.pcr & 0xE0) == 0xC0;
+                if prev_write && !now_write && *self.gcr_track_dirty {
+                    self.flush_dirty_gcr_track();
+                }
                 if r == 0x00 {
                     // Check stepper motor phase change (`PB0..1`)
                     let new_phase = val & 0x03;
                     let diff = new_phase.wrapping_sub(*self.stepper_phase) & 0x03;
                     if diff == 1 && *self.half_track < 83 {
+                        self.flush_dirty_gcr_track();
                         *self.half_track += 1;
                         self.gcr_track.clear();
                     } else if diff == 3 && *self.half_track > 0 {
+                        self.flush_dirty_gcr_track();
                         *self.half_track -= 1;
                         self.gcr_track.clear();
                     }
@@ -1128,7 +1487,7 @@ impl Bus6502 for Drive1541Bus<'_> {
                 self.via2
                     .peek((addr & 0x0F) as u8, *self.gcr_byte, self.via2_ext_pb())
             }
-            0x8000..=0xFFFF => self
+            0xC000..=0xFFFF => self
                 .rom
                 .get(usize::from(addr & 0x3FFF))
                 .copied()
@@ -1149,11 +1508,14 @@ pub struct Drive1541State {
     pub half_track: u8,
     pub stepper_phase: u8,
     pub gcr_pos: usize,
+    pub gcr_bit_pos: u8,
+    pub gcr_shift: u16,
+    pub gcr_byte_bits: u8,
     pub gcr_byte: u8,
     pub byte_ready: bool,
     pub sync_found: bool,
     pub gcr_bit_accum: u16,
-    pub clock_accum: u64,
+    pub clock_accum: i64,
 }
 
 /// Cycle-synced Commodore 1541 floppy drive (dedicated `Cpu6502` + Dual VIA 6522 + GCR head).
@@ -1169,11 +1531,15 @@ pub struct Drive1541 {
     pub stepper_phase: u8,
     pub gcr_track: Vec<u8>,
     pub gcr_pos: usize,
+    pub gcr_bit_pos: u8,
+    pub gcr_shift: u16,
+    pub gcr_byte_bits: u8,
     pub gcr_byte: u8,
+    pub gcr_track_dirty: bool,
     pub byte_ready: bool,
     pub sync_found: bool,
     pub gcr_bit_accum: u16,
-    pub clock_accum: u64,
+    pub clock_accum: i64,
     pub iec_atn_low: bool,
     pub iec_clk_low: bool,
     pub iec_data_low: bool,
@@ -1199,7 +1565,11 @@ impl Drive1541 {
             stepper_phase: 0,
             gcr_track: Vec::new(),
             gcr_pos: 0,
+            gcr_bit_pos: 0,
+            gcr_shift: 0,
+            gcr_byte_bits: 0,
             gcr_byte: 0,
+            gcr_track_dirty: false,
             byte_ready: false,
             sync_found: false,
             gcr_bit_accum: 0,
@@ -1208,11 +1578,12 @@ impl Drive1541 {
             iec_clk_low: false,
             iec_data_low: false,
         };
-        drv.reset(&DiskImage::empty());
+        let mut empty = DiskImage::empty();
+        drv.reset(&mut empty);
         drv
     }
 
-    pub fn set_byo_rom(&mut self, rom: Option<Vec<u8>>, disk: &DiskImage) {
+    pub fn set_byo_rom(&mut self, rom: Option<Vec<u8>>, disk: &mut DiskImage) {
         match rom {
             Some(bytes) if bytes.len() == DRIVE_1541_ROM_BYTES => {
                 self.rom = bytes;
@@ -1226,7 +1597,7 @@ impl Drive1541 {
         self.reset(disk);
     }
 
-    pub fn reset(&mut self, disk: &DiskImage) {
+    pub fn reset(&mut self, disk: &mut DiskImage) {
         self.ram.fill(0);
         self.via1.reset();
         self.via2.reset();
@@ -1234,7 +1605,11 @@ impl Drive1541 {
         self.stepper_phase = 0;
         self.gcr_track.clear();
         self.gcr_pos = 0;
+        self.gcr_bit_pos = 0;
+        self.gcr_shift = 0;
+        self.gcr_byte_bits = 0;
         self.gcr_byte = 0;
+        self.gcr_track_dirty = false;
         self.byte_ready = false;
         self.sync_found = false;
         self.gcr_bit_accum = 0;
@@ -1252,7 +1627,11 @@ impl Drive1541 {
             stepper_phase: &mut self.stepper_phase,
             gcr_track: &mut self.gcr_track,
             gcr_pos: &mut self.gcr_pos,
+            gcr_bit_pos: &mut self.gcr_bit_pos,
+            gcr_shift: &mut self.gcr_shift,
+            gcr_byte_bits: &mut self.gcr_byte_bits,
             gcr_byte: &mut self.gcr_byte,
+            gcr_track_dirty: &mut self.gcr_track_dirty,
             byte_ready: &mut self.byte_ready,
             sync_found: &mut self.sync_found,
             gcr_bit_accum: &mut self.gcr_bit_accum,
@@ -1262,28 +1641,41 @@ impl Drive1541 {
         self.cpu.power_on(&mut bus);
     }
 
+    /// Flushes any pending GCR head writes onto `disk` (e.g., before export/SaveState/flush).
+    pub fn flush_gcr_writes(&mut self, disk: &mut DiskImage) {
+        if self.gcr_track_dirty {
+            self.gcr_track_dirty = false;
+            disk.commit_gcr_track(self.half_track, &self.gcr_track);
+        }
+    }
+
     /// Returns `(drive_clk_low, drive_data_low)` currently asserted onto the IEC bus by 1541 VIA1.
     #[inline]
     pub fn iec_outputs(&self, c64_atn_low: bool) -> (bool, bool) {
         if !self.enabled {
             return (false, false);
         }
-        let clk_low = (self.via1.orb & self.via1.ddrb & 0x08) != 0;
-        let data_out = (self.via1.orb & self.via1.ddrb & 0x02) != 0;
-        let atn_ack = (self.via1.orb & self.via1.ddrb & 0x10) != 0;
+        let pb_out = self.via1.port_b_out();
+        let clk_low = (pb_out & 0x08) != 0;
+        let data_out = (pb_out & 0x02) != 0;
+        let atn_ack = (pb_out & 0x10) != 0;
         let data_low = data_out || (c64_atn_low != atn_ack);
         (clk_low, data_low)
     }
 
-    /// Steps the 1541 drive in exact integer Bresenham lockstep with one C64 Φ2 clock cycle.
+    /// Steps the 1541 drive in exact signed integer Bresenham lockstep (`1.000 MHz`) with one C64
+    /// Φ2 clock cycle, preserving surplus instruction cycle debt so the 1541 never overruns.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn step_for_c64_cycle(
         &mut self,
         c64_clock_hz: u32,
         c64_atn_low: bool,
         c64_clk_low: bool,
         c64_data_low: bool,
-        disk: &DiskImage,
+        disk: &mut DiskImage,
+        bp_pcs: &[(u32, u16)],
+        hit_bp: &mut Option<u32>,
     ) {
         if !self.enabled {
             return;
@@ -1292,18 +1684,10 @@ impl Drive1541 {
         self.iec_clk_low = c64_clk_low;
         self.iec_data_low = c64_data_low;
 
-        self.clock_accum = self
-            .clock_accum
-            .wrapping_add(u64::from(DRIVE_1541_CLOCK_HZ));
-        let denom = u64::from(c64_clock_hz.max(1));
+        let denom = i64::from(c64_clock_hz.max(1));
+        self.clock_accum += i64::from(DRIVE_1541_CLOCK_HZ);
         if self.clock_accum < denom {
             return;
-        }
-
-        let mut cycles_due = 0u32;
-        while self.clock_accum >= denom {
-            self.clock_accum -= denom;
-            cycles_due += 1;
         }
 
         let mut set_v = false;
@@ -1319,7 +1703,11 @@ impl Drive1541 {
             stepper_phase: &mut self.stepper_phase,
             gcr_track: &mut self.gcr_track,
             gcr_pos: &mut self.gcr_pos,
+            gcr_bit_pos: &mut self.gcr_bit_pos,
+            gcr_shift: &mut self.gcr_shift,
+            gcr_byte_bits: &mut self.gcr_byte_bits,
             gcr_byte: &mut self.gcr_byte,
+            gcr_track_dirty: &mut self.gcr_track_dirty,
             byte_ready: &mut self.byte_ready,
             sync_found: &mut self.sync_found,
             gcr_bit_accum: &mut self.gcr_bit_accum,
@@ -1327,31 +1715,68 @@ impl Drive1541 {
             cpu_set_v: &mut set_v,
         };
 
-        let mut ran = 0u32;
-        while ran < cycles_due {
-            let irq = bus.via1.irq_out() || bus.via2.irq_out();
-            self.cpu.set_irq_line(irq);
+        while self.clock_accum >= denom {
             let step = self.cpu.step_exact(&mut bus);
             if *bus.cpu_set_v {
                 self.cpu.set_flag(cpu_flags::V, true);
                 *bus.cpu_set_v = false;
             }
-            ran = ran.saturating_add(step.max(1));
+            self.clock_accum -= i64::from(step.max(1)) * denom;
+            if !bp_pcs.is_empty() {
+                let dpc = self.cpu.pc;
+                if let Some(&(bp_id, _)) = bp_pcs.iter().find(|&&(_, a)| a == dpc) {
+                    *hit_bp = Some(bp_id);
+                    break;
+                }
+            }
         }
     }
 
-    /// Side-effect-free peek into the 1541 6502 address space (for `DebugInspector`).
+    #[inline]
+    fn live_via1_ext_pb(&self) -> u8 {
+        let (drv_clk_low, drv_data_low) = self.iec_outputs(self.iec_atn_low);
+        let bus_clk_low = self.iec_clk_low || drv_clk_low;
+        let bus_data_low = self.iec_data_low || drv_data_low;
+        let mut pb = 0x00u8;
+        if bus_data_low {
+            pb |= 0x01;
+        }
+        if bus_clk_low {
+            pb |= 0x04;
+        }
+        if self.iec_atn_low {
+            pb |= 0x80;
+        }
+        pb
+    }
+
+    /// Side-effect-free peek into the 1541 6502 address space (for `DebugInspector` & `DRIVE1541_BUS`).
     pub fn peek_bus(&self, addr: u16) -> u8 {
         match addr {
             0x0000..=0x17FF => self.ram[usize::from(addr & 0x07FF)],
-            0x1800..=0x1BFF => self.via1.peek((addr & 0x0F) as u8, 0xFF, 0xFF),
-            0x1C00..=0x1FFF => self.via2.peek((addr & 0x0F) as u8, self.gcr_byte, 0x90),
-            0x8000..=0xFFFF => self
+            0x1800..=0x1BFF => self
+                .via1
+                .peek((addr & 0x0F) as u8, 0xFF, self.live_via1_ext_pb()),
+            0x1C00..=0x1FFF => {
+                let pb = 0x10u8 | if !self.sync_found { 0x80 } else { 0x00 };
+                self.via2.peek((addr & 0x0F) as u8, self.gcr_byte, pb)
+            }
+            0xC000..=0xFFFF => self
                 .rom
                 .get(usize::from(addr & 0x3FFF))
                 .copied()
                 .unwrap_or(0xFF),
             _ => 0xFF,
+        }
+    }
+
+    /// Debugger write into the 1541 6502 address space (`DRIVE1541_BUS` region 9).
+    pub fn write_bus_debug(&mut self, addr: u16, val: u8) {
+        match addr {
+            0x0000..=0x17FF => self.ram[usize::from(addr & 0x07FF)] = val,
+            0x1800..=0x1BFF => self.via1.write((addr & 0x0F) as u8, val),
+            0x1C00..=0x1FFF => self.via2.write((addr & 0x0F) as u8, val),
+            _ => {}
         }
     }
 
@@ -1365,6 +1790,9 @@ impl Drive1541 {
             half_track: self.half_track,
             stepper_phase: self.stepper_phase,
             gcr_pos: self.gcr_pos,
+            gcr_bit_pos: self.gcr_bit_pos,
+            gcr_shift: self.gcr_shift,
+            gcr_byte_bits: self.gcr_byte_bits,
             gcr_byte: self.gcr_byte,
             byte_ready: self.byte_ready,
             sync_found: self.sync_found,
@@ -1385,7 +1813,11 @@ impl Drive1541 {
         self.stepper_phase = s.stepper_phase;
         self.gcr_track.clear();
         self.gcr_pos = s.gcr_pos;
+        self.gcr_bit_pos = s.gcr_bit_pos;
+        self.gcr_shift = s.gcr_shift;
+        self.gcr_byte_bits = s.gcr_byte_bits;
         self.gcr_byte = s.gcr_byte;
+        self.gcr_track_dirty = false;
         self.byte_ready = s.byte_ready;
         self.sync_found = s.sync_found;
         self.gcr_bit_accum = s.gcr_bit_accum;
@@ -1411,14 +1843,17 @@ pub struct TapeState {
     pub playing: bool,
     pub tap_pos: usize,
     pub tap_cycles_remaining: u32,
+    pub t64_index: usize,
 }
 
 /// Datasette tape deck supporting `.t64` instant loading & `.tap` pulse-accurate playback.
 #[derive(Clone, Debug, Default)]
 pub struct TapeDeck {
     pub t64_entries: Vec<T64Entry>,
+    pub t64_index: usize,
     pub tap_version: u8,
     pub tap_data: Vec<u8>,
+    tap_block_offsets: Vec<usize>,
     pub playing: bool,
     pub tap_pos: usize,
     pub tap_cycles_remaining: u32,
@@ -1433,15 +1868,201 @@ impl TapeDeck {
         !self.t64_entries.is_empty() || !self.tap_data.is_empty()
     }
 
+    fn compute_tap_block_offsets(version: u8, data: &[u8]) -> Vec<usize> {
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let mut blocks = vec![0usize];
+        let mut pos = 0usize;
+        let mut last_block = 0usize;
+        while pos < data.len() {
+            let b = data[pos];
+            pos += 1;
+            let mut is_pause = false;
+            if b == 0 {
+                if version >= 1 && pos + 3 <= data.len() {
+                    let p = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], 0]);
+                    pos += 3;
+                    is_pause = p >= 20_000;
+                } else {
+                    is_pause = true;
+                }
+            }
+            if is_pause && pos < data.len() && pos.saturating_sub(last_block) >= 256 {
+                blocks.push(pos);
+                last_block = pos;
+            }
+        }
+        blocks
+    }
+
+    fn peek_tap_pulse_at(&self, pos: usize) -> Option<(u32, usize)> {
+        if pos >= self.tap_data.len() {
+            return None;
+        }
+        let b = self.tap_data[pos];
+        if b == 0 {
+            if self.tap_version >= 1 && pos + 4 <= self.tap_data.len() {
+                let p = u32::from_le_bytes([
+                    self.tap_data[pos + 1],
+                    self.tap_data[pos + 2],
+                    self.tap_data[pos + 3],
+                    0,
+                ]);
+                Some((p.max(8), 4))
+            } else {
+                // TAP v0 `0x00` long pause (~20,000 cycles on real hardware)
+                Some((20_000, 1))
+            }
+        } else {
+            Some((u32::from(b) * 8, 1))
+        }
+    }
+
+    fn prime_tap_at(&mut self, offset: usize) {
+        self.tap_pos = offset.min(self.tap_data.len());
+        if let Some((pulse, _)) = self.peek_tap_pulse_at(self.tap_pos) {
+            self.tap_cycles_remaining = pulse;
+            self.playing = true;
+        } else {
+            self.tap_cycles_remaining = 0;
+            self.playing = false;
+        }
+    }
+
+    /// Rewinds the mounted `.tap` or `.t64` tape to the beginning (called on hard reset & UI Rewind).
+    pub fn rewind(&mut self) {
+        if !self.tap_data.is_empty() {
+            self.prime_tap_at(0);
+        }
+        if !self.t64_entries.is_empty() {
+            self.t64_index = 0;
+        }
+    }
+
+    /// Fast-forwards the mounted `.tap` or `.t64` tape to the next logical block/entry.
+    pub fn fast_forward(&mut self) {
+        if !self.t64_entries.is_empty() {
+            self.t64_index = (self.t64_index + 1).min(self.t64_entries.len().saturating_sub(1));
+            return;
+        }
+        if !self.tap_data.is_empty() {
+            let cur_block = self.tap_block_index();
+            if cur_block + 1 < self.tap_block_offsets.len() {
+                let target = self.tap_block_offsets[cur_block + 1];
+                self.prime_tap_at(target);
+            } else {
+                let step = (self.tap_data.len() / 10).max(256);
+                let target = self.tap_pos.saturating_add(step).min(self.tap_data.len());
+                self.prime_tap_at(target);
+            }
+        }
+    }
+
+    /// Seeks the mounted `.tap` or `.t64` tape to `offset` (block index for `.t64` or `.tap` blocks,
+    /// or byte offset for `.tap` when `offset >= blockCount`).
+    pub fn seek(&mut self, offset: u32) {
+        let off = offset as usize;
+        if !self.t64_entries.is_empty() {
+            self.t64_index = off.min(self.t64_entries.len().saturating_sub(1));
+            return;
+        }
+        if !self.tap_data.is_empty() {
+            if let Some(&byte_off) = self.tap_block_offsets.get(off) {
+                self.prime_tap_at(byte_off);
+            } else {
+                self.prime_tap_at(off.min(self.tap_data.len()));
+            }
+        }
+    }
+
+    fn tap_block_index(&self) -> usize {
+        if self.tap_block_offsets.is_empty() {
+            return 0;
+        }
+        let mut idx = 0usize;
+        for (i, &start) in self.tap_block_offsets.iter().enumerate() {
+            if start <= self.tap_pos {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        idx
+    }
+
+    /// Matches a `.t64` entry by CBM filename pattern (`*`/`?` wildcards); empty/`*` uses current `t64_index`.
+    pub fn find_t64_entry(&self, pattern: &str) -> Option<&T64Entry> {
+        if self.t64_entries.is_empty() {
+            return None;
+        }
+        let pat = pattern.trim();
+        if pat.is_empty() || pat == "*" {
+            return self
+                .t64_entries
+                .get(self.t64_index)
+                .or_else(|| self.t64_entries.first());
+        }
+        self.t64_entries
+            .iter()
+            .find(|entry| DiskImage::match_cbm_name(entry.name.as_bytes(), pat))
+    }
+
+    /// Serializes datasette status matching `apps/web/src/abi/wasm-loader.ts`'s `CassetteStatus`
+    /// (`loaded`, `name`, `blockIndex`, `blockCount`, `byteOffset`, `byteLength`, `motorOn`).
+    pub fn status_json(&self, motor_on: bool) -> String {
+        if !self.t64_entries.is_empty() {
+            let idx = self.t64_index.min(self.t64_entries.len().saturating_sub(1));
+            let count = self.t64_entries.len();
+            let byte_offset: usize = self.t64_entries[..idx].iter().map(|e| e.data.len()).sum();
+            let byte_length: usize = self.t64_entries.iter().map(|e| e.data.len()).sum();
+            let name_json = self
+                .t64_entries
+                .get(idx)
+                .map(|e| {
+                    let escaped: String = e
+                        .name
+                        .chars()
+                        .filter(|&c| c != '"' && c != '\\' && !c.is_control())
+                        .collect();
+                    format!("\"{escaped}\"")
+                })
+                .unwrap_or_else(|| String::from("null"));
+            return format!(
+                "{{\"loaded\":true,\"name\":{name_json},\"blockIndex\":{idx},\"blockCount\":{count},\"byteOffset\":{byte_offset},\"byteLength\":{byte_length},\"motorOn\":{motor_on}}}"
+            );
+        }
+        if !self.tap_data.is_empty() {
+            let block_index = self.tap_block_index();
+            let block_count = self.tap_block_offsets.len().max(1);
+            let byte_offset = self.tap_pos.min(self.tap_data.len());
+            let byte_length = self.tap_data.len();
+            return format!(
+                "{{\"loaded\":true,\"name\":\"C64-TAPE-RAW\",\"blockIndex\":{block_index},\"blockCount\":{block_count},\"byteOffset\":{byte_offset},\"byteLength\":{byte_length},\"motorOn\":{motor_on}}}"
+            );
+        }
+        String::from(
+            "{\"loaded\":false,\"name\":null,\"blockIndex\":0,\"blockCount\":0,\"byteOffset\":0,\"byteLength\":0,\"motorOn\":false}",
+        )
+    }
+
     /// Loads either a `.tap` (`C64-TAPE-RAW`) or `.t64` (`C64 tape image file`) image.
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         self.eject();
         if bytes.len() >= 20 && &bytes[0..12] == b"C64-TAPE-RAW" {
             self.tap_version = bytes[12];
-            self.tap_data = bytes[20..].to_vec();
-            self.playing = !self.tap_data.is_empty();
-            self.tap_pos = 0;
-            self.tap_cycles_remaining = 0;
+            let declared_len =
+                u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+            let avail = bytes.len() - 20;
+            let actual_len = if declared_len > 0 {
+                declared_len.min(avail)
+            } else {
+                avail
+            };
+            self.tap_data = bytes[20..20 + actual_len].to_vec();
+            self.tap_block_offsets =
+                Self::compute_tap_block_offsets(self.tap_version, &self.tap_data);
+            self.prime_tap_at(0);
             return Ok(());
         }
 
@@ -1492,6 +2113,7 @@ impl TapeDeck {
                     ".t64 archive contains zero loadable entries",
                 )));
             }
+            self.t64_index = 0;
             return Ok(());
         }
 
@@ -1500,8 +2122,8 @@ impl TapeDeck {
         )))
     }
 
-    /// Advances `.tap` pulse stream by 1 Φ2 cycle while datasette motor is on; returns `true`
-    /// on every falling-edge pulse that should clock CIA1 `FLAG`.
+    /// Advances `.tap` pulse stream by 1 Φ2 cycle while datasette motor is on; counts down the
+    /// full pulse duration BEFORE emitting `true` (preserving the final trailing pulse edge!).
     #[inline]
     pub fn step_tap_cycle(&mut self, motor_on: bool) -> bool {
         if !self.playing || !motor_on || self.tap_data.is_empty() {
@@ -1511,30 +2133,24 @@ impl TapeDeck {
             self.tap_cycles_remaining -= 1;
             return false;
         }
-        if self.tap_pos >= self.tap_data.len() {
-            self.playing = false;
-            return false;
-        }
-        let b = self.tap_data[self.tap_pos];
-        self.tap_pos += 1;
-        let pulse = if b == 0 {
-            if self.tap_version >= 1 && self.tap_pos + 3 <= self.tap_data.len() {
-                let p = u32::from_le_bytes([
-                    self.tap_data[self.tap_pos],
-                    self.tap_data[self.tap_pos + 1],
-                    self.tap_data[self.tap_pos + 2],
-                    0,
-                ]);
-                self.tap_pos += 3;
-                p.max(8)
+        if self.tap_cycles_remaining == 1 {
+            let consumed = self.peek_tap_pulse_at(self.tap_pos).map_or(0, |(_, c)| c);
+            self.tap_pos = (self.tap_pos + consumed).min(self.tap_data.len());
+            if let Some((next_pulse, _)) = self.peek_tap_pulse_at(self.tap_pos) {
+                self.tap_cycles_remaining = next_pulse;
             } else {
-                256 * 8
+                self.tap_cycles_remaining = 0;
+                self.playing = false;
             }
+            return true;
+        }
+        // Fallback if unprimed
+        if let Some((next_pulse, _)) = self.peek_tap_pulse_at(self.tap_pos) {
+            self.tap_cycles_remaining = next_pulse;
         } else {
-            u32::from(b) * 8
-        };
-        self.tap_cycles_remaining = pulse;
-        true
+            self.playing = false;
+        }
+        false
     }
 
     pub fn save_state(&self) -> TapeState {
@@ -1542,6 +2158,7 @@ impl TapeDeck {
             playing: self.playing,
             tap_pos: self.tap_pos,
             tap_cycles_remaining: self.tap_cycles_remaining,
+            t64_index: self.t64_index,
         }
     }
 
@@ -1549,6 +2166,7 @@ impl TapeDeck {
         self.playing = s.playing;
         self.tap_pos = s.tap_pos.min(self.tap_data.len());
         self.tap_cycles_remaining = s.tap_cycles_remaining;
+        self.t64_index = s.t64_index.min(self.t64_entries.len().saturating_sub(1));
     }
 }
 
@@ -1639,21 +2257,22 @@ mod tests {
     #[test]
     fn drive_1541_executes_clean_room_rom_and_responds_to_atn() {
         let blank = DiskImage::create_blank_d64("DRV1541", *b"41");
-        let disk = DiskImage::load(blank, None, false).unwrap();
+        let mut disk = DiskImage::load(blank, None, false).unwrap();
         let mut drv = Drive1541::new();
         drv.enabled = true;
-        drv.reset(&disk);
+        drv.reset(&mut disk);
 
         // Step 200 cycles without ATN -> initializes VIA1/VIA2 and runs polling loop
+        let mut hit = None;
         for _ in 0..200 {
-            drv.step_for_c64_cycle(985_248, false, false, false, &disk);
+            drv.step_for_c64_cycle(985_248, false, false, false, &mut disk, &[], &mut hit);
         }
         assert!(drv.cpu.cycles > 50);
         // Assert ATN -> 1541 hardware XOR pulls DATA low automatically and polls ATN!
         let (_clk, data_low) = drv.iec_outputs(true);
         assert!(data_low, "1541 VIA1 ATN-ACK must pull IEC DATA low on ATN");
         for _ in 0..200 {
-            drv.step_for_c64_cycle(985_248, true, false, false, &disk);
+            drv.step_for_c64_cycle(985_248, true, false, false, &mut disk, &[], &mut hit);
         }
         assert!(
             drv.ram[0x0200] > 0,
@@ -1672,5 +2291,290 @@ mod tests {
         ];
         let prg = PrgImage::parse(&prg_bytes).unwrap();
         assert_eq!(prg.detect_basic_sys_entry(), Some(2064));
+    }
+
+    #[test]
+    fn c64_06_1541_exact_1mhz_clock_and_sync_suppresses_soe() {
+        let blank = DiskImage::create_blank_d64("CLK1541", *b"06");
+        let mut disk = DiskImage::load(blank, None, false).unwrap();
+        let mut drv = Drive1541::new();
+        drv.enabled = true;
+        drv.reset(&mut disk);
+
+        // 1. Exact 1.000 MHz rate over 100,000 PAL C64 cycles (expected ~101,497 1541 cycles, NOT ~350,000!)
+        let start_cyc = drv.cpu.cycles;
+        let mut hit = None;
+        for _ in 0..100_000 {
+            drv.step_for_c64_cycle(985_248, false, false, false, &mut disk, &[], &mut hit);
+        }
+        let ran = drv.cpu.cycles - start_cyc;
+        let expected = (100_000u64 * u64::from(DRIVE_1541_CLOCK_HZ)) / 985_248;
+        assert!(
+            ran.abs_diff(expected) <= 16,
+            "1541 must run at exact 1.0 MHz (ran {ran} vs expected {expected})"
+        );
+
+        // 2. Real 1541 SYNC (>=10 consecutive 1-bits) suppresses byte_ready / V (SOE),
+        //    then asserts V cleanly 8 bitcells after the first 0-bit following SYNC.
+        let mut via2 = Via6522::new();
+        via2.write(0x02, 0x6F); // DDRB
+        via2.write(0x00, 0x64); // Motor ON (PB2=1), zone 3 (PB6..5=11 -> 13 qcyc/bit)
+        via2.write(0x0C, 0xEE); // CB2 read mode (0xE0) + CA2 SOE high (0x0E)
+        let mut ram = [0u8; 2048];
+        let rom = build_clean_room_1541_rom();
+        let mut via1 = Via6522::new();
+        let mut ht = 0u8;
+        let mut phase = 0u8;
+        // Track: 5 SYNC bytes (40 ones -> >=10 ones), then 0x52 (starts with 0 bit!)
+        let mut gcr_track = vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x52, 0x95];
+        let mut gcr_pos = 0usize;
+        let mut gcr_bit_pos = 0u8;
+        let mut gcr_shift = 0u16;
+        let mut gcr_byte_bits = 0u8;
+        let mut gcr_byte = 0u8;
+        let mut gcr_dirty = false;
+        let mut byte_ready = false;
+        let mut sync_found = false;
+        let mut gcr_accum = 0u16;
+        let mut cpu_set_v = false;
+        let mut bus = Drive1541Bus {
+            ram: &mut ram,
+            rom: &rom,
+            via1: &mut via1,
+            via2: &mut via2,
+            c64_atn_low: false,
+            c64_clk_low: false,
+            c64_data_low: false,
+            half_track: &mut ht,
+            stepper_phase: &mut phase,
+            gcr_track: &mut gcr_track,
+            gcr_pos: &mut gcr_pos,
+            gcr_bit_pos: &mut gcr_bit_pos,
+            gcr_shift: &mut gcr_shift,
+            gcr_byte_bits: &mut gcr_byte_bits,
+            gcr_byte: &mut gcr_byte,
+            gcr_track_dirty: &mut gcr_dirty,
+            byte_ready: &mut byte_ready,
+            sync_found: &mut sync_found,
+            gcr_bit_accum: &mut gcr_accum,
+            disk: &mut disk,
+            cpu_set_v: &mut cpu_set_v,
+        };
+        let mut saw_sync = false;
+        let mut sync_cycles = 0u32;
+        let mut first_post_sync_byte = None;
+        for _ in 0..300 {
+            *bus.cpu_set_v = false;
+            bus.step_hardware_cycle();
+            if *bus.sync_found {
+                saw_sync = true;
+                sync_cycles += 1;
+                assert!(
+                    !*bus.cpu_set_v,
+                    "SOE/V must NOT assert while 1541 SYNC is active"
+                );
+            } else if saw_sync && *bus.cpu_set_v {
+                first_post_sync_byte = Some(*bus.gcr_byte);
+                break;
+            }
+        }
+        assert!(
+            saw_sync && sync_cycles > 20,
+            ">=10 consecutive 1-bits must assert SYNC"
+        );
+        assert_eq!(first_post_sync_byte, Some(0x52));
+    }
+
+    #[test]
+    fn c64_17_tap_data_size_clamp_countdown_final_pulse_and_v0_pause() {
+        // TAP v1 with declared data_size = 3 and 2 extra trailing garbage bytes
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"C64-TAPE-RAW");
+        raw.push(1); // v1
+        raw.extend_from_slice(&[0u8; 3]);
+        raw.extend_from_slice(&3u32.to_le_bytes()); // data_size = 3
+        raw.extend_from_slice(&[0x10, 0x20, 0x10, 0xFF, 0xFF]); // 128, 256, 128 + 2 trailing garbage
+
+        let mut tape = TapeDeck::default();
+        tape.load(&raw).unwrap();
+        assert_eq!(
+            tape.tap_data.len(),
+            3,
+            "data_size must clamp trailing bytes"
+        );
+
+        let mut edge_cycles = Vec::new();
+        for cyc in 1..=600u32 {
+            if tape.step_tap_cycle(true) {
+                edge_cycles.push(cyc);
+            }
+        }
+        assert_eq!(
+            edge_cycles,
+            vec![128, 384, 512],
+            "each pulse must count down before FLAG and final pulse must fire"
+        );
+        assert!(!tape.playing);
+
+        // TAP v0 `0x00` long pause must wait 20,000 cycles (not 2048)
+        let mut v0 = Vec::new();
+        v0.extend_from_slice(b"C64-TAPE-RAW");
+        v0.push(0); // v0
+        v0.extend_from_slice(&[0u8; 3]);
+        v0.extend_from_slice(&1u32.to_le_bytes());
+        v0.push(0x00);
+        tape.load(&v0).unwrap();
+        let mut fired_at = None;
+        for cyc in 1..=25_000u32 {
+            if tape.step_tap_cycle(true) {
+                fired_at = Some(cyc);
+                break;
+            }
+        }
+        assert_eq!(fired_at, Some(20_000));
+    }
+
+    #[test]
+    fn c64_20_d64_save_dir_bam_interleave_duplicate_reject_and_rollback() {
+        let blank = DiskImage::create_blank_d64("DIRTEST", *b"20");
+        let mut disk = DiskImage::load(blank, None, false).unwrap();
+
+        // Duplicate filename rejected without `@:`, allowed with `@:`
+        disk.save_file("ALPHA", &[0x01, 0x08, 0x11]).unwrap();
+        let dup_err = disk
+            .save_file("ALPHA", &[0x01, 0x08, 0x22])
+            .expect_err("duplicate save without @: must fail");
+        assert!(dup_err.contains("63, FILE EXISTS"));
+        disk.save_file("@:ALPHA", &[0x01, 0x08, 0x33]).unwrap();
+        assert_eq!(disk.list_entries().len(), 1);
+        assert_eq!(disk.load_file("ALPHA").unwrap(), vec![0x01, 0x08, 0x33]);
+
+        // Save 9 files total -> 9th file must allocate Track 18 Sector 4 (+3 interleave) in BAM!
+        for i in 1..9 {
+            disk.save_file(&format!("FILE{i}"), &[0x01, 0x08, i as u8])
+                .unwrap();
+        }
+        let sec1 = disk.read_sector(18, 1).unwrap();
+        assert_eq!(
+            (sec1[0], sec1[1]),
+            (18, 4),
+            "2nd dir sector must use +3 interleave (1->4)"
+        );
+        let bam = disk.read_sector(18, 0).unwrap();
+        let t18_entry = 4 + 17 * 4;
+        assert_eq!(
+            bam[t18_entry], 16,
+            "Track 18 BAM free count must decrement (17 -> 16)"
+        );
+        assert_eq!(
+            bam[t18_entry + 1] & (1 << 4),
+            0,
+            "Track 18 Sector 4 bit must be cleared in BAM"
+        );
+
+        // Exhaust remaining Track 18 BAM free sectors and verify Directory Full rolls back payload chain!
+        let mut full_dir_disk =
+            DiskImage::load(DiskImage::create_blank_d64("FULLDIR", *b"FD"), None, false).unwrap();
+        for i in 0..8 {
+            full_dir_disk
+                .save_file(&format!("F{i}"), &[0x01, 0x08, i as u8])
+                .unwrap();
+        }
+        // Mark Track 18 BAM as 0 free sectors so no new directory sector can be allocated
+        let bam_off = d64_sector_offset(18, 0, 35).unwrap();
+        full_dir_disk.data[bam_off + 4 + 17 * 4] = 0;
+        full_dir_disk.data[bam_off + 4 + 17 * 4 + 1..bam_off + 4 + 17 * 4 + 4].fill(0);
+        let free_before: u16 = (1u8..=35)
+            .filter(|&t| t != 18)
+            .map(|t| u16::from(full_dir_disk.data[bam_off + 4 + usize::from(t - 1) * 4]))
+            .sum();
+        let err = full_dir_disk
+            .save_file("OVERFLOW", &[0x01, 0x08, 0xAA, 0xBB])
+            .expect_err("full directory must fail");
+        assert!(err.contains("DIRECTORY FULL"));
+        let free_after: u16 = (1u8..=35)
+            .filter(|&t| t != 18)
+            .map(|t| u16::from(full_dir_disk.data[bam_off + 4 + usize::from(t - 1) * 4]))
+            .sum();
+        assert_eq!(
+            free_before, free_after,
+            "Directory Full must roll back allocated payload sectors in BAM"
+        );
+    }
+
+    #[test]
+    fn c64_21_via6522_free_running_t1l_plus_2_1541_rom_unmap_port_b_out_and_gcr_write() {
+        // 1. VIA6522 T1 continuous period = T1L + 2 cycles
+        let mut via = Via6522::new();
+        via.write(0x0B, 0x40); // ACR: continuous T1
+        via.write(0x04, 10);
+        via.write(0x05, 0); // T1L = 10 -> period = 12
+        let mut irqs = Vec::new();
+        for cyc in 1..=60u32 {
+            via.step_cycle();
+            if (via.ifr & 0x40) != 0 {
+                irqs.push(cyc);
+                let _ = via.read(0x04, 0xFF, 0xFF);
+            }
+        }
+        assert!(irqs.len() >= 3);
+        assert_eq!(
+            irqs[1] - irqs[0],
+            12,
+            "VIA6522 continuous T1 period must be T1L + 2"
+        );
+        assert_eq!(irqs[2] - irqs[1], 12);
+
+        // 2. VIA6522 T1/T2 one-shot counters stay free-running after underflow without re-firing IRQ
+        let mut via_os = Via6522::new();
+        via_os.write(0x0B, 0x00); // One-shot T1, timed T2
+        via_os.write(0x04, 2);
+        via_os.write(0x05, 0);
+        via_os.write(0x08, 2);
+        via_os.write(0x09, 0);
+        for _ in 0..6 {
+            via_os.step_cycle();
+        }
+        assert_ne!(via_os.ifr & 0x40, 0);
+        assert_ne!(via_os.ifr & 0x20, 0);
+        assert!(
+            via_os.t1c < 0xFFFF,
+            "one-shot T1 must keep free-running past 0xFFFF"
+        );
+        assert!(
+            via_os.t2c < 0xFFFF,
+            "one-shot T2 must keep free-running past 0xFFFF"
+        );
+
+        // 3. 1541 bus unmaps $8000-$BFFF (open bus 0xFF) & VIA1 uses port_b_out() pull-ups
+        let mut drv = Drive1541::new();
+        drv.enabled = true;
+        assert_eq!(
+            drv.peek_bus(0x8000),
+            0xFF,
+            "$8000-$BFFF must be unmapped on real 1541"
+        );
+        assert_eq!(drv.peek_bus(0xBFFF), 0xFF);
+        assert_eq!(drv.peek_bus(0xFFFC), 0x00); // Reset vector lo = $E000
+        assert_eq!(drv.peek_bus(0xFFFD), 0xE0);
+        drv.via1.ddrb = 0x00;
+        drv.via1.orb = 0x00;
+        assert_eq!(
+            drv.iec_outputs(false),
+            (true, true),
+            "VIA1 DDRB=0 inputs float high via port_b_out() pulling IEC lines low"
+        );
+
+        // 4. GCR track commit decodes modified sector back into .d64
+        let blank = DiskImage::create_blank_d64("GCRWR", *b"GW");
+        let mut disk = DiskImage::load(blank, None, false).unwrap();
+        // Build a second disk with Track 1 Sector 0 modified to 0x5A, encode GCR, commit into `disk`
+        let mut disk2 =
+            DiskImage::load(DiskImage::create_blank_d64("GCRWR", *b"GW"), None, false).unwrap();
+        disk2.write_sector(1, 0, &[0x5Au8; 256]);
+        let gcr = disk2.build_gcr_track(0);
+        disk.commit_gcr_track(0, &gcr);
+        assert!(disk.dirty);
+        assert_eq!(disk.read_sector(1, 0).unwrap(), &[0x5Au8; 256]);
     }
 }

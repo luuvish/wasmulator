@@ -473,15 +473,19 @@ pub fn build_synthetic_easyflash_crt() -> Vec<u8> {
     rt.lda_abs(0x8000);
     rt.sta_abs(smoke_addrs::EF_BANK1_SIG);
 
-    // Program byte `0x42` into EasyFlash Bank 2 ROML offset `$0010` via AM29F040 sequence
+    // Program byte `0x42` into EasyFlash Bank 2 ROML offset `$0010` via AM29F040 sequence.
+    // Real MOS 906114-01 PLA only asserts /ROML on CPU writes in Ultimax mode (`$DE02 = $05`),
+    // so switch to Ultimax while running from `$0810` RAM and restore 16K mode (`$DE02 = $87`).
+    rt.store8(0xDE02, 0x05);
     rt.store8(0xDE00, 2);
     rt.store8(0x8555, 0xAA);
     rt.store8(0x82AA, 0x55);
     rt.store8(0x8555, 0xA0);
     rt.store8(0x8010, 0x42);
-    // Verify readback into `EF_FLASH_VERIFY`
+    // Verify readback into `EF_FLASH_VERIFY` and return to 16K mode (`$DE02 = $87`)
     rt.lda_abs(0x8010);
     rt.sta_abs(smoke_addrs::EF_FLASH_VERIFY);
+    rt.store8(0xDE02, 0x87);
 
     // Test EasyFlash 256B RAM at `$DF00`
     rt.store8(0xDF00, 0x5A);
@@ -1022,10 +1026,10 @@ fn assemble_d64_iec_cia_timers() -> Vec<u8> {
     let after_save = a.pc();
     a.code[save_err_pos] = after_save.wrapping_sub((a.base + save_err_pos as u16) + 1) as i8 as u8;
 
-    // 3. Pulse ATN on CIA2 `$DD00` so cycle-synced 1541 CPU observes live IEC traffic!
+    // 3. Pulse ATN on CIA2 `$DD00` long enough (~48 C64 cycles) for authentic 1.0 MHz 1541 to poll!
     a.store8(0xDD02, 0x3F);
     a.store8(0xDD00, 0x0B); // ATN low + VIC bank 0
-    for _ in 0..8 {
+    for _ in 0..24 {
         a.nop();
     }
     a.store8(0xDD00, 0x03); // Release ATN, keep VIC bank 0

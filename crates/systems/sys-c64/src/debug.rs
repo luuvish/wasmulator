@@ -87,6 +87,13 @@ pub static C64_MEMORY_REGIONS: &[MemoryRegionDesc] = &[
         size: 0x0800,
         writable: true,
     },
+    MemoryRegionDesc {
+        id: 9,
+        name: "DRIVE1541_BUS",
+        base_addr: 0x0000,
+        size: 0x1_0000,
+        writable: true,
+    },
 ];
 
 /// Read-only peek wrapper for disassembling the 1541's 6502 address space.
@@ -258,7 +265,7 @@ impl DebugInspector for C64Machine {
                 }
                 let n = out.len().min(0x40 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.vic.peek((off + i) as u8);
+                    *slot = self.bus.peek_io(0xD000 + (off + i) as u16);
                 }
                 n
             }
@@ -268,7 +275,7 @@ impl DebugInspector for C64Machine {
                 }
                 let n = out.len().min(0x20 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.audio.sid.read((off + i) as u8);
+                    *slot = self.bus.peek_io(0xD400 + (off + i) as u16);
                 }
                 n
             }
@@ -278,7 +285,7 @@ impl DebugInspector for C64Machine {
                 }
                 let n = out.len().min(0x10 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.cia1.peek((off + i) as u8, 0xFF, 0xFF);
+                    *slot = self.bus.peek_io(0xDC00 + (off + i) as u16);
                 }
                 n
             }
@@ -288,7 +295,7 @@ impl DebugInspector for C64Machine {
                 }
                 let n = out.len().min(0x10 - off);
                 for (i, slot) in out.iter_mut().take(n).enumerate() {
-                    *slot = self.bus.cia2.peek((off + i) as u8, 0xFF, 0xFF);
+                    *slot = self.bus.peek_io(0xDD00 + (off + i) as u16);
                 }
                 n
             }
@@ -307,6 +314,16 @@ impl DebugInspector for C64Machine {
                 }
                 let n = out.len().min(len - off);
                 out[..n].copy_from_slice(&self.bus.drive1541.ram[off..off + n]);
+                n
+            }
+            9 => {
+                if off >= 0x1_0000 {
+                    return 0;
+                }
+                let n = out.len().min(0x1_0000 - off);
+                for (i, slot) in out.iter_mut().take(n).enumerate() {
+                    *slot = self.bus.drive1541.peek_bus((off + i) as u16);
+                }
                 n
             }
             _ => 0,
@@ -402,13 +419,22 @@ impl DebugInspector for C64Machine {
                 self.bus.drive1541.ram[off..off + n].copy_from_slice(&data[..n]);
                 n
             }
+            9 => {
+                if off >= 0x1_0000 {
+                    return 0;
+                }
+                let n = data.len().min(0x1_0000 - off);
+                for (i, &b) in data.iter().take(n).enumerate() {
+                    self.bus.drive1541.write_bus_debug((off + i) as u16, b);
+                }
+                n
+            }
             _ => 0,
         }
     }
 
     fn inspect_video_state(&self) -> VideoDebugSnapshot {
         let vic = &self.bus.vic;
-        let sid = &self.bus.audio.sid;
         let (w, h) = self
             .config
             .region
@@ -452,22 +478,38 @@ impl DebugInspector for C64Machine {
                 u32::from(vic.regs[usize::from(vic_reg::B0C)] & 0x0F),
                 8,
             ),
-            RegisterEntry::new("SID_OSC3", u32::from(sid.read(sid_reg::OSC3)), 8),
-            RegisterEntry::new("SID_ENV3", u32::from(sid.read(sid_reg::ENV3)), 8),
-            RegisterEntry::new("SID_POTX", u32::from(sid.read(sid_reg::POTX)), 8),
-            RegisterEntry::new("SID_POTY", u32::from(sid.read(sid_reg::POTY)), 8),
+            RegisterEntry::new(
+                "SID_OSC3",
+                u32::from(self.bus.peek_io(0xD400 + u16::from(sid_reg::OSC3))),
+                8,
+            ),
+            RegisterEntry::new(
+                "SID_ENV3",
+                u32::from(self.bus.peek_io(0xD400 + u16::from(sid_reg::ENV3))),
+                8,
+            ),
+            RegisterEntry::new(
+                "SID_POTX",
+                u32::from(self.bus.peek_io(0xD400 + u16::from(sid_reg::POTX))),
+                8,
+            ),
+            RegisterEntry::new(
+                "SID_POTY",
+                u32::from(self.bus.peek_io(0xD400 + u16::from(sid_reg::POTY))),
+                8,
+            ),
             RegisterEntry::new("CIA1_TA", u32::from(self.bus.cia1.ta), 16),
             RegisterEntry::new("CIA1_TB", u32::from(self.bus.cia1.tb), 16),
             RegisterEntry::new(
                 "CIA1_ICR",
-                u32::from(self.bus.cia1.peek(cia_reg::ICR, 0xFF, 0xFF)),
+                u32::from(self.bus.peek_io(0xDC00 + u16::from(cia_reg::ICR))),
                 8,
             ),
             RegisterEntry::new("CIA2_TA", u32::from(self.bus.cia2.ta), 16),
             RegisterEntry::new("CIA2_PA", u32::from(self.bus.cia2.port_a_output()), 8),
             RegisterEntry::new(
                 "CIA2_ICR",
-                u32::from(self.bus.cia2.peek(cia_reg::ICR, 0xFF, 0xFF)),
+                u32::from(self.bus.peek_io(0xDD00 + u16::from(cia_reg::ICR))),
                 8,
             ),
         ];
@@ -511,11 +553,13 @@ impl DebugInspector for C64Machine {
             kind,
             enabled: true,
         });
+        self.sync_drive1541_breakpoints();
         id
     }
 
     fn clear_breakpoint(&mut self, id: u32) {
         self.breakpoints.retain(|bp| bp.id != id);
+        self.sync_drive1541_breakpoints();
     }
 
     fn list_breakpoints(&self) -> Vec<Breakpoint> {

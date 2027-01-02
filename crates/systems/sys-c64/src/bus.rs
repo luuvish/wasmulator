@@ -26,6 +26,9 @@ use crate::profile::{
 use crate::storage::{DiskImage, Drive1541, Drive1541State, PrgImage, TapeDeck, TapeState};
 use crate::vic2::{Vic2, Vic2State};
 
+/// Capacitive floating retention duration (~350 ms @ 1 MHz) for MOS 6510 `$01` input bits 3/6/7.
+const CPU_PORT_FLOAT_DECAY_CYCLES: u64 = 350_000;
+
 /// 64 KiB Main RAM size (`65,536` bytes).
 pub const C64_RAM_BYTES: usize = 65_536;
 /// 1 KiB VIC-II Color RAM size (`1,024` nibbles at `$D800..=$DBFF`).
@@ -62,7 +65,9 @@ impl PlaMapping {
             };
         }
 
-        let roml_at_8000 = (!exrom && game && loram && hiram) || (!exrom && !game && hiram);
+        // Real MOS 906114-01 PLA P18: `/ROML` in non-Ultimax requires `!EXROM && LORAM && HIRAM`.
+        // 16K modes 2 & 6 (`LORAM=0, HIRAM=1`) map RAM at `$8000..=$9FFF` and ROMH at `$A000..=$BFFF`.
+        let roml_at_8000 = !exrom && loram && hiram;
         let romh_at_a000 = !exrom && !game && hiram;
         let basic_at_a000 = !romh_at_a000 && loram && hiram && game;
         let d000_not_ram = (loram || hiram) && (game || hiram);
@@ -125,6 +130,8 @@ pub struct HleKernalIoState {
 pub struct C64BusState {
     pub cpu_port_ddr: u8,
     pub cpu_port_data: u8,
+    pub cpu_port_float_bits: u8,
+    pub cpu_port_float_decay: [u64; 3],
     pub color_ram: Vec<u8>,
     pub vic: Vic2State,
     pub cia1: Cia6526,
@@ -140,19 +147,27 @@ pub struct C64BusState {
     pub mouse_x_accum: u8,
     pub mouse_y_accum: u8,
     pub mouse_buttons: u8,
+    pub port1_pot_x: u8,
+    pub port1_pot_y: u8,
+    pub port2_pot_x: u8,
+    pub port2_pot_y: u8,
     pub kbd_matrix: [u8; 8],
     pub joy1_active_low: u8,
     pub joy2_active_low: u8,
     pub total_cycles: u64,
+    pub pending_auto_boot_pc: Option<u16>,
+    pub pending_byo_prg_inject: bool,
 }
 
 /// Complete Commodore 64 system bus implementing [`Bus6502`].
 pub struct C64Bus {
     pub config: C64Config,
 
-    // MOS 6510 on-chip `$00`/`$01` I/O port
+    // MOS 6510 on-chip `$00`/`$01` I/O port (+ capacitive floating bit latches for bits 3/6/7)
     pub cpu_port_ddr: u8,
     pub cpu_port_data: u8,
+    pub cpu_port_float_bits: u8,
+    pub cpu_port_float_decay: [u64; 3],
 
     // Memory & ROMs
     pub ram: Box<[u8; C64_RAM_BYTES]>,
@@ -188,11 +203,21 @@ pub struct C64Bus {
     pub mouse_x_accum: u8,
     pub mouse_y_accum: u8,
     pub mouse_buttons: u8,
+    pub port1_pot_x: u8,
+    pub port1_pot_y: u8,
+    pub port2_pot_x: u8,
+    pub port2_pot_y: u8,
 
     // Dirty-page write-watch bitset (16 × 4 KiB pages of Main RAM + bit 16 for chip/color state)
     pub dirty_pages: [u64; 2],
     pub total_cycles: u64,
     pub pending_auto_boot_pc: Option<u16>,
+    pub pending_byo_prg_inject: bool,
+
+    // 1541 CPU #1 execute breakpoints (checked only in `step_cycles`/`step_instruction`, zero `run_frame` cost)
+    pub(crate) drive1541_bp_pcs: Vec<(u32, u16)>,
+    pub(crate) drive1541_hit_bp: Option<u32>,
+    pub(crate) check_drive1541_breakpoints: bool,
 
     // Lazy cycle-exact catch-up accumulators (flushed on MMIO access, event horizon, & API boundaries)
     cia_pending: u32,
@@ -206,6 +231,8 @@ impl C64Bus {
             config,
             cpu_port_ddr: 0x2F,
             cpu_port_data: 0x37,
+            cpu_port_float_bits: 0,
+            cpu_port_float_decay: [0; 3],
             ram: vec![0u8; C64_RAM_BYTES]
                 .into_boxed_slice()
                 .try_into()
@@ -236,9 +263,17 @@ impl C64Bus {
             mouse_x_accum: 0,
             mouse_y_accum: 0,
             mouse_buttons: 0,
+            port1_pot_x: 0xFF,
+            port1_pot_y: 0xFF,
+            port2_pot_x: 0xFF,
+            port2_pot_y: 0xFF,
             dirty_pages: [u64::MAX, u64::MAX],
             total_cycles: 0,
             pending_auto_boot_pc: None,
+            pending_byo_prg_inject: false,
+            drive1541_bp_pcs: Vec::new(),
+            drive1541_hit_bp: None,
+            check_drive1541_breakpoints: false,
             cia_pending: 0,
             cia_limit: 1,
             sid_pending: 0,
@@ -251,15 +286,17 @@ impl C64Bus {
     pub fn reset(&mut self, hard: bool) {
         self.cpu_port_ddr = 0x2F;
         self.cpu_port_data = 0x37;
+        self.cpu_port_float_bits = 0;
+        self.cpu_port_float_decay = [0; 3];
         if hard {
-            // Deterministic authentic power-on RAM stripe pattern
+            // Deterministic authentic power-on RAM stripe pattern (MOS 6510 `$00`/`$01` live on-chip,
+            // never overwriting underlying external DRAM seen by VIC Bank 0)
             for (idx, b) in self.ram.iter_mut().enumerate() {
                 *b = if (idx & 0x40) != 0 { 0xFF } else { 0x00 };
             }
-            self.ram[0x0000] = 0x2F;
-            self.ram[0x0001] = 0x37;
             self.color_ram.fill(0x0E);
             self.total_cycles = 0;
+            self.tape.rewind();
         }
         self.vic.set_region(self.config.region);
         self.vic.reset();
@@ -271,7 +308,7 @@ impl C64Bus {
         self.audio.reset();
         self.cart.reset();
         self.drive1541.enabled = self.config.true_drive_1541;
-        self.drive1541.reset(&self.disk);
+        self.drive1541.reset(&mut self.disk);
         self.hle_io = HleKernalIoState::default();
         self.hle_io.iec_status_reply = b"00, OK,00,00\r".to_vec();
         self.nmi_prev_line = false;
@@ -279,19 +316,29 @@ impl C64Bus {
         self.restore_pressed = false;
         self.dirty_pages = [u64::MAX, u64::MAX];
         self.pending_auto_boot_pc = None;
+        self.pending_byo_prg_inject = self.has_byo_kernal
+            && !self.cart.mounted
+            && (self.prg.is_some() || !self.tape.t64_entries.is_empty());
+        self.drive1541_hit_bp = None;
         self.cia_pending = 0;
         self.sid_pending = 0;
         self.rearm_cia_limit();
+    }
+
+    /// Synchronizes `nmi_prev_line` with live `nmi_line()` (single coherent NMI line view).
+    #[inline]
+    pub(crate) fn update_nmi_edge(&mut self) {
+        let nmi_now = self.nmi_line();
+        if nmi_now && !self.nmi_prev_line {
+            self.nmi_edge_latched = true;
+        }
+        self.nmi_prev_line = nmi_now;
     }
 
     /// Recomputes the CIA event horizon (`cia_limit >= 1`) so lazy CIA stepping wakes on the
     /// exact cycle any timer, TOD tick, IRQ pipeline, or NMI edge transition can occur.
     #[inline]
     pub(crate) fn rearm_cia_limit(&mut self) {
-        if self.nmi_line() != self.nmi_prev_line {
-            self.cia_limit = 1;
-            return;
-        }
         let clock_hz = self.config.region.clock_hz();
         let tod_hz = self.config.region.tod_hz();
         let e1 = self.cia1.cycles_until_event(clock_hz, tod_hz);
@@ -299,7 +346,7 @@ impl C64Bus {
         self.cia_limit = e1.min(e2).max(1);
     }
 
-    /// Catches up both CIA 6526 chips across any pending lazy cycles and latches NMI edges.
+    /// Catches up both CIA 6526 chips across any pending lazy cycles and updates NMI line state.
     #[cold]
     #[inline(never)]
     pub fn flush_cias(&mut self) {
@@ -310,11 +357,7 @@ impl C64Bus {
             let tod_hz = self.config.region.tod_hz();
             self.cia1.step_cycles(n, clock_hz, tod_hz);
             self.cia2.step_cycles(n, clock_hz, tod_hz);
-            let nmi_now = self.nmi_line();
-            if nmi_now && !self.nmi_prev_line {
-                self.nmi_edge_latched = true;
-            }
-            self.nmi_prev_line = nmi_now;
+            self.update_nmi_edge();
             self.rearm_cia_limit();
         }
     }
@@ -341,12 +384,60 @@ impl C64Bus {
         }
     }
 
-    /// Computes effective MOS 6510 `$01` port pin state (accounting for external pull-ups & tape sense).
+    /// Updates MOS 6510 `$00` DDR and latches capacitive floating state on `1 -> 0` transitions
+    /// of floating bits 3, 6, and 7 (without modifying external DRAM `$0000`).
+    #[inline]
+    fn write_cpu_port_ddr(&mut self, new_ddr: u8) {
+        for (idx, bit) in [(0usize, 0x08u8), (1, 0x40u8), (2, 0x80u8)] {
+            if (self.cpu_port_ddr & bit) != 0 && (new_ddr & bit) == 0 {
+                if (self.cpu_port_data & bit) != 0 {
+                    self.cpu_port_float_bits |= bit;
+                    self.cpu_port_float_decay[idx] = self
+                        .total_cycles
+                        .saturating_add(CPU_PORT_FLOAT_DECAY_CYCLES);
+                } else {
+                    self.cpu_port_float_bits &= !bit;
+                    self.cpu_port_float_decay[idx] = 0;
+                }
+            }
+        }
+        self.cpu_port_ddr = new_ddr;
+    }
+
+    /// Updates MOS 6510 `$01` output latch and refreshes capacitive retention for driven bits
+    /// 3, 6, and 7 (without modifying external DRAM `$0001`).
+    #[inline]
+    fn write_cpu_port_data(&mut self, new_data: u8) {
+        self.cpu_port_data = new_data;
+        for (idx, bit) in [(0usize, 0x08u8), (1, 0x40u8), (2, 0x80u8)] {
+            if (self.cpu_port_ddr & bit) != 0 {
+                if (new_data & bit) != 0 {
+                    self.cpu_port_float_bits |= bit;
+                    self.cpu_port_float_decay[idx] = self
+                        .total_cycles
+                        .saturating_add(CPU_PORT_FLOAT_DECAY_CYCLES);
+                } else {
+                    self.cpu_port_float_bits &= !bit;
+                    self.cpu_port_float_decay[idx] = 0;
+                }
+            }
+        }
+    }
+
+    /// Computes effective MOS 6510 `$01` port pin state (accounting for external pull-ups,
+    /// tape sense, and capacitive floating retention on input bits 3/6/7).
     #[inline]
     pub fn effective_cpu_port(&self) -> u8 {
         let mut ext = 0x17u8; // Bits 0..2 pull-ups (LORAM/HIRAM/CHAREN) + bit 4 tape sense high
         if self.tape.playing {
             ext &= !0x10; // Sense active-low when PLAY pressed
+        }
+        for (idx, bit) in [(0usize, 0x08u8), (1, 0x40u8), (2, 0x80u8)] {
+            if (self.cpu_port_float_bits & bit) != 0
+                && self.total_cycles < self.cpu_port_float_decay[idx]
+            {
+                ext |= bit;
+            }
         }
         (self.cpu_port_data & self.cpu_port_ddr) | (ext & !self.cpu_port_ddr)
     }
@@ -368,21 +459,41 @@ impl C64Bus {
         u16::from(bank) << 14
     }
 
-    /// VIC-II 14-bit memory read respecting CIA2 bank, CharGen ROM shadowing (`$1000`/`$9000`),
-    /// and Ultimax `ROMH` shadowing (`$3000..=$3FFF` in all banks).
+    /// VIC-II 14-bit memory read respecting CIA2 bank, CharGen ROM shadowing (`$1000`/`$9000`
+    /// in non-Ultimax modes only), and Ultimax `ROMH` shadowing (`$3000..=$3FFF` in all banks).
     #[inline]
     pub fn vic_read(&self, addr14: u16) -> u8 {
         let a = addr14 & 0x3FFF;
-        if self.cart.exrom && !self.cart.game && a >= 0x3000 {
+        let ultimax = self.cart.exrom && !self.cart.game;
+        if ultimax && a >= 0x3000 {
             // Ultimax mode maps cart ROMH into top 4 KiB of every VIC bank (`$1000..$1FFF` of ROMH)
             return self.cart.read_romh(0x1000 | (a & 0x0FFF));
         }
         let bank = (!self.cia2.port_a_output()) & 0x03;
-        if (bank == 0 || bank == 2) && (0x1000..0x2000).contains(&a) {
+        // Real PLA disables VIC CharGen shadowing in Ultimax mode (P15/P16 require !EXROM || GAME).
+        if !ultimax && (bank == 0 || bank == 2) && (0x1000..0x2000).contains(&a) {
             return self.chargen_rom[usize::from(a & 0x0FFF)];
         }
         let phys = (usize::from(bank) << 14) | usize::from(a);
         self.ram[phys]
+    }
+
+    /// Computes live SID `POTX`/`POTY` via the C64 CD4066 analog switch controlled by CIA1 PA6/PA7:
+    /// - `PA6=1, PA7=0` (`0x40`): Control Port 1 (1351 mouse / P1 paddles)
+    /// - `PA6=0, PA7=1` (`0x80`): Control Port 2 (P2 paddles)
+    /// - `PA6=1, PA7=1` (`0xC0`): Both ports connected in parallel (`min(p1, p2)`)
+    /// - `PA6=0, PA7=0` (`0x00`): Neither port connected (open circuit `0xFF`)
+    #[inline]
+    pub(crate) fn effective_sid_pots(&self) -> (u8, u8) {
+        match self.cia1.port_a_output() & 0xC0 {
+            0x40 => (self.port1_pot_x, self.port1_pot_y),
+            0x80 => (self.port2_pot_x, self.port2_pot_y),
+            0xC0 => (
+                self.port1_pot_x.min(self.port2_pot_x),
+                self.port1_pot_y.min(self.port2_pot_y),
+            ),
+            _ => (0xFF, 0xFF),
+        }
     }
 
     /// Computes live external CIA2 Port A lines (reflecting wire-AND IEC bus with 1541 drive).
@@ -439,6 +550,7 @@ impl C64Bus {
         if self.cia_pending > 0 {
             self.flush_cias();
         } else {
+            self.update_nmi_edge();
             self.rearm_cia_limit();
         }
 
@@ -475,7 +587,8 @@ impl C64Bus {
             self.joy1_active_low = p1;
         }
 
-        // Commodore 1351 Proportional Mouse (SID POTX/POTY + Port 1 buttons) or Analog Paddles
+        // Commodore 1351 Proportional Mouse (Control Port 1 -> SID POTX/POTY via CIA1 PA6/PA7 mux
+        // + Port 1 buttons) or Analog Paddles (Port 1 from pad0 axes, Port 2 from pad1 axes)
         if self.config.mouse_1351 {
             let rel_active = (input.pointer_flags & pointer_flags::ACTIVE) != 0;
             if rel_active {
@@ -489,8 +602,10 @@ impl C64Bus {
             // 1351 proportional range: 64..=191 (bit 0 cleared for clean noise-free reading)
             let pot_x = 0x40u8.wrapping_add(self.mouse_x_accum) & 0xFE;
             let pot_y = 0x40u8.wrapping_add(self.mouse_y_accum) & 0xFE;
-            self.audio.sid.set_pot_x(pot_x);
-            self.audio.sid.set_pot_y(pot_y);
+            self.port1_pot_x = pot_x;
+            self.port1_pot_y = pot_y;
+            self.port2_pot_x = 0xFF;
+            self.port2_pot_y = 0xFF;
             // 1351 Left button -> Port 1 Fire (bit 4); Right button -> Port 1 Up (bit 0)
             if (self.mouse_buttons & 0x01) != 0 {
                 self.joy1_active_low &= !0x10;
@@ -499,19 +614,29 @@ impl C64Bus {
                 self.joy1_active_low &= !0x01;
             }
         } else {
-            // Analog paddles from pad0 axes LX/LY (neutral 0 -> 0xFF open paddle, deflected -> 0..255)
-            let lx = input.axis(0, 0);
-            let ly = input.axis(0, 1);
-            if lx != 0 || ly != 0 {
-                let px = (((i32::from(lx) + 32768) >> 8) & 0xFF) as u8;
-                let py = (((i32::from(ly) + 32768) >> 8) & 0xFF) as u8;
-                self.audio.sid.set_pot_x(px);
-                self.audio.sid.set_pot_y(py);
+            // Analog paddles from pad0 (Port 1) and pad1 (Port 2): neutral 0 -> 0xFF open paddle
+            let lx0 = input.axis(0, 0);
+            let ly0 = input.axis(0, 1);
+            if lx0 != 0 || ly0 != 0 {
+                self.port1_pot_x = (((i32::from(lx0) + 32768) >> 8) & 0xFF) as u8;
+                self.port1_pot_y = (((i32::from(ly0) + 32768) >> 8) & 0xFF) as u8;
             } else {
-                self.audio.sid.set_pot_x(0xFF);
-                self.audio.sid.set_pot_y(0xFF);
+                self.port1_pot_x = 0xFF;
+                self.port1_pot_y = 0xFF;
+            }
+            let lx1 = input.axis(1, 0);
+            let ly1 = input.axis(1, 1);
+            if lx1 != 0 || ly1 != 0 {
+                self.port2_pot_x = (((i32::from(lx1) + 32768) >> 8) & 0xFF) as u8;
+                self.port2_pot_y = (((i32::from(ly1) + 32768) >> 8) & 0xFF) as u8;
+            } else {
+                self.port2_pot_x = 0xFF;
+                self.port2_pot_y = 0xFF;
             }
         }
+        let (eff_px, eff_py) = self.effective_sid_pots();
+        self.audio.sid.set_pot_x(eff_px);
+        self.audio.sid.set_pot_y(eff_py);
 
         // Enqueue newly pressed keyboard characters into HLE Kernal keyboard buffer
         if !self.has_byo_kernal {
@@ -556,12 +681,15 @@ impl C64Bus {
             0xD000..=0xD3FF => self.vic.read((addr & 0x3F) as u8),
             0xD400..=0xD7FF => {
                 let reg = (addr & 0x1F) as u8;
-                // POTX ($19) and POTY ($1A) are host-driven and independent of SID cycle stepping.
-                if reg != wasmulator_sound_sid::reg::POTX && reg != wasmulator_sound_sid::reg::POTY
+                self.flush_sid();
+                if reg == wasmulator_sound_sid::reg::POTX || reg == wasmulator_sound_sid::reg::POTY
                 {
-                    self.flush_sid();
+                    let (px, py) = self.effective_sid_pots();
+                    self.audio.sid.set_pot_x(px);
+                    self.audio.sid.set_pot_y(py);
                 }
-                self.audio.sid.read(reg)
+                // Live CPU read refreshes SID internal data-bus decay on `$19..=$1C` (`CH-14`)
+                self.audio.sid.read_mut(reg)
             }
             0xD800..=0xDBFF => {
                 (self.color_ram[usize::from(addr & 0x03FF)] & 0x0F)
@@ -588,25 +716,35 @@ impl C64Bus {
                 }
                 let ext_pa = self.cia2_ext_pa();
                 let val = self.cia2.read((addr & 0x0F) as u8, ext_pa, 0xFF);
+                self.update_nmi_edge();
                 self.rearm_cia_limit();
                 val
             }
-            0xDE00..=0xDEFF => self.cart.read_io1((addr & 0xFF) as u8),
-            0xDF00..=0xDFFF => self.cart.read_io2((addr & 0xFF) as u8),
-            _ => 0xFF,
+            0xDE00..=0xDEFF => self
+                .cart
+                .read_io1((addr & 0xFF) as u8)
+                .unwrap_or(self.vic.last_bus_byte),
+            0xDF00..=0xDFFF => self
+                .cart
+                .read_io2((addr & 0xFF) as u8)
+                .unwrap_or(self.vic.last_bus_byte),
+            _ => self.vic.last_bus_byte,
         }
     }
 
-    /// Side-effect-free peek of `$D000..=$DFFF` I/O registers.
-    fn peek_io(&self, addr: u16) -> u8 {
+    /// Side-effect-free peek of `$D000..=$DFFF` I/O registers (shared by `Bus6502::peek` & `DebugInspector`).
+    pub(crate) fn peek_io(&self, addr: u16) -> u8 {
         match addr {
             0xD000..=0xD3FF => self.vic.peek((addr & 0x3F) as u8),
             0xD400..=0xD7FF => {
                 let reg = (addr & 0x1F) as u8;
-                if self.sid_pending > 0
-                    && reg != wasmulator_sound_sid::reg::POTX
-                    && reg != wasmulator_sound_sid::reg::POTY
-                {
+                if reg == wasmulator_sound_sid::reg::POTX {
+                    return self.effective_sid_pots().0;
+                }
+                if reg == wasmulator_sound_sid::reg::POTY {
+                    return self.effective_sid_pots().1;
+                }
+                if self.sid_pending > 0 {
                     let mut sid = self.audio.sid.clone();
                     sid.step_cycles(self.sid_pending);
                     sid.read(reg)
@@ -653,9 +791,15 @@ impl C64Bus {
                     self.cia2.peek((addr & 0x0F) as u8, ext_pa, 0xFF)
                 }
             }
-            0xDE00..=0xDEFF => self.cart.read_io1((addr & 0xFF) as u8),
-            0xDF00..=0xDFFF => self.cart.read_io2((addr & 0xFF) as u8),
-            _ => 0xFF,
+            0xDE00..=0xDEFF => self
+                .cart
+                .read_io1((addr & 0xFF) as u8)
+                .unwrap_or(self.vic.last_bus_byte),
+            0xDF00..=0xDFFF => self
+                .cart
+                .read_io2((addr & 0xFF) as u8)
+                .unwrap_or(self.vic.last_bus_byte),
+            _ => self.vic.last_bus_byte,
         }
     }
 
@@ -760,8 +904,14 @@ impl C64Bus {
                     return true;
                 }
 
-                // 3. Check `.t64` first entry auto-load
-                if let Some(entry) = self.tape.t64_entries.first().cloned() {
+                // 3. Check `.t64` selected/first entry auto-load
+                if let Some(entry) = self
+                    .tape
+                    .t64_entries
+                    .get(self.tape.t64_index)
+                    .or_else(|| self.tape.t64_entries.first())
+                    .cloned()
+                {
                     let prg = PrgImage {
                         load_addr: entry.start_addr,
                         payload: entry.data,
@@ -784,22 +934,28 @@ impl C64Bus {
             }
             hle_trap::SCINIT => {
                 clear_screen(&mut self.ram, &mut self.color_ram, 0x0E);
+                self.dirty_pages[0] |= (1u64 << 0) | (1u64 << 16);
             }
             hle_trap::IOINIT => {
                 self.cia_pending = 0;
                 self.cia1.reset();
                 self.cia2.reset();
+                self.update_nmi_edge();
                 self.rearm_cia_limit();
             }
             hle_trap::RAMTAS => {
                 self.ram[0x0002..0x0100].fill(0);
                 self.ram[0x0200..0x0400].fill(0);
+                self.dirty_pages[0] |= 1u64 << 0;
             }
             hle_trap::RESTOR => {
                 self.ram[0x0314] = 0x31;
                 self.ram[0x0315] = 0xEA;
+                self.ram[0x0316] = 0x66;
+                self.ram[0x0317] = 0xFE;
                 self.ram[0x0318] = 0x47;
                 self.ram[0x0319] = 0xFE;
+                self.dirty_pages[0] |= 1u64 << 0;
             }
             hle_trap::VECTOR => {
                 // If C=1 copy vectors to (X/Y), if C=0 load from (X/Y)
@@ -918,7 +1074,7 @@ impl C64Bus {
                     }
                 } else {
                     hle_chrout(&mut self.ram, &mut self.color_ram, cpu.a);
-                    self.dirty_pages[0] |= 1u64 << 0; // page 0 ($0400..$07FF)
+                    self.dirty_pages[0] |= (1u64 << 0) | (1u64 << 16); // page 0 ($0400) + Color RAM
                 }
                 set_carry(cpu, false);
             }
@@ -928,7 +1084,7 @@ impl C64Bus {
                 let override_addr = u16::from_le_bytes([cpu.x, cpu.y]);
                 let name = String::from_utf8_lossy(&self.hle_io.filename).to_string();
                 let loaded_bytes = if self.hle_io.device == 1 {
-                    self.tape.t64_entries.first().map(|e| {
+                    self.tape.find_t64_entry(&name).map(|e| {
                         let mut v = Vec::with_capacity(2 + e.data.len());
                         v.extend_from_slice(&e.start_addr.to_le_bytes());
                         v.extend_from_slice(&e.data);
@@ -1005,6 +1161,7 @@ impl C64Bus {
             }
             hle_trap::UDTIM => {
                 increment_jiffy_clock(&mut self.ram);
+                self.dirty_pages[0] |= 1u64 << 0;
             }
             hle_trap::STOP => {
                 // RUN/STOP is Row 7, Col 7 (`0x80`)
@@ -1038,6 +1195,7 @@ impl C64Bus {
             }
             hle_trap::IRQ_DEFAULT => {
                 increment_jiffy_clock(&mut self.ram);
+                self.dirty_pages[0] |= 1u64 << 0;
                 // Acknowledge CIA1 interrupt latch
                 if self.cia_pending > 0 {
                     self.flush_cias();
@@ -1051,6 +1209,7 @@ impl C64Bus {
                     self.flush_cias();
                 }
                 let _ = self.cia2.read(cia_reg::ICR, 0xFF, 0xFF);
+                self.update_nmi_edge();
                 self.rearm_cia_limit();
             }
             _ => {}
@@ -1101,6 +1260,8 @@ impl C64Bus {
         C64BusState {
             cpu_port_ddr: self.cpu_port_ddr,
             cpu_port_data: self.cpu_port_data,
+            cpu_port_float_bits: self.cpu_port_float_bits,
+            cpu_port_float_decay: self.cpu_port_float_decay,
             color_ram: self.color_ram.to_vec(),
             vic: self.vic.save_state(),
             cia1,
@@ -1116,10 +1277,16 @@ impl C64Bus {
             mouse_x_accum: self.mouse_x_accum,
             mouse_y_accum: self.mouse_y_accum,
             mouse_buttons: self.mouse_buttons,
+            port1_pot_x: self.port1_pot_x,
+            port1_pot_y: self.port1_pot_y,
+            port2_pot_x: self.port2_pot_x,
+            port2_pot_y: self.port2_pot_y,
             kbd_matrix: self.kbd_matrix,
             joy1_active_low: self.joy1_active_low,
             joy2_active_low: self.joy2_active_low,
             total_cycles: self.total_cycles,
+            pending_auto_boot_pc: self.pending_auto_boot_pc,
+            pending_byo_prg_inject: self.pending_byo_prg_inject,
         }
     }
 
@@ -1131,6 +1298,8 @@ impl C64Bus {
         }
         self.cpu_port_ddr = s.cpu_port_ddr;
         self.cpu_port_data = s.cpu_port_data;
+        self.cpu_port_float_bits = s.cpu_port_float_bits;
+        self.cpu_port_float_decay = s.cpu_port_float_decay;
         self.color_ram.copy_from_slice(&s.color_ram);
         self.vic.load_state(&s.vic);
         self.cia1 = s.cia1.clone();
@@ -1146,10 +1315,17 @@ impl C64Bus {
         self.mouse_x_accum = s.mouse_x_accum;
         self.mouse_y_accum = s.mouse_y_accum;
         self.mouse_buttons = s.mouse_buttons;
+        self.port1_pot_x = s.port1_pot_x;
+        self.port1_pot_y = s.port1_pot_y;
+        self.port2_pot_x = s.port2_pot_x;
+        self.port2_pot_y = s.port2_pot_y;
         self.kbd_matrix = s.kbd_matrix;
         self.joy1_active_low = s.joy1_active_low;
         self.joy2_active_low = s.joy2_active_low;
         self.total_cycles = s.total_cycles;
+        self.pending_auto_boot_pc = s.pending_auto_boot_pc;
+        self.pending_byo_prg_inject = s.pending_byo_prg_inject;
+        self.drive1541_hit_bp = None;
         self.dirty_pages = [u64::MAX, u64::MAX];
         self.cia_pending = 0;
         self.sid_pending = 0;
@@ -1180,12 +1356,19 @@ impl C64Bus {
             let c64_atn_low = (pa_out & 0x08) != 0;
             let c64_clk_low = (pa_out & 0x10) != 0;
             let c64_data_low = (pa_out & 0x20) != 0;
+            let bp_slice: &[(u32, u16)] = if self.check_drive1541_breakpoints {
+                &self.drive1541_bp_pcs
+            } else {
+                &[]
+            };
             self.drive1541.step_for_c64_cycle(
                 clock_hz,
                 c64_atn_low,
                 c64_clk_low,
                 c64_data_low,
-                &self.disk,
+                &mut self.disk,
+                bp_slice,
+                &mut self.drive1541_hit_bp,
             );
         }
     }
@@ -1196,11 +1379,12 @@ impl Bus6502 for C64Bus {
     fn on_cycle(&mut self) {
         self.total_cycles = self.total_cycles.wrapping_add(1);
 
-        // 1. Step VIC-II (renders 8 px, updates badlines, sprite DMA, raster IRQ, BA line)
+        // 1. Step VIC-II (renders 8 px, updates badlines, sprite DMA, raster IRQ, BA & AEC lines)
         let bank = (!self.cia2.port_a_output()) & 0x03;
         let bank_base = usize::from(bank) << 14;
-        let shadow_chargen = (bank & 1) == 0;
         let ultimax = self.cart.exrom && !self.cart.game;
+        // Real PLA disables VIC CharGen shadowing in Ultimax mode (all banks read RAM at $1000-$1FFF).
+        let shadow_chargen = !ultimax && (bank & 1) == 0;
         let ram = &self.ram;
         let chargen = &self.chargen_rom;
         let cart = &self.cart;
@@ -1238,6 +1422,21 @@ impl Bus6502 for C64Bus {
     #[inline]
     fn rdy_low(&self) -> bool {
         self.vic.ba_low
+    }
+
+    #[inline]
+    fn aec_low(&self) -> bool {
+        self.vic.aec_low
+    }
+
+    #[inline]
+    fn poll_irq_line(&self) -> Option<bool> {
+        Some(self.irq_pending())
+    }
+
+    #[inline]
+    fn poll_nmi_line(&self) -> Option<bool> {
+        Some(self.nmi_line())
     }
 
     #[inline]
@@ -1313,12 +1512,11 @@ impl Bus6502 for C64Bus {
         }
         match addr {
             0x0000 => {
-                self.cpu_port_ddr = val;
-                self.write_ram_byte(0x0000, val);
+                // MOS 6510 holds external R/W high on `$00`/`$01` writes (external DRAM untouched).
+                self.write_cpu_port_ddr(val);
             }
             0x0001 => {
-                self.cpu_port_data = val;
-                self.write_ram_byte(0x0001, val);
+                self.write_cpu_port_data(val);
             }
             0x0002..=0x0FFF => self.write_ram_byte(addr, val),
             0x1000..=0x7FFF | 0xC000..=0xCFFF => {
@@ -1328,19 +1526,21 @@ impl Bus6502 for C64Bus {
             }
             0x8000..=0x9FFF => {
                 let pla = self.pla();
-                if pla.roml_at_8000 {
+                if pla.ultimax {
+                    // Real MOS 906114-01 PLA asserts `/ROML` on CPU writes ONLY in Ultimax mode.
                     self.cart.write_roml(addr & 0x1FFF, val);
-                }
-                if !pla.ultimax {
+                } else {
+                    // Action Replay decodes its own 8 KiB Cart RAM at `$8000-$9FFF` when enabled.
+                    if self.cart.is_action_replay_ram_writable() {
+                        self.cart.write_roml(addr & 0x1FFF, val);
+                    }
                     self.write_ram_byte(addr, val);
                 }
             }
             0xA000..=0xBFFF => {
                 let pla = self.pla();
-                if pla.romh_at_a000 {
-                    self.cart.write_romh(addr & 0x1FFF, val);
-                }
                 if !pla.ultimax {
+                    // Real PLA never asserts `/ROMH` on writes in non-Ultimax modes; RAM write-through only.
                     self.write_ram_byte(addr, val);
                 }
             }
@@ -1353,7 +1553,7 @@ impl Bus6502 for C64Bus {
             }
             0xE000..=0xFFFF => {
                 let pla = self.pla();
-                if pla.romh_at_e000 {
+                if pla.ultimax {
                     self.cart.write_romh(addr & 0x1FFF, val);
                 } else {
                     self.write_ram_byte(addr, val);
@@ -1451,5 +1651,142 @@ mod tests {
         // Ultimax (EXROM=1, GAME=0): ROML at `$8000`, I/O at `$D000`, ROMH at `$E000`
         let ult = PlaMapping::decode(false, false, false, false, true);
         assert!(ult.ultimax && ult.roml_at_8000 && ult.io_at_d000 && ult.romh_at_e000);
+
+        // C64-07: 16K cart modes 2 & 6 (LORAM=0, HIRAM=1, EXROM=0, GAME=0) map RAM at $8000 (NOT ROML!)
+        let m2 = PlaMapping::decode(false, true, false, false, false);
+        assert!(!m2.roml_at_8000 && m2.romh_at_a000 && m2.chargen_at_d000 && m2.kernal_at_e000);
+        let m6 = PlaMapping::decode(false, true, true, false, false);
+        assert!(!m6.roml_at_8000 && m6.romh_at_a000 && m6.io_at_d000 && m6.kernal_at_e000);
+    }
+
+    #[test]
+    fn c64_07_08_13_16_21_bus_pla_ultimax_openbus_cpuport_and_sid_mux() {
+        let mut bus = C64Bus::new(C64Config {
+            mouse_1351: true,
+            ..C64Config::default()
+        });
+
+        // C64-16: Writing `$00`/`$01` does NOT overwrite underlying DRAM `$0000`/`$0001`,
+        // and DDR 1 -> 0 retains floating bits 3, 6, 7 capacitively until decay.
+        bus.ram[0x0000] = 0xA5;
+        bus.ram[0x0001] = 0x5A;
+        bus.write(0x0000, 0xFF);
+        bus.write(0x0001, 0xFF);
+        assert_eq!(
+            bus.ram[0x0000], 0xA5,
+            "CPU write to $00 must not alter DRAM $0000"
+        );
+        assert_eq!(
+            bus.ram[0x0001], 0x5A,
+            "CPU write to $01 must not alter DRAM $0001"
+        );
+        bus.write(0x0000, 0x00); // DDR 1 -> 0: bits 3, 6, 7 float high capacitively
+        let port_imm = bus.read(0x0001);
+        assert_eq!(
+            port_imm & 0xC8,
+            0xC8,
+            "bits 3/6/7 must retain high immediately after DDR 1->0"
+        );
+        bus.total_cycles = bus
+            .total_cycles
+            .wrapping_add(CPU_PORT_FLOAT_DECAY_CYCLES + 1);
+        let port_decayed = bus.read(0x0001);
+        assert_eq!(
+            port_decayed & 0xC8,
+            0x00,
+            "floating bits 3/6/7 must decay to 0 after timeout"
+        );
+        bus.write(0x0000, 0x2F);
+        bus.write(0x0001, 0x37);
+
+        // C64-08: VIC-II CharGen shadowing disabled in Ultimax mode
+        bus.ram[0x1234] = 0x7E;
+        bus.chargen_rom[0x0234] = 0x11;
+        bus.cia2.write(cia_reg::DDRA, 0x03);
+        bus.cia2.write(cia_reg::PRA, 0x03); // Bank 0
+        assert_eq!(
+            bus.vic_read(0x1234),
+            0x11,
+            "non-Ultimax Bank 0 shadows CharGen at $1000"
+        );
+        bus.cart.mounted = true;
+        bus.cart.exrom = true;
+        bus.cart.game = false; // Ultimax
+        assert_eq!(
+            bus.vic_read(0x1234),
+            0x7E,
+            "Ultimax mode must disable VIC CharGen shadowing"
+        );
+
+        // C64-13: Unmapped $DE00/$DF00 returns VIC open bus `vic.last_bus_byte` (not hardcoded 0xFF)
+        bus.cart.eject();
+        bus.vic.last_bus_byte = 0x3C;
+        assert_eq!(bus.read(0xDE00), 0x3C);
+        assert_eq!(bus.read(0xDF00), 0x3C);
+        assert_eq!(bus.peek(0xDE55), 0x3C);
+
+        // C64-07: Non-Ultimax writes to $8000-$BFFF write RAM only, NOT EasyFlash flash
+        let ef_crt = crate::smoke_rom::build_synthetic_easyflash_crt();
+        bus.cart.load_crt(&ef_crt, None).unwrap();
+        bus.write(0xDE02, 0x87); // 16K mode (non-Ultimax)
+        bus.write(0xDE00, 2);
+        bus.write(0x8555, 0xAA);
+        bus.write(0x82AA, 0x55);
+        bus.write(0x8555, 0xA0);
+        bus.write(0x8010, 0x42);
+        assert_eq!(
+            bus.cart.read_roml(0x0010),
+            0xFF,
+            "16K mode writes must NOT program EasyFlash"
+        );
+        assert_eq!(
+            bus.ram[0x8010], 0x42,
+            "16K mode writes must still write through to RAM"
+        );
+        // In Ultimax mode (`$DE02 = $05`), EasyFlash flash programming succeeds!
+        bus.write(0xDE02, 0x05);
+        bus.write(0x8555, 0xAA);
+        bus.write(0x82AA, 0x55);
+        bus.write(0x8555, 0xA0);
+        bus.write(0x8010, 0x42);
+        assert_eq!(
+            bus.cart.read_roml(0x0010),
+            0x42,
+            "Ultimax writes must program EasyFlash"
+        );
+        bus.cart.eject();
+
+        // C64-21 + CH-14: SID POTX/POTY muxed via CIA1 PA6/PA7 + live CPU read uses sid.read_mut()
+        bus.port1_pot_x = 0x62;
+        bus.port1_pot_y = 0x84;
+        bus.port2_pot_x = 0xFF;
+        bus.port2_pot_y = 0xFF;
+        bus.cia1.write(cia_reg::DDRA, 0xFF);
+        bus.cia1.write(cia_reg::PRA, 0x40); // Select Port 1 (PA6=1, PA7=0)
+        assert_eq!(bus.read(0xD419), 0x62);
+        assert_eq!(bus.read(0xD41A), 0x84);
+        // Live CPU read of POTY refreshed SID internal data bus to 0x84 (`CH-14`)!
+        assert_eq!(
+            bus.read(0xD400),
+            0x84,
+            "live read of $D41A must refresh SID data bus"
+        );
+        bus.cia1.write(cia_reg::PRA, 0x80); // Select Port 2 (PA6=0, PA7=1) -> open 0xFF
+        assert_eq!(bus.peek(0xD419), 0xFF);
+        assert_eq!(
+            bus.read(0xD400),
+            0x84,
+            "peek must NOT mutate SID internal data bus"
+        );
+        assert_eq!(bus.read(0xD419), 0xFF);
+        bus.cia1.write(cia_reg::PRA, 0x00); // Neither port -> open 0xFF
+        assert_eq!(bus.read(0xD419), 0xFF);
+
+        // C64-23: pending_auto_boot_pc round-trips through C64BusState
+        bus.pending_auto_boot_pc = Some(0x1234);
+        let st = bus.save_state();
+        bus.pending_auto_boot_pc = None;
+        bus.load_state(&st).unwrap();
+        assert_eq!(bus.pending_auto_boot_pc, Some(0x1234));
     }
 }
