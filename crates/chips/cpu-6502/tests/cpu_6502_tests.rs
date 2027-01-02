@@ -1053,3 +1053,137 @@ fn single_step_tests_65x02_if_present() {
         "SingleStepTests directory contained no opcode JSON files"
     );
 }
+
+#[test]
+fn mos_6510_on_cycle_and_rdy_badline_stall_reads_not_writes() {
+    struct C64StallBus {
+        ram: [u8; 65536],
+        cycle_ticks: u64,
+        /// Inclusive cycle window `[rdy_start..=rdy_end]` during which `rdy_low()` is true.
+        rdy_window: Option<(u64, u64)>,
+        access_cycles: Vec<(u64, bool, u16, u8)>, // (cycle, is_write, addr, val)
+    }
+
+    impl C64StallBus {
+        fn new() -> Self {
+            Self {
+                ram: [0u8; 65536],
+                cycle_ticks: 0,
+                rdy_window: None,
+                access_cycles: Vec::new(),
+            }
+        }
+    }
+
+    impl Bus6502 for C64StallBus {
+        fn read(&mut self, addr: u16) -> u8 {
+            let v = self.ram[addr as usize];
+            self.access_cycles.push((self.cycle_ticks, false, addr, v));
+            v
+        }
+
+        fn write(&mut self, addr: u16, val: u8) {
+            self.ram[addr as usize] = val;
+            self.access_cycles.push((self.cycle_ticks, true, addr, val));
+        }
+
+        fn peek(&self, addr: u16) -> u8 {
+            self.ram[addr as usize]
+        }
+
+        fn on_cycle(&mut self) {
+            self.cycle_ticks += 1;
+        }
+
+        fn rdy_low(&self) -> bool {
+            self.rdy_window
+                .is_some_and(|(start, end)| self.cycle_ticks >= start && self.cycle_ticks <= end)
+        }
+    }
+
+    let mut bus = C64StallBus::new();
+    bus.ram[vectors::RESET as usize] = 0x00;
+    bus.ram[vectors::RESET.wrapping_add(1) as usize] = 0x10;
+    bus.ram[0x0040] = 0x10;
+    // Program at $1000:
+    //   INC $40  (5 cycles: R op [8], R zp [9], R val [10], W old [11], W new [12])
+    //   LDA $40  (3 cycles: R op [13..], R zp, R val)
+    bus.ram[0x1000] = 0xE6;
+    bus.ram[0x1001] = 0x40;
+    bus.ram[0x1002] = 0xA5;
+    bus.ram[0x1003] = 0x40;
+
+    let mut cpu = Cpu6502::new_6510();
+    assert!(cpu.decimal_mode);
+    cpu.power_on(&mut bus);
+    assert_eq!(cpu.cycles, 7);
+    assert_eq!(bus.cycle_ticks, 7);
+    assert_eq!(cpu.pc, 0x1000);
+
+    // Assert RDY (C64 VIC-II BA low) across cycles 11..=50 (40-cycle badline) starting right
+    // on INC $40's two WRITE cycles (11 and 12)!
+    // Per MOS 6510 hardware:
+    // - Cycles 11 and 12 are WRITES, so INC $40 MUST NOT stall!
+    // - Cycle 13 is LDA $40's opcode READ, so LDA $40 stalls for 38 cycles (13..=50) and
+    //   completes its opcode read on cycle 51, operand on 52, data read on 53 (41 cycles total)!
+    bus.rdy_window = Some((11, 50));
+    bus.access_cycles.clear();
+
+    let inc_cyc = cpu.step_exact(&mut bus);
+    assert_eq!(inc_cyc, 5);
+    assert_eq!(bus.cycle_ticks, 12);
+    assert_eq!(cpu.cycles, 12);
+    assert_eq!(bus.ram[0x0040], 0x11);
+    assert_eq!(
+        bus.access_cycles,
+        vec![
+            (8, false, 0x1000, 0xE6),
+            (9, false, 0x1001, 0x40),
+            (10, false, 0x0040, 0x10),
+            (11, true, 0x0040, 0x10), // Write proceeds even while RDY is low!
+            (12, true, 0x0040, 0x11), // Write proceeds even while RDY is low!
+        ]
+    );
+
+    bus.access_cycles.clear();
+    let lda_cyc = cpu.step_exact(&mut bus);
+    assert_eq!(lda_cyc, 41); // 38 RDY stall cycles (13..=50) + 3 LDA $40 cycles (51, 52, 53)
+    assert_eq!(bus.cycle_ticks, 53);
+    assert_eq!(cpu.cycles, 53);
+    assert_eq!(cpu.a, 0x11);
+    assert_eq!(
+        bus.access_cycles,
+        vec![
+            (51, false, 0x1002, 0xA5), // Opcode read waits until RDY releases!
+            (52, false, 0x1003, 0x40),
+            (53, false, 0x0040, 0x11),
+        ]
+    );
+
+    // Verify long stall (> 255 cycles): step_exact returns exact u32, step() clamps cleanly,
+    // and cpu.cycles stays exact.
+    bus.ram[0x1004] = 0xEA; // NOP (2 cycles)
+    bus.ram[0x1005] = 0x02; // JAM (2 cycles, then 2 cycles/step while jammed)
+    bus.rdy_window = Some((54, 353)); // 300-cycle stall
+    let nop_step_u8 = cpu.step(&mut bus);
+    assert_eq!(nop_step_u8, u8::MAX);
+    assert_eq!(bus.cycle_ticks, 355);
+    assert_eq!(cpu.cycles, 355);
+
+    // Verify JAM continues ticking bus.on_cycle() so VIC-II/CIA/SID keep running.
+    bus.rdy_window = None;
+    assert_eq!(cpu.step_exact(&mut bus), 2); // executes JAM
+    assert!(cpu.is_jammed());
+    assert_eq!(bus.cycle_ticks, 357);
+    assert_eq!(cpu.step_exact(&mut bus), 2); // idle while jammed
+    assert_eq!(bus.cycle_ticks, 359);
+
+    // Verify nmi_line() tracks rising/falling edges.
+    assert!(!cpu.nmi_line());
+    cpu.set_nmi_line(true);
+    assert!(cpu.nmi_line());
+    assert!(cpu.nmi_pending());
+    cpu.set_nmi_line(false);
+    assert!(!cpu.nmi_line());
+    assert!(cpu.nmi_pending());
+}

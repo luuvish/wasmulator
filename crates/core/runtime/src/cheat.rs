@@ -9,7 +9,8 @@
 //! (`CpsCheatDecoder`), Bandai WonderSwan / Color (`WsCheatDecoder`), SNK Neo Geo Pocket / Color
 //! (`NgpCheatDecoder`), Nintendo Virtual Boy (`VbCheatDecoder`), IBM PC / MS-DOS
 //! (`DosCheatDecoder`), Fujitsu FM Towns (`FmTownsCheatDecoder`), Sega Mega-CD / Sega CD
-//! (`McdActionReplayDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory cheats, CoW
+//! (`McdActionReplayDecoder`), Commodore 64 (`C64CheatDecoder`), Commodore Amiga
+//! (`AmigaCheatDecoder`), PSP CWCheat (`CwCheatDecoder`), Raw RAM/ROM memory cheats, CoW
 //! Fastmem ROM patch coordinator, per-frame RAM applicator, and interactive RAM Searcher.
 
 use wasmulator_core_api::{
@@ -6470,6 +6471,10 @@ impl CheatCodeDecoder for VbCheatDecoder {
 mod p19;
 pub use p19::*;
 
+#[path = "cheat_p20.rs"]
+mod p20;
+pub use p20::*;
+
 /// Platform-wide Cheat Engine coordinating decoding, per-frame RAM application, and CoW ROM
 /// patching with zero hot-loop cost.
 #[derive(Clone, Debug, Default)]
@@ -7265,6 +7270,14 @@ impl CheatEngine {
             return McdActionReplayDecoder.decode(trimmed);
         }
 
+        if system == SystemId::C64 {
+            return C64CheatDecoder.decode(trimmed);
+        }
+
+        if system == SystemId::Amiga {
+            return AmigaCheatDecoder.decode(trimmed);
+        }
+
         if system == SystemId::Sega32x {
             if trimmed.contains(':')
                 || MdParDecoder::looks_like_md_par(trimmed)
@@ -7356,6 +7369,8 @@ impl CheatEngine {
             SystemId::Vb => VbCheatDecoder.decode(trimmed),
             SystemId::Dos => DosCheatDecoder.decode(trimmed),
             SystemId::FmTowns => FmTownsCheatDecoder.decode(trimmed),
+            SystemId::C64 => C64CheatDecoder.decode(trimmed),
+            SystemId::Amiga => AmigaCheatDecoder.decode(trimmed),
             SystemId::Sega32x => Sega32xActionReplayDecoder.decode(trimmed),
             SystemId::Mcd => McdActionReplayDecoder.decode(trimmed),
             SystemId::Pce => {

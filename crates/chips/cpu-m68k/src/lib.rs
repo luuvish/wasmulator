@@ -27,12 +27,14 @@ mod exec;
 pub mod fpu;
 pub mod mmu;
 
-pub use cpu::{AddressError, BusError, CpuM68k, CpuM68kCore, M68030SaveState, M68kSaveState};
+pub use cpu::{
+    AddressError, BusError, CpuM68k, CpuM68k020Core, CpuM68kCore, M68030SaveState, M68kSaveState,
+};
 pub use decode::{
     decode_opcode, decode_opcode_68030, Condition, OpKind, Size, OPCODE_TABLE, OPCODE_TABLE_68030,
 };
 pub use disasm::{
-    disassemble, disassemble_at, disassemble_at_68030, disassemble_at_model,
+    disassemble, disassemble_at, disassemble_at_68020, disassemble_at_68030, disassemble_at_model,
     DisassembledInstruction,
 };
 pub use fpu::{ExtFloat, FpuSaveState, FpuState};
@@ -70,11 +72,13 @@ pub mod sr {
     pub const TRACE_MASK: u16 = 0xC000;
     /// All implemented SR bits on MC68000 (`T | S | IPM | XNZVC`).
     pub const MASK_68000: u16 = 0xA71F;
+    /// All implemented SR bits on MC68020 (`T1 | T0 | S | M | IPM | XNZVC`).
+    pub const MASK_68020: u16 = 0xF71F;
     /// All implemented SR bits on MC68030 (`T1 | T0 | S | M | IPM | XNZVC`).
     pub const MASK_68030: u16 = 0xF71F;
 }
 
-/// MC68030 Cache Control Register (`CACR`) bit masks (256-byte I-cache & D-cache).
+/// MC68020 / MC68030 Cache Control Register (`CACR`) bit masks (256-byte I-cache & optional D-cache).
 pub mod cacr {
     /// Enable Instruction Cache (bit 0).
     pub const EI: u32 = 0x0000_0001;
@@ -84,21 +88,23 @@ pub mod cacr {
     pub const CEI: u32 = 0x0000_0004;
     /// Clear Instruction Cache (bit 3, write-only, always reads 0).
     pub const CI: u32 = 0x0000_0008;
-    /// Instruction Burst Enable (bit 4).
+    /// Instruction Burst Enable (bit 4, MC68030 only).
     pub const IBE: u32 = 0x0000_0010;
-    /// Enable Data Cache (bit 8).
+    /// Enable Data Cache (bit 8, MC68030 only).
     pub const ED: u32 = 0x0000_0100;
-    /// Freeze Data Cache (bit 9).
+    /// Freeze Data Cache (bit 9, MC68030 only).
     pub const FD: u32 = 0x0000_0200;
-    /// Clear Entry in Data Cache (bit 10, write-only, always reads 0).
+    /// Clear Entry in Data Cache (bit 10, write-only, MC68030 only, always reads 0).
     pub const CED: u32 = 0x0000_0400;
-    /// Clear Data Cache (bit 11, write-only, always reads 0).
+    /// Clear Data Cache (bit 11, write-only, MC68030 only, always reads 0).
     pub const CD: u32 = 0x0000_0800;
-    /// Data Burst Enable (bit 12).
+    /// Data Burst Enable (bit 12, MC68030 only).
     pub const DBE: u32 = 0x0000_1000;
-    /// Write Allocate (bit 13).
+    /// Write Allocate (bit 13, MC68030 only).
     pub const WA: u32 = 0x0000_2000;
-    /// Readable/stored CACR bits (`WA | DBE | FD | ED | IBE | FI | EI`).
+    /// Readable/stored MC68020 CACR bits (`FI | EI`; no D-cache or burst bits).
+    pub const STORED_MASK_68020: u32 = FI | EI;
+    /// Readable/stored MC68030 CACR bits (`WA | DBE | FD | ED | IBE | FI | EI`).
     pub const STORED_MASK: u32 = WA | DBE | FD | ED | IBE | FI | EI;
 }
 
@@ -207,6 +213,12 @@ pub trait M68kArch: Copy + Clone + Default + PartialEq + Eq + 'static {
     const HAS_PMMU: bool = false;
     /// Whether an MC68881/68882 FPU (CpID 1) is present by default.
     const HAS_FPU: bool = false;
+    /// Readable/stored `CACR` bits (`STORED_MASK_68020` on MC68020; `STORED_MASK` on MC68030).
+    const CACR_STORED_MASK: u32 = cacr::STORED_MASK;
+    /// Whether an on-chip Data Cache (`CACR` `CD`/`CED`/`ED`/`FD`/`DBE`/`WA`) is present.
+    const HAS_DCACHE: bool = false;
+    /// Whether MC68020-only `CALLM` / `RTM` module call/return instructions are implemented.
+    const HAS_CALLM_RTM: bool = false;
 }
 
 /// Motorola MC68000 architecture profile (24-bit external bus, 16-bit data bus, strict alignment).
@@ -223,6 +235,32 @@ impl M68kArch for Mc68000 {
     const IS_68030: bool = false;
     const HAS_PMMU: bool = false;
     const HAS_FPU: bool = false;
+    const CACR_STORED_MASK: u32 = 0;
+    const HAS_DCACHE: bool = false;
+    const HAS_CALLM_RTM: bool = false;
+}
+
+/// Motorola MC68020 / MC68EC020 architecture profile (Amiga 1200 AGA):
+/// full 32-bit 68020 ISA (`BF*`, 32-bit `MUL*/DIV*`, `EXTB.L`, `PACK`/`UNPK`, `CAS`/`CAS2`,
+/// `CHK2`/`CMP2`, `CALLM`/`RTM`, scaled index & memory-indirect EA, `VBR`, 256-byte I-cache
+/// `CACR`), with **no** on-chip PMMU and **no** FPU so all Line-F coprocessor opcodes cleanly
+/// trap to Vector `#11` (`LINE_F`) and PMMU/FPU code is dead-code-eliminated at compile time.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mc68020;
+
+impl M68kArch for Mc68020 {
+    const NAME: &'static str = "MC68020";
+    const ADDR_MASK: u32 = 0xFFFF_FFFF;
+    const SR_MASK: u16 = sr::MASK_68020;
+    const MOVE_FROM_SR_PRIVILEGED: bool = true;
+    const STRICT_DATA_ALIGNMENT: bool = false;
+    const DUMMY_READ_ON_CLR_AND_MOVE_SR: bool = false;
+    const IS_68030: bool = true;
+    const HAS_PMMU: bool = false;
+    const HAS_FPU: bool = false;
+    const CACR_STORED_MASK: u32 = cacr::STORED_MASK_68020;
+    const HAS_DCACHE: bool = false;
+    const HAS_CALLM_RTM: bool = true;
 }
 
 /// Motorola MC68030 architecture profile (32-bit external bus, unaligned data accesses,
@@ -240,6 +278,9 @@ impl M68kArch for Mc68030 {
     const IS_68030: bool = true;
     const HAS_PMMU: bool = true;
     const HAS_FPU: bool = true;
+    const CACR_STORED_MASK: u32 = cacr::STORED_MASK;
+    const HAS_DCACHE: bool = true;
+    const HAS_CALLM_RTM: bool = false;
 }
 
 /// Static-dispatch Motorola 68000 / MC68030 memory & interrupt bus trait.

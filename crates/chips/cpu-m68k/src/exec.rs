@@ -27,11 +27,13 @@ impl<A: M68kArch> CpuM68k<A> {
         let ry = reg as usize;
 
         match kind {
-            // ---- Unmapped / Line-A / Line-F ----
-            OpKind::Illegal | OpKind::Bkpt | OpKind::Callm | OpKind::Rtm => {
+            // ---- Unmapped / Line-A / Line-F / MC68020 Module Call/Return ----
+            OpKind::Illegal | OpKind::Bkpt => {
                 let c = self.take_exception(bus, vectors::ILLEGAL_INSTRUCTION, inst_pc, None, 34);
                 Ok((c, true, false))
             }
+            OpKind::Callm => self.exec_callm(bus, mode, reg, inst_pc),
+            OpKind::Rtm => self.exec_rtm(bus, op, inst_pc),
             OpKind::LineA => {
                 let c = self.take_exception(bus, vectors::LINE_A, inst_pc, None, 34);
                 Ok((c, true, false))
@@ -1729,6 +1731,130 @@ impl<A: M68kArch> CpuM68k<A> {
 
         self.advance_prefetch(bus)?;
         Ok((18 + ea_cycles(mode, reg, size, false), false, false))
+    }
+
+    /// Execute MC68020 `CALLM #arg_count, <ea>` (Type `$00` module call; Illegal Instruction on
+    /// MC68000 / MC68030 where `A::HAS_CALLM_RTM == false`).
+    fn exec_callm<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        mode: u16,
+        reg: u16,
+        inst_pc: u32,
+    ) -> Result<(u32, bool, bool), CpuFault> {
+        if !A::HAS_CALLM_RTM {
+            let c = self.take_exception(bus, vectors::ILLEGAL_INSTRUCTION, inst_pc, None, 34);
+            return Ok((c, true, false));
+        }
+
+        let ext = self.fetch_ext_word(bus)?;
+        let ea = self.resolve_ea(bus, mode, reg, Size::Long)?;
+        let ResolvedEa::Memory {
+            addr: desc_addr, ..
+        } = ea
+        else {
+            let c = self.take_exception(bus, vectors::ILLEGAL_INSTRUCTION, inst_pc, None, 34);
+            return Ok((c, true, false));
+        };
+
+        // Upper byte of CALLM argument-count word must be 0 per MC68020 UM.
+        if (ext & 0xFF00) != 0 {
+            let c = self.take_exception(bus, vectors::FORMAT_ERROR, inst_pc, None, 34);
+            return Ok((c, true, false));
+        }
+        let arg_count = u32::from(ext & 0x00FF);
+
+        // Read Type $00 Module Descriptor:
+        // +0x00: [OPT(31..29) | TYPE(28..24) | ACCESS_LEVEL(23..16) | 0(15..0)]
+        // +0x04: Module Entry Word Pointer
+        // +0x08: Module Data Area Pointer
+        let desc0 = self.read_data32(bus, desc_addr)?;
+        let opt = (desc0 >> 29) & 7;
+        let mod_type = (desc0 >> 24) & 0x1F;
+        let access_level = (desc0 >> 16) & 0xFF;
+        if opt != 0 || mod_type != 0 {
+            let c = self.take_exception(bus, vectors::FORMAT_ERROR, inst_pc, None, 34);
+            return Ok((c, true, false));
+        }
+
+        let entry_word_ptr = self.read_data32(bus, desc_addr.wrapping_add(4))?;
+        let mod_data_ptr = self.read_data32(bus, desc_addr.wrapping_add(8))?;
+        let entry_word = self.read_prog16(bus, entry_word_ptr)?;
+        let is_a = (entry_word & 0x8000) != 0;
+        let reg_idx = ((entry_word >> 12) & 7) as usize;
+
+        let saved_mod_data = if is_a {
+            self.a[reg_idx]
+        } else {
+            self.d[reg_idx]
+        };
+        let return_pc = self.pc.wrapping_add(2);
+        let saved_ccr = u32::from(self.sr & sr::CCR_MASK);
+
+        // Push 20-byte Type $00 Module Stack Frame.
+        let sp = self.a[7].wrapping_sub(20);
+        let hdr = (opt << 29) | (mod_type << 24) | (access_level << 16) | saved_ccr;
+        self.write_data32(bus, sp, hdr)?;
+        self.write_data32(bus, sp.wrapping_add(4), arg_count << 16)?;
+        self.write_data32(bus, sp.wrapping_add(8), desc_addr)?;
+        self.write_data32(bus, sp.wrapping_add(12), return_pc)?;
+        self.write_data32(bus, sp.wrapping_add(16), saved_mod_data)?;
+        self.a[7] = sp;
+
+        if is_a {
+            self.a[reg_idx] = mod_data_ptr;
+        } else {
+            self.d[reg_idx] = mod_data_ptr;
+        }
+        self.sync_stack_pointers();
+
+        self.pc = entry_word_ptr.wrapping_add(2);
+        self.refill_prefetch(bus, false)?;
+        Ok((40, false, true))
+    }
+
+    /// Execute MC68020 `RTM Rn` (Return from Type `$00` module; Illegal Instruction on
+    /// MC68000 / MC68030 where `A::HAS_CALLM_RTM == false`).
+    fn exec_rtm<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        op: u16,
+        inst_pc: u32,
+    ) -> Result<(u32, bool, bool), CpuFault> {
+        if !A::HAS_CALLM_RTM {
+            let c = self.take_exception(bus, vectors::ILLEGAL_INSTRUCTION, inst_pc, None, 34);
+            return Ok((c, true, false));
+        }
+
+        let sp = self.a[7];
+        let hdr = self.read_data32(bus, sp)?;
+        let opt = (hdr >> 29) & 7;
+        let mod_type = (hdr >> 24) & 0x1F;
+        if opt != 0 || mod_type != 0 {
+            let c = self.take_exception(bus, vectors::FORMAT_ERROR, inst_pc, None, 34);
+            return Ok((c, true, false));
+        }
+
+        let saved_ccr = (hdr as u16) & sr::CCR_MASK;
+        let arg_count = u32::from(self.read_data16(bus, sp.wrapping_add(4))? & 0x00FF);
+        let saved_pc = self.read_data32(bus, sp.wrapping_add(12))?;
+        let saved_mod_data = self.read_data32(bus, sp.wrapping_add(16))?;
+
+        self.a[7] = sp.wrapping_add(20).wrapping_add(arg_count);
+
+        let is_a = (op & 0x0008) != 0;
+        let reg_idx = (op & 7) as usize;
+        if is_a {
+            self.a[reg_idx] = saved_mod_data;
+        } else {
+            self.d[reg_idx] = saved_mod_data;
+        }
+        self.sync_stack_pointers();
+        self.set_ccr(saved_ccr);
+
+        self.pc = saved_pc;
+        self.refill_prefetch(bus, false)?;
+        Ok((28, false, true))
     }
 
     /// Execute `CAS.<size> Dc, Du, <ea>`.

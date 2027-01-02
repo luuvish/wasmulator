@@ -965,8 +965,8 @@ mod tests {
             );
         }
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1042,8 +1042,8 @@ mod tests {
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[2], 0);
         assert_eq!(decoded_v1.frame_at(0).unwrap().pad_buttons[3], 0);
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1120,8 +1120,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1201,8 +1201,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 4);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1283,8 +1283,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 4);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1336,8 +1336,8 @@ mod tests {
         assert_eq!(reimported, movie);
         assert_eq!(reimported.to_bytes().unwrap(), bin);
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1383,8 +1383,8 @@ mod tests {
         assert_eq!(reimported, movie);
         assert_eq!(reimported.to_bytes().unwrap(), bin);
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1465,8 +1465,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 4);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1557,8 +1557,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1636,8 +1636,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 4);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1714,8 +1714,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1797,8 +1797,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1874,8 +1874,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -1964,8 +1964,8 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(
@@ -2047,8 +2047,172 @@ mod tests {
         assert_eq!(decoded_v1.total_frames(), 3);
         assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
 
-        // Reserved system IDs (`25..=29`, `32..=35`) remain rejected in WMOV headers.
-        for reserved in [25u16, 29, 32, 35] {
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
+            let mut bad = bin.clone();
+            bad[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmovHeader::from_bytes(&bad).unwrap_err(),
+                MovieError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmov_v2_v1_and_jsonl_round_trip_for_c64() {
+        let mut movie = WmovMovie::new(SystemId::C64, [0x25u8; 32]);
+        movie.push_run(5, InputFrame::neutral());
+
+        // Exercise C64 2P Atari/C64 digital joysticks, keyboard matrix, and 1351 mouse pointer.
+        let mut c64_in = InputFrame::neutral();
+        c64_in.set_button(
+            0,
+            button_bits::UP | button_bits::RIGHT | button_bits::A,
+            true,
+        );
+        c64_in.set_button(1, button_bits::LEFT | button_bits::A, true);
+        c64_in.set_matrix_key(0, 1, true); // C64 matrix (row 0, col 1: RETURN)
+        c64_in.set_matrix_key(1, 2, true); // C64 matrix (row 1, col 2: 'A')
+        c64_in.pointer_x = 12;
+        c64_in.pointer_y = -6;
+        c64_in.pointer_buttons = 0x01;
+        movie.push_run(9, c64_in);
+
+        // WMOV v2 stores SystemId::C64 == 25 at offset 8..10.
+        let bin = movie.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bin[4], bin[5]]), WMOV_FORMAT_VERSION);
+        assert_eq!(u16::from_le_bytes([bin[8], bin[9]]), 25);
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, movie);
+        assert_eq!(decoded.header.system_id, SystemId::C64);
+        assert_eq!(decoded.frame_at(5), Some(c64_in));
+
+        // JSONL export/import uses canonical slug `"c64"` and accepts C64 aliases.
+        let jsonl = export_jsonl(&movie).unwrap();
+        assert!(jsonl.contains(r#""system":"c64""#));
+        let reimported = import_jsonl(&jsonl).unwrap();
+        assert_eq!(reimported, movie);
+        assert_eq!(reimported.to_bytes().unwrap(), bin);
+
+        for alias in ["commodore64", "commodore-64"] {
+            let alias_jsonl =
+                jsonl.replacen(r#""system":"c64""#, &format!(r#""system":"{alias}""#), 1);
+            assert_eq!(import_jsonl(&alias_jsonl).unwrap(), movie);
+        }
+
+        // Legacy WMOV v1 (64B) container with SystemId::C64 = 25 upgrades cleanly to 128B.
+        let mut v1_hdr = WmovHeader::new(SystemId::C64, [0x25u8; 32]);
+        v1_hdr.version = WMOV_FORMAT_VERSION_V1;
+        v1_hdr.total_frames = 3;
+        let mut f1 = [0u8; INPUT_FRAME_V1_BYTES];
+        f1[0..4].copy_from_slice(&(button_bits::LEFT | button_bits::A).to_le_bytes());
+        let mut v1_bin = Vec::new();
+        v1_bin.extend_from_slice(&v1_hdr.to_bytes());
+        let mut mask = 0u64;
+        for (i, &b) in f1.iter().enumerate() {
+            if b != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        v1_bin.extend_from_slice(&3u32.to_le_bytes());
+        v1_bin.extend_from_slice(&mask.to_le_bytes());
+        for (i, &b) in f1.iter().enumerate() {
+            if (mask & (1u64 << i)) != 0 {
+                v1_bin.push(b);
+            }
+        }
+        let decoded_v1 = WmovMovie::from_bytes(&v1_bin).unwrap();
+        assert_eq!(decoded_v1.header.system_id, SystemId::C64);
+        assert_eq!(decoded_v1.total_frames(), 3);
+        assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
+
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
+            let mut bad = bin.clone();
+            bad[8..10].copy_from_slice(&reserved.to_le_bytes());
+            assert_eq!(
+                WmovHeader::from_bytes(&bad).unwrap_err(),
+                MovieError::UnknownSystemId(reserved)
+            );
+        }
+    }
+
+    #[test]
+    fn wmov_v2_v1_and_jsonl_round_trip_for_amiga() {
+        let mut movie = WmovMovie::new(SystemId::Amiga, [0x26u8; 32]);
+        movie.push_run(4, InputFrame::neutral());
+
+        // Exercise Amiga 2P joysticks / CD32 7-button pad, bus mouse, and keyboard matrix.
+        let mut amiga_in = InputFrame::neutral();
+        amiga_in.set_button(
+            0,
+            button_bits::DOWN
+                | button_bits::A
+                | button_bits::B
+                | button_bits::X
+                | button_bits::Y
+                | button_bits::L
+                | button_bits::R
+                | button_bits::START,
+            true,
+        );
+        amiga_in.set_button(1, button_bits::UP | button_bits::A, true);
+        amiga_in.set_matrix_key(8, 0, true); // Amiga key matrix (SPACE)
+        amiga_in.pointer_x = -8;
+        amiga_in.pointer_y = 14;
+        amiga_in.pointer_buttons = 0x03;
+        movie.push_run(11, amiga_in);
+
+        // WMOV v2 stores SystemId::Amiga == 26 at offset 8..10.
+        let bin = movie.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bin[4], bin[5]]), WMOV_FORMAT_VERSION);
+        assert_eq!(u16::from_le_bytes([bin[8], bin[9]]), 26);
+        let decoded = WmovMovie::from_bytes(&bin).unwrap();
+        assert_eq!(decoded, movie);
+        assert_eq!(decoded.header.system_id, SystemId::Amiga);
+        assert_eq!(decoded.frame_at(4), Some(amiga_in));
+
+        // JSONL export/import uses canonical slug `"amiga"` and accepts Amiga 500/1200 aliases.
+        let jsonl = export_jsonl(&movie).unwrap();
+        assert!(jsonl.contains(r#""system":"amiga""#));
+        let reimported = import_jsonl(&jsonl).unwrap();
+        assert_eq!(reimported, movie);
+        assert_eq!(reimported.to_bytes().unwrap(), bin);
+
+        for alias in ["amiga500", "a500", "amiga1200", "a1200"] {
+            let alias_jsonl =
+                jsonl.replacen(r#""system":"amiga""#, &format!(r#""system":"{alias}""#), 1);
+            assert_eq!(import_jsonl(&alias_jsonl).unwrap(), movie);
+        }
+
+        // Legacy WMOV v1 (64B) container with SystemId::Amiga = 26 upgrades cleanly to 128B.
+        let mut v1_hdr = WmovHeader::new(SystemId::Amiga, [0x26u8; 32]);
+        v1_hdr.version = WMOV_FORMAT_VERSION_V1;
+        v1_hdr.total_frames = 3;
+        let mut f1 = [0u8; INPUT_FRAME_V1_BYTES];
+        f1[0..4].copy_from_slice(&(button_bits::RIGHT | button_bits::A).to_le_bytes());
+        let mut v1_bin = Vec::new();
+        v1_bin.extend_from_slice(&v1_hdr.to_bytes());
+        let mut mask = 0u64;
+        for (i, &b) in f1.iter().enumerate() {
+            if b != 0 {
+                mask |= 1u64 << i;
+            }
+        }
+        v1_bin.extend_from_slice(&3u32.to_le_bytes());
+        v1_bin.extend_from_slice(&mask.to_le_bytes());
+        for (i, &b) in f1.iter().enumerate() {
+            if (mask & (1u64 << i)) != 0 {
+                v1_bin.push(b);
+            }
+        }
+        let decoded_v1 = WmovMovie::from_bytes(&v1_bin).unwrap();
+        assert_eq!(decoded_v1.header.system_id, SystemId::Amiga);
+        assert_eq!(decoded_v1.total_frames(), 3);
+        assert_eq!(decoded_v1.frame_at(0), Some(InputFrame::from_v1_bytes(&f1)));
+
+        // Reserved system IDs (`27..=29`, `32..=35`) remain rejected in WMOV headers.
+        for reserved in [27u16, 29, 32, 35] {
             let mut bad = bin.clone();
             bad[8..10].copy_from_slice(&reserved.to_le_bytes());
             assert_eq!(

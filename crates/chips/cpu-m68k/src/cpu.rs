@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use crate::decode::{Size, OPCODE_TABLE, OPCODE_TABLE_68030};
 use crate::fpu::{FpuSaveState, FpuState};
 use crate::mmu::{PmmuSaveState, PmmuState};
-use crate::{cacr, fc, sr, vectors, BusM68k, M68kArch, M68kModel, Mc68000, Mc68030};
+use crate::{cacr, fc, sr, vectors, BusM68k, M68kArch, M68kModel, Mc68000, Mc68020, Mc68030};
 
 /// Details of an MC68000 / MC68030 Address Error (odd PC fetch, or odd word/long data access on MC68000).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -211,6 +211,12 @@ impl Default for CpuM68k<Mc68000> {
     }
 }
 
+impl Default for CpuM68k<Mc68020> {
+    fn default() -> Self {
+        Self::new_68020()
+    }
+}
+
 impl Default for CpuM68k<Mc68030> {
     fn default() -> Self {
         Self::new_68030()
@@ -222,6 +228,14 @@ impl CpuM68k<Mc68000> {
     /// (Supervisor mode, `IPM = 7`, `SR = 0x2700`). Call [`CpuM68k::reset`] to fetch
     /// initial `SSP`/`PC` vectors and prime the 2-word prefetch queue.
     pub const fn new() -> Self {
+        Self::new_with_arch()
+    }
+}
+
+impl CpuM68k<Mc68020> {
+    /// Construct a Motorola MC68020 / MC68EC020 CPU (32-bit 68020 ISA, 256B I-cache `CACR`,
+    /// `VBR`, no PMMU, no FPU — Line-F opcodes cleanly trap to Vector 11).
+    pub const fn new_68020() -> Self {
         Self::new_with_arch()
     }
 }
@@ -285,9 +299,13 @@ impl<A: M68kArch> CpuM68k<A> {
             self.cacr = 0;
             self.caar = 0;
             self.msp = 0;
-            self.mmu.reset();
-            self.fpu.reset();
-            bus.on_mmu_invalidate();
+            if A::HAS_PMMU {
+                self.mmu.reset();
+                bus.on_mmu_invalidate();
+            }
+            if A::HAS_FPU {
+                self.fpu.reset();
+            }
             bus.on_cache_invalidate(0);
         }
 
@@ -362,15 +380,21 @@ impl<A: M68kArch> CpuM68k<A> {
                 self.vbr = ext.vbr;
                 self.sfc = ext.sfc & 7;
                 self.dfc = ext.dfc & 7;
-                self.cacr = ext.cacr & cacr::STORED_MASK;
+                self.cacr = ext.cacr & A::CACR_STORED_MASK;
                 self.caar = ext.caar;
                 self.msp = ext.msp;
                 self.cache_epoch = ext.cache_epoch;
                 self.icache_flushes = ext.icache_flushes;
                 self.dcache_flushes = ext.dcache_flushes;
-                self.fpu_enabled = ext.fpu_enabled;
-                self.mmu.load_state(&ext.mmu);
-                self.fpu.load_state(&ext.fpu);
+                if A::HAS_PMMU {
+                    self.mmu.load_state(&ext.mmu);
+                }
+                if A::HAS_FPU {
+                    self.fpu_enabled = ext.fpu_enabled;
+                    self.fpu.load_state(&ext.fpu);
+                } else {
+                    self.fpu_enabled = false;
+                }
             } else {
                 self.vbr = 0;
                 self.sfc = 0;
@@ -382,8 +406,12 @@ impl<A: M68kArch> CpuM68k<A> {
                 self.icache_flushes = 0;
                 self.dcache_flushes = 0;
                 self.fpu_enabled = A::HAS_FPU;
-                self.mmu.reset();
-                self.fpu.reset();
+                if A::HAS_PMMU {
+                    self.mmu.reset();
+                }
+                if A::HAS_FPU {
+                    self.fpu.reset();
+                }
             }
         }
 
@@ -504,18 +532,18 @@ impl<A: M68kArch> CpuM68k<A> {
         }
     }
 
-    /// Update `CACR` with MC68030 I-cache / D-cache invalidation semantics (`CI`/`CEI`/`CD`/`CED`).
+    /// Update `CACR` with MC68020 I-cache / MC68030 I+D-cache invalidation semantics.
     pub fn write_cacr<B: BusM68k>(&mut self, bus: &mut B, val: u32) {
         let mut invalidated = false;
         if (val & (cacr::CI | cacr::CEI)) != 0 {
             self.icache_flushes = self.icache_flushes.wrapping_add(1);
             invalidated = true;
         }
-        if (val & (cacr::CD | cacr::CED)) != 0 {
+        if A::HAS_DCACHE && (val & (cacr::CD | cacr::CED)) != 0 {
             self.dcache_flushes = self.dcache_flushes.wrapping_add(1);
             invalidated = true;
         }
-        let next = val & cacr::STORED_MASK;
+        let next = val & A::CACR_STORED_MASK;
         if next != self.cacr || invalidated {
             self.cache_epoch = self.cache_epoch.wrapping_add(1);
             bus.on_cache_invalidate(val);
@@ -1563,6 +1591,209 @@ impl CpuM68kCore {
         match self {
             Self::Mc68000(c) => crate::disassemble(c, bus),
             Self::Mc68030(c) => crate::disassemble(c, bus),
+        }
+    }
+}
+
+/// Zero-`dyn` runtime-selectable Motorola 68000 / MC68020 CPU core enum (no PMMU, no FPU).
+///
+/// Ideal for Commodore Amiga 500 (MC68000) & Amiga 1200 AGA (MC68020 / MC68EC020): every
+/// `step` and `run_cycles` call dispatches statically into `CpuM68k<Mc68000>` or
+/// `CpuM68k<Mc68020>`, dead-code-eliminating all MC68030 PMMU/FPU logic from lean `.wasm`
+/// builds while leaving [`CpuM68kCore`] (`Mc68000` / `Mc68030`) untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CpuM68k020Core {
+    Mc68000(CpuM68k<Mc68000>),
+    Mc68020(CpuM68k<Mc68020>),
+}
+
+impl Default for CpuM68k020Core {
+    fn default() -> Self {
+        Self::new_68000()
+    }
+}
+
+impl CpuM68k020Core {
+    /// Construct a Motorola MC68000 core (Amiga 500 OCS/ECS).
+    pub const fn new_68000() -> Self {
+        Self::Mc68000(CpuM68k::new())
+    }
+
+    /// Construct a Motorola MC68020 / MC68EC020 core (Amiga 1200 AGA).
+    pub const fn new_68020() -> Self {
+        Self::Mc68020(CpuM68k::new_68020())
+    }
+
+    /// Returns `true` when running the MC68020 profile (`false` for MC68000).
+    #[inline]
+    pub const fn is_68020(&self) -> bool {
+        matches!(self, Self::Mc68020(_))
+    }
+
+    /// Reset the underlying CPU core.
+    #[inline]
+    pub fn reset<B: BusM68k>(&mut self, bus: &mut B) {
+        match self {
+            Self::Mc68000(c) => c.reset(bus),
+            Self::Mc68020(c) => c.reset(bus),
+        }
+    }
+
+    /// Execute one instruction on the active CPU core.
+    #[inline]
+    pub fn step<B: BusM68k>(&mut self, bus: &mut B) -> u32 {
+        match self {
+            Self::Mc68000(c) => c.step(bus),
+            Self::Mc68020(c) => c.step(bus),
+        }
+    }
+
+    /// Execute until at least `target_cycles` have elapsed or `bus.should_yield()` returns `true`.
+    #[inline]
+    pub fn run_cycles<B: BusM68k>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
+        match self {
+            Self::Mc68000(c) => c.run_cycles(bus, target_cycles),
+            Self::Mc68020(c) => c.run_cycles(bus, target_cycles),
+        }
+    }
+
+    /// Capture a guest-only [`M68kSaveState`] snapshot.
+    #[inline]
+    pub fn save_state(&self) -> M68kSaveState {
+        match self {
+            Self::Mc68000(c) => c.save_state(),
+            Self::Mc68020(c) => c.save_state(),
+        }
+    }
+
+    /// Restore state from a guest-only [`M68kSaveState`] snapshot.
+    #[inline]
+    pub fn load_state(&mut self, state: &M68kSaveState) {
+        match self {
+            Self::Mc68000(c) => c.load_state(state),
+            Self::Mc68020(c) => c.load_state(state),
+        }
+    }
+
+    /// Current I-cache invalidation epoch (always 0 on `Mc68000`).
+    #[inline]
+    pub const fn cache_epoch(&self) -> u64 {
+        match self {
+            Self::Mc68000(_) => 0,
+            Self::Mc68020(c) => c.cache_epoch(),
+        }
+    }
+
+    /// Read `PC`.
+    #[inline]
+    pub const fn pc(&self) -> u32 {
+        match self {
+            Self::Mc68000(c) => c.pc,
+            Self::Mc68020(c) => c.pc,
+        }
+    }
+
+    /// Read `SR`.
+    #[inline]
+    pub const fn sr(&self) -> u16 {
+        match self {
+            Self::Mc68000(c) => c.sr,
+            Self::Mc68020(c) => c.sr,
+        }
+    }
+
+    /// Update `SR`, automatically swapping stack pointers.
+    #[inline]
+    pub fn set_sr(&mut self, new_sr: u16) {
+        match self {
+            Self::Mc68000(c) => c.set_sr(new_sr),
+            Self::Mc68020(c) => c.set_sr(new_sr),
+        }
+    }
+
+    /// Read `D0..=D7`.
+    #[inline]
+    pub const fn d(&self) -> &[u32; 8] {
+        match self {
+            Self::Mc68000(c) => &c.d,
+            Self::Mc68020(c) => &c.d,
+        }
+    }
+
+    /// Read `A0..=A7`.
+    #[inline]
+    pub const fn a(&self) -> &[u32; 8] {
+        match self {
+            Self::Mc68000(c) => &c.a,
+            Self::Mc68020(c) => &c.a,
+        }
+    }
+
+    /// Read User Stack Pointer (`USP`).
+    #[inline]
+    pub const fn usp(&self) -> u32 {
+        match self {
+            Self::Mc68000(c) => c.usp(),
+            Self::Mc68020(c) => c.usp(),
+        }
+    }
+
+    /// Read Supervisor / Interrupt Stack Pointer (`SSP` / `ISP`).
+    #[inline]
+    pub const fn ssp(&self) -> u32 {
+        match self {
+            Self::Mc68000(c) => c.ssp(),
+            Self::Mc68020(c) => c.ssp(),
+        }
+    }
+
+    /// Read Vector Base Register (`VBR`; always 0 on `Mc68000`).
+    #[inline]
+    pub const fn vbr(&self) -> u32 {
+        match self {
+            Self::Mc68000(_) => 0,
+            Self::Mc68020(c) => c.vbr,
+        }
+    }
+
+    /// Read Cache Control Register (`CACR`; always 0 on `Mc68000`).
+    #[inline]
+    pub const fn cacr(&self) -> u32 {
+        match self {
+            Self::Mc68000(_) => 0,
+            Self::Mc68020(c) => c.cacr,
+        }
+    }
+
+    /// Set `PC` and immediately refill the 2-word prefetch queue.
+    #[inline]
+    pub fn set_pc_and_prefetch<B: BusM68k>(
+        &mut self,
+        bus: &mut B,
+        pc: u32,
+    ) -> Result<(), AddressError> {
+        match self {
+            Self::Mc68000(c) => c.set_pc_and_prefetch(bus, pc),
+            Self::Mc68020(c) => c.set_pc_and_prefetch(bus, pc),
+        }
+    }
+
+    /// Total elapsed cycles.
+    #[inline]
+    pub const fn total_cycles(&self) -> u64 {
+        match self {
+            Self::Mc68000(c) => c.total_cycles,
+            Self::Mc68020(c) => c.total_cycles,
+        }
+    }
+
+    /// Disassemble the instruction at the current `PC`.
+    #[inline]
+    pub fn disassemble<B: BusM68k>(&self, bus: &B) -> crate::DisassembledInstruction {
+        match self {
+            Self::Mc68000(c) => crate::disassemble(c, bus),
+            Self::Mc68020(c) => crate::disassemble(c, bus),
         }
     }
 }

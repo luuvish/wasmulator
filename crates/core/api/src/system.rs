@@ -18,11 +18,13 @@ use crate::storage::StorageError;
 /// `15 = N64` activates Phase 14 (`sys-n64`), `16 = Dc` activates Phase 15 (`sys-dc`),
 /// `17 = Saturn` & `30 = Sega32x` activate Phase 16 (`sys-saturn` and independent `sys-32x`),
 /// `18 = NeoGeo` & `19 = Cps` activate Phase 17 (`sys-neogeo` and independent `sys-cps`),
-/// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`), and
+/// `20 = Ws`, `21 = Ngp` & `22 = Vb` activate Phase 18 (`sys-ws`, `sys-ngp`, and `sys-vb`),
 /// `23 = Dos`, `24 = FmTowns` & `31 = Mcd` activate Phase 19 (`sys-dos`, `sys-fmtowns`, and
-/// independent `sys-mcd`).
-/// Discriminants `25..=29` and `32..=35` remain permanently reserved in `docs/PLAN.md` to
-/// preserve `.wstate` / `.wmov` wire compatibility and are activated as future phases open.
+/// independent `sys-mcd`), and `25 = C64` & `26 = Amiga` activate Phase 20 (`sys-c64` and
+/// `sys-amiga`).
+/// Discriminants `1..=26, 30, 31` are active; `27..=29` and `32..=35` remain permanently reserved
+/// in `docs/PLAN.md` to preserve `.wstate` / `.wmov` wire compatibility and are activated as
+/// future phases open.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SystemId {
@@ -50,6 +52,8 @@ pub enum SystemId {
     Vb = 22,
     Dos = 23,
     FmTowns = 24,
+    C64 = 25,
+    Amiga = 26,
     Sega32x = 30,
     Mcd = 31,
 }
@@ -83,6 +87,8 @@ impl SystemId {
             22 => Some(Self::Vb),
             23 => Some(Self::Dos),
             24 => Some(Self::FmTowns),
+            25 => Some(Self::C64),
+            26 => Some(Self::Amiga),
             30 => Some(Self::Sega32x),
             31 => Some(Self::Mcd),
             _ => None,
@@ -117,12 +123,14 @@ impl SystemId {
             Self::Vb => "vb",
             Self::Dos => "dos",
             Self::FmTowns => "fmtowns",
+            Self::C64 => "c64",
+            Self::Amiga => "amiga",
             Self::Sega32x => "32x",
             Self::Mcd => "mcd",
         }
     }
 
-    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"dos"` / `"msdos"` / `"ms-dos"` / `"pc"`, `"fmtowns"` / `"fm-towns"` / `"towns"`, `"32x"` / `"sega32x"` / `"sega-32x"`, `"mcd"` / `"megacd"` / `"mega-cd"` / `"segacd"` / `"sega-cd"`).
+    /// Parses a case-insensitive system slug (`"nes"`, `"msx"`, `"snes"`, `"nds"`, `"psp"`, `"gba"`, `"gb"`, `"psx"`, `"pce"`, `"pc88"`, `"md"`, `"sms"`, `"x68k"`, `"pc98"`, `"n64"`, `"dc"`, `"saturn"`, `"neogeo"` / `"neo-geo"`, `"cps"` / `"cps1"` / `"cps-1"` / `"cps2"` / `"cps-2"`, `"ws"` / `"wsc"` / `"wonderswan"` / `"wonder-swan"`, `"ngp"` / `"ngpc"` / `"neogeopocket"` / `"neo-geo-pocket"`, `"vb"` / `"vboy"` / `"virtualboy"` / `"virtual-boy"`, `"dos"` / `"msdos"` / `"ms-dos"` / `"pc"`, `"fmtowns"` / `"fm-towns"` / `"towns"`, `"c64"` / `"commodore64"` / `"commodore-64"`, `"amiga"` / `"amiga500"` / `"a500"` / `"amiga1200"` / `"a1200"`, `"32x"` / `"sega32x"` / `"sega-32x"`, `"mcd"` / `"megacd"` / `"mega-cd"` / `"segacd"` / `"sega-cd"`).
     pub fn from_slug(slug: &str) -> Option<Self> {
         if slug.eq_ignore_ascii_case("nes") {
             Some(Self::Nes)
@@ -196,6 +204,18 @@ impl SystemId {
             || slug.eq_ignore_ascii_case("towns")
         {
             Some(Self::FmTowns)
+        } else if slug.eq_ignore_ascii_case("c64")
+            || slug.eq_ignore_ascii_case("commodore64")
+            || slug.eq_ignore_ascii_case("commodore-64")
+        {
+            Some(Self::C64)
+        } else if slug.eq_ignore_ascii_case("amiga")
+            || slug.eq_ignore_ascii_case("amiga500")
+            || slug.eq_ignore_ascii_case("a500")
+            || slug.eq_ignore_ascii_case("amiga1200")
+            || slug.eq_ignore_ascii_case("a1200")
+        {
+            Some(Self::Amiga)
         } else if slug.eq_ignore_ascii_case("32x")
             || slug.eq_ignore_ascii_case("sega32x")
             || slug.eq_ignore_ascii_case("sega-32x")
@@ -544,6 +564,11 @@ mod tests {
             (24, "fmtowns", SystemId::FmTowns),
             (24, "FMTOWNS", SystemId::FmTowns),
             (24, "FmTowns", SystemId::FmTowns),
+            (25, "c64", SystemId::C64),
+            (25, "C64", SystemId::C64),
+            (26, "amiga", SystemId::Amiga),
+            (26, "AMIGA", SystemId::Amiga),
+            (26, "Amiga", SystemId::Amiga),
             (30, "32x", SystemId::Sega32x),
             (30, "32X", SystemId::Sega32x),
             (31, "mcd", SystemId::Mcd),
@@ -616,6 +641,33 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::FmTowns));
         }
         assert_eq!(SystemId::FmTowns.as_str(), "fmtowns");
+        // Commodore 64 slug aliases resolve cleanly to canonical `"c64"`.
+        for alias in [
+            "commodore64",
+            "Commodore64",
+            "COMMODORE64",
+            "commodore-64",
+            "COMMODORE-64",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::C64));
+        }
+        assert_eq!(SystemId::C64.as_str(), "c64");
+        // Commodore Amiga slug aliases resolve cleanly to canonical `"amiga"`.
+        for alias in [
+            "amiga500",
+            "Amiga500",
+            "AMIGA500",
+            "a500",
+            "A500",
+            "amiga1200",
+            "Amiga1200",
+            "AMIGA1200",
+            "a1200",
+            "A1200",
+        ] {
+            assert_eq!(SystemId::from_slug(alias), Some(SystemId::Amiga));
+        }
+        assert_eq!(SystemId::Amiga.as_str(), "amiga");
         // Sega 32X slug aliases resolve cleanly to canonical `"32x"`.
         for alias in ["sega32x", "SEGA32X", "Sega32x", "sega-32x", "SEGA-32X"] {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Sega32x));
@@ -629,9 +681,9 @@ mod tests {
             assert_eq!(SystemId::from_slug(alias), Some(SystemId::Mcd));
         }
         assert_eq!(SystemId::Mcd.as_str(), "mcd");
-        // Reserved wire discriminants (`0`, `25..=29`, `32..=35`) stay inactive until future phases open.
+        // Reserved wire discriminants (`0`, `27..=29`, `32..=35`) stay inactive until future phases open.
         assert_eq!(SystemId::from_u16(0), None);
-        for reserved in (25..=29).chain(32..=35) {
+        for reserved in (27..=29).chain(32..=35) {
             assert_eq!(SystemId::from_u16(reserved), None);
         }
         assert_eq!(SystemId::from_u16(99), None);
@@ -997,6 +1049,62 @@ mod tests {
         assert!((mcd_desc.native_fps() - 59.9227).abs() < 0.001);
         assert_eq!(mcd_desc.displays[0].max_width, 320);
         assert_eq!(mcd_desc.displays[0].max_height, 480);
+
+        const C64_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "VIC-II",
+            max_width: 384,
+            max_height: 272,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let c64_desc = SystemDescriptor {
+            id: SystemId::C64,
+            display_name: "Commodore 64",
+            native_fps_num: 985_248,
+            native_fps_den: 19_656,
+            displays: C64_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 1,
+        };
+        assert!((c64_desc.native_fps() - 50.1245).abs() < 0.001);
+        assert_eq!(c64_desc.displays[0].max_width, 384);
+        assert_eq!(c64_desc.displays[0].max_height, 272);
+
+        const AMIGA_DISPLAYS: &[DisplayDescriptor] = &[DisplayDescriptor {
+            id: 0,
+            label: "Denise / Lisa",
+            max_width: 640,
+            max_height: 512,
+            par_num: 1,
+            par_den: 1,
+            aspect_num: 4,
+            aspect_den: 3,
+            touch_capable: false,
+        }];
+        let amiga_desc = SystemDescriptor {
+            id: SystemId::Amiga,
+            display_name: "Commodore Amiga (500 / 1200)",
+            native_fps_num: 50,
+            native_fps_den: 1,
+            displays: AMIGA_DISPLAYS,
+            input_ports: &[],
+            media_slots: &[],
+            firmware_slots: &[],
+            supports_gpu_3d: false,
+            supports_save_state: true,
+            default_rewind_stride: 2,
+        };
+        assert!((amiga_desc.native_fps() - 50.0).abs() < 0.001);
+        assert_eq!(amiga_desc.displays[0].max_width, 640);
+        assert_eq!(amiga_desc.displays[0].max_height, 512);
     }
 
     #[test]

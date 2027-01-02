@@ -22,33 +22,39 @@ impl Cpu6502 {
         }
     }
     #[inline]
-    fn bus_read<B: Bus6502>(&mut self, bus: &mut B, addr: u16, cyc: &mut u8) -> u8 {
-        *cyc += 1;
-        bus.read(addr)
+    fn bus_read<B: Bus6502>(&mut self, bus: &mut B, addr: u16, cyc: &mut u32) -> u8 {
+        loop {
+            bus.on_cycle();
+            *cyc = cyc.saturating_add(1);
+            if !bus.rdy_low() {
+                return bus.read(addr);
+            }
+        }
     }
 
     #[inline]
-    fn bus_write<B: Bus6502>(&mut self, bus: &mut B, addr: u16, val: u8, cyc: &mut u8) {
-        *cyc += 1;
+    fn bus_write<B: Bus6502>(&mut self, bus: &mut B, addr: u16, val: u8, cyc: &mut u32) {
+        bus.on_cycle();
+        *cyc = cyc.saturating_add(1);
         bus.write(addr, val);
     }
 
     #[inline]
-    fn fetch_pc<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u8 {
+    fn fetch_pc<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u8 {
         let val = self.bus_read(bus, self.pc, cyc);
         self.pc = self.pc.wrapping_add(1);
         val
     }
 
     #[inline]
-    fn push<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut u8) {
+    fn push<B: Bus6502>(&mut self, bus: &mut B, val: u8, cyc: &mut u32) {
         let addr = 0x0100 | u16::from(self.sp);
         self.sp = self.sp.wrapping_sub(1);
         self.bus_write(bus, addr, val, cyc);
     }
 
     #[inline]
-    fn pull<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u8 {
+    fn pull<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u8 {
         self.sp = self.sp.wrapping_add(1);
         let addr = 0x0100 | u16::from(self.sp);
         self.bus_read(bus, addr, cyc)
@@ -63,19 +69,19 @@ impl Cpu6502 {
     // ---- Addressing-mode helpers (exact bus access sequences) ----
 
     #[inline]
-    fn addr_zp<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u16 {
+    fn addr_zp<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
         u16::from(self.fetch_pc(bus, cyc))
     }
 
     #[inline]
-    fn addr_zp_indexed<B: Bus6502>(&mut self, bus: &mut B, idx: u8, cyc: &mut u8) -> u16 {
+    fn addr_zp_indexed<B: Bus6502>(&mut self, bus: &mut B, idx: u8, cyc: &mut u32) -> u16 {
         let base = self.fetch_pc(bus, cyc);
         let _ = self.bus_read(bus, u16::from(base), cyc);
         u16::from(base.wrapping_add(idx))
     }
 
     #[inline]
-    fn addr_abs<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u16 {
+    fn addr_abs<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
         u16::from_le_bytes([lo, hi])
@@ -83,7 +89,7 @@ impl Cpu6502 {
 
     /// Absolute indexed addressing for READ instructions (+1 cycle dummy read only on page cross).
     #[inline]
-    fn addr_abs_indexed_read<B: Bus6502>(&mut self, bus: &mut B, idx: u8, cyc: &mut u8) -> u16 {
+    fn addr_abs_indexed_read<B: Bus6502>(&mut self, bus: &mut B, idx: u8, cyc: &mut u32) -> u16 {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
         let base = u16::from_le_bytes([lo, hi]);
@@ -102,7 +108,7 @@ impl Cpu6502 {
         &mut self,
         bus: &mut B,
         idx: u8,
-        cyc: &mut u8,
+        cyc: &mut u32,
     ) -> (u16, u8, bool) {
         let lo = self.fetch_pc(bus, cyc);
         let hi = self.fetch_pc(bus, cyc);
@@ -114,7 +120,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn addr_ind_x<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u16 {
+    fn addr_ind_x<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
         let zp = self.fetch_pc(bus, cyc);
         let _ = self.bus_read(bus, u16::from(zp), cyc);
         let ptr = zp.wrapping_add(self.x);
@@ -125,7 +131,7 @@ impl Cpu6502 {
 
     /// Indirect indexed `(zp),Y` for READ instructions (+1 cycle dummy read only on page cross).
     #[inline]
-    fn addr_ind_y_read<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> u16 {
+    fn addr_ind_y_read<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> u16 {
         let zp = self.fetch_pc(bus, cyc);
         let lo = self.bus_read(bus, u16::from(zp), cyc);
         let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
@@ -141,7 +147,7 @@ impl Cpu6502 {
     /// Indirect indexed `(zp),Y` for WRITE / RMW instructions (unconditional dummy read).
     /// Returns `(effective_addr, base_hi_byte, page_crossed)`.
     #[inline]
-    fn addr_ind_y_write<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u8) -> (u16, u8, bool) {
+    fn addr_ind_y_write<B: Bus6502>(&mut self, bus: &mut B, cyc: &mut u32) -> (u16, u8, bool) {
         let zp = self.fetch_pc(bus, cyc);
         let lo = self.bus_read(bus, u16::from(zp), cyc);
         let hi = self.bus_read(bus, u16::from(zp.wrapping_add(1)), cyc);
@@ -260,7 +266,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn op_branch<B: Bus6502>(&mut self, bus: &mut B, cond: bool, cyc: &mut u8) {
+    fn op_branch<B: Bus6502>(&mut self, bus: &mut B, cond: bool, cyc: &mut u32) {
         let offset = self.fetch_pc(bus, cyc) as i8;
         if cond {
             let _ = self.bus_read(bus, self.pc, cyc);
@@ -274,7 +280,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn op_rmw<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut u8, f: F)
+    fn op_rmw<B: Bus6502, F>(&mut self, bus: &mut B, addr: u16, cyc: &mut u32, f: F)
     where
         F: FnOnce(&mut Self, u8) -> u8,
     {
@@ -292,7 +298,7 @@ impl Cpu6502 {
         hi: u8,
         crossed: bool,
         mask_reg: u8,
-        cyc: &mut u8,
+        cyc: &mut u32,
     ) {
         let val = mask_reg & hi.wrapping_add(1);
         let target = if crossed {
@@ -304,8 +310,8 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn service_hardware_interrupt<B: Bus6502>(&mut self, bus: &mut B, is_nmi: bool) -> u8 {
-        let mut cyc = 0u8;
+    fn service_hardware_interrupt<B: Bus6502>(&mut self, bus: &mut B, is_nmi: bool) -> u32 {
+        let mut cyc = 0u32;
         // T0, T1: two dummy reads at PC (PC not incremented)
         let _ = self.bus_read(bus, self.pc, &mut cyc);
         let _ = self.bus_read(bus, self.pc, &mut cyc);
@@ -332,8 +338,10 @@ impl Cpu6502 {
         cyc
     }
 
-    pub(crate) fn step_internal<B: Bus6502>(&mut self, bus: &mut B) -> u8 {
+    pub(crate) fn step_internal<B: Bus6502>(&mut self, bus: &mut B) -> u32 {
         if self.jammed {
+            bus.on_cycle();
+            bus.on_cycle();
             self.cycles = self.cycles.wrapping_add(2);
             return 2;
         }
@@ -347,7 +355,7 @@ impl Cpu6502 {
             return self.service_hardware_interrupt(bus, false);
         }
 
-        let mut cyc = 0u8;
+        let mut cyc = 0u32;
         let opcode = self.fetch_pc(bus, &mut cyc);
 
         match opcode {
@@ -1388,7 +1396,7 @@ impl Cpu6502 {
     }
 
     #[inline]
-    fn addr_rmw_combo<B: Bus6502>(&mut self, bus: &mut B, opcode: u8, cyc: &mut u8) -> u16 {
+    fn addr_rmw_combo<B: Bus6502>(&mut self, bus: &mut B, opcode: u8, cyc: &mut u32) -> u16 {
         match opcode & 0x1F {
             0x07 => self.addr_zp(bus, cyc),
             0x17 => self.addr_zp_indexed(bus, self.x, cyc),

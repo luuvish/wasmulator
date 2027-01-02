@@ -43,12 +43,18 @@ impl DisassembledInstruction {
 
 /// Disassemble one Motorola 68000 instruction at `addr` using side-effect-free [`BusM68k::peek16`].
 pub fn disassemble_at<B: BusM68k>(bus: &B, addr: u32) -> DisassembledInstruction {
-    disassemble_at_internal(bus, addr, false)
+    disassemble_at_internal(bus, addr, false, false, false)
+}
+
+/// Disassemble one Motorola MC68020 instruction at `addr` (32-bit 68020 ISA, no PMMU/FPU:
+/// Line-F opcodes disassemble as `LINEF`).
+pub fn disassemble_at_68020<B: BusM68k>(bus: &B, addr: u32) -> DisassembledInstruction {
+    disassemble_at_internal(bus, addr, true, false, false)
 }
 
 /// Disassemble one Motorola MC68030 (+ PMMU + MC68881/68882 FPU) instruction at `addr`.
 pub fn disassemble_at_68030<B: BusM68k>(bus: &B, addr: u32) -> DisassembledInstruction {
-    disassemble_at_internal(bus, addr, true)
+    disassemble_at_internal(bus, addr, true, true, true)
 }
 
 /// Disassemble one instruction at `addr` using the specified [`M68kModel`].
@@ -57,21 +63,29 @@ pub fn disassemble_at_model<B: BusM68k>(
     addr: u32,
     model: M68kModel,
 ) -> DisassembledInstruction {
-    disassemble_at_internal(bus, addr, matches!(model, M68kModel::Mc68030))
+    let is_030 = matches!(model, M68kModel::Mc68030);
+    disassemble_at_internal(bus, addr, is_030, is_030, is_030)
 }
 
 fn disassemble_at_internal<B: BusM68k>(
     bus: &B,
     addr: u32,
     is_68030: bool,
+    has_pmmu: bool,
+    has_fpu: bool,
 ) -> DisassembledInstruction {
     let mut words = [0u16; MAX_INSTRUCTION_WORDS];
     let opcode = bus.peek16(addr);
     words[0] = opcode;
-    let kind = if is_68030 {
+    let raw_kind = if is_68030 {
         OPCODE_TABLE_68030[usize::from(opcode)]
     } else {
         OPCODE_TABLE[usize::from(opcode)]
+    };
+    let kind = match raw_kind {
+        OpKind::Pmmu if !has_pmmu => OpKind::LineF,
+        OpKind::Fpu if !has_fpu => OpKind::LineF,
+        other => other,
     };
 
     let mut cursor = WordCursor {
@@ -96,7 +110,13 @@ fn disassemble_at_internal<B: BusM68k>(
 
 /// Disassemble the instruction at `cpu.pc` using side-effect-free [`BusM68k::peek16`].
 pub fn disassemble<B: BusM68k, A: M68kArch>(cpu: &CpuM68k<A>, bus: &B) -> DisassembledInstruction {
-    disassemble_at_internal(bus, cpu.pc & A::ADDR_MASK, A::IS_68030)
+    disassemble_at_internal(
+        bus,
+        cpu.pc & A::ADDR_MASK,
+        A::IS_68030,
+        A::HAS_PMMU,
+        A::HAS_FPU,
+    )
 }
 
 struct WordCursor<'a, B: BusM68k> {
