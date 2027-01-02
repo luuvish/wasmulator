@@ -4534,7 +4534,34 @@ export class WasmHybridCore implements CoreInstance {
 
   readRam(offset: number, length: number, regionId?: number): Uint8Array {
     const targetRegion = regionId !== undefined ? regionId | 0 : this.ramRegionId;
-    return this.bridge.debug_read_memory(targetRegion, offset >>> 0, length >>> 0);
+    const baseOffset = offset >>> 0;
+    const totalLen = length >>> 0;
+    const MAX_WASM_DEBUG_READ_CHUNK = 1024 * 1024;
+    if (totalLen <= MAX_WASM_DEBUG_READ_CHUNK) {
+      return this.bridge.debug_read_memory(targetRegion, baseOffset, totalLen);
+    }
+    const chunks: Uint8Array[] = [];
+    let collected = 0;
+    for (let pos = 0; pos < totalLen; pos += MAX_WASM_DEBUG_READ_CHUNK) {
+      const reqLen = Math.min(MAX_WASM_DEBUG_READ_CHUNK, totalLen - pos);
+      const chunk = this.bridge.debug_read_memory(targetRegion, (baseOffset + pos) >>> 0, reqLen);
+      if (chunk.byteLength > 0) {
+        chunks.push(chunk);
+        collected += chunk.byteLength;
+      }
+      if (chunk.byteLength < reqLen) {
+        break;
+      }
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const out = new Uint8Array(collected);
+    let cursor = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, cursor);
+      cursor += chunk.byteLength;
+    }
+    return out;
   }
 
   writeRam(offset: number, data: Uint8Array, regionId?: number): void {

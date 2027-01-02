@@ -834,6 +834,87 @@ test("WH-12: WasmHybridCore('amiga') refreshes RAM sizes on model/config change 
   mock.dispose();
 });
 
+test("WH-12: WasmHybridCore.readRam chunks >1 MiB reads across wasm-abi 1 MiB cap and stops on short reads", () => {
+  const ONE_MIB = 1024 * 1024;
+  // Simulate Amiga A1200 backing buffers (2 MiB Chip, 4 MiB Fast, 0 B Slow) behind static max descriptors
+  const chipBacking = new Uint8Array(2 * ONE_MIB);
+  chipBacking[0x180000] = 0x9c; // upper Chip RAM > 1 MiB
+  const fastBacking = new Uint8Array(4 * ONE_MIB);
+  fastBacking[0x350000] = 0x7e; // Fast RAM > 3 MiB
+  let a500ShortMode = false;
+  const chipShortBacking = new Uint8Array(512 * 1024);
+  chipShortBacking[0x4000] = 0x33;
+  const readCalls: Array<{ regionId: number; offset: number; len: number }> = [];
+
+  const { memory, bridge } = createMinimalBridge("amiga", {
+    debug_memory_regions_json: () =>
+      JSON.stringify([
+        { id: 0, name: "CHIP_RAM", size: 2 * ONE_MIB },
+        { id: 1, name: "FAST_RAM", size: 8 * ONE_MIB },
+        { id: 2, name: "SLOW_RAM", size: 0x180000 },
+      ]),
+    debug_read_memory: (regionId, offset, len) => {
+      // Enforce the exact 1 MiB cap from crates/core/wasm-abi/src/bridge.rs:727
+      const clamped = Math.min(len >>> 0, ONE_MIB);
+      readCalls.push({ regionId, offset: offset >>> 0, len: clamped });
+      const src =
+        regionId === 0
+          ? a500ShortMode
+            ? chipShortBacking
+            : chipBacking
+          : regionId === 1
+            ? a500ShortMode
+              ? new Uint8Array(0)
+              : fastBacking
+            : new Uint8Array(0);
+      const start = Math.min(offset >>> 0, src.byteLength);
+      const end = Math.min(start + clamped, src.byteLength);
+      return src.slice(start, end);
+    },
+  });
+
+  const core = new WasmHybridCore("amiga", memory, bridge);
+
+  // 1. A1200 2 MiB Chip RAM reads in 2 x 1 MiB chunks and finds byte at $180000
+  const chipRam = core.readRam(0, core.getRamSize(0), 0);
+  assert.equal(chipRam.byteLength, 2 * ONE_MIB);
+  assert.equal(chipRam[0x180000], 0x9c);
+  assert.deepEqual(readCalls, [
+    { regionId: 0, offset: 0, len: ONE_MIB },
+    { regionId: 0, offset: ONE_MIB, len: ONE_MIB },
+  ]);
+  const chipSearcher = new RamSearcher();
+  assert.deepEqual(
+    chipSearcher.search(chipRam, "exact", 0x9c, 16).map((h) => h.addr),
+    [0x180000],
+  );
+
+  // 2. A1200 4 MiB Fast RAM behind 8 MiB static descriptor stops on 0-byte 5th chunk & finds $350000
+  readCalls.length = 0;
+  const fastRam = core.readRam(0, core.getRamSize(1), 1);
+  assert.equal(fastRam.byteLength, 4 * ONE_MIB);
+  assert.equal(fastRam[0x350000], 0x7e);
+  assert.equal(readCalls.length, 5, "4 full 1 MiB chunks + 1 empty stop chunk (not 8 chunks)");
+  const fastSearcher = new RamSearcher();
+  assert.deepEqual(
+    fastSearcher.search(fastRam, "exact", 0x7e, 16).map((h) => h.addr),
+    [0x350000],
+  );
+
+  // 3. A500 short-read early stop: 512 KiB Chip RAM & 0 B Fast RAM stop after 1 chunk each
+  a500ShortMode = true;
+  readCalls.length = 0;
+  const a500Chip = core.readRam(0, core.getRamSize(0), 0);
+  assert.equal(a500Chip.byteLength, 512 * 1024);
+  assert.equal(a500Chip[0x4000], 0x33);
+  assert.equal(readCalls.length, 1);
+
+  readCalls.length = 0;
+  const a500Fast = core.readRam(0, core.getRamSize(1), 1);
+  assert.equal(a500Fast.byteLength, 0);
+  assert.equal(readCalls.length, 1);
+});
+
 test("WH-12: LocalServerCore.readRamRegion reads chunked debug_rpc memory & stops on short read", async () => {
   const { server, ws } = await connectMockServer();
 
