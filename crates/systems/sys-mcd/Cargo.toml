@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "wasmulator-mcd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Sega Mega-CD / Sega CD system engine (SystemId::Mcd = 31) reusing wasmulator-md (default-features = false) with a second Motorola 68000 Sub-CPU @ 12.5 MHz, 512 KiB PRG-RAM, 256 KiB 1M/2M Word RAM + cell swizzling, Gate Array IPC, ASIC affine stamp rotation/scaling blitter + Font Color Expansion, CDD + Sanyo LC89510 CDC over wasmulator-cdrom-drive (.cue/.bin/.chd/.iso/.m3u), Ricoh RF5C164 8-ch PCM (wasmulator-sound-rf5c68) + Red Book CD-DA + YM2612 + PSG into 48 kHz Sinc DRC, Internal 8 KiB & 128 KiB Cart BRAM, Clean-Room HLE CD Boot Stub + optional BYO BIOS, Action Replay cheats, Dirty-Page Rewind, Triple-CPU DebugInspector, and WasmulatorMcd WASM export."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm"]
+wasm = ["dep:wasmulator-wasm-abi", "dep:wasm-bindgen"]
+
+[dependencies]
+wasmulator-core-api = { workspace = true }
+wasmulator-runtime = { workspace = true }
+wasmulator-wasm-abi = { workspace = true, features = ["host-block-imports"], optional = true }
+wasmulator-md = { path = "../sys-md", default-features = false }
+wasmulator-cpu-m68k = { workspace = true, features = ["serde"] }
+wasmulator-cpu-z80 = { workspace = true, features = ["serde"] }
+wasmulator-cdrom-drive = { workspace = true }
+wasmulator-sound-rf5c68 = { workspace = true, features = ["serde"] }
+postcard = { workspace = true }
+serde = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
