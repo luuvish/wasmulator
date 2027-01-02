@@ -596,10 +596,16 @@ export function computeDisplayViewport(
   });
 
   const effectivePar: ParMode = config.widescreen16x9 ? "16:9" : config.parMode;
-  const isHorizontalComputer =
-    config.systemSlug === "amiga" || config.systemSlug === "dos";
+  // Horizontal CRT/computer displays whose non-square pixel modes can emit logicalHeight > logicalWidth
+  // (e.g. Amiga 320x400/512, DOS 320x400, Atari 2600 160x228/256, Atari 7800 160A/160B 160x240)
+  // MUST retain horizontal 4:3 DAR rather than switching to 3:4 vertical TATE.
+  const isHorizontalDisplay =
+    config.systemSlug === "amiga" ||
+    config.systemSlug === "dos" ||
+    config.systemSlug === "atari" ||
+    config.systemSlug === "coleco";
   const isVerticalTate =
-    (!isHorizontalComputer && logicalHeight > logicalWidth) ||
+    (!isHorizontalDisplay && logicalHeight > logicalWidth) ||
     config.tateRotation === "tate-cw" ||
     config.tateRotation === "tate-ccw";
   let targetAspect: number;

@@ -1262,7 +1262,7 @@ export function getCheatFormatHint(systemSlug?: SystemSlug): string {
     case "coleco":
       return "Supports ColecoVision Base 1 KiB Work RAM ($6000–$7FFF) & Super Game Module 32 KiB RAM ($0000–$7FFF) on region 0: AAAAVV, AAAAAAVV, RAM:/SGM:/0:ADDR:SIZE:VAL[=CMP], ADDR:VAL[=CMP], ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, and CoW MegaCart ROM:ADDR:VAL[=CMP].";
     case "atari":
-      return "Supports Atari 2600 RIOT RAM (4-hex AAVV / RIOT: $0080–$00FF), Atari 7800 4 KiB Work RAM ($0000–$27FF, region 0), Cart EXRAM / Superchip (CART:/EXRAM:/1: $4000–$7FFF or 0000–3FFF), AAAAVV, AAAAAAVV, Raw RAM, and CoW ROM:ADDR:VAL[=CMP].";
+      return "Supports Atari 2600 RIOT RAM (4-hex AAVV / RIOT: $0080–$00FF), Atari 7800 4 KiB Work RAM ($0000–$2FFF including $2800–$2FFF mirror, region 0), Cart EXRAM / Superchip (CART:/EXRAM:/1: $4000–$7FFF or 0000–3FFF), AAAAVV, AAAAAAVV, Raw RAM, and CoW ROM:ADDR:VAL[=CMP].";
     case "lynx":
       return "Supports Atari Lynx 64 KiB unified Main RAM ($0000–$FFFF, region 0): 6-hex AAAAVV, 8-hex AAAAAAVV, RAM:/0:ADDR:SIZE:VAL[=CMP], ADDR:VAL[=CMP], ADDR=VAL, ADDR-VAL, ADDR:VAL:CMP, and CoW Cartridge ROM:ADDR:VAL[=CMP].";
     default:
@@ -4894,7 +4894,7 @@ export const ATARI_RIOT_RAM_END = 0x00ff;
 export const ATARI_RIOT_RAM_MASK = 0x007f;
 export const ATARI_7800_WORK_RAM_BASE = 0x1800;
 export const ATARI_7800_WORK_RAM_END = 0x27ff;
-export const ATARI_WORK_RAM_MAX_ADDR = 0x27ff;
+export const ATARI_WORK_RAM_MAX_ADDR = 0x2fff;
 export const ATARI_CART_RAM_BASE = 0x4000;
 export const ATARI_CART_RAM_END = 0x7fff;
 export const ATARI_CART_RAM_MASK = 0x3fff;
@@ -5234,7 +5234,7 @@ export class AtariCheatDecoder {
       const resolved = AtariCheatDecoder.resolveBusAddress(rawAddr);
       if (!resolved) {
         throw new Error(
-          `Atari bus address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(4, "0")} out of Work RAM (0x0000..=0x27FF) and Cart EXRAM (0x4000..=0x7FFF) ranges (use ROM:ADDR:VAL for cartridge ROM)`,
+          `Atari bus address 0x${(rawAddr >>> 0).toString(16).toUpperCase().padStart(4, "0")} out of Work RAM (0x0000..=0x2FFF) and Cart EXRAM (0x4000..=0x7FFF) ranges (use ROM:ADDR:VAL for cartridge ROM)`,
         );
       }
       return resolved;
@@ -5250,7 +5250,7 @@ export class AtariCheatDecoder {
           return { regionId: ATARI_CHEAT_REGION_RAM, addr: a };
         }
         throw new Error(
-          `Atari Work RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0x27FF)`,
+          `Atari Work RAM address 0x${a.toString(16).toUpperCase().padStart(4, "0")} out of range (0x0000..=0x2FFF)`,
         );
       }
       if (regionId === ATARI_CHEAT_REGION_CART_RAM) {

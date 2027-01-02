@@ -2463,6 +2463,7 @@ export interface CoreInstance {
   setAtariHscEnabled?(enabled: boolean): void;
   setLynxConfig?(config: LynxRuntimeConfig): void;
   getLynxConfig?(): LynxRuntimeConfig;
+  getLynxEffectiveOrientation?(): LynxEffectiveOrientation;
   setLynxModel?(model: LynxModel): void;
   setLynxOrientation?(orientation: LynxOrientation, autoRotateControls?: boolean): void;
   setLynxVideoOptions?(lcdColorCorrection: boolean, lcdGrid: boolean): void;
@@ -2694,6 +2695,7 @@ function hasRawCdSyncHeader(bytes: Uint8Array): boolean {
 export function detectSystemFromMedia(
   filename: string,
   headerBytes?: Uint8Array,
+  totalByteLength?: number,
 ): SystemSlug | null {
   const lower = filename.toLowerCase();
 
@@ -2945,9 +2947,20 @@ export function detectSystemFromMedia(
     ) {
       return "lynx";
     }
-    // ColecoVision cartridge header ($AA55 / $55AA at offset 0 on .col/.bin/.rom)
+    // ColecoVision cartridge header ($AA55 / $55AA at offset 0 on .col/.bin/.rom).
+    // For generic .bin/.rom files, enforce Coleco ROM size bounds (8 KiB..=1 MiB) and exclude
+    // Mega Drive ("SEGA" at $0100) so 2 KiB/4 KiB Atari 2600 .bin ROMs starting with
+    // TAX; EOR zp,X ($AA $55) or oversized images are never misclassified as ColecoVision.
+    const effectiveByteLength =
+      totalByteLength !== undefined && totalByteLength > 0
+        ? totalByteLength
+        : headerBytes.byteLength;
     if (
-      (lower.endsWith(".col") || lower.endsWith(".bin") || lower.endsWith(".rom")) &&
+      (lower.endsWith(".col") ||
+        ((lower.endsWith(".bin") || lower.endsWith(".rom")) &&
+          effectiveByteLength >= 8192 &&
+          effectiveByteLength <= 1_048_576 &&
+          !asciiMatchAt(headerBytes, 0x100, "SEGA"))) &&
       headerBytes.byteLength >= 2 &&
       ((headerBytes[0] === 0xaa && headerBytes[1] === 0x55) ||
         (headerBytes[0] === 0x55 && headerBytes[1] === 0xaa))

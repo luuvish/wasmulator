@@ -4,6 +4,7 @@
 // and Node unit tests.
 
 import {
+  ATARI_MEDIA_SLOT,
   DEFAULT_ATARI_RUNTIME_CONFIG,
   type AtariActiveModel,
   type AtariControllerMode,
@@ -12,6 +13,7 @@ import {
   type AtariRegion,
   type AtariRuntimeConfig,
   type CoreInstance,
+  type RewindStats,
 } from "../abi/types.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
@@ -121,6 +123,29 @@ export function getAtariRuntimeConfig(core: CoreInstance): AtariRuntimeConfig | 
 
 export function getAtariActiveModel(core: CoreInstance): AtariActiveModel {
   return core.getAtariActiveModel?.() === "atari7800" ? "atari7800" : "atari2600";
+}
+
+/**
+ * Builds an `"atari-model-updated"` worker message after mounting or ejecting
+ * `ATARI_MEDIA_SLOT.CARTRIDGE`, ensuring `app-shell.ts` refreshes `atariActiveModel`
+ * (e.g. `.a78` -> `"atari7800"` -> 2-button ProLine virtual pad) in `"auto"` mode.
+ */
+export function buildAtariModelUpdateMessageAfterMediaChange(
+  core: CoreInstance,
+  slotId: number,
+  rewindStats?: RewindStats,
+): WorkerToMainMessage | null {
+  if (core.descriptor.slug !== "atari" || slotId !== ATARI_MEDIA_SLOT.CARTRIDGE) {
+    return null;
+  }
+  const cfg = getAtariRuntimeConfig(core) ?? DEFAULT_ATARI_RUNTIME_CONFIG;
+  return {
+    type: "atari-model-updated",
+    model: cfg.model,
+    activeModel: getAtariActiveModel(core),
+    displayName: core.descriptor.displayName,
+    ...(rewindStats ? { rewindStats } : {}),
+  };
 }
 
 export function dispatchAtariControlMessage(

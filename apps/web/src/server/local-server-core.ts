@@ -12,12 +12,15 @@ import { createSystemDescriptor } from "../abi/mock-core.js";
 import {
   detectSystemFromFilename,
   SYSTEM_SLUGS,
+  type AtariActiveModel,
   type CheatEntry,
+  type LynxEffectiveOrientation,
   type ResetKind,
   type RumbleState,
   type SystemDescriptor,
   type SystemSlug,
 } from "../abi/types.js";
+import { parseLynxEffectiveOrientationFromObject } from "../worker/lynx-control.js";
 import {
   type CoreInstance,
   type CoreRuntimeKind,
@@ -67,8 +70,16 @@ export const DEFAULT_SERVER_HOST_PORT = `127.0.0.1:${DEFAULT_SERVER_PORT}`;
 /** Inline drag-and-drop upload threshold (64 MiB). Larger files stream via BlockReadReq/Resp. */
 export const SERVER_INLINE_MEDIA_LIMIT_BYTES = 64 * 1024 * 1024;
 
+export interface ServerLoadSystemOptions {
+  readonly savePath?: string;
+  readonly hscSavePath?: string;
+  readonly auxSavePaths?: readonly string[];
+}
+
 export interface ServerLoadedSystemDescriptor extends SystemDescriptor {
   readonly mountedSlotId?: number;
+  readonly atariActiveModel?: AtariActiveModel;
+  readonly lynxEffectiveOrientation?: LynxEffectiveOrientation;
 }
 
 const SERVER_DEBUG_READ_CHUNK_BYTES = 64 * 1024;
@@ -727,11 +738,21 @@ export class LocalServerCore implements CoreInstance {
     return out;
   }
 
-  async loadSystem(systemSlug: SystemSlug): Promise<void> {
+  async loadSystem(systemSlug: SystemSlug, options?: ServerLoadSystemOptions): Promise<void> {
     this.videoPresenter.reset();
     this.audioSink?.clear();
     this.inFlightFrames = 0;
-    await this.sendControl("load_system", { system: systemSlug });
+    const params: Record<string, unknown> = { system: systemSlug };
+    if (options?.savePath) {
+      params.savePath = options.savePath;
+    }
+    if (options?.hscSavePath) {
+      params.hscSavePath = options.hscSavePath;
+    }
+    if (options?.auxSavePaths && options.auxSavePaths.length > 0) {
+      params.auxSavePaths = [...options.auxSavePaths];
+    }
+    await this.sendControl("load_system", params);
   }
 
   /**
@@ -740,15 +761,26 @@ export class LocalServerCore implements CoreInstance {
   async loadLocalServerFile(
     systemSlug: SystemSlug,
     relPath: string,
+    options?: ServerLoadSystemOptions,
   ): Promise<ServerLoadedSystemDescriptor> {
     this.videoPresenter.reset();
     this.audioSink?.clear();
     this.inFlightFrames = 0;
-    const resp = await this.sendControl("load_system", {
+    const params: Record<string, unknown> = {
       system: systemSlug,
       path: relPath,
       relPath,
-    });
+    };
+    if (options?.savePath) {
+      params.savePath = options.savePath;
+    }
+    if (options?.hscSavePath) {
+      params.hscSavePath = options.hscSavePath;
+    }
+    if (options?.auxSavePaths && options.auxSavePaths.length > 0) {
+      params.auxSavePaths = [...options.auxSavePaths];
+    }
+    const resp = await this.sendControl("load_system", params);
     const resObj =
       resp.result && typeof resp.result === "object"
         ? (resp.result as Record<string, unknown>)
@@ -758,12 +790,22 @@ export class LocalServerCore implements CoreInstance {
       typeof rawSlot === "number" && Number.isInteger(rawSlot) && rawSlot >= 0
         ? rawSlot
         : undefined;
+    const rawAtariModel =
+      resObj?.atariActiveModel ?? resObj?.atari_active_model ?? resObj?.activeModel;
+    const atariActiveModel: AtariActiveModel | undefined =
+      rawAtariModel === "atari7800" || rawAtariModel === "atari2600"
+        ? rawAtariModel
+        : undefined;
+    const lynxEffectiveOrientation =
+      parseLynxEffectiveOrientationFromObject(resObj) ?? undefined;
     if (resObj && resObj.descriptor && typeof resObj.descriptor === "object") {
       const desc = resObj.descriptor as Partial<SystemDescriptor>;
       if (desc.slug && isSystemSlug(desc.slug) && Array.isArray(desc.displays)) {
         return {
           ...(desc as SystemDescriptor),
           ...(mountedSlotId !== undefined ? { mountedSlotId } : {}),
+          ...(atariActiveModel !== undefined ? { atariActiveModel } : {}),
+          ...(lynxEffectiveOrientation !== undefined ? { lynxEffectiveOrientation } : {}),
         };
       }
     }
@@ -774,6 +816,8 @@ export class LocalServerCore implements CoreInstance {
     return {
       ...createSystemDescriptor(effectiveSlug),
       ...(mountedSlotId !== undefined ? { mountedSlotId } : {}),
+      ...(atariActiveModel !== undefined ? { atariActiveModel } : {}),
+      ...(lynxEffectiveOrientation !== undefined ? { lynxEffectiveOrientation } : {}),
     };
   }
 

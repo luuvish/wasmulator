@@ -200,13 +200,16 @@ import {
   recommendedColecoRewindStride,
 } from "./coleco-control.js";
 import {
+  buildAtariModelUpdateMessageAfterMediaChange,
   dispatchAtariControlMessage,
   getAtariActiveModel,
   getAtariRuntimeConfig,
   recommendedAtariRewindStride,
 } from "./atari-control.js";
 import {
+  buildLynxOrientationUpdateMessageAfterMediaChange,
   dispatchLynxControlMessage,
+  getLynxEffectiveOrientation,
   getLynxRuntimeConfig,
   recommendedLynxRewindStride,
 } from "./lynx-control.js";
@@ -620,6 +623,8 @@ async function initSystem(slug: SystemSlug): Promise<void> {
     atariConfig: getAtariRuntimeConfig(core),
     atariActiveModel: core.descriptor.slug === "atari" ? getAtariActiveModel(core) : undefined,
     lynxConfig: getLynxRuntimeConfig(core),
+    lynxEffectiveOrientation:
+      core.descriptor.slug === "lynx" ? getLynxEffectiveOrientation(core) : undefined,
     handlesNativeGbColorCorrection:
       core.descriptor.slug === "gb" ? Boolean(core.handlesNativeGbColorCorrection) : false,
     handlesNativeSmsColorCorrection:
@@ -852,6 +857,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
               }
+              const atariModelMsg = buildAtariModelUpdateMessageAfterMediaChange(
+                core,
+                msg.slotId,
+                getRewindStats(),
+              );
+              if (atariModelMsg) {
+                post(atariModelMsg);
+              }
+              const lynxOriMsg = buildLynxOrientationUpdateMessageAfterMediaChange(
+                core,
+                msg.slotId,
+                getRewindStats(),
+              );
+              if (lynxOriMsg) {
+                post(lynxOriMsg);
+              }
               const cowNotice =
                 (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
                 (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
@@ -890,6 +911,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
               const pc98Disk = queryPc98DiskInfo(core, msg.slotId);
               if (pc98Disk) {
                 post({ type: "pc98-disk-info", info: pc98Disk });
+              }
+              const atariModelMsg = buildAtariModelUpdateMessageAfterMediaChange(
+                core,
+                msg.slotId,
+                getRewindStats(),
+              );
+              if (atariModelMsg) {
+                post(atariModelMsg);
+              }
+              const lynxOriMsg = buildLynxOrientationUpdateMessageAfterMediaChange(
+                core,
+                msg.slotId,
+                getRewindStats(),
+              );
+              if (lynxOriMsg) {
+                post(lynxOriMsg);
               }
               const cowNotice =
                 (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
@@ -966,6 +1003,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           if (pc98Disk) {
             post({ type: "pc98-disk-info", info: pc98Disk });
           }
+          const atariModelMsg = buildAtariModelUpdateMessageAfterMediaChange(
+            core,
+            msg.slotId,
+            getRewindStats(),
+          );
+          if (atariModelMsg) {
+            post(atariModelMsg);
+          }
+          const lynxOriMsg = buildLynxOrientationUpdateMessageAfterMediaChange(
+            core,
+            msg.slotId,
+            getRewindStats(),
+          );
+          if (lynxOriMsg) {
+            post(lynxOriMsg);
+          }
           const cowNotice =
             (await restorePc98HddCowOverlay(core, msg.name, msg.slotId)) ||
             (await restoreDosHddCowOverlay(core, msg.name, msg.slotId)) ||
@@ -999,6 +1052,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
           const pc98Disk = queryPc98DiskInfo(core, msg.slotId);
           if (pc98Disk) {
             post({ type: "pc98-disk-info", info: pc98Disk });
+          }
+          const atariModelMsg = buildAtariModelUpdateMessageAfterMediaChange(
+            core,
+            msg.slotId,
+            getRewindStats(),
+          );
+          if (atariModelMsg) {
+            post(atariModelMsg);
+          }
+          const lynxOriMsg = buildLynxOrientationUpdateMessageAfterMediaChange(
+            core,
+            msg.slotId,
+            getRewindStats(),
+          );
+          if (lynxOriMsg) {
+            post(lynxOriMsg);
           }
           await restorePc98HddCowOverlay(core, msg.name, msg.slotId);
           await restoreDosHddCowOverlay(core, msg.name, msg.slotId);
@@ -1055,6 +1124,22 @@ async function handleMessage(msg: MainToWorkerMessage): Promise<void> {
         const amigaCow = queryAmigaCowStats(core);
         if (amigaCow) {
           post({ type: "amiga-cow-stats", stats: amigaCow });
+        }
+        const atariModelMsg = buildAtariModelUpdateMessageAfterMediaChange(
+          core,
+          msg.slotId,
+          getRewindStats(),
+        );
+        if (atariModelMsg) {
+          post(atariModelMsg);
+        }
+        const lynxOriMsg = buildLynxOrientationUpdateMessageAfterMediaChange(
+          core,
+          msg.slotId,
+          getRewindStats(),
+        );
+        if (lynxOriMsg) {
+          post(lynxOriMsg);
         }
       }
       break;

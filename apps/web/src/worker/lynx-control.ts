@@ -7,12 +7,14 @@
 import { LYNX_BUTTON_BITS } from "../abi/input-frame.js";
 import {
   DEFAULT_LYNX_RUNTIME_CONFIG,
+  LYNX_MEDIA_SLOT,
   type CoreInstance,
   type LynxBiosMode,
   type LynxEffectiveOrientation,
   type LynxModel,
   type LynxOrientation,
   type LynxRuntimeConfig,
+  type RewindStats,
 } from "../abi/types.js";
 import type { MainToWorkerMessage, WorkerToMainMessage } from "./protocol.js";
 
@@ -183,6 +185,109 @@ export function getLynxRuntimeConfig(core: CoreInstance): LynxRuntimeConfig | un
   return normalizeLynxRuntimeConfig(core.getLynxConfig?.());
 }
 
+/** Parses a canonical effective orientation token (`"normal" | "left-90" | "right-90"`). */
+export function parseLynxEffectiveOrientationValue(
+  value: unknown,
+): LynxEffectiveOrientation | null {
+  if (typeof value !== "string") return null;
+  const norm = value.trim().toLowerCase();
+  if (norm === "normal" || norm === "left-90" || norm === "right-90") {
+    return norm;
+  }
+  return null;
+}
+
+/**
+ * Extracts `effective_orientation` (Rust `video_options_json`) or `effectiveOrientation`
+ * (camelCase JSON) from an arbitrary options/response object, returning `null` if absent.
+ */
+export function parseLynxEffectiveOrientationFromObject(
+  obj: unknown,
+): LynxEffectiveOrientation | null {
+  if (!obj || typeof obj !== "object") return null;
+  const rec = obj as Record<string, unknown>;
+  return (
+    parseLynxEffectiveOrientationValue(rec.effective_orientation) ??
+    parseLynxEffectiveOrientationValue(rec.effectiveOrientation)
+  );
+}
+
+/**
+ * Parses `"effective_orientation"` / `"effectiveOrientation"` from `WasmulatorLynx.video_options_json()`,
+ * falling back cleanly to `null` when absent or malformed.
+ */
+export function parseLynxEffectiveOrientationFromVideoOptionsJson(
+  jsonText: string | null | undefined,
+): LynxEffectiveOrientation | null {
+  if (typeof jsonText !== "string" || jsonText.trim().length === 0) {
+    return null;
+  }
+  try {
+    return parseLynxEffectiveOrientationFromObject(JSON.parse(jsonText));
+  } catch {
+    return null;
+  }
+}
+
+export function getLynxEffectiveOrientation(core: CoreInstance): LynxEffectiveOrientation {
+  const reported = core.getLynxEffectiveOrientation?.();
+  if (reported === "normal" || reported === "left-90" || reported === "right-90") {
+    return reported;
+  }
+  const cfg = getLynxRuntimeConfig(core);
+  if (cfg && cfg.orientation !== "auto") {
+    return cfg.orientation;
+  }
+  return "normal";
+}
+
+/**
+ * Resolves the UI's active Lynx orientation across frame-dimension telemetry while preserving
+ * `"right-90"` vs `"left-90"` in `"auto"` mode (never clobbering a Right-90 cart back to
+ * `"left-90"` just because `height > width`).
+ */
+export function resolveLynxOrientationFromFrameDimensions(
+  width: number,
+  height: number,
+  configuredOrientation: LynxOrientation,
+  currentEffectiveOrientation: LynxEffectiveOrientation,
+  reportedEffectiveOrientation?: LynxEffectiveOrientation | null,
+): LynxEffectiveOrientation {
+  if (reportedEffectiveOrientation) {
+    return reportedEffectiveOrientation;
+  }
+  if (configuredOrientation !== "auto") {
+    return configuredOrientation;
+  }
+  if (height > width) {
+    return currentEffectiveOrientation === "right-90" ? "right-90" : "left-90";
+  }
+  return "normal";
+}
+
+/**
+ * Builds a `"lynx-orientation-updated"` worker message after mounting or ejecting
+ * `LYNX_MEDIA_SLOT.CART`, propagating the core's resolved `effectiveOrientation`
+ * (`"normal" | "left-90" | "right-90"`) to `app-shell.ts` in `"auto"` mode.
+ */
+export function buildLynxOrientationUpdateMessageAfterMediaChange(
+  core: CoreInstance,
+  slotId: number,
+  rewindStats?: RewindStats,
+): WorkerToMainMessage | null {
+  if (core.descriptor.slug !== "lynx" || slotId !== LYNX_MEDIA_SLOT.CART) {
+    return null;
+  }
+  const cfg = getLynxRuntimeConfig(core) ?? DEFAULT_LYNX_RUNTIME_CONFIG;
+  return {
+    type: "lynx-orientation-updated",
+    orientation: cfg.orientation,
+    autoRotateControls: cfg.autoRotateControls,
+    effectiveOrientation: getLynxEffectiveOrientation(core),
+    ...(rewindStats ? { rewindStats } : {}),
+  };
+}
+
 /**
  * Executes an Atari Lynx worker protocol control message against a live `CoreInstance`
  * (`WasmHybridCore` or `MockCore`) and returns the typed `WorkerToMainMessage` reply.
@@ -214,6 +319,7 @@ export function dispatchLynxControlMessage(
         response: {
           type: "lynx-config-updated",
           config: effective,
+          effectiveOrientation: getLynxEffectiveOrientation(core),
           displayName: core.descriptor.displayName,
           nativeFpsNum: core.descriptor.nativeFpsNum,
           nativeFpsDen: core.descriptor.nativeFpsDen,
@@ -251,6 +357,7 @@ export function dispatchLynxControlMessage(
           type: "lynx-orientation-updated",
           orientation: effective?.orientation ?? orientation,
           autoRotateControls: effective?.autoRotateControls ?? autoRotateControls,
+          effectiveOrientation: getLynxEffectiveOrientation(core),
         },
       };
     }

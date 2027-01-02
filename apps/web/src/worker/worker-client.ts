@@ -58,6 +58,7 @@ import {
   type GbaVideoOptions,
   type InterlaceField,
   type LynxBiosMode,
+  type LynxEffectiveOrientation,
   type LynxModel,
   type LynxOrientation,
   type LynxRuntimeConfig,
@@ -248,6 +249,7 @@ export interface WorkerReadyEvent {
   readonly atariConfig?: AtariRuntimeConfig;
   readonly atariActiveModel?: AtariActiveModel;
   readonly lynxConfig?: LynxRuntimeConfig;
+  readonly lynxEffectiveOrientation?: LynxEffectiveOrientation;
   readonly handlesNativeGbColorCorrection?: boolean;
   readonly handlesNativeSmsColorCorrection?: boolean;
   readonly cassetteStatus?: CassetteStatus;
@@ -564,6 +566,7 @@ export interface AtariRegionUpdatedEvent {
 
 export interface LynxConfigUpdatedEvent {
   readonly config: LynxRuntimeConfig;
+  readonly effectiveOrientation?: LynxEffectiveOrientation;
   readonly displayName: string;
   readonly nativeFpsNum: number;
   readonly nativeFpsDen: number;
@@ -750,6 +753,7 @@ export interface WorkerClientCallbacks {
   onLynxOrientationUpdated?(ev: {
     readonly orientation: LynxOrientation;
     readonly autoRotateControls: boolean;
+    readonly effectiveOrientation?: LynxEffectiveOrientation;
   }): void;
   onLynxVideoOptionsUpdated?(ev: {
     readonly lcdColorCorrection: boolean;
@@ -2141,6 +2145,7 @@ export class EmulatorWorkerClient {
           atariConfig: msg.atariConfig,
           atariActiveModel: msg.atariActiveModel,
           lynxConfig: msg.lynxConfig,
+          lynxEffectiveOrientation: msg.lynxEffectiveOrientation,
           handlesNativeGbColorCorrection: this.handlesNativeGbColorCorrection,
           handlesNativeSmsColorCorrection: this.handlesNativeSmsColorCorrection,
           cassetteStatus: msg.cassetteStatus,
@@ -3255,6 +3260,7 @@ export class EmulatorWorkerClient {
         this.syncRewindStats(msg.rewindStats);
         this.callbacks.onLynxConfigUpdated?.({
           config: msg.config,
+          effectiveOrientation: msg.effectiveOrientation,
           displayName: msg.displayName,
           nativeFpsNum: msg.nativeFpsNum,
           nativeFpsDen: msg.nativeFpsDen,
@@ -3278,6 +3284,7 @@ export class EmulatorWorkerClient {
         this.callbacks.onLynxOrientationUpdated?.({
           orientation: msg.orientation,
           autoRotateControls: msg.autoRotateControls,
+          effectiveOrientation: msg.effectiveOrientation,
         });
         break;
       }

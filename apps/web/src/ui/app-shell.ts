@@ -234,13 +234,19 @@ import {
   amigaCowOverlayKey,
   dosCowOverlayKey,
   fmtownsCowOverlayKey,
+  inspectLynxMediaHeader,
   OpfsStore,
   pc98CowOverlayKey,
   VirtualMemoryStickStore,
 } from "../storage/opfs-store.js";
 import { createTransportBundle } from "../transport/transport.js";
 import { hasAmigaTelemetryChanged } from "../worker/amiga-control.js";
-import { cycleLynxOrientation } from "../worker/lynx-control.js";
+import {
+  cycleLynxOrientation,
+  parseLynxEffectiveOrientationFromObject,
+  resolveLynxEffectiveOrientation,
+  resolveLynxOrientationFromFrameDimensions,
+} from "../worker/lynx-control.js";
 import {
   matchGdiTrackFiles,
   partitionDroppedMediaFiles,
@@ -368,6 +374,7 @@ import {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getDependentMediaSlotsOnPrimaryEject,
   getGlobalSystemSaveLockKey,
   getKeyboardCaptureReleaseHint,
   hasPrimaryMountedMedia,
@@ -417,6 +424,7 @@ import {
   psxMemoryCardFilename,
   resolveBatteryFlushFilename,
   resolveAmigaRuntimeConfig,
+  resolveAtariActiveModelFromMedia,
   resolveC64RuntimeConfig,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
@@ -621,6 +629,7 @@ export {
   gbaBatterySaveFilename,
   GBA_CONFIG_STORAGE_KEY,
   GBA_HLE_DEFAULT_BADGE,
+  getDependentMediaSlotsOnPrimaryEject,
   getGlobalSystemSaveLockKey,
   getKeyboardCaptureReleaseHint,
   hasPrimaryMountedMedia,
@@ -670,6 +679,7 @@ export {
   psxMemoryCardFilename,
   resolveBatteryFlushFilename,
   resolveAmigaRuntimeConfig,
+  resolveAtariActiveModelFromMedia,
   resolveC64RuntimeConfig,
   resolveCpsRuntimeConfig,
   resolveDcRuntimeConfig,
@@ -894,6 +904,7 @@ export class WasmulatorApp {
   private atariActiveModel: "atari2600" | "atari7800" = "atari2600";
   private lynxConfig: LynxRuntimeConfig = resolveLynxRuntimeConfig(null);
   private lynxActiveOrientation: "normal" | "left-90" | "right-90" = "normal";
+  private lynxCartHeaderOrientation: "normal" | "left-90" | "right-90" = "normal";
   private nextDemoUtilityReqId = 1000;
   private cassetteStatus: CassetteStatus | null = null;
   private opl4WavebankLoaded = false;
@@ -1396,6 +1407,9 @@ export class WasmulatorApp {
         }
         if (ev.lynxConfig && this.systemSlug !== "lynx") {
           this.lynxConfig = resolveLynxRuntimeConfig(ev.lynxConfig);
+        }
+        if (ev.lynxEffectiveOrientation) {
+          this.lynxActiveOrientation = ev.lynxEffectiveOrientation;
         }
         this.pacer.updateConfig({
           nativeFpsNum: ev.descriptor.nativeFpsNum,
@@ -3096,7 +3110,9 @@ export class WasmulatorApp {
       },
       onLynxConfigUpdated: (ev) => {
         this.lynxConfig = resolveLynxRuntimeConfig(ev.config);
-        if (this.lynxConfig.orientation !== "auto") {
+        if (ev.effectiveOrientation) {
+          this.lynxActiveOrientation = ev.effectiveOrientation;
+        } else if (this.lynxConfig.orientation !== "auto") {
           this.lynxActiveOrientation = this.lynxConfig.orientation;
         }
         this.descriptor = {
@@ -3147,7 +3163,9 @@ export class WasmulatorApp {
           orientation: ev.orientation,
           autoRotateControls: ev.autoRotateControls,
         };
-        if (ev.orientation !== "auto") {
+        if (ev.effectiveOrientation) {
+          this.lynxActiveOrientation = ev.effectiveOrientation;
+        } else if (ev.orientation !== "auto") {
           this.lynxActiveOrientation = ev.orientation;
         }
         this.displayPanelEl.update({
@@ -3480,16 +3498,30 @@ export class WasmulatorApp {
                 this.rebuildVirtualPad();
               }
             } else if (this.systemSlug === "lynx" && pkt.width > 0 && pkt.height > 0) {
-              const nextOri: "normal" | "left-90" | "right-90" =
-                pkt.height > pkt.width
-                  ? this.lynxConfig.orientation === "right-90"
-                    ? "right-90"
-                    : "left-90"
-                  : "normal";
+              const nextOri = resolveLynxOrientationFromFrameDimensions(
+                pkt.width,
+                pkt.height,
+                this.lynxConfig.orientation,
+                this.lynxActiveOrientation,
+              );
               if (nextOri !== this.lynxActiveOrientation) {
                 this.lynxActiveOrientation = nextOri;
                 this.rebuildVirtualPad();
               }
+            } else if (
+              this.systemSlug === "atari" &&
+              this.atariConfig.model === "auto" &&
+              pkt.width > 160 &&
+              this.atariActiveModel !== "atari7800"
+            ) {
+              this.atariActiveModel = "atari7800";
+              this.displayPanelEl.update({
+                systemSlug: this.systemSlug,
+                atariConfig: this.atariConfig,
+                atariActiveModel: this.atariActiveModel,
+              });
+              this.rebuildVirtualPad();
+              this.refreshInputPanel();
             }
             this.syncServerDisplayCalibration();
           }
@@ -6141,6 +6173,11 @@ export class WasmulatorApp {
       });
       if (this.lynxConfig.orientation !== "auto") {
         this.lynxActiveOrientation = this.lynxConfig.orientation;
+      } else if (this.serverConnected) {
+        this.lynxActiveOrientation = resolveLynxEffectiveOrientation(
+          "auto",
+          this.lynxCartHeaderOrientation,
+        );
       }
       void this.opfs.saveJson(LYNX_CONFIG_STORAGE_KEY, this.lynxConfig);
       this.workerClient?.setLynxOrientation(
@@ -6909,6 +6946,7 @@ export class WasmulatorApp {
     this.wsActiveVertical = false;
     this.atariActiveModel = "atari2600";
     this.lynxActiveOrientation = "normal";
+    this.lynxCartHeaderOrientation = "normal";
     this.cassetteStatus = null;
     this.currentFile = null;
     this.currentMediaName = null;
@@ -6923,65 +6961,14 @@ export class WasmulatorApp {
   }
 
   private clearDependentSlotsOnPrimaryEject(slotId: number): void {
-    if (this.systemSlug === "snes" && slotId === SNES_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SNES_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(SNES_MEDIA_SLOT.SRAM);
-    }
-    if (this.systemSlug === "nds" && slotId === NDS_MEDIA_SLOT.GAME_CARD) {
-      this.mountedSlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
-      this.dirtyFloppySlots.delete(NDS_MEDIA_SLOT.SAVE_BACKUP);
-    }
-    if (this.systemSlug === "psp" && slotId === PSP_MEDIA_SLOT.UMD_DISC) {
-      this.mountedSlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
-      this.dirtyFloppySlots.delete(PSP_MEDIA_SLOT.MEMORY_STICK);
-    }
-    if (this.systemSlug === "gba" && slotId === GBA_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(GBA_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(GBA_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "gb" && slotId === GB_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
-      this.dirtyFloppySlots.delete(GB_MEDIA_SLOT.SAVE_RAM);
-    }
-    if (this.systemSlug === "md" && slotId === MD_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(MD_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(MD_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "32x" && slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(SEGA32X_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "sms" && slotId === SMS_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(SMS_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(SMS_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "n64" && slotId === N64_MEDIA_SLOT.CARTRIDGE) {
-      this.mountedSlots.delete(N64_MEDIA_SLOT.SAVE);
-      this.dirtyFloppySlots.delete(N64_MEDIA_SLOT.SAVE);
-    }
-    if (this.systemSlug === "cps" && slotId === CPS_MEDIA_SLOT.ROMSET) {
-      this.mountedSlots.delete(CPS_MEDIA_SLOT.EEPROM);
-      this.dirtyFloppySlots.delete(CPS_MEDIA_SLOT.EEPROM);
-    }
-    if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(WS_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(WS_MEDIA_SLOT.SRAM);
-    }
-    if (this.systemSlug === "ngp" && slotId === NGP_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(NGP_MEDIA_SLOT.FLASH);
-      this.dirtyFloppySlots.delete(NGP_MEDIA_SLOT.FLASH);
-    }
-    if (this.systemSlug === "vb" && slotId === VB_MEDIA_SLOT.CART) {
-      this.mountedSlots.delete(VB_MEDIA_SLOT.SRAM);
-      this.dirtyFloppySlots.delete(VB_MEDIA_SLOT.SRAM);
-    }
-    if (
-      this.systemSlug === "pce" &&
-      !this.mountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
-      !this.mountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
-    ) {
-      this.mountedSlots.delete(PCE_MEDIA_SLOT.BRAM);
-      this.dirtyFloppySlots.delete(PCE_MEDIA_SLOT.BRAM);
+    const dependentSlots = getDependentMediaSlotsOnPrimaryEject(
+      this.systemSlug,
+      slotId,
+      this.mountedSlots,
+    );
+    for (const depSlotId of dependentSlots) {
+      this.mountedSlots.delete(depSlotId);
+      this.dirtyFloppySlots.delete(depSlotId);
     }
   }
 
@@ -7002,6 +6989,22 @@ export class WasmulatorApp {
       this.clearDependentSlotsOnPrimaryEject(slotId);
       if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
         this.wsActiveVertical = false;
+        this.rebuildVirtualPad();
+      } else if (this.systemSlug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+        this.atariActiveModel =
+          this.atariConfig.model === "atari7800" ? "atari7800" : "atari2600";
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+          atariActiveModel: this.atariActiveModel,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      } else if (this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+        this.lynxCartHeaderOrientation = "normal";
+        if (this.lynxConfig.orientation === "auto") {
+          this.lynxActiveOrientation = "normal";
+        }
         this.rebuildVirtualPad();
       }
       this.hasMountedMedia = hasPrimaryMountedMedia(this.systemSlug, this.mountedSlots);
@@ -7155,6 +7158,12 @@ export class WasmulatorApp {
     this.clearDependentSlotsOnPrimaryEject(slotId);
     if (this.systemSlug === "ws" && slotId === WS_MEDIA_SLOT.CART) {
       this.wsActiveVertical = false;
+      this.rebuildVirtualPad();
+    } else if (this.systemSlug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+      this.lynxCartHeaderOrientation = "normal";
+      if (this.lynxConfig.orientation === "auto") {
+        this.lynxActiveOrientation = "normal";
+      }
       this.rebuildVirtualPad();
     }
     if (
@@ -7467,6 +7476,7 @@ export class WasmulatorApp {
     this.wsActiveVertical = false;
     this.atariActiveModel = "atari2600";
     this.lynxActiveOrientation = "normal";
+    this.lynxCartHeaderOrientation = "normal";
     this.cassetteStatus = null;
     this.opl4WavebankLoaded = false;
     this.currentFile = null;
@@ -7745,6 +7755,40 @@ export class WasmulatorApp {
       });
       if (this.systemSlug === "ws" && targetSlot === WS_MEDIA_SLOT.CART) {
         this.wsActiveVertical = false;
+      } else if (this.systemSlug === "atari" && targetSlot === ATARI_MEDIA_SLOT.CARTRIDGE) {
+        let hdr: Uint8Array | undefined;
+        try {
+          hdr = new Uint8Array(await file.slice(0, Math.min(file.size, 256)).arrayBuffer());
+        } catch {
+          hdr = undefined;
+        }
+        this.atariActiveModel = resolveAtariActiveModelFromMedia(
+          this.atariConfig.model,
+          file.name,
+          hdr,
+        );
+        this.displayPanelEl.update({
+          systemSlug: this.systemSlug,
+          atariConfig: this.atariConfig,
+          atariActiveModel: this.atariActiveModel,
+        });
+        this.rebuildVirtualPad();
+        this.refreshInputPanel();
+      } else if (this.systemSlug === "lynx" && targetSlot === LYNX_MEDIA_SLOT.CART) {
+        let hdr: Uint8Array | undefined;
+        try {
+          hdr = new Uint8Array(await file.slice(0, Math.min(file.size, 128)).arrayBuffer());
+        } catch {
+          hdr = undefined;
+        }
+        this.lynxCartHeaderOrientation = hdr
+          ? inspectLynxMediaHeader(file.name, hdr).headerOrientation
+          : "normal";
+        this.lynxActiveOrientation = resolveLynxEffectiveOrientation(
+          this.lynxConfig.orientation,
+          this.lynxCartHeaderOrientation,
+        );
+        this.rebuildVirtualPad();
       }
       this.hasMountedMedia = hasPrimaryMountedMedia(this.systemSlug, this.mountedSlots);
       const primarySlot = this.mountedSlots.get(0) ?? Array.from(this.mountedSlots.values())[0];
@@ -9467,7 +9511,7 @@ export class WasmulatorApp {
         headerSample = undefined;
       }
     }
-    const detected = detectSystemFromMedia(file.name, headerSample);
+    const detected = detectSystemFromMedia(file.name, headerSample, file.size);
     if (
       detected &&
       detected !== this.systemSlug &&
@@ -10369,6 +10413,11 @@ export class WasmulatorApp {
       this.workerClient?.setLynxConfig(this.lynxConfig);
       if (this.lynxConfig.orientation !== "auto") {
         this.lynxActiveOrientation = this.lynxConfig.orientation;
+      } else if (this.serverConnected) {
+        this.lynxActiveOrientation = resolveLynxEffectiveOrientation(
+          "auto",
+          this.lynxCartHeaderOrientation,
+        );
       }
       this.rebuildVirtualPad();
     }
@@ -10846,12 +10895,12 @@ export class WasmulatorApp {
       ev.videoWidth > 0 &&
       ev.videoHeight > 0
     ) {
-      const nextOri: "normal" | "left-90" | "right-90" =
-        ev.videoHeight > ev.videoWidth
-          ? this.lynxConfig.orientation === "right-90"
-            ? "right-90"
-            : "left-90"
-          : "normal";
+      const nextOri = resolveLynxOrientationFromFrameDimensions(
+        ev.videoWidth,
+        ev.videoHeight,
+        this.lynxConfig.orientation,
+        this.lynxActiveOrientation,
+      );
       if (nextOri !== this.lynxActiveOrientation) {
         this.lynxActiveOrientation = nextOri;
         this.rebuildVirtualPad();
@@ -11274,12 +11323,39 @@ export class WasmulatorApp {
     if (!this.serverConnected || !this.serverCore) return;
     const patch = sanitizeLocalServerConfigPatch(rawPatch);
     if (Object.keys(patch).length === 0) return;
-    void this.serverCore.setConfig(patch).catch((err) => {
-      this.toast.show(
-        `Local Server config update failed: ${err instanceof Error ? err.message : String(err)}`,
-        "warn",
-      );
-    });
+    void this.serverCore.setConfig(patch)
+      .then((res) => {
+        if (this.systemSlug === "lynx") {
+          const effOri = parseLynxEffectiveOrientationFromObject(res);
+          if (effOri && effOri !== this.lynxActiveOrientation) {
+            this.lynxActiveOrientation = effOri;
+            this.rebuildVirtualPad();
+          }
+        } else if (this.systemSlug === "atari" && res && typeof res === "object") {
+          const rec = res as Record<string, unknown>;
+          const rawModel =
+            rec.atariActiveModel ?? rec.atari_active_model ?? rec.activeModel;
+          if (
+            (rawModel === "atari7800" || rawModel === "atari2600") &&
+            rawModel !== this.atariActiveModel
+          ) {
+            this.atariActiveModel = rawModel;
+            this.displayPanelEl.update({
+              systemSlug: this.systemSlug,
+              atariConfig: this.atariConfig,
+              atariActiveModel: this.atariActiveModel,
+            });
+            this.rebuildVirtualPad();
+            this.refreshInputPanel();
+          }
+        }
+      })
+      .catch((err) => {
+        this.toast.show(
+          `Local Server config update failed: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      });
   }
 
   private async refreshServerLibrary(): Promise<void> {
@@ -11300,6 +11376,27 @@ export class WasmulatorApp {
     }
   }
 
+  private syncPhase21ServerBootState(
+    desc: { readonly slug: SystemSlug; readonly displayName: string; readonly atariActiveModel?: "atari2600" | "atari7800"; readonly lynxEffectiveOrientation?: "normal" | "left-90" | "right-90" },
+    relPath: string,
+  ): void {
+    if (desc.slug === "atari") {
+      this.atariActiveModel = resolveAtariActiveModelFromMedia(
+        this.atariConfig.model,
+        relPath,
+        undefined,
+        desc.atariActiveModel ?? null,
+        desc.displayName,
+      );
+    } else if (desc.slug === "lynx") {
+      this.lynxCartHeaderOrientation = desc.lynxEffectiveOrientation ?? "normal";
+      this.lynxActiveOrientation = resolveLynxEffectiveOrientation(
+        this.lynxConfig.orientation,
+        this.lynxCartHeaderOrientation,
+      );
+    }
+  }
+
   private async bootServerLibraryFile(relPath: string, systemHint?: string): Promise<void> {
     if (!this.serverConnected || !this.serverCore) return;
     const detected =
@@ -11312,6 +11409,7 @@ export class WasmulatorApp {
       this.systemSlug = desc.slug;
       this.descriptor = desc;
       this.wsActiveVertical = false;
+      this.syncPhase21ServerBootState(desc, relPath);
       this.mountedSlots.clear();
       this.dirtyFloppySlots.clear();
       await this.loadCalibrationForSystem(desc.slug);

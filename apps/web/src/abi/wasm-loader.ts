@@ -20,6 +20,7 @@ import {
   resolveSega32xNativeFps,
 } from "../renderer/calibration.js";
 import {
+  inspectLynxMediaHeader,
   validateAmigaFirmwareBytes,
   validateAtariFirmwareBytes,
   validateC64FirmwareBytes,
@@ -42,6 +43,7 @@ import {
   validateWsFirmwareBytes,
   validateX68kFirmwareBytes,
 } from "../storage/opfs-store.js";
+import { parseLynxEffectiveOrientationFromVideoOptionsJson } from "../worker/lynx-control.js";
 import { INPUT_FRAME_BYTES } from "./input-frame.js";
 import {
   amigaProfileDisplayName,
@@ -212,6 +214,7 @@ import {
   type InputPortDescriptor,
   type KeyboardLayoutId,
   type LynxBiosMode,
+  type LynxEffectiveOrientation,
   type LynxModel,
   type LynxOrientation,
   type LynxRuntimeConfig,
@@ -1057,6 +1060,7 @@ export class WasmHybridCore implements CoreInstance {
   private colecoConfig: ColecoRuntimeConfig = { ...DEFAULT_COLECO_RUNTIME_CONFIG };
   private atariConfig: AtariRuntimeConfig = { ...DEFAULT_ATARI_RUNTIME_CONFIG };
   private lynxConfig: LynxRuntimeConfig = { ...DEFAULT_LYNX_RUNTIME_CONFIG };
+  private lynxCartHeaderOrientation: LynxEffectiveOrientation = "normal";
   private readonly loadedFirmwareKeys = new Set<string>();
   private readonly mountedWritableSlots = new Map<number, Uint8Array>();
   private readonly activeWritableSlotIds = new Set<number>();
@@ -1105,6 +1109,17 @@ export class WasmHybridCore implements CoreInstance {
     } else if (slug === "mcd") {
       this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_INTERNAL);
       this.activeWritableSlotIds.add(MCD_MEDIA_SLOT.BRAM_CART);
+    } else if (slug === "coleco") {
+      // Register ColecoVision EEPROM / Battery save slot at boot so first-time writes flush to OPFS.
+      this.activeWritableSlotIds.add(COLECO_MEDIA_SLOT.SAVE);
+    } else if (slug === "atari") {
+      // Register Atari 7800 HSC NVRAM (Slot 1) and 32 KiB SaveKey EEPROM (Slot 2) at boot so
+      // first-time SaveKey & HSC writes are polled by consumeDirtyMediaSlots() and persisted to OPFS.
+      this.activeWritableSlotIds.add(ATARI_MEDIA_SLOT.HSC_NVRAM);
+      this.activeWritableSlotIds.add(ATARI_MEDIA_SLOT.SAVEKEY_EEPROM);
+    } else if (slug === "lynx") {
+      // Register Atari Lynx 93Cxx Serial EEPROM save slot at boot so first-time writes flush to OPFS.
+      this.activeWritableSlotIds.add(LYNX_MEDIA_SLOT.EEPROM);
     }
     if (slug === "gba" && typeof bridge.video_options_json === "function") {
       try {
@@ -1274,6 +1289,53 @@ export class WasmHybridCore implements CoreInstance {
       } catch {
         // Keep default CPS video options
       }
+    } else if (slug === "lynx" && typeof bridge.video_options_json === "function") {
+      try {
+        const parsed = JSON.parse(bridge.video_options_json()) as {
+          model?: string;
+          orientation?: string;
+          auto_rotate_controls?: boolean;
+          autoRotateControls?: boolean;
+          lcd_color_correction?: boolean;
+          lcdColorCorrection?: boolean;
+          lcd_grid?: boolean;
+          lcdGrid?: boolean;
+          bios_mode?: string;
+          biosMode?: string;
+        };
+        const model: LynxModel = parsed.model === "lynx1" ? "lynx1" : DEFAULT_LYNX_RUNTIME_CONFIG.model;
+        const orientation: LynxOrientation =
+          parsed.orientation === "normal" ||
+          parsed.orientation === "left-90" ||
+          parsed.orientation === "right-90"
+            ? parsed.orientation
+            : DEFAULT_LYNX_RUNTIME_CONFIG.orientation;
+        const autoRotateControls =
+          typeof (parsed.auto_rotate_controls ?? parsed.autoRotateControls) === "boolean"
+            ? Boolean(parsed.auto_rotate_controls ?? parsed.autoRotateControls)
+            : DEFAULT_LYNX_RUNTIME_CONFIG.autoRotateControls;
+        const lcdColorCorrection =
+          typeof (parsed.lcd_color_correction ?? parsed.lcdColorCorrection) === "boolean"
+            ? Boolean(parsed.lcd_color_correction ?? parsed.lcdColorCorrection)
+            : DEFAULT_LYNX_RUNTIME_CONFIG.lcdColorCorrection;
+        const lcdGrid =
+          typeof (parsed.lcd_grid ?? parsed.lcdGrid) === "boolean"
+            ? Boolean(parsed.lcd_grid ?? parsed.lcdGrid)
+            : DEFAULT_LYNX_RUNTIME_CONFIG.lcdGrid;
+        const rawBios = parsed.bios_mode ?? parsed.biosMode;
+        const biosMode: LynxBiosMode =
+          rawBios === "hle" || rawBios === "bios" ? rawBios : DEFAULT_LYNX_RUNTIME_CONFIG.biosMode;
+        this.lynxConfig = {
+          model,
+          orientation,
+          autoRotateControls,
+          lcdColorCorrection,
+          lcdGrid,
+          biosMode,
+        };
+      } catch {
+        // Keep default Lynx video options
+      }
     }
     this.detectRamRegionSize();
     this.refreshLinearMemoryViews(true);
@@ -1349,6 +1411,20 @@ export class WasmHybridCore implements CoreInstance {
     if (isX68kHdd) {
       this.x68kHddName = name || "hdd0.hdf";
     }
+    if (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.CARTRIDGE) {
+      this.activeWritableSlotIds.add(COLECO_MEDIA_SLOT.SAVE);
+    } else if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+      this.activeWritableSlotIds.add(ATARI_MEDIA_SLOT.HSC_NVRAM);
+      this.activeWritableSlotIds.add(ATARI_MEDIA_SLOT.SAVEKEY_EEPROM);
+      const active = this.getAtariActiveModel();
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, this.atariConfig.region),
+      };
+    } else if (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+      this.activeWritableSlotIds.add(LYNX_MEDIA_SLOT.EEPROM);
+      this.lynxCartHeaderOrientation = inspectLynxMediaHeader(name, bytes).headerOrientation;
+    }
     if (isWritable) {
       this.activeWritableSlotIds.add(slotId);
       if (!isPc98Hdd && !isX68kHdd && !isDosHdd && !isFmTownsHdd && !isAmigaHdd) {
@@ -1363,9 +1439,24 @@ export class WasmHybridCore implements CoreInstance {
     this.bridge.eject_media(slotId);
     if (this.descriptor.slug === "x68k" && slotId === X68K_MEDIA_SLOT.HDD0) {
       this.x68kHddName = null;
+    } else if (this.descriptor.slug === "atari" && slotId === ATARI_MEDIA_SLOT.CARTRIDGE) {
+      const active = this.getAtariActiveModel();
+      this.descriptor = {
+        ...this.descriptor,
+        displayName: atariProfileDisplayName(active, this.atariConfig.region),
+      };
+    } else if (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.CART) {
+      this.lynxCartHeaderOrientation = "normal";
     }
     this.mountedWritableSlots.delete(slotId);
-    this.activeWritableSlotIds.delete(slotId);
+    const keepBuiltInSaveSlot =
+      (this.descriptor.slug === "coleco" && slotId === COLECO_MEDIA_SLOT.SAVE) ||
+      (this.descriptor.slug === "atari" &&
+        (slotId === ATARI_MEDIA_SLOT.HSC_NVRAM || slotId === ATARI_MEDIA_SLOT.SAVEKEY_EEPROM)) ||
+      (this.descriptor.slug === "lynx" && slotId === LYNX_MEDIA_SLOT.EEPROM);
+    if (!keepBuiltInSaveSlot) {
+      this.activeWritableSlotIds.delete(slotId);
+    }
     this.rewindBufferedFrames = 0;
     this.refreshLinearMemoryViews(true);
   }
@@ -4629,6 +4720,26 @@ export class WasmHybridCore implements CoreInstance {
 
   getLynxConfig(): LynxRuntimeConfig {
     return { ...this.lynxConfig };
+  }
+
+  getLynxEffectiveOrientation(): LynxEffectiveOrientation {
+    if (typeof this.bridge.video_options_json === "function") {
+      const fromJson = parseLynxEffectiveOrientationFromVideoOptionsJson(
+        this.bridge.video_options_json(),
+      );
+      if (fromJson) {
+        return fromJson;
+      }
+    }
+    if (this.lynxConfig.orientation !== "auto") {
+      return this.lynxConfig.orientation;
+    }
+    if (this.lynxCartHeaderOrientation !== "normal") {
+      return this.lynxCartHeaderOrientation;
+    }
+    const vw = this.bridge.video_width(0) >>> 0;
+    const vh = this.bridge.video_height(0) >>> 0;
+    return vh > vw ? "left-90" : "normal";
   }
 
   mountHostMedia(

@@ -6957,6 +6957,17 @@ export class MockCore implements CoreInstance {
     return { ...this.lynxConfig };
   }
 
+  getLynxEffectiveOrientation(): LynxEffectiveOrientation {
+    return resolveLynxEffectiveOrientation(
+      this.lynxConfig.orientation,
+      this.lynxCartHeaderOrientation,
+    );
+  }
+
+  getLynxEffectiveButtons(): number {
+    return this.lynxLastEffectiveButtons;
+  }
+
   setPc88Profile(profile: Pc88MachineProfile, mode: Pc88BootMode, scanlines200: boolean): void {
     const normProfile: Pc88MachineProfile = profile === "ma" ? "ma" : "mk2sr";
     const normMode: Pc88BootMode =
@@ -8698,18 +8709,29 @@ export class MockCore implements CoreInstance {
         this.lynxConfig.autoRotateControls,
       );
       this.lynxLastEffectiveButtons = effLynx;
-      if ((effLynx & LYNX_BUTTON_BITS.LEFT) !== 0) {
-        this.p1X = (this.p1X - speed + this.width) % this.width;
-      }
-      if ((effLynx & LYNX_BUTTON_BITS.RIGHT) !== 0) {
-        this.p1X = (this.p1X + speed) % this.width;
-      }
-      if ((effLynx & LYNX_BUTTON_BITS.UP) !== 0) {
-        this.p1Y = (this.p1Y - speed + this.height) % this.height;
-      }
-      if ((effLynx & LYNX_BUTTON_BITS.DOWN) !== 0) {
-        this.p1Y = (this.p1Y + speed) % this.height;
-      }
+      // Drive hardware 160x102 LCD deltas from rotated hardware bits `effLynx`, then project
+      // through Mikey's exact TATE framebuffer transform (`normal`: (dx, dy); `left-90`: (dy, -dx);
+      // `right-90`: (-dy, dx)) so visual dot motion matches real sys-lynx WASM 1:1.
+      let dxHw = 0;
+      let dyHw = 0;
+      if ((effLynx & LYNX_BUTTON_BITS.LEFT) !== 0) dxHw -= speed;
+      if ((effLynx & LYNX_BUTTON_BITS.RIGHT) !== 0) dxHw += speed;
+      if ((effLynx & LYNX_BUTTON_BITS.UP) !== 0) dyHw -= speed;
+      if ((effLynx & LYNX_BUTTON_BITS.DOWN) !== 0) dyHw += speed;
+      const dxScr =
+        effOrientation === "left-90"
+          ? dyHw
+          : effOrientation === "right-90"
+            ? -dyHw
+            : dxHw;
+      const dyScr =
+        effOrientation === "left-90"
+          ? -dxHw
+          : effOrientation === "right-90"
+            ? dxHw
+            : dyHw;
+      if (dxScr !== 0) this.p1X = (this.p1X + dxScr + this.width) % this.width;
+      if (dyScr !== 0) this.p1Y = (this.p1Y + dyScr + this.height) % this.height;
     }
 
     // Update relative Mouse cursor (MSX/SNES) or absolute Touch Screen stylus (touch-capable Display 1)

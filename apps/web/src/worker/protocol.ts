@@ -56,6 +56,7 @@ import type {
   GbaVideoOptions,
   InterlaceField,
   LynxBiosMode,
+  LynxEffectiveOrientation,
   LynxModel,
   LynxOrientation,
   LynxRuntimeConfig,
@@ -551,6 +552,7 @@ export type WorkerToMainMessage =
       atariConfig?: AtariRuntimeConfig;
       atariActiveModel?: AtariActiveModel;
       lynxConfig?: LynxRuntimeConfig;
+      lynxEffectiveOrientation?: LynxEffectiveOrientation;
       handlesNativeGbColorCorrection?: boolean;
       handlesNativeSmsColorCorrection?: boolean;
       cassetteStatus?: CassetteStatus;
@@ -1309,6 +1311,7 @@ export type WorkerToMainMessage =
   | {
       type: "lynx-config-updated";
       config: LynxRuntimeConfig;
+      effectiveOrientation?: LynxEffectiveOrientation;
       displayName: string;
       nativeFpsNum: number;
       nativeFpsDen: number;
@@ -1325,6 +1328,7 @@ export type WorkerToMainMessage =
       type: "lynx-orientation-updated";
       orientation: LynxOrientation;
       autoRotateControls: boolean;
+      effectiveOrientation?: LynxEffectiveOrientation;
       rewindStats?: RewindStats;
     }
   | {

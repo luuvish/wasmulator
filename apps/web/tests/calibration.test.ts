@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   computeDisplayViewport,
+  createCalibrationForSystem,
   createDefaultCalibration,
   generateNtscYiqPalette,
   parsePalFile,
@@ -51,4 +52,23 @@ test("Mathematical NTSC YIQ palette and user .pal parser behave cleanly", () => 
 
   // Invalid sizes rejected
   assert.throws(() => parsePalFile(new Uint8Array(100)));
+});
+
+test("P21HW-02: Atari 2600 (160x228/256) and 7800 160A/B (160x240) stay horizontal 4:3 while Lynx 102x160 stays 102:160", () => {
+  const atariCal = createCalibrationForSystem("atari");
+  const vp2600Ntsc = computeDisplayViewport(1280, 720, 160, 228, atariCal);
+  assert.equal(vp2600Ntsc.width, 960);
+  assert.equal(vp2600Ntsc.height, 720);
+
+  const vp7800Low = computeDisplayViewport(1280, 720, 160, 240, atariCal);
+  assert.equal(vp7800Low.width, 960);
+  assert.equal(vp7800Low.height, 720);
+
+  const vp2600Pal = computeDisplayViewport(1280, 720, 160, 256, atariCal);
+  assert.equal(vp2600Pal.width, 960);
+  assert.equal(vp2600Pal.height, 720);
+
+  const lynxCal = createCalibrationForSystem("lynx");
+  const vpLynxTate = computeDisplayViewport(1280, 720, 102, 160, lynxCal);
+  assert.ok(Math.abs(vpLynxTate.width / vpLynxTate.height - 102 / 160) < 0.01);
 });

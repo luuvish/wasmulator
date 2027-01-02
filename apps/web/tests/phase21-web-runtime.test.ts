@@ -1634,7 +1634,7 @@ test("Phase 21: MockCore('coleco', 'atari', 'lynx') full lifecycles (rendering, 
   assert.equal(lynxFrame0.width, LYNX_DISPLAY_HEIGHT); // 102
   assert.equal(lynxFrame0.height, LYNX_DISPLAY_WIDTH); // 160
 
-  // Verify TATE Left-90 D-Pad remap moves player right (+2 px/frame) when pressing UP
+  // Verify TATE Left-90 D-Pad remap rotates hardware input UP -> RIGHT while screen-space dot moves visually UP (-2 px Y), matching real sys-lynx WASM 1:1 (P21HW-09)
   const xBefore = lynx.readRam(0, 1)[0]!;
   const yBefore = lynx.readRam(1, 1)[0]!;
   const upInp = createEmptyInputFrame();
@@ -1643,8 +1643,17 @@ test("Phase 21: MockCore('coleco', 'atari', 'lynx') full lifecycles (rendering, 
   lynx.runFrame(upPacked);
   const xAfter = lynx.readRam(0, 1)[0]!;
   const yAfter = lynx.readRam(1, 1)[0]!;
-  assert.equal(xAfter, (xBefore + 2) & 0xff, "Left-90 TATE UP should map to RIGHT (+2 px X)");
-  assert.equal(yAfter, yBefore, "Left-90 TATE UP must not double-move Y");
+  assert.equal(
+    lynx.getLynxEffectiveButtons(),
+    LYNX_BUTTON_BITS.RIGHT,
+    "Left-90 TATE hardware D-Pad telemetry must rotate UP -> RIGHT",
+  );
+  assert.equal(xAfter, xBefore, "Left-90 TATE visual UP must not skew X");
+  assert.equal(
+    yAfter,
+    (yBefore - 2 + LYNX_DISPLAY_WIDTH) % LYNX_DISPLAY_WIDTH,
+    "Left-90 TATE visual UP should move dot visually UP (-2 px Y)",
+  );
 
   const lynxState = lynx.saveState();
   assert.equal(decodeWmlt(lynxState).systemId, SystemId.Lynx);

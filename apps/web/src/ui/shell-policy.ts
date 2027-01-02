@@ -103,6 +103,8 @@ import {
   X68K_RAM_MIN_MB,
   type AmigaCowStats,
   type AmigaRuntimeConfig,
+  type AtariActiveModel,
+  type AtariModel,
   type AtariRuntimeConfig,
   type C64RuntimeConfig,
   type ColecoRuntimeConfig,
@@ -262,6 +264,7 @@ import {
 import {
   ATARI_HSC_LOCK_KEY,
   FMTOWNS_CMOS_LOCK_KEY,
+  inspectAtariMediaHeader,
   MCD_BRAM_LOCK_KEY,
 } from "../storage/opfs-store.js";
 import {
@@ -3708,6 +3711,94 @@ export function resolveLocalServerDiscSwapSlot(
     case "saturn":
       return SATURN_MEDIA_SLOT.DISC;
   }
+}
+
+/**
+ * Returns dependent per-game save slots that should be cleared from UI slot metadata when the
+ * primary cartridge/disc slot (`slotId`) is ejected. Shared console NVRAM (such as Atari 7800
+ * `HSC_NVRAM`, Saturn internal BUP, or MCD internal BRAM) is intentionally preserved.
+ */
+export function getDependentMediaSlotsOnPrimaryEject(
+  slug: SystemSlug,
+  slotId: number,
+  remainingMountedSlots?: ReadonlySet<number> | ReadonlyMap<number, unknown>,
+): readonly number[] {
+  switch (slug) {
+    case "snes":
+      return slotId === SNES_MEDIA_SLOT.CARTRIDGE ? [SNES_MEDIA_SLOT.SRAM] : [];
+    case "nds":
+      return slotId === NDS_MEDIA_SLOT.GAME_CARD ? [NDS_MEDIA_SLOT.SAVE_BACKUP] : [];
+    case "psp":
+      return slotId === PSP_MEDIA_SLOT.UMD_DISC ? [PSP_MEDIA_SLOT.MEMORY_STICK] : [];
+    case "gba":
+      return slotId === GBA_MEDIA_SLOT.CARTRIDGE ? [GBA_MEDIA_SLOT.SAVE] : [];
+    case "gb":
+      return slotId === GB_MEDIA_SLOT.CARTRIDGE ? [GB_MEDIA_SLOT.SAVE_RAM] : [];
+    case "md":
+      return slotId === MD_MEDIA_SLOT.CARTRIDGE ? [MD_MEDIA_SLOT.SAVE] : [];
+    case "32x":
+      return slotId === SEGA32X_MEDIA_SLOT.CARTRIDGE ? [SEGA32X_MEDIA_SLOT.SAVE] : [];
+    case "sms":
+      return slotId === SMS_MEDIA_SLOT.CARTRIDGE ? [SMS_MEDIA_SLOT.SAVE] : [];
+    case "n64":
+      return slotId === N64_MEDIA_SLOT.CARTRIDGE ? [N64_MEDIA_SLOT.SAVE] : [];
+    case "cps":
+      return slotId === CPS_MEDIA_SLOT.ROMSET ? [CPS_MEDIA_SLOT.EEPROM] : [];
+    case "ws":
+      return slotId === WS_MEDIA_SLOT.CART ? [WS_MEDIA_SLOT.SRAM] : [];
+    case "ngp":
+      return slotId === NGP_MEDIA_SLOT.CART ? [NGP_MEDIA_SLOT.FLASH] : [];
+    case "vb":
+      return slotId === VB_MEDIA_SLOT.CART ? [VB_MEDIA_SLOT.SRAM] : [];
+    case "coleco":
+      return slotId === COLECO_MEDIA_SLOT.CARTRIDGE ? [COLECO_MEDIA_SLOT.SAVE] : [];
+    case "atari":
+      return slotId === ATARI_MEDIA_SLOT.CARTRIDGE ? [ATARI_MEDIA_SLOT.SAVEKEY_EEPROM] : [];
+    case "lynx":
+      return slotId === LYNX_MEDIA_SLOT.CART ? [LYNX_MEDIA_SLOT.EEPROM] : [];
+    case "pce": {
+      if (
+        remainingMountedSlots &&
+        !remainingMountedSlots.has(PCE_MEDIA_SLOT.HUCARD) &&
+        !remainingMountedSlots.has(PCE_MEDIA_SLOT.CDROM_DISC)
+      ) {
+        return [PCE_MEDIA_SLOT.BRAM];
+      }
+      return [];
+    }
+    default:
+      return [];
+  }
+}
+
+/**
+ * Resolves the active Atari console hardware model (`"atari2600"` vs `"atari7800"`) for UI
+ * layout and Local Server parity from explicit config, server report, cartridge header bytes,
+ * or filename/descriptor hints.
+ */
+export function resolveAtariActiveModelFromMedia(
+  configuredModel: AtariModel,
+  filename?: string,
+  headerBytes?: Uint8Array,
+  serverReportedModel?: AtariActiveModel | null,
+  displayName?: string,
+): AtariActiveModel {
+  if (configuredModel === "atari2600" || configuredModel === "atari7800") {
+    return configuredModel;
+  }
+  if (serverReportedModel === "atari2600" || serverReportedModel === "atari7800") {
+    return serverReportedModel;
+  }
+  if (filename && headerBytes && headerBytes.byteLength > 0) {
+    return inspectAtariMediaHeader(filename, headerBytes).detectedModel;
+  }
+  if (filename && filename.toLowerCase().endsWith(".a78")) {
+    return "atari7800";
+  }
+  if (displayName && displayName.includes("7800")) {
+    return "atari7800";
+  }
+  return "atari2600";
 }
 
 /**
