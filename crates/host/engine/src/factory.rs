@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 28-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 31-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -19,9 +19,17 @@ use wasmulator_32x::{
 use wasmulator_amiga::{
     AmigaAudioFilterMode, AmigaConfig, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
 };
+#[cfg(feature = "sys-atari")]
+use wasmulator_atari::{
+    AtariConfig, AtariController, AtariMachine, AtariModel, AtariPokeyMode, AtariRegion,
+};
 #[cfg(feature = "sys-c64")]
 use wasmulator_c64::{
     sid_model_from_slug, sid_model_slug, C64Config, C64Machine, C64Region, SidModel,
+};
+#[cfg(feature = "sys-coleco")]
+use wasmulator_coleco::{
+    ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoMachine, ColecoRegion,
 };
 #[cfg(feature = "sys-cps")]
 use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
@@ -35,6 +43,8 @@ use wasmulator_fmtowns::{FmTownsConfig, FmTownsMachine, FmTownsProfile, FmTownsS
 use wasmulator_gb::{GbConfig, GbHardwareProfile, GbMachine};
 #[cfg(feature = "sys-gba")]
 use wasmulator_gba::{GbaConfig, GbaMachine};
+#[cfg(feature = "sys-lynx")]
+use wasmulator_lynx::{LynxBiosMode, LynxConfig, LynxMachine, LynxModel, LynxOrientation};
 #[cfg(feature = "sys-mcd")]
 use wasmulator_mcd::{
     parse_mcd_pad_mode, McdConfig, McdDeinterlaceMode, McdMachine, McdRegion, McdVideoOptions,
@@ -2724,6 +2734,601 @@ pub fn amiga_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
     None
 }
 
+/// Runtime configuration patch applied to a live `SystemId::Coleco` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColecoRuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub sgm: Option<bool>,
+    pub sprite_limit: Option<bool>,
+    pub overscan_border: Option<bool>,
+    pub bios_mode: Option<String>,
+    pub controller: Option<String>,
+}
+
+impl ColecoRuntimeConfigUpdate {
+    /// Returns `true` when no ColecoVision runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.sgm.is_none()
+            && self.sprite_limit.is_none()
+            && self.overscan_border.is_none()
+            && self.bios_mode.is_none()
+            && self.controller.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Coleco` runtime configuration returned by
+/// [`apply_coleco_runtime_config`] and [`inspect_coleco_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColecoRuntimeConfigSnapshot {
+    pub region: String,
+    pub sgm: bool,
+    pub sprite_limit: bool,
+    pub overscan_border: bool,
+    pub bios_mode: String,
+    pub controller: String,
+    pub byo_bios_loaded: bool,
+    pub byo_bios_active: bool,
+    pub dimensions_changed: bool,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-coleco")]
+fn parse_coleco_region_strict(raw: &str) -> Result<ColecoRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ntsc" | "60hz" | "0" => Ok(ColecoRegion::Ntsc),
+        "pal" | "50hz" | "1" => Ok(ColecoRegion::Pal),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown ColecoVision region '{raw}' (expected 'ntsc' or 'pal')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-coleco")]
+fn parse_coleco_bios_mode_strict(raw: &str) -> Result<ColecoBiosMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "0" => Ok(ColecoBiosMode::Auto),
+        "hle" | "1" => Ok(ColecoBiosMode::Hle),
+        "bios" | "byo" | "os7" | "2" => Ok(ColecoBiosMode::Bios),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown ColecoVision BIOS mode '{raw}' (expected 'auto', 'hle', or 'bios')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-coleco")]
+fn parse_coleco_controller_strict(raw: &str) -> Result<ColecoControllerMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" | "0" => Ok(ColecoControllerMode::Standard),
+        "super-action" | "superaction" | "sa" | "1" => Ok(ColecoControllerMode::SuperAction),
+        "roller" | "spinner" | "trackball" | "2" => Ok(ColecoControllerMode::Roller),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown ColecoVision controller '{raw}' (expected 'standard', 'super-action', or 'roller')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-coleco")]
+fn snapshot_coleco_machine(
+    coleco: &ColecoMachine,
+    dimensions_changed: bool,
+    clear_rewind: bool,
+) -> ColecoRuntimeConfigSnapshot {
+    let cfg = coleco.config();
+    ColecoRuntimeConfigSnapshot {
+        region: String::from(cfg.region.slug()),
+        sgm: cfg.sgm,
+        sprite_limit: cfg.sprite_limit,
+        overscan_border: cfg.overscan_border,
+        bios_mode: String::from(cfg.bios_mode.slug()),
+        controller: String::from(cfg.controller.slug()),
+        byo_bios_loaded: coleco.bus().byo_bios.is_some(),
+        byo_bios_active: coleco.bus().byo_bios_active(),
+        dimensions_changed,
+        clear_rewind,
+    }
+}
+
+/// Inspects the active ColecoVision runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_coleco_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<ColecoRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-coleco")]
+    if let Some(coleco) = machine.as_any().downcast_ref::<ColecoMachine>() {
+        return Some(snapshot_coleco_machine(coleco, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`ColecoRuntimeConfigUpdate`] to a live [`ColecoMachine`].
+pub fn apply_coleco_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &ColecoRuntimeConfigUpdate,
+) -> Result<Option<ColecoRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-coleco")]
+    if let Some(coleco) = machine.as_any_mut().downcast_mut::<ColecoMachine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_coleco_region_strict(raw)?),
+        };
+        let parsed_bios = match update.bios_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_coleco_bios_mode_strict(raw)?),
+        };
+        let parsed_ctrl = match update.controller.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_coleco_controller_strict(raw)?),
+        };
+        let prev = coleco.config();
+        let prev_dims = prev.display_dimensions();
+        let next = ColecoConfig {
+            region: parsed_region.unwrap_or(prev.region),
+            sgm: update.sgm.unwrap_or(prev.sgm),
+            sprite_limit: update.sprite_limit.unwrap_or(prev.sprite_limit),
+            overscan_border: update.overscan_border.unwrap_or(prev.overscan_border),
+            bios_mode: parsed_bios.unwrap_or(prev.bios_mode),
+            controller: parsed_ctrl.unwrap_or(prev.controller),
+        };
+        let next_dims = next.display_dimensions();
+        let clear_rewind = coleco.set_config(next);
+        return Ok(Some(snapshot_coleco_machine(
+            coleco,
+            prev_dims != next_dims,
+            clear_rewind,
+        )));
+    }
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO ColecoVision BIOS (`coleco-bios`) on a live [`ColecoMachine`].
+pub fn clear_coleco_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-coleco")]
+    if let Some(coleco) = machine.as_any_mut().downcast_mut::<ColecoMachine>() {
+        coleco.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Exports media bytes (`0=CARTRIDGE`, `1=SAVE` EEPROM/SRAM) from a live [`ColecoMachine`].
+#[must_use]
+pub fn export_coleco_media_bytes(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-coleco")]
+    if let Some(coleco) = machine.as_any().downcast_ref::<ColecoMachine>() {
+        return Some(coleco.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether ColecoVision save slot `slot_id` (`1=SAVE`) has unsaved writes.
+#[must_use]
+pub fn coleco_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-coleco")]
+    if let Some(coleco) = machine.as_any().downcast_ref::<ColecoMachine>() {
+        return coleco.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Atari` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtariRuntimeConfigUpdate {
+    pub model: Option<String>,
+    pub region: Option<String>,
+    pub phosphor_blend: Option<bool>,
+    pub artifact_colors: Option<bool>,
+    pub controller: Option<String>,
+    pub pokey: Option<String>,
+    pub hsc_enabled: Option<bool>,
+}
+
+impl AtariRuntimeConfigUpdate {
+    /// Returns `true` when no Atari 2600/7800 runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.region.is_none()
+            && self.phosphor_blend.is_none()
+            && self.artifact_colors.is_none()
+            && self.controller.is_none()
+            && self.pokey.is_none()
+            && self.hsc_enabled.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Atari` runtime configuration returned by
+/// [`apply_atari_runtime_config`] and [`inspect_atari_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtariRuntimeConfigSnapshot {
+    pub model: String,
+    pub active_model: String,
+    pub region: String,
+    pub phosphor_blend: bool,
+    pub artifact_colors: bool,
+    pub controller: String,
+    pub pokey: String,
+    pub hsc_enabled: bool,
+    pub byo_bios_loaded: bool,
+    pub dimensions_changed: bool,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-atari")]
+fn parse_atari_model_strict(raw: &str) -> Result<AtariModel, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AtariModel::Auto),
+        "atari2600" | "atari-2600" | "2600" | "vcs" => Ok(AtariModel::Atari2600),
+        "atari7800" | "atari-7800" | "7800" | "prosystem" => Ok(AtariModel::Atari7800),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari model '{raw}' (expected 'auto', 'atari2600', or 'atari7800')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-atari")]
+fn parse_atari_region_strict(raw: &str) -> Result<AtariRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ntsc" | "60hz" => Ok(AtariRegion::Ntsc),
+        "pal" | "50hz" => Ok(AtariRegion::Pal),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari region '{raw}' (expected 'ntsc' or 'pal')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-atari")]
+fn parse_atari_controller_strict(raw: &str) -> Result<AtariController, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "joystick" | "cx40" => Ok(AtariController::Joystick),
+        "paddle" | "paddles" => Ok(AtariController::Paddle),
+        "proline" | "pro-line" | "7800" | "2button" => Ok(AtariController::ProLine),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari controller '{raw}' (expected 'joystick', 'paddle', or 'proline')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-atari")]
+fn parse_atari_pokey_strict(raw: &str) -> Result<AtariPokeyMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AtariPokeyMode::Auto),
+        "off" | "none" => Ok(AtariPokeyMode::Off),
+        "4000" | "$4000" => Ok(AtariPokeyMode::Addr4000),
+        "0450" | "450" | "$0450" => Ok(AtariPokeyMode::Addr0450),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari POKEY mode '{raw}' (expected 'auto', 'off', '4000', or '0450')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-atari")]
+fn snapshot_atari_machine(
+    atari: &AtariMachine,
+    dimensions_changed: bool,
+    clear_rewind: bool,
+) -> AtariRuntimeConfigSnapshot {
+    let cfg = atari.config();
+    AtariRuntimeConfigSnapshot {
+        model: String::from(cfg.model.slug()),
+        active_model: String::from(atari.active_hardware().slug()),
+        region: String::from(cfg.region.slug()),
+        phosphor_blend: cfg.phosphor_blend,
+        artifact_colors: cfg.artifact_colors,
+        controller: String::from(cfg.controller.slug()),
+        pokey: String::from(cfg.pokey.slug()),
+        hsc_enabled: cfg.hsc_enabled,
+        byo_bios_loaded: atari.bus().byo_bios.is_some(),
+        dimensions_changed,
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Atari 2600/7800 runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_atari_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<AtariRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-atari")]
+    if let Some(atari) = machine.as_any().downcast_ref::<AtariMachine>() {
+        return Some(snapshot_atari_machine(atari, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`AtariRuntimeConfigUpdate`] to a live [`AtariMachine`].
+pub fn apply_atari_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &AtariRuntimeConfigUpdate,
+) -> Result<Option<AtariRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-atari")]
+    if let Some(atari) = machine.as_any_mut().downcast_mut::<AtariMachine>() {
+        let parsed_model = match update.model.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_atari_model_strict(raw)?),
+        };
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_atari_region_strict(raw)?),
+        };
+        let parsed_ctrl = match update.controller.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_atari_controller_strict(raw)?),
+        };
+        let parsed_pokey = match update.pokey.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_atari_pokey_strict(raw)?),
+        };
+        let prev = atari.config();
+        let prev_hw = atari.active_hardware();
+        let next = AtariConfig {
+            model: parsed_model.unwrap_or(prev.model),
+            region: parsed_region.unwrap_or(prev.region),
+            phosphor_blend: update.phosphor_blend.unwrap_or(prev.phosphor_blend),
+            artifact_colors: update.artifact_colors.unwrap_or(prev.artifact_colors),
+            controller: parsed_ctrl.unwrap_or(prev.controller),
+            pokey: parsed_pokey.unwrap_or(prev.pokey),
+            hsc_enabled: update.hsc_enabled.unwrap_or(prev.hsc_enabled),
+        };
+        let clear_rewind = atari.set_config(next);
+        let dimensions_changed =
+            prev_hw != atari.active_hardware() || prev.region != next.region;
+        return Ok(Some(snapshot_atari_machine(
+            atari,
+            dimensions_changed,
+            clear_rewind,
+        )));
+    }
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO Atari 7800 BIOS (`a7800-bios`) on a live [`AtariMachine`].
+pub fn clear_atari_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-atari")]
+    if let Some(atari) = machine.as_any_mut().downcast_mut::<AtariMachine>() {
+        atari.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Exports writable Atari save bytes (`1=HSC_NVRAM`, `2=SAVEKEY_EEPROM`) from a live [`AtariMachine`].
+#[must_use]
+pub fn export_atari_media_bytes(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-atari")]
+    if let Some(atari) = machine.as_any().downcast_ref::<AtariMachine>() {
+        return Some(atari.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether Atari save slot `slot_id` (`1=HSC_NVRAM`, `2=SAVEKEY_EEPROM`) has unsaved writes.
+#[must_use]
+pub fn atari_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-atari")]
+    if let Some(atari) = machine.as_any().downcast_ref::<AtariMachine>() {
+        return atari.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Lynx` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LynxRuntimeConfigUpdate {
+    pub model: Option<String>,
+    pub orientation: Option<String>,
+    pub auto_rotate_controls: Option<bool>,
+    pub lcd_color_correction: Option<bool>,
+    pub lcd_grid: Option<bool>,
+    pub bios_mode: Option<String>,
+}
+
+impl LynxRuntimeConfigUpdate {
+    /// Returns `true` when no Atari Lynx runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.orientation.is_none()
+            && self.auto_rotate_controls.is_none()
+            && self.lcd_color_correction.is_none()
+            && self.lcd_grid.is_none()
+            && self.bios_mode.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Lynx` runtime configuration returned by
+/// [`apply_lynx_runtime_config`] and [`inspect_lynx_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LynxRuntimeConfigSnapshot {
+    pub model: String,
+    pub orientation: String,
+    pub effective_orientation: String,
+    pub is_vertical: bool,
+    pub auto_rotate_controls: bool,
+    pub lcd_color_correction: bool,
+    pub lcd_grid: bool,
+    pub bios_mode: String,
+    pub byo_bios_loaded: bool,
+    pub byo_bios_active: bool,
+    pub dimensions_changed: bool,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-lynx")]
+fn parse_lynx_model_strict(raw: &str) -> Result<LynxModel, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lynx1" | "lynx-1" | "lynx-i" | "mono" | "1" => Ok(LynxModel::Lynx1),
+        "lynx2" | "lynx-2" | "lynx-ii" | "stereo" | "2" => Ok(LynxModel::Lynx2),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari Lynx model '{raw}' (expected 'lynx1' or 'lynx2')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-lynx")]
+fn parse_lynx_orientation_strict(raw: &str) -> Result<LynxOrientation, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(LynxOrientation::Auto),
+        "normal" | "landscape" | "horizontal" | "none" | "0" => Ok(LynxOrientation::Normal),
+        "left-90" | "left90" | "left" | "ccw" | "270" => Ok(LynxOrientation::Left90),
+        "right-90" | "right90" | "right" | "cw" | "90" => Ok(LynxOrientation::Right90),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari Lynx orientation '{raw}' (expected 'auto', 'normal', 'left-90', or 'right-90')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-lynx")]
+fn parse_lynx_bios_mode_strict(raw: &str) -> Result<LynxBiosMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(LynxBiosMode::Auto),
+        "hle" | "clean-room" => Ok(LynxBiosMode::Hle),
+        "bios" | "rom" | "byo" => Ok(LynxBiosMode::Bios),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Atari Lynx BIOS mode '{raw}' (expected 'auto', 'hle', or 'bios')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-lynx")]
+fn snapshot_lynx_machine(
+    lynx: &LynxMachine,
+    dimensions_changed: bool,
+    clear_rewind: bool,
+) -> LynxRuntimeConfigSnapshot {
+    let cfg = lynx.config();
+    let eff = lynx.effective_orientation();
+    LynxRuntimeConfigSnapshot {
+        model: String::from(cfg.model.as_str()),
+        orientation: String::from(cfg.orientation.as_str()),
+        effective_orientation: String::from(eff.as_str()),
+        is_vertical: eff.is_vertical(),
+        auto_rotate_controls: cfg.auto_rotate_controls,
+        lcd_color_correction: cfg.lcd_color_correction,
+        lcd_grid: cfg.lcd_grid,
+        bios_mode: String::from(cfg.bios_mode.as_str()),
+        byo_bios_loaded: lynx.bus().byo_boot_rom.is_some(),
+        byo_bios_active: lynx.bus().byo_boot_active(),
+        dimensions_changed,
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Atari Lynx runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_lynx_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<LynxRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-lynx")]
+    if let Some(lynx) = machine.as_any().downcast_ref::<LynxMachine>() {
+        return Some(snapshot_lynx_machine(lynx, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`LynxRuntimeConfigUpdate`] to a live [`LynxMachine`].
+pub fn apply_lynx_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &LynxRuntimeConfigUpdate,
+) -> Result<Option<LynxRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-lynx")]
+    if let Some(lynx) = machine.as_any_mut().downcast_mut::<LynxMachine>() {
+        let parsed_model = match update.model.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_lynx_model_strict(raw)?),
+        };
+        let parsed_orientation = match update.orientation.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_lynx_orientation_strict(raw)?),
+        };
+        let parsed_bios = match update.bios_mode.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_lynx_bios_mode_strict(raw)?),
+        };
+        let prev = lynx.config();
+        let prev_eff = lynx.effective_orientation();
+        let next = LynxConfig {
+            model: parsed_model.unwrap_or(prev.model),
+            orientation: parsed_orientation.unwrap_or(prev.orientation),
+            auto_rotate_controls: update
+                .auto_rotate_controls
+                .unwrap_or(prev.auto_rotate_controls),
+            lcd_color_correction: update
+                .lcd_color_correction
+                .unwrap_or(prev.lcd_color_correction),
+            lcd_grid: update.lcd_grid.unwrap_or(prev.lcd_grid),
+            bios_mode: parsed_bios.unwrap_or(prev.bios_mode),
+        };
+        let clear_rewind = lynx.set_config(next);
+        let next_eff = lynx.effective_orientation();
+        let dimensions_changed = prev_eff.dimensions() != next_eff.dimensions();
+        return Ok(Some(snapshot_lynx_machine(
+            lynx,
+            dimensions_changed,
+            clear_rewind,
+        )));
+    }
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO Atari Lynx Boot ROM (`lynx-boot`) on a live [`LynxMachine`].
+pub fn clear_lynx_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-lynx")]
+    if let Some(lynx) = machine.as_any_mut().downcast_mut::<LynxMachine>() {
+        lynx.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Exports media bytes (`0=CART`, `1=EEPROM`) from a live [`LynxMachine`].
+#[must_use]
+pub fn export_lynx_media_bytes(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-lynx")]
+    if let Some(lynx) = machine.as_any().downcast_ref::<LynxMachine>() {
+        return Some(lynx.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether Atari Lynx EEPROM slot `slot_id` (`1=EEPROM`) has unsaved writes.
+#[must_use]
+pub fn lynx_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-lynx")]
+    if let Some(lynx) = machine.as_any().downcast_ref::<LynxMachine>() {
+        return lynx.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
 /// Stages a companion `.cue` track file (`name`, `bytes`) on a live DOS, FM Towns, or Mega-CD machine.
 pub fn stage_cue_track(machine: &mut dyn NativeMachine, name: &str, bytes: Vec<u8>) -> bool {
     #[cfg(feature = "sys-dos")]
@@ -2888,7 +3493,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(28);
+    let mut out = Vec::with_capacity(31);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -2945,6 +3550,12 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::C64);
     #[cfg(feature = "sys-amiga")]
     out.push(SystemId::Amiga);
+    #[cfg(feature = "sys-coleco")]
+    out.push(SystemId::Coleco);
+    #[cfg(feature = "sys-atari")]
+    out.push(SystemId::Atari);
+    #[cfg(feature = "sys-lynx")]
+    out.push(SystemId::Lynx);
     out
 }
 
@@ -2990,6 +3601,10 @@ pub struct LoadSystemParams {
         alias = "c64_region",
         alias = "amigaRegion",
         alias = "amiga_region",
+        alias = "colecoRegion",
+        alias = "coleco_region",
+        alias = "atariRegion",
+        alias = "atari_region",
         default
     )]
     pub region: Option<String>,
@@ -3310,6 +3925,66 @@ pub struct LoadSystemParams {
     pub amiga_floppy_turbo: Option<bool>,
     #[serde(rename = "amigaCd32Pad", alias = "amiga_cd32_pad", default)]
     pub amiga_cd32_pad: Option<bool>,
+    #[serde(rename = "colecoSgm", alias = "coleco_sgm", default)]
+    pub coleco_sgm: Option<bool>,
+    #[serde(rename = "colecoSpriteLimit", alias = "coleco_sprite_limit", default)]
+    pub coleco_sprite_limit: Option<bool>,
+    #[serde(
+        rename = "colecoOverscanBorder",
+        alias = "coleco_overscan_border",
+        default
+    )]
+    pub coleco_overscan_border: Option<bool>,
+    #[serde(rename = "colecoBiosMode", alias = "coleco_bios_mode", default)]
+    pub coleco_bios_mode: Option<String>,
+    #[serde(rename = "colecoController", alias = "coleco_controller", default)]
+    pub coleco_controller: Option<String>,
+    #[serde(rename = "atariModel", alias = "atari_model", default)]
+    pub atari_model: Option<String>,
+    #[serde(
+        rename = "atariPhosphorBlend",
+        alias = "atari_phosphor_blend",
+        default
+    )]
+    pub atari_phosphor_blend: Option<bool>,
+    #[serde(
+        rename = "atariArtifactColors",
+        alias = "atari_artifact_colors",
+        default
+    )]
+    pub atari_artifact_colors: Option<bool>,
+    #[serde(rename = "atariController", alias = "atari_controller", default)]
+    pub atari_controller: Option<String>,
+    #[serde(rename = "atariPokey", alias = "atari_pokey", default)]
+    pub atari_pokey: Option<String>,
+    #[serde(
+        rename = "atariHsc",
+        alias = "atari_hsc",
+        alias = "atariHscEnabled",
+        alias = "atari_hsc_enabled",
+        default
+    )]
+    pub atari_hsc: Option<bool>,
+    #[serde(rename = "lynxModel", alias = "lynx_model", default)]
+    pub lynx_model: Option<String>,
+    #[serde(rename = "lynxOrientation", alias = "lynx_orientation", default)]
+    pub lynx_orientation: Option<String>,
+    #[serde(
+        rename = "lynxAutoRotateControls",
+        alias = "lynx_auto_rotate_controls",
+        default
+    )]
+    pub lynx_auto_rotate_controls: Option<bool>,
+    #[serde(
+        rename = "lynxLcdColorCorrection",
+        alias = "lynx_lcd_color_correction",
+        default
+    )]
+    pub lynx_lcd_color_correction: Option<bool>,
+    #[serde(rename = "lynxLcdGrid", alias = "lynx_lcd_grid", default)]
+    pub lynx_lcd_grid: Option<bool>,
+    #[serde(rename = "lynxBiosMode", alias = "lynx_bios_mode", default)]
+    pub lynx_bios_mode: Option<String>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -4151,6 +4826,106 @@ pub fn create_native_machine_with_jit(
                 "sys-amiga feature disabled",
             )))
         }
+        SystemId::Coleco => {
+            #[cfg(feature = "sys-coleco")]
+            {
+                let cfg = ColecoConfig {
+                    region: params
+                        .region
+                        .as_deref()
+                        .map(ColecoRegion::from_slug)
+                        .unwrap_or(ColecoRegion::Ntsc),
+                    sgm: params.coleco_sgm.unwrap_or(false),
+                    sprite_limit: params.coleco_sprite_limit.unwrap_or(true),
+                    overscan_border: params.coleco_overscan_border.unwrap_or(false),
+                    bios_mode: params
+                        .coleco_bios_mode
+                        .as_deref()
+                        .map(ColecoBiosMode::from_slug)
+                        .unwrap_or(ColecoBiosMode::Auto),
+                    controller: params
+                        .coleco_controller
+                        .as_deref()
+                        .map(ColecoControllerMode::from_slug)
+                        .unwrap_or(ColecoControllerMode::Standard),
+                };
+                Ok(Box::new(ColecoMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-coleco"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-coleco feature disabled",
+            )))
+        }
+        SystemId::Atari => {
+            #[cfg(feature = "sys-atari")]
+            {
+                let cfg = AtariConfig {
+                    model: params
+                        .atari_model
+                        .as_deref()
+                        .or(params.profile.as_deref())
+                        .map(AtariModel::from_slug)
+                        .unwrap_or(AtariModel::Auto),
+                    region: params
+                        .region
+                        .as_deref()
+                        .map(AtariRegion::from_slug)
+                        .unwrap_or(AtariRegion::Ntsc),
+                    phosphor_blend: params.atari_phosphor_blend.unwrap_or(false),
+                    artifact_colors: params.atari_artifact_colors.unwrap_or(false),
+                    controller: params
+                        .atari_controller
+                        .as_deref()
+                        .map(AtariController::from_slug)
+                        .unwrap_or(AtariController::Joystick),
+                    pokey: params
+                        .atari_pokey
+                        .as_deref()
+                        .map(AtariPokeyMode::from_slug)
+                        .unwrap_or(AtariPokeyMode::Auto),
+                    hsc_enabled: params.atari_hsc.unwrap_or(true),
+                };
+                Ok(Box::new(AtariMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-atari"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-atari feature disabled",
+            )))
+        }
+        SystemId::Lynx => {
+            #[cfg(feature = "sys-lynx")]
+            {
+                let cfg = LynxConfig {
+                    model: params
+                        .lynx_model
+                        .as_deref()
+                        .or(params.profile.as_deref())
+                        .map(LynxModel::from_slug)
+                        .unwrap_or(LynxModel::Lynx2),
+                    orientation: params
+                        .lynx_orientation
+                        .as_deref()
+                        .map(LynxOrientation::from_slug)
+                        .unwrap_or(LynxOrientation::Auto),
+                    auto_rotate_controls: params.lynx_auto_rotate_controls.unwrap_or(true),
+                    lcd_color_correction: params
+                        .lynx_lcd_color_correction
+                        .or(params.lcd_color_correction)
+                        .unwrap_or(true),
+                    lcd_grid: params.lynx_lcd_grid.unwrap_or(false),
+                    bios_mode: params
+                        .lynx_bios_mode
+                        .as_deref()
+                        .map(LynxBiosMode::from_slug)
+                        .unwrap_or(LynxBiosMode::Auto),
+                };
+                Ok(Box::new(LynxMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-lynx"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-lynx feature disabled",
+            )))
+        }
     }
 }
 
@@ -4570,7 +5345,8 @@ pub fn mount_synthetic_smoke(
         }
         // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, `CpsMachine`, `WsMachine`,
         // `NgpMachine`, `VbMachine`, `DosMachine`, `FmTownsMachine`, `McdMachine`, `C64Machine`,
-        // and `AmigaMachine` preload their clean-room built-in smoke/HLE workloads.
+        // `AmigaMachine`, `ColecoMachine`, `AtariMachine`, and `LynxMachine` preload their
+        // clean-room built-in smoke/HLE workloads.
         SystemId::Dc
         | SystemId::Saturn
         | SystemId::Sega32x
@@ -4583,7 +5359,10 @@ pub fn mount_synthetic_smoke(
         | SystemId::FmTowns
         | SystemId::Mcd
         | SystemId::C64
-        | SystemId::Amiga => {}
+        | SystemId::Amiga
+        | SystemId::Coleco
+        | SystemId::Atari
+        | SystemId::Lynx => {}
         _ => {}
     }
     Ok(())
@@ -4697,12 +5476,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_28_systems() {
+    fn native_factory_instantiates_all_31_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            28,
-            "all-systems default feature must compile all 28 systems"
+            31,
+            "all-systems default feature must compile all 31 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -6563,5 +7342,291 @@ mod tests {
             .mount_firmware(firmware_ids::KICKSTART, fake_ks)
             .unwrap();
         assert!(clear_amiga_firmware(machine.as_mut(), firmware_ids::KICKSTART).unwrap());
+    }
+
+    #[cfg(feature = "sys-coleco")]
+    #[test]
+    fn coleco_factory_runs_smoke_config_save_firmware_and_inspector() {
+        use wasmulator_coleco::{build_hle_os7_rom, firmware_ids, media_slots, ColecoRegion};
+
+        let params = LoadSystemParams {
+            system: String::from("coleco"),
+            region: Some(String::from("ntsc")),
+            coleco_sgm: Some(false),
+            coleco_sprite_limit: Some(true),
+            coleco_overscan_border: Some(false),
+            coleco_bios_mode: Some(String::from("hle")),
+            coleco_controller: Some(String::from("standard")),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Coleco, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Coleco);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Coleco).unwrap();
+
+        let snap0 = inspect_coleco_runtime_config(machine.as_ref()).expect("Coleco config");
+        assert_eq!(snap0.region, "ntsc");
+        assert!(!snap0.sgm);
+        assert!(snap0.sprite_limit);
+        assert!(!snap0.overscan_border);
+        assert_eq!(snap0.bios_mode, "hle");
+        assert_eq!(snap0.controller, "standard");
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        let meta = fb.meta(0).expect("Coleco display 0");
+        assert!(meta.presented);
+        assert_eq!((meta.width, meta.height), (256, 192));
+
+        let insp = machine_inspector(machine.as_mut()).expect("Coleco DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "PC"));
+
+        let snap1 = apply_coleco_runtime_config(
+            machine.as_mut(),
+            &ColecoRuntimeConfigUpdate {
+                region: Some(String::from("pal")),
+                sgm: Some(true),
+                sprite_limit: Some(false),
+                overscan_border: Some(true),
+                bios_mode: Some(String::from("auto")),
+                controller: Some(String::from("super-action")),
+            },
+        )
+        .unwrap()
+        .expect("Coleco updated");
+        assert_eq!(snap1.region, "pal");
+        assert!(snap1.sgm);
+        assert!(!snap1.sprite_limit);
+        assert!(snap1.overscan_border);
+        assert_eq!(snap1.bios_mode, "auto");
+        assert_eq!(snap1.controller, "super-action");
+        assert!(snap1.dimensions_changed);
+        assert!(snap1.clear_rewind);
+
+        // Strict invalid config rejection
+        assert!(apply_coleco_runtime_config(
+            machine.as_mut(),
+            &ColecoRuntimeConfigUpdate {
+                controller: Some(String::from("bogus")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount & clear optional BYO BIOS + export save slot
+        let byo = build_hle_os7_rom(ColecoRegion::Pal).to_vec();
+        machine
+            .mount_firmware(firmware_ids::COLECO_BIOS, byo)
+            .unwrap();
+        assert!(inspect_coleco_runtime_config(machine.as_ref())
+            .unwrap()
+            .byo_bios_loaded);
+        assert!(clear_coleco_firmware(machine.as_mut(), firmware_ids::COLECO_BIOS).unwrap());
+        assert!(!inspect_coleco_runtime_config(machine.as_ref())
+            .unwrap()
+            .byo_bios_loaded);
+        assert!(export_coleco_media_bytes(machine.as_ref(), media_slots::CARTRIDGE)
+            .is_some_and(|b| !b.is_empty()));
+        let _ = coleco_media_slot_dirty(machine.as_ref(), media_slots::SAVE);
+    }
+
+    #[cfg(feature = "sys-atari")]
+    #[test]
+    fn atari_factory_runs_smoke_config_2600_7800_save_firmware_and_inspector() {
+        use wasmulator_atari::{firmware_ids, firmware_sizes, media_slots};
+
+        let params = LoadSystemParams {
+            system: String::from("atari"),
+            atari_model: Some(String::from("atari2600")),
+            region: Some(String::from("ntsc")),
+            atari_phosphor_blend: Some(false),
+            atari_artifact_colors: Some(false),
+            atari_controller: Some(String::from("joystick")),
+            atari_pokey: Some(String::from("off")),
+            atari_hsc: Some(false),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Atari, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Atari);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Atari).unwrap();
+
+        let snap0 = inspect_atari_runtime_config(machine.as_ref()).expect("Atari config");
+        assert_eq!(snap0.model, "atari2600");
+        assert_eq!(snap0.active_model, "atari2600");
+        assert_eq!(snap0.region, "ntsc");
+        assert_eq!(snap0.controller, "joystick");
+        assert_eq!(snap0.pokey, "off");
+        assert!(!snap0.hsc_enabled);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        assert!(fb.meta(0).expect("Atari display 0").presented);
+
+        let insp = machine_inspector(machine.as_mut()).expect("Atari DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "PC"));
+
+        let snap1 = apply_atari_runtime_config(
+            machine.as_mut(),
+            &AtariRuntimeConfigUpdate {
+                model: Some(String::from("atari7800")),
+                region: Some(String::from("pal")),
+                phosphor_blend: Some(true),
+                artifact_colors: Some(true),
+                controller: Some(String::from("proline")),
+                pokey: Some(String::from("0450")),
+                hsc_enabled: Some(true),
+            },
+        )
+        .unwrap()
+        .expect("Atari updated");
+        assert_eq!(snap1.model, "atari7800");
+        assert_eq!(snap1.active_model, "atari7800");
+        assert_eq!(snap1.region, "pal");
+        assert!(snap1.phosphor_blend);
+        assert!(snap1.artifact_colors);
+        assert_eq!(snap1.controller, "proline");
+        assert_eq!(snap1.pokey, "0450");
+        assert!(snap1.hsc_enabled);
+        assert!(snap1.dimensions_changed);
+        assert!(snap1.clear_rewind);
+
+        assert!(apply_atari_runtime_config(
+            machine.as_mut(),
+            &AtariRuntimeConfigUpdate {
+                pokey: Some(String::from("9999")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount & clear optional BYO Atari 7800 BIOS + HSC/SaveKey export
+        let fake_bios = vec![0xEAu8; firmware_sizes::A7800_NTSC_BIOS];
+        machine
+            .mount_firmware(firmware_ids::A7800_BIOS, fake_bios)
+            .unwrap();
+        assert!(inspect_atari_runtime_config(machine.as_ref())
+            .unwrap()
+            .byo_bios_loaded);
+        assert!(clear_atari_firmware(machine.as_mut(), firmware_ids::A7800_BIOS).unwrap());
+        assert_eq!(
+            export_atari_media_bytes(machine.as_ref(), media_slots::HSC_NVRAM)
+                .unwrap()
+                .len(),
+            4096
+        );
+        assert_eq!(
+            export_atari_media_bytes(machine.as_ref(), media_slots::SAVEKEY_EEPROM)
+                .unwrap()
+                .len(),
+            32768
+        );
+        assert!(!atari_media_slot_dirty(
+            machine.as_ref(),
+            media_slots::HSC_NVRAM
+        ));
+    }
+
+    #[cfg(feature = "sys-lynx")]
+    #[test]
+    fn lynx_factory_runs_smoke_config_tate_eeprom_firmware_and_inspector() {
+        use wasmulator_lynx::{build_clean_room_hle_boot_rom, firmware_ids, media_slots};
+
+        let params = LoadSystemParams {
+            system: String::from("lynx"),
+            lynx_model: Some(String::from("lynx2")),
+            lynx_orientation: Some(String::from("normal")),
+            lynx_auto_rotate_controls: Some(true),
+            lynx_lcd_color_correction: Some(true),
+            lynx_lcd_grid: Some(false),
+            lynx_bios_mode: Some(String::from("hle")),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Lynx, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Lynx);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Lynx).unwrap();
+
+        let snap0 = inspect_lynx_runtime_config(machine.as_ref()).expect("Lynx config");
+        assert_eq!(snap0.model, "lynx2");
+        assert_eq!(snap0.orientation, "normal");
+        assert_eq!(snap0.effective_orientation, "normal");
+        assert!(!snap0.is_vertical);
+        assert!(snap0.auto_rotate_controls);
+        assert!(snap0.lcd_color_correction);
+        assert!(!snap0.lcd_grid);
+        assert_eq!(snap0.bios_mode, "hle");
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        let meta = fb.meta(0).expect("Lynx display 0");
+        assert!(meta.presented);
+        assert_eq!((meta.width, meta.height), (160, 102));
+
+        let insp = machine_inspector(machine.as_mut()).expect("Lynx DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "PC"));
+
+        // Live TATE rotation (left-90) updates dimensions WITHOUT clearing rewind!
+        let snap_tate = apply_lynx_runtime_config(
+            machine.as_mut(),
+            &LynxRuntimeConfigUpdate {
+                orientation: Some(String::from("left-90")),
+                lcd_grid: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("Lynx TATE updated");
+        assert_eq!(snap_tate.effective_orientation, "left-90");
+        assert!(snap_tate.is_vertical);
+        assert!(snap_tate.lcd_grid);
+        assert!(snap_tate.dimensions_changed);
+        assert!(!snap_tate.clear_rewind);
+
+        fb.begin_frame();
+        let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+        assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        let meta_tate = fb.meta(0).expect("Lynx TATE display 0");
+        assert_eq!((meta_tate.width, meta_tate.height), (102, 160));
+
+        assert!(apply_lynx_runtime_config(
+            machine.as_mut(),
+            &LynxRuntimeConfigUpdate {
+                orientation: Some(String::from("upside-down")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Mount & clear optional BYO Boot ROM + EEPROM export
+        let byo = build_clean_room_hle_boot_rom().to_vec();
+        machine
+            .mount_firmware(firmware_ids::LYNX_BOOT, byo)
+            .unwrap();
+        assert!(inspect_lynx_runtime_config(machine.as_ref())
+            .unwrap()
+            .byo_bios_loaded);
+        assert!(clear_lynx_firmware(machine.as_mut(), firmware_ids::LYNX_BOOT).unwrap());
+        assert!(export_lynx_media_bytes(machine.as_ref(), media_slots::CART)
+            .is_some_and(|b| !b.is_empty()));
+        let _ = lynx_media_slot_dirty(machine.as_ref(), media_slots::EEPROM);
     }
 }

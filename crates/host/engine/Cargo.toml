@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Shared OS native execution engine (28-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
+description = "Shared OS native execution engine (31-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
 
 [features]
 default = ["all-systems"]
@@ -47,6 +47,9 @@ sys-fmtowns = ["dep:wasmulator-fmtowns", "dep:wasmulator-cdrom-drive"]
 sys-mcd = ["dep:wasmulator-mcd", "dep:wasmulator-cdrom-drive"]
 sys-c64 = ["dep:wasmulator-c64"]
 sys-amiga = ["dep:wasmulator-amiga"]
+sys-coleco = ["dep:wasmulator-coleco"]
+sys-atari = ["dep:wasmulator-atari"]
+sys-lynx = ["dep:wasmulator-lynx"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -76,6 +79,9 @@ all-systems = [
     "sys-mcd",
     "sys-c64",
     "sys-amiga",
+    "sys-coleco",
+    "sys-atari",
+    "sys-lynx",
 ]
 
 [dependencies]
@@ -111,4 +117,7 @@ wasmulator-fmtowns = { workspace = true, default-features = false, optional = tr
 wasmulator-mcd = { workspace = true, default-features = false, optional = true }
 wasmulator-c64 = { workspace = true, default-features = false, optional = true }
 wasmulator-amiga = { workspace = true, default-features = false, optional = true }
+wasmulator-coleco = { workspace = true, default-features = false, optional = true }
+wasmulator-atari = { workspace = true, default-features = false, optional = true }
+wasmulator-lynx = { workspace = true, default-features = false, optional = true }
 serde = { workspace = true, features = ["std"] }

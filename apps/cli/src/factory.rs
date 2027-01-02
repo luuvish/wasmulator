@@ -14,8 +14,22 @@ use wasmulator_amiga::{
     AmigaAudioFilterMode, AmigaConfig, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
     AmigaSmokeScenario,
 };
+#[cfg(feature = "sys-atari")]
+use wasmulator_atari::{
+    AtariConfig, AtariController, AtariMachine, AtariModel, AtariPokeyMode, AtariRegion,
+    AtariSmokeScenario,
+};
 #[cfg(feature = "sys-c64")]
 use wasmulator_c64::{C64Config, C64Machine, C64Region, C64SmokeScenario, SidModel};
+#[cfg(feature = "sys-coleco")]
+use wasmulator_coleco::{
+    ColecoBiosMode, ColecoConfig, ColecoControllerMode, ColecoMachine, ColecoRegion,
+    ColecoSmokeScenario,
+};
+#[cfg(feature = "sys-lynx")]
+use wasmulator_lynx::{
+    LynxBiosMode, LynxConfig, LynxMachine, LynxModel, LynxOrientation, LynxSmokeScenario,
+};
 #[cfg(any(
     feature = "sys-psx",
     feature = "sys-pce",
@@ -455,6 +469,40 @@ pub(crate) mod amiga_firmware_ids {
     pub const KICKSTART: &str = "amiga-kickstart";
 }
 
+#[allow(dead_code)]
+pub(crate) mod coleco_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const SAVE: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod coleco_firmware_ids {
+    pub const COLECO_BIOS: &str = "coleco-bios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod atari_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const HSC_NVRAM: u8 = 1;
+    pub const SAVEKEY_EEPROM: u8 = 2;
+}
+
+#[allow(dead_code)]
+pub(crate) mod atari_firmware_ids {
+    pub const A7800_BIOS: &str = "a7800-bios";
+}
+
+#[allow(dead_code)]
+pub(crate) mod lynx_media_slots {
+    pub const CART: u8 = 0;
+    pub const EEPROM: u8 = 1;
+}
+
+#[allow(dead_code)]
+pub(crate) mod lynx_firmware_ids {
+    pub const LYNX_BOOT: &str = "lynx-boot";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -477,7 +525,10 @@ pub(crate) mod amiga_firmware_ids {
     feature = "sys-fmtowns",
     feature = "sys-mcd",
     feature = "sys-c64",
-    feature = "sys-amiga"
+    feature = "sys-amiga",
+    feature = "sys-coleco",
+    feature = "sys-atari",
+    feature = "sys-lynx"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -772,6 +823,31 @@ const _: () = {
     assert!(const_str_eq(amiga_firmware_ids::KICKSTART, fw::KICKSTART));
 };
 
+#[cfg(feature = "sys-coleco")]
+const _: () = {
+    use wasmulator_coleco::{firmware_ids as fw, media_slots as slots};
+    assert!(coleco_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(coleco_media_slots::SAVE == slots::SAVE);
+    assert!(const_str_eq(coleco_firmware_ids::COLECO_BIOS, fw::COLECO_BIOS));
+};
+
+#[cfg(feature = "sys-atari")]
+const _: () = {
+    use wasmulator_atari::{firmware_ids as fw, media_slots as slots};
+    assert!(atari_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(atari_media_slots::HSC_NVRAM == slots::HSC_NVRAM);
+    assert!(atari_media_slots::SAVEKEY_EEPROM == slots::SAVEKEY_EEPROM);
+    assert!(const_str_eq(atari_firmware_ids::A7800_BIOS, fw::A7800_BIOS));
+};
+
+#[cfg(feature = "sys-lynx")]
+const _: () = {
+    use wasmulator_lynx::{firmware_ids as fw, media_slots as slots};
+    assert!(lynx_media_slots::CART == slots::CART);
+    assert!(lynx_media_slots::EEPROM == slots::EEPROM);
+    assert!(const_str_eq(lynx_firmware_ids::LYNX_BOOT, fw::LYNX_BOOT));
+};
+
 /// Thin CLI wrapper around [`DosMachine`] exposing [`Machine::inspector`] for GDB/TUI/REPL
 /// without modifying `crates/systems/sys-dos`.
 #[cfg(feature = "sys-dos")]
@@ -1034,7 +1110,10 @@ pub fn downcast_fmtowns_mut(machine: &mut dyn CliMachine) -> Option<&mut FmTowns
     feature = "sys-fmtowns",
     feature = "sys-mcd",
     feature = "sys-c64",
-    feature = "sys-amiga"
+    feature = "sys-amiga",
+    feature = "sys-coleco",
+    feature = "sys-atari",
+    feature = "sys-lynx"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1947,6 +2026,33 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::Coleco => match lowered.as_str() {
+            "coleco-bios" | "coleco_bios" | "os7" | "coleco-os7" => {
+                String::from(coleco_firmware_ids::COLECO_BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(coleco_firmware_ids::COLECO_BIOS)
+            }
+            _ => lowered,
+        },
+        SystemId::Atari => match lowered.as_str() {
+            "a7800-bios" | "a7800_bios" | "atari-bios" | "7800-bios" => {
+                String::from(atari_firmware_ids::A7800_BIOS)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(atari_firmware_ids::A7800_BIOS)
+            }
+            _ => lowered,
+        },
+        SystemId::Lynx => match lowered.as_str() {
+            "lynx-boot" | "lynx_boot" | "lynx-bios" | "lynxboot" | "boot" => {
+                String::from(lynx_firmware_ids::LYNX_BOOT)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(lynx_firmware_ids::LYNX_BOOT)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -2239,6 +2345,40 @@ pub struct MachineLaunchConfig {
     pub amiga_cd32_pad: Option<bool>,
     /// Optional Commodore Amiga persistent `--save` file (sparse `WCOV` `HDF0` overlay).
     pub amiga_save_path: Option<PathBuf>,
+    /// Optional ColecoVision Super Game Module override (`None` -> `false`).
+    pub coleco_sgm: Option<bool>,
+    /// Optional ColecoVision TMS9918A 4-sprites-per-line limit (`None` -> `true`).
+    pub coleco_sprite_limit: Option<bool>,
+    /// Optional ColecoVision `288x216` overscan border override (`None` -> `false`).
+    pub coleco_overscan_border: Option<bool>,
+    /// Optional ColecoVision BIOS mode (`auto` | `hle` | `bios`).
+    pub coleco_bios_mode: Option<String>,
+    /// Optional ColecoVision controller mode (`standard` | `super-action` | `roller`).
+    pub coleco_controller: Option<String>,
+    /// Optional Atari console model override (`auto` | `atari2600` | `atari7800`).
+    pub atari_model: Option<String>,
+    /// Optional Atari 2600 phosphor-persistence blend (`None` -> `false`).
+    pub atari_phosphor_blend: Option<bool>,
+    /// Optional Atari 7800 NTSC artifact-color blend (`None` -> `false`).
+    pub atari_artifact_colors: Option<bool>,
+    /// Optional Atari controller mode (`joystick` | `paddle` | `proline`).
+    pub atari_controller: Option<String>,
+    /// Optional Atari 7800 cartridge POKEY mode (`auto` | `off` | `4000` | `0450`).
+    pub atari_pokey: Option<String>,
+    /// Optional Atari 7800 High Score Cart NVRAM override (`None` -> `true`).
+    pub atari_hsc: Option<bool>,
+    /// Optional Atari Lynx model override (`lynx1` | `lynx2`).
+    pub lynx_model: Option<String>,
+    /// Optional Atari Lynx orientation (`auto` | `normal` | `left-90` | `right-90`).
+    pub lynx_orientation: Option<String>,
+    /// Optional Atari Lynx automatic TATE D-Pad remapping (`None` -> `true`).
+    pub lynx_auto_rotate_controls: Option<bool>,
+    /// Optional Atari Lynx backlit LCD color correction (`None` -> `true`).
+    pub lynx_lcd_color_correction: Option<bool>,
+    /// Optional Atari Lynx LCD dot-grid overlay (`None` -> `false`).
+    pub lynx_lcd_grid: Option<bool>,
+    /// Optional Atari Lynx Boot ROM mode (`auto` | `hle` | `bios`).
+    pub lynx_bios_mode: Option<String>,
     /// Optional built-in synthetic smoke case identifier (used by `test-suite` manifests).
     pub smoke_case: Option<String>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
@@ -2383,6 +2523,23 @@ impl MachineLaunchConfig {
             amiga_floppy_turbo: None,
             amiga_cd32_pad: None,
             amiga_save_path: None,
+            coleco_sgm: None,
+            coleco_sprite_limit: None,
+            coleco_overscan_border: None,
+            coleco_bios_mode: None,
+            coleco_controller: None,
+            atari_model: None,
+            atari_phosphor_blend: None,
+            atari_artifact_colors: None,
+            atari_controller: None,
+            atari_pokey: None,
+            atari_hsc: None,
+            lynx_model: None,
+            lynx_orientation: None,
+            lynx_auto_rotate_controls: None,
+            lynx_lcd_color_correction: None,
+            lynx_lcd_grid: None,
+            lynx_bios_mode: None,
             smoke_case: None,
             writable_file_backing: true,
         }
@@ -3977,6 +4134,231 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Amiga, "sys-amiga"))
                 }
             }
+            SystemId::Coleco => {
+                #[cfg(feature = "sys-coleco")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => ColecoRegion::Ntsc,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "ntsc" | "60hz" | "0" => ColecoRegion::Ntsc,
+                            "pal" | "50hz" | "1" => ColecoRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown ColecoVision region '{raw}' (expected one of: ntsc, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let bios_mode = match config.coleco_bios_mode.as_deref() {
+                        None => ColecoBiosMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" | "0" => ColecoBiosMode::Auto,
+                            "hle" | "1" => ColecoBiosMode::Hle,
+                            "bios" | "byo" | "os7" | "2" => ColecoBiosMode::Bios,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown ColecoVision BIOS mode '{raw}' (expected one of: auto, hle, bios)"
+                                )));
+                            }
+                        },
+                    };
+                    let controller = match config.coleco_controller.as_deref() {
+                        None => ColecoControllerMode::Standard,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "standard" | "0" => ColecoControllerMode::Standard,
+                            "super-action" | "superaction" | "sa" | "1" => {
+                                ColecoControllerMode::SuperAction
+                            }
+                            "roller" | "spinner" | "trackball" | "2" => {
+                                ColecoControllerMode::Roller
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown ColecoVision controller '{raw}' (expected one of: standard, super-action, roller)"
+                                )));
+                            }
+                        },
+                    };
+                    let coleco_cfg = ColecoConfig {
+                        region,
+                        sgm: config.coleco_sgm.unwrap_or(false),
+                        sprite_limit: config.coleco_sprite_limit.unwrap_or(true),
+                        overscan_border: config.coleco_overscan_border.unwrap_or(false),
+                        bios_mode,
+                        controller,
+                    };
+                    let machine = if let Some(scenario) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(ColecoSmokeScenario::from_case_name)
+                    {
+                        ColecoMachine::with_smoke_scenario(coleco_cfg, scenario)
+                    } else {
+                        ColecoMachine::with_config(coleco_cfg)
+                    };
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-coleco"))]
+                {
+                    Err(disabled_system_error(SystemId::Coleco, "sys-coleco"))
+                }
+            }
+            SystemId::Atari => {
+                #[cfg(feature = "sys-atari")]
+                {
+                    let model = match config.atari_model.as_deref().or(config.profile.as_deref()) {
+                        None => AtariModel::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => AtariModel::Auto,
+                            "atari2600" | "atari-2600" | "2600" | "vcs" => AtariModel::Atari2600,
+                            "atari7800" | "atari-7800" | "7800" | "prosystem" => {
+                                AtariModel::Atari7800
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari model '{raw}' (expected one of: auto, atari2600, atari7800)"
+                                )));
+                            }
+                        },
+                    };
+                    let region = match config.region.as_deref() {
+                        None => AtariRegion::Ntsc,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "ntsc" | "60hz" => AtariRegion::Ntsc,
+                            "pal" | "50hz" => AtariRegion::Pal,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari region '{raw}' (expected one of: ntsc, pal)"
+                                )));
+                            }
+                        },
+                    };
+                    let controller = match config.atari_controller.as_deref() {
+                        None => AtariController::Joystick,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "joystick" | "cx40" => AtariController::Joystick,
+                            "paddle" | "paddles" => AtariController::Paddle,
+                            "proline" | "pro-line" | "7800" | "2button" => {
+                                AtariController::ProLine
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari controller '{raw}' (expected one of: joystick, paddle, proline)"
+                                )));
+                            }
+                        },
+                    };
+                    let pokey = match config.atari_pokey.as_deref() {
+                        None => AtariPokeyMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => AtariPokeyMode::Auto,
+                            "off" | "none" => AtariPokeyMode::Off,
+                            "4000" | "$4000" => AtariPokeyMode::Addr4000,
+                            "0450" | "450" | "$0450" => AtariPokeyMode::Addr0450,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari POKEY mode '{raw}' (expected one of: auto, off, 4000, 0450)"
+                                )));
+                            }
+                        },
+                    };
+                    let atari_cfg = AtariConfig {
+                        model,
+                        region,
+                        phosphor_blend: config.atari_phosphor_blend.unwrap_or(false),
+                        artifact_colors: config.atari_artifact_colors.unwrap_or(false),
+                        controller,
+                        pokey,
+                        hsc_enabled: config.atari_hsc.unwrap_or(true),
+                    };
+                    let machine = if let Some(scenario) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(AtariSmokeScenario::from_case_name)
+                    {
+                        AtariMachine::with_smoke_scenario(atari_cfg, scenario)
+                    } else {
+                        AtariMachine::with_config(atari_cfg)
+                    };
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-atari"))]
+                {
+                    Err(disabled_system_error(SystemId::Atari, "sys-atari"))
+                }
+            }
+            SystemId::Lynx => {
+                #[cfg(feature = "sys-lynx")]
+                {
+                    let model = match config.lynx_model.as_deref().or(config.profile.as_deref()) {
+                        None => LynxModel::Lynx2,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "lynx1" | "lynx-1" | "lynx-i" | "mono" | "1" => LynxModel::Lynx1,
+                            "lynx2" | "lynx-2" | "lynx-ii" | "stereo" | "2" => LynxModel::Lynx2,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari Lynx model '{raw}' (expected one of: lynx1, lynx2)"
+                                )));
+                            }
+                        },
+                    };
+                    let orientation = match config.lynx_orientation.as_deref() {
+                        None => LynxOrientation::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => LynxOrientation::Auto,
+                            "normal" | "landscape" | "horizontal" | "none" | "0" => {
+                                LynxOrientation::Normal
+                            }
+                            "left-90" | "left90" | "left" | "ccw" | "270" => {
+                                LynxOrientation::Left90
+                            }
+                            "right-90" | "right90" | "right" | "cw" | "90" => {
+                                LynxOrientation::Right90
+                            }
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari Lynx orientation '{raw}' (expected one of: auto, normal, left-90, right-90)"
+                                )));
+                            }
+                        },
+                    };
+                    let bios_mode = match config.lynx_bios_mode.as_deref() {
+                        None => LynxBiosMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => LynxBiosMode::Auto,
+                            "hle" | "clean-room" => LynxBiosMode::Hle,
+                            "bios" | "rom" | "byo" => LynxBiosMode::Bios,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Atari Lynx BIOS mode '{raw}' (expected one of: auto, hle, bios)"
+                                )));
+                            }
+                        },
+                    };
+                    let lynx_cfg = LynxConfig {
+                        model,
+                        orientation,
+                        auto_rotate_controls: config.lynx_auto_rotate_controls.unwrap_or(true),
+                        lcd_color_correction: config.lynx_lcd_color_correction.unwrap_or(true),
+                        lcd_grid: config.lynx_lcd_grid.unwrap_or(false),
+                        bios_mode,
+                    };
+                    let machine = if let Some(scenario) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(LynxSmokeScenario::from_case_name)
+                    {
+                        LynxMachine::with_smoke_scenario(lynx_cfg, scenario)
+                    } else {
+                        LynxMachine::with_config(lynx_cfg)
+                    };
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-lynx"))]
+                {
+                    Err(disabled_system_error(SystemId::Lynx, "sys-lynx"))
+                }
+            }
         }
     }
 }
@@ -5535,6 +5917,49 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::Coleco {
+            if slot_id == coleco_media_slots::CARTRIDGE {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == coleco_media_slots::SAVE {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Atari {
+            if slot_id == atari_media_slots::CARTRIDGE {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == atari_media_slots::HSC_NVRAM {
+                let storage =
+                    open_sized_save_storage(path, config.writable_file_backing, 4 * 1024, 0xFF)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == atari_media_slots::SAVEKEY_EEPROM {
+                let storage =
+                    open_sized_save_storage(path, config.writable_file_backing, 32 * 1024, 0xFF)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
+        if config.system == SystemId::Lynx {
+            if slot_id == lynx_media_slots::CART {
+                let storage = open_media_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == lynx_media_slots::EEPROM {
+                let storage = open_growable_save_storage(path, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -5644,6 +6069,9 @@ pub fn mount_launch_assets(
             || (config.system == SystemId::Ngp && slot.slot_id == ngp_media_slots::CART)
             || (config.system == SystemId::Vb && slot.slot_id == vb_media_slots::CART)
             || (config.system == SystemId::Mcd && slot.slot_id == mcd_media_slots::DISC)
+            || (config.system == SystemId::Coleco && slot.slot_id == coleco_media_slots::CARTRIDGE)
+            || (config.system == SystemId::Atari && slot.slot_id == atari_media_slots::CARTRIDGE)
+            || (config.system == SystemId::Lynx && slot.slot_id == lynx_media_slots::CART)
         {
             continue;
         }
@@ -9142,5 +9570,60 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "sys-coleco", feature = "sys-atari", feature = "sys-lynx"))]
+    #[test]
+    fn phase21_cli_factory_creates_coleco_atari_lynx_and_normalizes_firmware() {
+        let factory = DefaultMachineFactory;
+
+        let mut coleco_cfg = MachineLaunchConfig::new(SystemId::Coleco, None);
+        coleco_cfg.region = Some(String::from("pal"));
+        coleco_cfg.coleco_sgm = Some(true);
+        coleco_cfg.coleco_overscan_border = Some(true);
+        coleco_cfg.coleco_controller = Some(String::from("super-action"));
+        let mut coleco = factory.create(&coleco_cfg).unwrap();
+        mount_launch_assets(&mut *coleco, &coleco_cfg).unwrap();
+        let cm = coleco.as_any().downcast_ref::<ColecoMachine>().unwrap();
+        assert_eq!(cm.config().region, ColecoRegion::Pal);
+        assert!(cm.config().sgm);
+        assert!(cm.config().overscan_border);
+        assert_eq!(cm.config().controller, ColecoControllerMode::SuperAction);
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Coleco, "bios", Path::new("os7.rom")),
+            "coleco-bios"
+        );
+
+        let mut atari_cfg = MachineLaunchConfig::new(SystemId::Atari, None);
+        atari_cfg.atari_model = Some(String::from("atari7800"));
+        atari_cfg.region = Some(String::from("pal"));
+        atari_cfg.atari_pokey = Some(String::from("0450"));
+        atari_cfg.atari_controller = Some(String::from("proline"));
+        let mut atari = factory.create(&atari_cfg).unwrap();
+        mount_launch_assets(&mut *atari, &atari_cfg).unwrap();
+        let am = atari.as_any().downcast_ref::<AtariMachine>().unwrap();
+        assert_eq!(am.config().model, AtariModel::Atari7800);
+        assert_eq!(am.config().region, AtariRegion::Pal);
+        assert_eq!(am.config().pokey, AtariPokeyMode::Addr0450);
+        assert_eq!(am.config().controller, AtariController::ProLine);
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Atari, "bios", Path::new("7800.rom")),
+            "a7800-bios"
+        );
+
+        let mut lynx_cfg = MachineLaunchConfig::new(SystemId::Lynx, None);
+        lynx_cfg.lynx_model = Some(String::from("lynx1"));
+        lynx_cfg.lynx_orientation = Some(String::from("left-90"));
+        lynx_cfg.lynx_lcd_grid = Some(true);
+        let mut lynx = factory.create(&lynx_cfg).unwrap();
+        mount_launch_assets(&mut *lynx, &lynx_cfg).unwrap();
+        let lm = lynx.as_any().downcast_ref::<LynxMachine>().unwrap();
+        assert_eq!(lm.config().model, LynxModel::Lynx1);
+        assert_eq!(lm.config().orientation, LynxOrientation::Left90);
+        assert!(lm.config().lcd_grid);
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Lynx, "boot", Path::new("lynxboot.img")),
+            "lynx-boot"
+        );
     }
 }

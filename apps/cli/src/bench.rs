@@ -42,12 +42,13 @@ use crate::factory::normalize_firmware_slot_id;
 ))]
 use crate::factory::open_growable_save_storage;
 use crate::factory::{
-    amiga_media_slots, c64_media_slots, cps_media_slots, dc_media_slots, dos_media_slots,
-    flush_amiga_persistent_media, flush_c64_persistent_media, flush_dos_persistent_media,
-    flush_fmtowns_persistent_media, flush_x68k_persistent_save, fmtowns_media_slots,
-    mcd_media_slots, md_media_slots, mount_launch_assets, n64_media_slots, neogeo_media_slots,
-    ngp_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
-    sms_media_slots, vb_media_slots, ws_media_slots, MachineFactory, MachineLaunchConfig,
+    amiga_media_slots, atari_media_slots, c64_media_slots, coleco_media_slots, cps_media_slots,
+    dc_media_slots, dos_media_slots, flush_amiga_persistent_media, flush_c64_persistent_media,
+    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_x68k_persistent_save,
+    fmtowns_media_slots, lynx_media_slots, mcd_media_slots, md_media_slots, mount_launch_assets,
+    n64_media_slots, neogeo_media_slots, ngp_media_slots, psp_media_slots, psx_media_slots,
+    saturn_media_slots, sega32x_media_slots, sms_media_slots, vb_media_slots, ws_media_slots,
+    MachineFactory, MachineLaunchConfig,
 };
 #[cfg(feature = "sys-gb")]
 use crate::factory::{build_gb_bench_smoke_rom, gb_media_slots};
@@ -393,6 +394,41 @@ pub fn execute_bench(
         } else {
             None
         },
+        coleco_sgm: resolve_bool_override(args.coleco_sgm, args.no_coleco_sgm),
+        coleco_sprite_limit: resolve_bool_override(
+            args.coleco_sprite_limit,
+            args.no_coleco_sprite_limit,
+        ),
+        coleco_overscan_border: resolve_bool_override(
+            args.coleco_overscan_border,
+            args.no_coleco_overscan_border,
+        ),
+        coleco_bios_mode: args.coleco_bios_mode.clone(),
+        coleco_controller: args.coleco_controller.clone(),
+        atari_model: args.atari_model.clone(),
+        atari_phosphor_blend: resolve_bool_override(
+            args.atari_phosphor_blend,
+            args.no_atari_phosphor_blend,
+        ),
+        atari_artifact_colors: resolve_bool_override(
+            args.atari_artifact_colors,
+            args.no_atari_artifact_colors,
+        ),
+        atari_controller: args.atari_controller.clone(),
+        atari_pokey: args.atari_pokey.clone(),
+        atari_hsc: resolve_bool_override(args.atari_hsc, args.no_atari_hsc),
+        lynx_model: args.lynx_model.clone(),
+        lynx_orientation: args.lynx_orientation.clone(),
+        lynx_auto_rotate_controls: resolve_bool_override(
+            args.lynx_auto_rotate_controls,
+            args.no_lynx_auto_rotate_controls,
+        ),
+        lynx_lcd_color_correction: resolve_bool_override(
+            args.lynx_lcd_color_correction,
+            args.no_lynx_lcd_color_correction,
+        ),
+        lynx_lcd_grid: resolve_bool_override(args.lynx_lcd_grid, args.no_lynx_lcd_grid),
+        lynx_bios_mode: args.lynx_bios_mode.clone(),
         smoke_case: None,
         writable_file_backing: !matches!(
             system,
@@ -817,6 +853,39 @@ pub fn execute_bench(
             })
         {
             String::from("amiga-synthetic-smoke.adf")
+        } else if system == SystemId::Coleco
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == coleco_media_slots::CARTRIDGE)
+        {
+            String::from("coleco-synthetic-smoke.col")
+        } else if system == SystemId::Atari
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == atari_media_slots::CARTRIDGE)
+        {
+            if config
+                .atari_model
+                .as_deref()
+                .or(config.profile.as_deref())
+                .is_some_and(|p| p.contains("7800"))
+            {
+                String::from("atari7800-synthetic-smoke.a78")
+            } else {
+                String::from("atari2600-synthetic-smoke.a26")
+            }
+        } else if system == SystemId::Lynx
+            && config.media_path.is_none()
+            && !config
+                .extra_media_slots
+                .iter()
+                .any(|&(slot, _)| slot == lynx_media_slots::CART)
+        {
+            String::from("lynx-synthetic-smoke.lnx")
         } else {
             config.media_display_label()
         }
@@ -947,7 +1016,10 @@ mod tests {
         feature = "sys-fmtowns",
         feature = "sys-mcd",
         feature = "sys-c64",
-        feature = "sys-amiga"
+        feature = "sys-amiga",
+        feature = "sys-coleco",
+        feature = "sys-atari",
+        feature = "sys-lynx"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1627,6 +1699,87 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "amiga");
         assert_eq!(report.media, "amiga-synthetic-smoke.adf");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-coleco")]
+    #[test]
+    fn execute_bench_coleco_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("coleco")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "coleco");
+        assert_eq!(report.media, "coleco-synthetic-smoke.col");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-atari")]
+    #[test]
+    fn execute_bench_atari_2600_and_7800_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let rep2600 = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("atari")),
+                profile: Some(String::from("atari2600")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(rep2600.system, "atari");
+        assert_eq!(rep2600.media, "atari2600-synthetic-smoke.a26");
+        assert!(rep2600.fps > 0.0);
+        assert_ne!(rep2600.final_frame_hash, "0000000000000000");
+
+        let rep7800 = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("atari")),
+                profile: Some(String::from("atari7800")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(rep7800.system, "atari");
+        assert_eq!(rep7800.media, "atari7800-synthetic-smoke.a78");
+        assert!(rep7800.fps > 0.0);
+        assert_ne!(rep7800.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-lynx")]
+    #[test]
+    fn execute_bench_lynx_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("lynx")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "lynx");
+        assert_eq!(report.media, "lynx-synthetic-smoke.lnx");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

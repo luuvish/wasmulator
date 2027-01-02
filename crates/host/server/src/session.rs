@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (28-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (31-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -17,26 +17,30 @@ use wasmulator_core_api::{
     CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_native_engine::{
-    allocate_framebuffer_for_descriptor, apply_amiga_runtime_config, apply_c64_runtime_config,
-    apply_cps_runtime_config, apply_dc_runtime_config, apply_dos_runtime_config,
-    apply_fmtowns_runtime_config, apply_mcd_runtime_config, apply_n64_runtime_config,
+    allocate_framebuffer_for_descriptor, apply_amiga_runtime_config, apply_atari_runtime_config,
+    apply_c64_runtime_config, apply_coleco_runtime_config, apply_cps_runtime_config,
+    apply_dc_runtime_config, apply_dos_runtime_config, apply_fmtowns_runtime_config,
+    apply_lynx_runtime_config, apply_mcd_runtime_config, apply_n64_runtime_config,
     apply_neogeo_runtime_config, apply_ngp_runtime_config, apply_saturn_runtime_config,
     apply_sega32x_runtime_config, apply_vb_runtime_config, apply_ws_runtime_config,
-    clear_amiga_firmware, clear_c64_firmware, clear_dos_firmware, clear_fmtowns_firmware,
-    clear_mcd_firmware, clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware,
-    create_native_machine_with_jit, export_amiga_cow_overlay, export_dos_cow_overlay,
-    export_fmtowns_cow_overlay, export_fmtowns_media_bytes, fmtowns_media_slot_dirty,
-    import_amiga_cow_overlay, import_dos_cow_overlay, import_fmtowns_cow_overlay,
-    inspect_amiga_runtime_config, inspect_c64_runtime_config, inspect_cps_runtime_config,
-    inspect_dc_runtime_config, inspect_dos_runtime_config, inspect_fmtowns_runtime_config,
-    inspect_mcd_runtime_config, inspect_n64_runtime_config, inspect_neogeo_runtime_config,
-    inspect_ngp_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
-    inspect_vb_runtime_config, inspect_ws_runtime_config, load_staged_cue_manifest,
-    machine_inspector, mount_cue_disc, mount_gdi_disc, mount_m3u_playlist, mount_synthetic_smoke,
-    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, stage_cue_track,
-    AmigaRuntimeConfigUpdate, C64RuntimeConfigUpdate, CpsRuntimeConfigUpdate,
-    DcRuntimeConfigUpdate, DosRuntimeConfigUpdate, FmTownsRuntimeConfigUpdate, JitBackendKind,
-    LoadSystemParams, M3uDiscSource, McdRuntimeConfigUpdate, N64RuntimeConfigUpdate, NativeMachine,
+    clear_amiga_firmware, clear_atari_firmware, clear_c64_firmware, clear_coleco_firmware,
+    clear_dos_firmware, clear_fmtowns_firmware, clear_lynx_firmware, clear_mcd_firmware,
+    clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware, create_native_machine_with_jit,
+    export_amiga_cow_overlay, export_dos_cow_overlay, export_fmtowns_cow_overlay,
+    export_fmtowns_media_bytes, fmtowns_media_slot_dirty, import_amiga_cow_overlay,
+    import_dos_cow_overlay, import_fmtowns_cow_overlay, inspect_amiga_runtime_config,
+    inspect_atari_runtime_config, inspect_c64_runtime_config, inspect_coleco_runtime_config,
+    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_dos_runtime_config,
+    inspect_fmtowns_runtime_config, inspect_lynx_runtime_config, inspect_mcd_runtime_config,
+    inspect_n64_runtime_config, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
+    inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
+    inspect_ws_runtime_config, load_staged_cue_manifest, machine_inspector, mount_cue_disc,
+    mount_gdi_disc, mount_m3u_playlist, mount_synthetic_smoke, native_jit_supported,
+    resolve_jit_backend, resolve_media_slot_for_path, stage_cue_track, AmigaRuntimeConfigUpdate,
+    AtariRuntimeConfigUpdate, C64RuntimeConfigUpdate, ColecoRuntimeConfigUpdate,
+    CpsRuntimeConfigUpdate, DcRuntimeConfigUpdate, DosRuntimeConfigUpdate,
+    FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, LynxRuntimeConfigUpdate,
+    M3uDiscSource, McdRuntimeConfigUpdate, N64RuntimeConfigUpdate, NativeMachine,
     NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate, SaturnRuntimeConfigUpdate,
     Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate, WsRuntimeConfigUpdate,
     DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
@@ -1067,6 +1071,27 @@ impl ServerSession {
         let amiga_video_obj = params
             .get("amigaVideoOptions")
             .or_else(|| params.get("amiga_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let coleco_video_obj = params
+            .get("colecoVideoOptions")
+            .or_else(|| params.get("coleco_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let atari_video_obj = params
+            .get("atariVideoOptions")
+            .or_else(|| params.get("atari_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let lynx_video_obj = params
+            .get("lynxVideoOptions")
+            .or_else(|| params.get("lynx_video_options"))
             .or_else(|| params.get("videoOptions"))
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
@@ -2377,6 +2402,296 @@ impl ServerSession {
                 .and_then(|v| v.as_bool()),
         };
 
+        // Parse ColecoVision runtime config RPC fields (locked #20 keys:
+        // `{ colecoRegion, colecoSgm, colecoSpriteLimit, colecoOverscanBorder, colecoBiosMode, colecoController }`).
+        let coleco_update = ColecoRuntimeConfigUpdate {
+            region: params
+                .get("colecoRegion")
+                .or_else(|| params.get("coleco_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            sgm: params
+                .get("colecoSgm")
+                .or_else(|| params.get("coleco_sgm"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params.get("sgm")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            sprite_limit: params
+                .get("colecoSpriteLimit")
+                .or_else(|| params.get("coleco_sprite_limit"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params
+                            .get("spriteLimit")
+                            .or_else(|| params.get("sprite_limit"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    coleco_video_obj
+                        .and_then(|obj| obj.get("spriteLimit").or_else(|| obj.get("sprite_limit")))
+                })
+                .and_then(|v| v.as_bool()),
+            overscan_border: params
+                .get("colecoOverscanBorder")
+                .or_else(|| params.get("coleco_overscan_border"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params
+                            .get("overscanBorder")
+                            .or_else(|| params.get("overscan_border"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    coleco_video_obj.and_then(|obj| {
+                        obj.get("overscanBorder")
+                            .or_else(|| obj.get("overscan_border"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            bios_mode: params
+                .get("colecoBiosMode")
+                .or_else(|| params.get("coleco_bios_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params.get("biosMode").or_else(|| params.get("bios_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            controller: params
+                .get("colecoController")
+                .or_else(|| params.get("coleco_controller"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Coleco) {
+                        params.get("controller")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+
+        // Parse Atari 2600/7800 runtime config RPC fields (locked #21 keys:
+        // `{ atariModel, atariRegion, atariPhosphorBlend, atariArtifactColors, atariController, atariPokey, atariHsc }`).
+        let atari_update = AtariRuntimeConfigUpdate {
+            model: params
+                .get("atariModel")
+                .or_else(|| params.get("atari_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params.get("model").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            region: params
+                .get("atariRegion")
+                .or_else(|| params.get("atari_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            phosphor_blend: params
+                .get("atariPhosphorBlend")
+                .or_else(|| params.get("atari_phosphor_blend"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params
+                            .get("phosphorBlend")
+                            .or_else(|| params.get("phosphor_blend"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    atari_video_obj.and_then(|obj| {
+                        obj.get("phosphorBlend")
+                            .or_else(|| obj.get("phosphor_blend"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            artifact_colors: params
+                .get("atariArtifactColors")
+                .or_else(|| params.get("atari_artifact_colors"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params
+                            .get("artifactColors")
+                            .or_else(|| params.get("artifact_colors"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    atari_video_obj.and_then(|obj| {
+                        obj.get("artifactColors")
+                            .or_else(|| obj.get("artifact_colors"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            controller: params
+                .get("atariController")
+                .or_else(|| params.get("atari_controller"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params.get("controller")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            pokey: params
+                .get("atariPokey")
+                .or_else(|| params.get("atari_pokey"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params.get("pokey")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            hsc_enabled: params
+                .get("atariHsc")
+                .or_else(|| params.get("atari_hsc"))
+                .or_else(|| params.get("atariHscEnabled"))
+                .or_else(|| params.get("atari_hsc_enabled"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Atari) {
+                        params
+                            .get("hscEnabled")
+                            .or_else(|| params.get("hsc_enabled"))
+                            .or_else(|| params.get("hsc"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
+        // Parse Atari Lynx runtime config RPC fields (locked #19 keys:
+        // `{ lynxModel, lynxOrientation, lynxAutoRotateControls, lynxLcdColorCorrection, lynxLcdGrid, lynxBiosMode }`).
+        let lynx_update = LynxRuntimeConfigUpdate {
+            model: params
+                .get("lynxModel")
+                .or_else(|| params.get("lynx_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params.get("model").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            orientation: params
+                .get("lynxOrientation")
+                .or_else(|| params.get("lynx_orientation"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params.get("orientation")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| lynx_video_obj.and_then(|obj| obj.get("orientation")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            auto_rotate_controls: params
+                .get("lynxAutoRotateControls")
+                .or_else(|| params.get("lynx_auto_rotate_controls"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params
+                            .get("autoRotateControls")
+                            .or_else(|| params.get("auto_rotate_controls"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    lynx_video_obj.and_then(|obj| {
+                        obj.get("autoRotateControls")
+                            .or_else(|| obj.get("auto_rotate_controls"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            lcd_color_correction: params
+                .get("lynxLcdColorCorrection")
+                .or_else(|| params.get("lynx_lcd_color_correction"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params
+                            .get("lcdColorCorrection")
+                            .or_else(|| params.get("lcd_color_correction"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    lynx_video_obj.and_then(|obj| {
+                        obj.get("lcdColorCorrection")
+                            .or_else(|| obj.get("lcd_color_correction"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            lcd_grid: params
+                .get("lynxLcdGrid")
+                .or_else(|| params.get("lynx_lcd_grid"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params.get("lcdGrid").or_else(|| params.get("lcd_grid"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    lynx_video_obj
+                        .and_then(|obj| obj.get("lcdGrid").or_else(|| obj.get("lcd_grid")))
+                })
+                .and_then(|v| v.as_bool()),
+            bios_mode: params
+                .get("lynxBiosMode")
+                .or_else(|| params.get("lynx_bios_mode"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Lynx) {
+                        params.get("biosMode").or_else(|| params.get("bios_mode"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -2739,6 +3054,67 @@ impl ServerSession {
             }
         }
 
+        let mut coleco_snapshot = None;
+        if self.active_system == Some(SystemId::Coleco) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !coleco_update.is_empty() {
+                    if let Some(snap) =
+                        apply_coleco_runtime_config(machine.as_mut(), &coleco_update)?
+                    {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        coleco_snapshot = Some(snap);
+                    }
+                } else {
+                    coleco_snapshot = inspect_coleco_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut atari_snapshot = None;
+        if self.active_system == Some(SystemId::Atari) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !atari_update.is_empty() {
+                    if let Some(snap) =
+                        apply_atari_runtime_config(machine.as_mut(), &atari_update)?
+                    {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        atari_snapshot = Some(snap);
+                    }
+                } else {
+                    atari_snapshot = inspect_atari_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut lynx_snapshot = None;
+        if self.active_system == Some(SystemId::Lynx) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !lynx_update.is_empty() {
+                    if let Some(snap) = apply_lynx_runtime_config(machine.as_mut(), &lynx_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        lynx_snapshot = Some(snap);
+                    }
+                } else {
+                    lynx_snapshot = inspect_lynx_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -2791,6 +3167,15 @@ impl ServerSession {
         }
         if let Some(snap) = amiga_snapshot {
             out["amigaConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = coleco_snapshot {
+            out["colecoConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = atari_snapshot {
+            out["atariConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = lynx_snapshot {
+            out["lynxConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -3287,6 +3672,9 @@ impl ServerSession {
                 Some(SystemId::Mcd) => clear_mcd_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::C64) => clear_c64_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::Amiga) => clear_amiga_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Coleco) => clear_coleco_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Atari) => clear_atari_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Lynx) => clear_lynx_firmware(machine.as_mut(), slot_id)?,
                 _ => false,
             };
             if cleared {
@@ -3749,12 +4137,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_28_systems() {
+    fn native_factory_instantiates_all_31_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            28,
-            "all-systems default feature must compile all 28 systems"
+            31,
+            "all-systems default feature must compile all 31 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -7508,5 +7896,263 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "sys-coleco")]
+    #[test]
+    fn session_runs_coleco_with_set_config_overscan_sgm_and_firmware_clear() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "coleco",
+                "syntheticSmoke": true,
+                "colecoRegion": "ntsc",
+                "colecoSgm": false,
+                "colecoSpriteLimit": true,
+                "colecoOverscanBorder": false,
+                "colecoBiosMode": "hle",
+                "colecoController": "standard",
+            }),
+        ));
+        assert!(load_resp.ok, "Coleco load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_688,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "colecoRegion": "pal",
+                "colecoSgm": true,
+                "colecoSpriteLimit": false,
+                "colecoOverscanBorder": true,
+                "colecoBiosMode": "auto",
+                "colecoController": "super-action",
+            }),
+        ));
+        assert!(cfg_resp.ok, "Coleco set_config failed: {:?}", cfg_resp.error);
+        let c = &cfg_resp.result.unwrap()["colecoConfig"];
+        assert_eq!(c["region"], "pal");
+        assert_eq!(c["sgm"], true);
+        assert_eq!(c["spriteLimit"], false);
+        assert_eq!(c["overscanBorder"], true);
+        assert_eq!(c["biosMode"], "auto");
+        assert_eq!(c["controller"], "super-action");
+        assert_eq!(c["dimensionsChanged"], true);
+        assert_eq!(c["clearRewind"], true);
+
+        let fake_bios = vec![0x00u8; 8 * 1024];
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "coleco-bios",
+                "dataBase64": BASE64_STD.encode(&fake_bios),
+            }),
+        ));
+        assert!(fw_resp.ok, "Coleco mount_firmware failed: {:?}", fw_resp.error);
+
+        let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "coleco-bios",
+                "clear": true,
+            }),
+        ));
+        assert!(clear_resp.ok, "Coleco clear_firmware failed: {:?}", clear_resp.error);
+    }
+
+    #[cfg(feature = "sys-atari")]
+    #[test]
+    fn session_runs_atari_2600_7800_with_set_config_and_firmware_clear() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "atari",
+                "syntheticSmoke": true,
+                "atariModel": "atari2600",
+                "atariRegion": "ntsc",
+                "atariPhosphorBlend": false,
+                "atariArtifactColors": false,
+                "atariController": "joystick",
+                "atariPokey": "off",
+                "atariHsc": false,
+            }),
+        ));
+        assert!(load_resp.ok, "Atari load failed: {:?}", load_resp.error);
+
+        for seq in 1..=3u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_683,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "atariModel": "atari7800",
+                "atariRegion": "pal",
+                "atariPhosphorBlend": true,
+                "atariArtifactColors": true,
+                "atariController": "proline",
+                "atariPokey": "0450",
+                "atariHsc": true,
+            }),
+        ));
+        assert!(cfg_resp.ok, "Atari set_config failed: {:?}", cfg_resp.error);
+        let a = &cfg_resp.result.unwrap()["atariConfig"];
+        assert_eq!(a["model"], "atari7800");
+        assert_eq!(a["activeModel"], "atari7800");
+        assert_eq!(a["region"], "pal");
+        assert_eq!(a["phosphorBlend"], true);
+        assert_eq!(a["artifactColors"], true);
+        assert_eq!(a["controller"], "proline");
+        assert_eq!(a["pokey"], "0450");
+        assert_eq!(a["hscEnabled"], true);
+        assert_eq!(a["dimensionsChanged"], true);
+        assert_eq!(a["clearRewind"], true);
+
+        let fake_bios = vec![0xEAu8; 4 * 1024];
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "a7800-bios",
+                "dataBase64": BASE64_STD.encode(&fake_bios),
+            }),
+        ));
+        assert!(fw_resp.ok, "Atari mount_firmware failed: {:?}", fw_resp.error);
+
+        let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "a7800-bios",
+                "clear": true,
+            }),
+        ));
+        assert!(clear_resp.ok, "Atari clear_firmware failed: {:?}", clear_resp.error);
+    }
+
+    #[cfg(feature = "sys-lynx")]
+    #[test]
+    fn session_runs_lynx_with_live_tate_rotation_no_rewind_wipe_and_firmware_clear() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "lynx",
+                "syntheticSmoke": true,
+                "lynxModel": "lynx2",
+                "lynxOrientation": "normal",
+                "lynxAutoRotateControls": true,
+                "lynxLcdColorCorrection": true,
+                "lynxLcdGrid": false,
+                "lynxBiosMode": "hle",
+            }),
+        ));
+        assert!(load_resp.ok, "Lynx load failed: {:?}", load_resp.error);
+
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 16_667,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        // Live TATE rotation (left-90) updates dimensions without clearing rewind!
+        let (tate_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "lynxOrientation": "left-90",
+                "lynxAutoRotateControls": true,
+                "lynxLcdColorCorrection": false,
+                "lynxLcdGrid": true,
+            }),
+        ));
+        assert!(tate_resp.ok, "Lynx TATE set_config failed: {:?}", tate_resp.error);
+        let l = &tate_resp.result.unwrap()["lynxConfig"];
+        assert_eq!(l["orientation"], "left-90");
+        assert_eq!(l["effectiveOrientation"], "left-90");
+        assert_eq!(l["isVertical"], true);
+        assert_eq!(l["lcdColorCorrection"], false);
+        assert_eq!(l["lcdGrid"], true);
+        assert_eq!(l["dimensionsChanged"], true);
+        assert_eq!(l["clearRewind"], false);
+
+        // Next frame after TATE rotation must emit a keyframe at 102x160!
+        let msgs = session
+            .step_input_packet(InputPacket {
+                input_seq: 5,
+                client_ts_us: 5 * 16_667,
+                frame: InputFrame::neutral(),
+            })
+            .unwrap();
+        let vp = msgs
+            .iter()
+            .find_map(|m| match m {
+                ServerMessage::VideoPacket(v) => Some(v),
+                _ => None,
+            })
+            .expect("expected VideoPacket");
+        assert_eq!((vp.header.width, vp.header.height), (102, 160));
+        assert!(vp.is_keyframe);
+
+        // Mount & clear optional BYO Lynx Boot ROM (`lynx-boot`, 512 B)
+        let fake_boot = vec![0xEAu8; 512];
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "lynx-boot",
+                "dataBase64": BASE64_STD.encode(&fake_boot),
+            }),
+        ));
+        assert!(fw_resp.ok, "Lynx mount_firmware failed: {:?}", fw_resp.error);
+
+        let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "lynx-boot",
+                "clear": true,
+            }),
+        ));
+        assert!(clear_resp.ok, "Lynx clear_firmware failed: {:?}", clear_resp.error);
     }
 }

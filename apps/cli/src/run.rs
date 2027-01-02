@@ -214,7 +214,7 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags & 0xFFFF,
         ),
-        SystemId::Sms => format!(
+        SystemId::Sms | SystemId::Coleco => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"af\":\"0x{:04X}\",\"bc\":\"0x{:04X}\",\"de\":\"0x{:04X}\",\"hl\":\"0x{:04X}\",\"ix\":\"0x{:04X}\",\"iy\":\"0x{:04X}\",\"sp\":\"0x{:04X}\",\"i\":\"0x{:02X}\",\"r\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -292,7 +292,7 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags & 0xFFFF,
         ),
-        SystemId::C64 => format!(
+        SystemId::C64 | SystemId::Atari | SystemId::Lynx => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"a\":\"0x{:02X}\",\"x\":\"0x{:02X}\",\"y\":\"0x{:02X}\",\"sp\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
             rec.cpu_id,
             rec.cycle,
@@ -766,6 +766,41 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         } else {
             None
         },
+        coleco_sgm: resolve_bool_override(args.coleco_sgm, args.no_coleco_sgm),
+        coleco_sprite_limit: resolve_bool_override(
+            args.coleco_sprite_limit,
+            args.no_coleco_sprite_limit,
+        ),
+        coleco_overscan_border: resolve_bool_override(
+            args.coleco_overscan_border,
+            args.no_coleco_overscan_border,
+        ),
+        coleco_bios_mode: args.coleco_bios_mode.clone(),
+        coleco_controller: args.coleco_controller.clone(),
+        atari_model: args.atari_model.clone(),
+        atari_phosphor_blend: resolve_bool_override(
+            args.atari_phosphor_blend,
+            args.no_atari_phosphor_blend,
+        ),
+        atari_artifact_colors: resolve_bool_override(
+            args.atari_artifact_colors,
+            args.no_atari_artifact_colors,
+        ),
+        atari_controller: args.atari_controller.clone(),
+        atari_pokey: args.atari_pokey.clone(),
+        atari_hsc: resolve_bool_override(args.atari_hsc, args.no_atari_hsc),
+        lynx_model: args.lynx_model.clone(),
+        lynx_orientation: args.lynx_orientation.clone(),
+        lynx_auto_rotate_controls: resolve_bool_override(
+            args.lynx_auto_rotate_controls,
+            args.no_lynx_auto_rotate_controls,
+        ),
+        lynx_lcd_color_correction: resolve_bool_override(
+            args.lynx_lcd_color_correction,
+            args.no_lynx_lcd_color_correction,
+        ),
+        lynx_lcd_grid: resolve_bool_override(args.lynx_lcd_grid, args.no_lynx_lcd_grid),
+        lynx_bios_mode: args.lynx_bios_mode.clone(),
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -942,6 +977,9 @@ fn run_machine_inner(
             const MAX_MCD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_C64_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_AMIGA_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_COLECO_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_ATARI_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_LYNX_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -963,6 +1001,9 @@ fn run_machine_inner(
                 SystemId::Mcd => MAX_MCD_TRACE_STEPS_PER_FRAME,
                 SystemId::C64 => MAX_C64_TRACE_STEPS_PER_FRAME,
                 SystemId::Amiga => MAX_AMIGA_TRACE_STEPS_PER_FRAME,
+                SystemId::Coleco => MAX_COLECO_TRACE_STEPS_PER_FRAME,
+                SystemId::Atari => MAX_ATARI_TRACE_STEPS_PER_FRAME,
+                SystemId::Lynx => MAX_LYNX_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -1037,6 +1078,9 @@ fn run_machine_inner(
                     | SystemId::Mcd
                     | SystemId::C64
                     | SystemId::Amiga
+                    | SystemId::Coleco
+                    | SystemId::Atari
+                    | SystemId::Lynx
             ) && !completed
             {
                 let stats = if capture_audio {

@@ -606,6 +606,46 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::Coleco {
+        let sgm = if app.coleco_sgm { "|SGM" } else { "" };
+        let ovs = if app.coleco_overscan_border {
+            "|288"
+        } else {
+            "|256"
+        };
+        let rom = if app.coleco_byo_bios { "BYO" } else { "HLE" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}{sgm}{ovs}|{}|{rom}] ",
+                app.inspector_cache.cpu_label, app.coleco_region_label, app.coleco_controller_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Atari {
+        let phos = if app.atari_phosphor_blend { "|Phos" } else { "" };
+        let art = if app.atari_artifact_colors { "|Art" } else { "" };
+        let bw = if app.atari_bw_mode { "|B&W" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{} {}|{}{phos}{art}{bw}] ",
+                app.inspector_cache.cpu_label,
+                app.atari_model_label,
+                app.atari_region_label,
+                app.atari_controller_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Lynx {
+        let ori = if app.lynx_is_vertical { "TATE" } else { "YOKO" };
+        let cc = if app.lynx_lcd_cc { "|CC" } else { "" };
+        let grd = if app.lynx_lcd_grid { "|Grid" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{ori}({}){cc}{grd}] ",
+                app.inspector_cache.cpu_label, app.lynx_model_label, app.lynx_orientation_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -822,6 +862,51 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             " {w}x{h} 4:3 {} {}",
             app.amiga_model_label, app.amiga_region_label
         )
+    } else if sys == SystemId::Coleco {
+        let (def_w, def_h) = if app.coleco_overscan_border {
+            (288, 216)
+        } else {
+            (256, 192)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((def_w, def_h));
+        format!(" {w}x{h} 4:3 {}", app.coleco_region_label)
+    } else if sys == SystemId::Atari {
+        let (def_w, def_h) = if app.atari_is_7800 {
+            (160, 240)
+        } else if app.atari_region_label == "PAL" {
+            (160, 256)
+        } else {
+            (160, 228)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((def_w, def_h));
+        format!(
+            " {w}x{h} 4:3 Atari {} {}",
+            app.atari_model_label, app.atari_region_label
+        )
+    } else if sys == SystemId::Lynx {
+        let (def_w, def_h) = if app.lynx_is_vertical {
+            (102, 160)
+        } else {
+            (160, 102)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((def_w, def_h));
+        let ori = if w < h { "TATE" } else { "YOKO" };
+        format!(" {w}x{h} {ori} {}", app.lynx_model_label)
     } else {
         app.framebuffer
             .meta(0)
@@ -893,6 +978,9 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_mcd = sys == SystemId::Mcd;
     let is_c64 = sys == SystemId::C64;
     let is_amiga = sys == SystemId::Amiga;
+    let is_coleco = sys == SystemId::Coleco;
+    let is_atari = sys == SystemId::Atari;
+    let is_lynx = sys == SystemId::Lynx;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -970,6 +1058,21 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(
             " [2] CPU: {} ({} {}) Registers, Disassembly & Breakpoints ",
             cache.cpu_label, app.amiga_model_label, app.amiga_region_label
+        )
+    } else if is_coleco {
+        format!(
+            " [2] CPU: {} ({}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label, app.coleco_region_label
+        )
+    } else if is_atari {
+        format!(
+            " [2] CPU: {} (Atari {} {}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label, app.atari_model_label, app.atari_region_label
+        )
+    } else if is_lynx {
+        format!(
+            " [2] CPU: {} ({}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label, app.lynx_model_label
         )
     } else if is_x68k {
         if app.x68k_is_030 {
@@ -2165,6 +2268,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_mcd = sys == SystemId::Mcd;
     let is_c64 = sys == SystemId::C64;
     let is_amiga = sys == SystemId::Amiga;
+    let is_coleco = sys == SystemId::Coleco;
+    let is_atari = sys == SystemId::Atari;
+    let is_lynx = sys == SystemId::Lynx;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -2255,6 +2361,23 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(
             " [4] {} Copper / Blitter / Denise-Lisa / Paula / CoW (SL:{:03}) ",
             app.amiga_model_label, v.scanline
+        )
+    } else if is_coleco {
+        format!(
+            " [4] ColecoVision TMS9918A / SN76489 / SGM / OS7 (SL:{:03}) ",
+            v.scanline
+        )
+    } else if is_atari {
+        format!(
+            " [4] Atari {} {} / RIOT / POKEY (SL:{:03}) ",
+            app.atari_model_label,
+            if app.atari_is_7800 { "MARIA" } else { "TIA" },
+            v.scanline
+        )
+    } else if is_lynx {
+        format!(
+            " [4] Atari Lynx Suzy SCB / Mikey LCD / Stereo (SL:{:03}) ",
+            v.scanline
         )
     } else if is_snes {
         format!(
@@ -2816,6 +2939,78 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // ColecoVision TMS9918A VDP, SN76489 / SGM AY-3-8910 & MegaCart/EEPROM telemetry
+    if is_coleco {
+        if let Some(vdp) = &app.inspector_cache.coleco_vdp_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VDP : {vdp}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.coleco_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("AUD : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(io) = &app.inspector_cache.coleco_io_summary {
+            lines.push(Line::from(Span::styled(
+                format!("I/O : {io}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    // Atari 2600/7800 TIA/MARIA, RIOT, POKEY & HSC/SaveKey telemetry
+    if is_atari {
+        if let Some(vid) = &app.inspector_cache.atari_video_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {vid}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.atari_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("AUD : {aud}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(io) = &app.inspector_cache.atari_io_summary {
+            lines.push(Line::from(Span::styled(
+                format!("I/O : {io}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    // Atari Lynx Suzy SCB blitter, Mikey 12-bit LCD/TATE & 4-ch stereo audio telemetry
+    if is_lynx {
+        if let Some(suzy) = &app.inspector_cache.lynx_suzy_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SUZY: {suzy}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(mikey) = &app.inspector_cache.lynx_mikey_summary {
+            lines.push(Line::from(Span::styled(
+                format!("LCD : {mikey}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(aud) = &app.inspector_cache.lynx_audio_summary {
+            lines.push(Line::from(Span::styled(
+                format!("AUD : {aud}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -3121,6 +3316,9 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             || is_mcd
             || is_c64
             || is_amiga
+            || is_coleco
+            || is_atari
+            || is_lynx
         {
             4
         } else {
@@ -3259,6 +3457,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_mcd = app.machine.descriptor().id == SystemId::Mcd;
     let is_c64 = app.machine.descriptor().id == SystemId::C64;
     let is_amiga = app.machine.descriptor().id == SystemId::Amiga;
+    let is_coleco = app.machine.descriptor().id == SystemId::Coleco;
+    let is_atari = app.machine.descriptor().id == SystemId::Atari;
+    let is_lynx = app.machine.descriptor().id == SystemId::Lynx;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -3331,6 +3532,12 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [Arr=L-Pad i/k/j/l=R-Pad z=A x=B w/e=L/R Ret=Start s=Sel] [F6]StereoMode [F11]Eye [F12]Parallax [F5/F9]State [?]Help [q]Quit"
     } else if is_mcd {
         " [z=A x=B e=C d=X a=Y w=Z s=Mode Ret=Start] [F3]M68k/S68k/Z80 [F6]3B/6B [F11]Deint [F12]Comp [F5/F9]State [?]Help [q]Quit"
+    } else if is_coleco {
+        " [Arr=Joy z/x=FireL/R a/d=SA-P/B 0/5-9/*/#:Keypad] [F6]Ctrl [F11]SprLim [F12]Overscan [F5/F9]State [?]Help [q]Quit"
+    } else if is_atari {
+        " [Arr=Joy z/x=FireL/R s=Select Ret=Reset/Pause] [F6]Ctrl [F11]Phos [F12]Art [B]Color/BW [F5/F9]State [?]Help [q]Quit"
+    } else if is_lynx {
+        " [Arr=D-Pad z=A x=B w/a=OPT1 e/s=OPT2 Ret=Pause] [F6]TATE/Ori [F11]Grid [F12]LCD-CC [F5/F9]State [?]Help [q]Quit"
     } else {
         " [Space/p]Play/Pause [F7]Step [F8]Frame [Tab]FF [F5/F9]Save/Load [r/R]Rewind [F10]Rec [1-4]Panels [?]Help [q]Quit"
     };
@@ -3423,6 +3630,12 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F6/Ctrl+K=C64 KB Capture (PgUp/Pause=RESTORE NMI)  F8=DISK8  F12=Borders  J=JoySwap  M=1351\n\
   Amiga     : Space/Arrows/Enter -> CIAA RawKey+Joy/CD32  p/F2=Pause\n\
               F6/Ctrl+K=Amiga KB Capture (Ins/PgDn=HELP)  F8/S+F8=DF0/DF1  F12=Bob/Weave  T=Turbo  M=CD32\n\
+  Coleco    : Arrows=Joy  Z/X=Fire L/R  A/D=Purple/Blue  0,5-9,*,#=Keypad  Enter=Key1\n\
+              F6=Ctrl(Std/SA/Roller)  F11=SprLimit  F12=Overscan(288x216)\n\
+  Atari     : Arrows=Joy  Z/X=Fire L/R  S=Select  Enter=Reset/7800 Pause\n\
+              F6=Ctrl(Joy/Paddle/ProLine)  F11=Phosphor  F12=Artifact  B=Color/B&W\n\
+  Lynx      : Arrows=D-Pad  Z=A  X=B  W/A=OPT1  E/S=OPT2  Enter=Pause\n\
+              F6=TATE/Ori(Normal/Left-90/Right-90)  F11=LCD-Grid  F12=LCD-CC\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -3970,6 +4183,65 @@ mod tests {
                 !capture.contains("[F12]Deint"),
                 "Amiga keyboard capture footer hint must omit normal-mode [F12]Deint"
             );
+        }
+
+        #[cfg(feature = "sys-coleco")]
+        {
+            let mut app = TuiApp::new(
+                Box::new(wasmulator_coleco::ColecoMachine::new()),
+                String::from("coleco-synthetic-smoke.col"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            app.step_frame().unwrap();
+            let s = render_screen(&app);
+            assert!(s.contains("CPU: Z80A (Coleco)"));
+            assert!(s.contains("256x192 4:3 NTSC"));
+            assert!(s.contains("ColecoVision TMS9918A / SN76489 / SGM / OS7"));
+            assert!(s.contains("VDP :"));
+            assert!(s.contains("AUD :"));
+            assert!(s.contains("[F12]Overscan"));
+        }
+
+        #[cfg(feature = "sys-atari")]
+        {
+            let mut app = TuiApp::new(
+                Box::new(wasmulator_atari::AtariMachine::new()),
+                String::from("atari2600-synthetic-smoke.a26"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            app.step_frame().unwrap();
+            let s = render_screen(&app);
+            assert!(s.contains("CPU: MOS 6507 (2600)"));
+            assert!(s.contains("Atari 2600 TIA / RIOT / POKEY"));
+            assert!(s.contains("VID :"));
+            assert!(s.contains("AUD :"));
+            assert!(s.contains("[B]Color/BW"));
+        }
+
+        #[cfg(feature = "sys-lynx")]
+        {
+            let mut app = TuiApp::new(
+                Box::new(wasmulator_lynx::LynxMachine::new()),
+                String::from("lynx-synthetic-smoke.lnx"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            app.step_frame().unwrap();
+            let s = render_screen(&app);
+            assert!(s.contains("CPU: WDC 65SC02 (Lynx)"));
+            assert!(s.contains("160x102 YOKO Lynx2"));
+            assert!(s.contains("Atari Lynx Suzy SCB / Mikey LCD / Stereo"));
+            assert!(s.contains("SUZY:"));
+            assert!(s.contains("LCD :"));
+            assert!(s.contains("[F6]TATE/Ori"));
         }
     }
 }

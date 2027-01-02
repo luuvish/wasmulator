@@ -339,6 +339,9 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "hd0" | "cmos" => Some(SystemId::FmTowns),
         "prg" | "crt" | "d64" | "g64" | "t64" | "tap" | "ef" => Some(SystemId::C64),
         "adf" => Some(SystemId::Amiga),
+        "col" => Some(SystemId::Coleco),
+        "a26" | "a78" | "hsc" => Some(SystemId::Atari),
+        "lnx" | "lyx" | "o" => Some(SystemId::Lynx),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -352,6 +355,8 @@ pub const fn default_save_capacity_for_slot(system: SystemId, slot_id: u8) -> Op
         (SystemId::NeoGeo, 1) => Some((2 * 1024, 0x00)),
         (SystemId::NeoGeo, 2) => Some((64 * 1024, 0x00)),
         (SystemId::Cps, 1) => Some((128, 0xFF)),
+        (SystemId::Atari, 1) => Some((4 * 1024, 0xFF)),
+        (SystemId::Atari, 2) => Some((32 * 1024, 0xFF)),
         _ => None,
     }
 }
@@ -478,6 +483,37 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
         return match ext.as_str() {
             "hdf" | "wcov" => 4,
             "adf" => 0,
+            _ => 0,
+        };
+    }
+    if system == SystemId::Coleco {
+        return match ext.as_str() {
+            "sav" | "eep" | "srm" => 1,
+            _ => 0,
+        };
+    }
+    if system == SystemId::Atari {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return match ext.as_str() {
+            "hsc" | "nv" | "nvram" => 1,
+            "eep" => 2,
+            "sav" => {
+                if stem.contains("savekey") || stem.contains("atarivox") || stem.contains("eep") {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        };
+    }
+    if system == SystemId::Lynx {
+        return match ext.as_str() {
+            "eep" | "sav" => 1,
             _ => 0,
         };
     }
@@ -1157,6 +1193,95 @@ mod tests {
         assert_eq!(
             resolve_media_slot_for_path(SystemId::Amiga, Path::new("wb31.wcov")),
             4
+        );
+    }
+
+    #[test]
+    fn infers_coleco_atari_lynx_extensions_and_media_slots() {
+        assert_eq!(infer_system_from_extension("col"), Some(SystemId::Coleco));
+        assert_eq!(infer_system_from_extension("COL"), Some(SystemId::Coleco));
+        for ext in ["a26", "a78", "hsc", "A26", "A78"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Atari));
+        }
+        for ext in ["lnx", "lyx", "o", "LNX", "LYX", "O"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::Lynx));
+        }
+        // Preserve extension-only non-regression for `.rom` (MSX) and `.bin` (PSX).
+        assert_eq!(infer_system_from_extension("rom"), Some(SystemId::Msx));
+        assert_eq!(infer_system_from_extension("bin"), Some(SystemId::Psx));
+
+        // ColecoVision slots: 0=CARTRIDGE, 1=SAVE
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Coleco, Path::new("game.col")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Coleco, Path::new("game.eep")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Coleco, Path::new("game.sav")),
+            1
+        );
+
+        // Atari 2600/7800 slots: 0=CARTRIDGE, 1=HSC_NVRAM, 2=SAVEKEY_EEPROM
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("demo.a26")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("demo.a78")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("scores.hsc")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("scores.nvram")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("savekey.eep")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("savekey_slot.sav")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Atari, Path::new("hsc_backup.sav")),
+            1
+        );
+        assert_eq!(
+            default_save_capacity_for_slot(SystemId::Atari, 1),
+            Some((4 * 1024, 0xFF))
+        );
+        assert_eq!(
+            default_save_capacity_for_slot(SystemId::Atari, 2),
+            Some((32 * 1024, 0xFF))
+        );
+
+        // Atari Lynx slots: 0=CART, 1=EEPROM
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Lynx, Path::new("demo.lnx")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Lynx, Path::new("demo.lyx")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Lynx, Path::new("homebrew.o")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Lynx, Path::new("save.eep")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Lynx, Path::new("save.sav")),
+            1
         );
     }
 }

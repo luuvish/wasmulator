@@ -39,6 +39,9 @@ sys-fmtowns = ["wasmulator-native-engine/sys-fmtowns"]
 sys-mcd = ["wasmulator-native-engine/sys-mcd"]
 sys-c64 = ["wasmulator-native-engine/sys-c64"]
 sys-amiga = ["wasmulator-native-engine/sys-amiga"]
+sys-coleco = ["wasmulator-native-engine/sys-coleco"]
+sys-atari = ["wasmulator-native-engine/sys-atari"]
+sys-lynx = ["wasmulator-native-engine/sys-lynx"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -68,6 +71,9 @@ all-systems = [
     "sys-mcd",
     "sys-c64",
     "sys-amiga",
+    "sys-coleco",
+    "sys-atari",
+    "sys-lynx",
     "wasmulator-native-engine/all-systems",
 ]
 

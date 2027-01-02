@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`, `coleco`, `atari`, `lynx`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`, `.col` -> `coleco`, `.a26`/`.a78`/`.hsc` -> `atari`, `.lnx`/`.lyx`/`.o` -> `lynx`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -834,6 +834,110 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
     pub no_amiga_cd32_pad: bool,
 
+    /// Enable or disable ColecoVision Super Game Module (32 KiB RAM + AY-3-8910 PSG; default `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sgm: Option<bool>,
+
+    /// Disable ColecoVision Super Game Module.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sgm")]
+    pub no_coleco_sgm: bool,
+
+    /// Enable or disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sprite_limit: Option<bool>,
+
+    /// Disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sprite_limit")]
+    pub no_coleco_sprite_limit: bool,
+
+    /// Enable or disable ColecoVision `288x216` overscan border rendering (`false` [default] = `256x192`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_overscan_border: Option<bool>,
+
+    /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    pub no_coleco_overscan_border: bool,
+
+    /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub coleco_bios_mode: Option<String>,
+
+    /// ColecoVision attached controller mode (`standard` [default], `super-action`, `roller`).
+    #[arg(long)]
+    pub coleco_controller: Option<String>,
+
+    /// Atari console hardware model (`auto` [default], `atari2600`, `atari7800`).
+    #[arg(long)]
+    pub atari_model: Option<String>,
+
+    /// Enable or disable Atari 2600 CRT phosphor-persistence frame blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_phosphor_blend: Option<bool>,
+
+    /// Disable Atari 2600 CRT phosphor-persistence frame blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_phosphor_blend")]
+    pub no_atari_phosphor_blend: bool,
+
+    /// Enable or disable Atari 7800 NTSC 320-mode artifact color blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_artifact_colors: Option<bool>,
+
+    /// Disable Atari 7800 NTSC artifact color blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    pub no_atari_artifact_colors: bool,
+
+    /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
+    #[arg(long)]
+    pub atari_controller: Option<String>,
+
+    /// Atari 7800 cartridge POKEY audio expansion mode (`auto` [default], `off`, `4000`, `0450`).
+    #[arg(long)]
+    pub atari_pokey: Option<String>,
+
+    /// Enable or disable Atari 7800 High Score Cart 4 KiB NVRAM (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_hsc: Option<bool>,
+
+    /// Disable Atari 7800 High Score Cart 4 KiB NVRAM.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_hsc")]
+    pub no_atari_hsc: bool,
+
+    /// Atari Lynx hardware model (`lynx1` Mono or `lynx2` [default] Stereo).
+    #[arg(long)]
+    pub lynx_model: Option<String>,
+
+    /// Atari Lynx LCD orientation (`auto` [default], `normal`, `left-90`, `right-90`).
+    #[arg(long)]
+    pub lynx_orientation: Option<String>,
+
+    /// Enable or disable Atari Lynx automatic TATE D-Pad axis remapping (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_auto_rotate_controls: Option<bool>,
+
+    /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    pub no_lynx_auto_rotate_controls: bool,
+
+    /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_color_correction: Option<bool>,
+
+    /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    pub no_lynx_lcd_color_correction: bool,
+
+    /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_grid: Option<bool>,
+
+    /// Disable Atari Lynx subtle LCD pixel dot-grid.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_grid")]
+    pub no_lynx_lcd_grid: bool,
+
+    /// Atari Lynx Boot ROM execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub lynx_bios_mode: Option<String>,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -892,8 +996,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`, `coleco`, `atari`, `lynx`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`, `.col` -> `coleco`, `.a26`/`.a78`/`.hsc` -> `atari`, `.lnx`/`.lyx`/`.o` -> `lynx`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1651,6 +1755,110 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
     pub no_amiga_cd32_pad: bool,
 
+    /// Enable or disable ColecoVision Super Game Module (32 KiB RAM + AY-3-8910 PSG; default `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sgm: Option<bool>,
+
+    /// Disable ColecoVision Super Game Module.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sgm")]
+    pub no_coleco_sgm: bool,
+
+    /// Enable or disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sprite_limit: Option<bool>,
+
+    /// Disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sprite_limit")]
+    pub no_coleco_sprite_limit: bool,
+
+    /// Enable or disable ColecoVision `288x216` overscan border rendering (`false` [default] = `256x192`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_overscan_border: Option<bool>,
+
+    /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    pub no_coleco_overscan_border: bool,
+
+    /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub coleco_bios_mode: Option<String>,
+
+    /// ColecoVision attached controller mode (`standard` [default], `super-action`, `roller`).
+    #[arg(long)]
+    pub coleco_controller: Option<String>,
+
+    /// Atari console hardware model (`auto` [default], `atari2600`, `atari7800`).
+    #[arg(long)]
+    pub atari_model: Option<String>,
+
+    /// Enable or disable Atari 2600 CRT phosphor-persistence frame blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_phosphor_blend: Option<bool>,
+
+    /// Disable Atari 2600 CRT phosphor-persistence frame blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_phosphor_blend")]
+    pub no_atari_phosphor_blend: bool,
+
+    /// Enable or disable Atari 7800 NTSC 320-mode artifact color blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_artifact_colors: Option<bool>,
+
+    /// Disable Atari 7800 NTSC artifact color blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    pub no_atari_artifact_colors: bool,
+
+    /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
+    #[arg(long)]
+    pub atari_controller: Option<String>,
+
+    /// Atari 7800 cartridge POKEY audio expansion mode (`auto` [default], `off`, `4000`, `0450`).
+    #[arg(long)]
+    pub atari_pokey: Option<String>,
+
+    /// Enable or disable Atari 7800 High Score Cart 4 KiB NVRAM (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_hsc: Option<bool>,
+
+    /// Disable Atari 7800 High Score Cart 4 KiB NVRAM.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_hsc")]
+    pub no_atari_hsc: bool,
+
+    /// Atari Lynx hardware model (`lynx1` Mono or `lynx2` [default] Stereo).
+    #[arg(long)]
+    pub lynx_model: Option<String>,
+
+    /// Atari Lynx LCD orientation (`auto` [default], `normal`, `left-90`, `right-90`).
+    #[arg(long)]
+    pub lynx_orientation: Option<String>,
+
+    /// Enable or disable Atari Lynx automatic TATE D-Pad axis remapping (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_auto_rotate_controls: Option<bool>,
+
+    /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    pub no_lynx_auto_rotate_controls: bool,
+
+    /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_color_correction: Option<bool>,
+
+    /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    pub no_lynx_lcd_color_correction: bool,
+
+    /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_grid: Option<bool>,
+
+    /// Disable Atari Lynx subtle LCD pixel dot-grid.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_grid")]
+    pub no_lynx_lcd_grid: bool,
+
+    /// Atari Lynx Boot ROM execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub lynx_bios_mode: Option<String>,
+
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
     pub region: Option<String>,
@@ -1851,6 +2059,32 @@ impl Default for BenchArgs {
             no_amiga_floppy_turbo: false,
             amiga_cd32_pad: None,
             no_amiga_cd32_pad: false,
+            coleco_sgm: None,
+            no_coleco_sgm: false,
+            coleco_sprite_limit: None,
+            no_coleco_sprite_limit: false,
+            coleco_overscan_border: None,
+            no_coleco_overscan_border: false,
+            coleco_bios_mode: None,
+            coleco_controller: None,
+            atari_model: None,
+            atari_phosphor_blend: None,
+            no_atari_phosphor_blend: false,
+            atari_artifact_colors: None,
+            no_atari_artifact_colors: false,
+            atari_controller: None,
+            atari_pokey: None,
+            atari_hsc: None,
+            no_atari_hsc: false,
+            lynx_model: None,
+            lynx_orientation: None,
+            lynx_auto_rotate_controls: None,
+            no_lynx_auto_rotate_controls: false,
+            lynx_lcd_color_correction: None,
+            no_lynx_lcd_color_correction: false,
+            lynx_lcd_grid: None,
+            no_lynx_lcd_grid: false,
+            lynx_bios_mode: None,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1917,8 +2151,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`, `coleco`, `atari`, `lynx`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`, `.col` -> `coleco`, `.a26`/`.a78`/`.hsc` -> `atari`, `.lnx`/`.lyx`/`.o` -> `lynx`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -2674,6 +2908,110 @@ pub struct DebugArgs {
     /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
     #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
     pub no_amiga_cd32_pad: bool,
+
+    /// Enable or disable ColecoVision Super Game Module (32 KiB RAM + AY-3-8910 PSG; default `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sgm: Option<bool>,
+
+    /// Disable ColecoVision Super Game Module.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sgm")]
+    pub no_coleco_sgm: bool,
+
+    /// Enable or disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sprite_limit: Option<bool>,
+
+    /// Disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sprite_limit")]
+    pub no_coleco_sprite_limit: bool,
+
+    /// Enable or disable ColecoVision `288x216` overscan border rendering (`false` [default] = `256x192`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_overscan_border: Option<bool>,
+
+    /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    pub no_coleco_overscan_border: bool,
+
+    /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub coleco_bios_mode: Option<String>,
+
+    /// ColecoVision attached controller mode (`standard` [default], `super-action`, `roller`).
+    #[arg(long)]
+    pub coleco_controller: Option<String>,
+
+    /// Atari console hardware model (`auto` [default], `atari2600`, `atari7800`).
+    #[arg(long)]
+    pub atari_model: Option<String>,
+
+    /// Enable or disable Atari 2600 CRT phosphor-persistence frame blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_phosphor_blend: Option<bool>,
+
+    /// Disable Atari 2600 CRT phosphor-persistence frame blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_phosphor_blend")]
+    pub no_atari_phosphor_blend: bool,
+
+    /// Enable or disable Atari 7800 NTSC 320-mode artifact color blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_artifact_colors: Option<bool>,
+
+    /// Disable Atari 7800 NTSC artifact color blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    pub no_atari_artifact_colors: bool,
+
+    /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
+    #[arg(long)]
+    pub atari_controller: Option<String>,
+
+    /// Atari 7800 cartridge POKEY audio expansion mode (`auto` [default], `off`, `4000`, `0450`).
+    #[arg(long)]
+    pub atari_pokey: Option<String>,
+
+    /// Enable or disable Atari 7800 High Score Cart 4 KiB NVRAM (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_hsc: Option<bool>,
+
+    /// Disable Atari 7800 High Score Cart 4 KiB NVRAM.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_hsc")]
+    pub no_atari_hsc: bool,
+
+    /// Atari Lynx hardware model (`lynx1` Mono or `lynx2` [default] Stereo).
+    #[arg(long)]
+    pub lynx_model: Option<String>,
+
+    /// Atari Lynx LCD orientation (`auto` [default], `normal`, `left-90`, `right-90`).
+    #[arg(long)]
+    pub lynx_orientation: Option<String>,
+
+    /// Enable or disable Atari Lynx automatic TATE D-Pad axis remapping (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_auto_rotate_controls: Option<bool>,
+
+    /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    pub no_lynx_auto_rotate_controls: bool,
+
+    /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_color_correction: Option<bool>,
+
+    /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    pub no_lynx_lcd_color_correction: bool,
+
+    /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_grid: Option<bool>,
+
+    /// Disable Atari Lynx subtle LCD pixel dot-grid.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_grid")]
+    pub no_lynx_lcd_grid: bool,
+
+    /// Atari Lynx Boot ROM execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub lynx_bios_mode: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2699,8 +3037,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`, `coleco`, `atari`, `lynx`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`, `.col` -> `coleco`, `.a26`/`.a78`/`.hsc` -> `atari`, `.lnx`/`.lyx`/`.o` -> `lynx`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -3456,6 +3794,110 @@ pub struct TuiArgs {
     /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
     #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
     pub no_amiga_cd32_pad: bool,
+
+    /// Enable or disable ColecoVision Super Game Module (32 KiB RAM + AY-3-8910 PSG; default `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sgm: Option<bool>,
+
+    /// Disable ColecoVision Super Game Module.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sgm")]
+    pub no_coleco_sgm: bool,
+
+    /// Enable or disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_sprite_limit: Option<bool>,
+
+    /// Disable ColecoVision TMS9918A 4-sprites-per-scanline hardware limit.
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_sprite_limit")]
+    pub no_coleco_sprite_limit: bool,
+
+    /// Enable or disable ColecoVision `288x216` overscan border rendering (`false` [default] = `256x192`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub coleco_overscan_border: Option<bool>,
+
+    /// Disable ColecoVision overscan border rendering (crop to active `256x192`).
+    #[arg(long, default_value_t = false, conflicts_with = "coleco_overscan_border")]
+    pub no_coleco_overscan_border: bool,
+
+    /// ColecoVision OS7 BIOS execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub coleco_bios_mode: Option<String>,
+
+    /// ColecoVision attached controller mode (`standard` [default], `super-action`, `roller`).
+    #[arg(long)]
+    pub coleco_controller: Option<String>,
+
+    /// Atari console hardware model (`auto` [default], `atari2600`, `atari7800`).
+    #[arg(long)]
+    pub atari_model: Option<String>,
+
+    /// Enable or disable Atari 2600 CRT phosphor-persistence frame blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_phosphor_blend: Option<bool>,
+
+    /// Disable Atari 2600 CRT phosphor-persistence frame blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_phosphor_blend")]
+    pub no_atari_phosphor_blend: bool,
+
+    /// Enable or disable Atari 7800 NTSC 320-mode artifact color blending (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_artifact_colors: Option<bool>,
+
+    /// Disable Atari 7800 NTSC artifact color blending.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_artifact_colors")]
+    pub no_atari_artifact_colors: bool,
+
+    /// Atari attached controller mode (`joystick` [default], `paddle`, `proline`).
+    #[arg(long)]
+    pub atari_controller: Option<String>,
+
+    /// Atari 7800 cartridge POKEY audio expansion mode (`auto` [default], `off`, `4000`, `0450`).
+    #[arg(long)]
+    pub atari_pokey: Option<String>,
+
+    /// Enable or disable Atari 7800 High Score Cart 4 KiB NVRAM (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub atari_hsc: Option<bool>,
+
+    /// Disable Atari 7800 High Score Cart 4 KiB NVRAM.
+    #[arg(long, default_value_t = false, conflicts_with = "atari_hsc")]
+    pub no_atari_hsc: bool,
+
+    /// Atari Lynx hardware model (`lynx1` Mono or `lynx2` [default] Stereo).
+    #[arg(long)]
+    pub lynx_model: Option<String>,
+
+    /// Atari Lynx LCD orientation (`auto` [default], `normal`, `left-90`, `right-90`).
+    #[arg(long)]
+    pub lynx_orientation: Option<String>,
+
+    /// Enable or disable Atari Lynx automatic TATE D-Pad axis remapping (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_auto_rotate_controls: Option<bool>,
+
+    /// Disable Atari Lynx automatic TATE D-Pad axis remapping.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_auto_rotate_controls")]
+    pub no_lynx_auto_rotate_controls: bool,
+
+    /// Enable or disable Atari Lynx backlit STN LCD color calibration (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_color_correction: Option<bool>,
+
+    /// Disable Atari Lynx backlit STN LCD color calibration (raw linear RGB444).
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_color_correction")]
+    pub no_lynx_lcd_color_correction: bool,
+
+    /// Enable or disable Atari Lynx subtle LCD pixel dot-grid (`false` [default]).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub lynx_lcd_grid: Option<bool>,
+
+    /// Disable Atari Lynx subtle LCD pixel dot-grid.
+    #[arg(long, default_value_t = false, conflicts_with = "lynx_lcd_grid")]
+    pub no_lynx_lcd_grid: bool,
+
+    /// Atari Lynx Boot ROM execution policy (`auto` [default], `hle`, `bios`).
+    #[arg(long)]
+    pub lynx_bios_mode: Option<String>,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -3622,7 +4064,7 @@ pub fn parse_u8_radix(raw: &str) -> Result<u8, String> {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd, c64, amiga)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd, c64, amiga, coleco, atari, lynx)"
         ))
     })
 }
@@ -4015,6 +4457,27 @@ fn probe_hdf_is_amiga(path: &Path) -> bool {
     false
 }
 
+/// Probes an existing `.bin` image for Atari 7800 `.a78` (`ATARI7800`), Atari Lynx `.lnx` (`LYNX`)
+/// or BLL `.o` (`\x80\x08....BS93`), or ColecoVision (`$AA55`/`$55AA`) header signatures.
+fn probe_bin_phase21_system(path: &Path) -> Option<SystemId> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 128];
+    let n = f.read(&mut buf).ok()?;
+    if n >= 10 && &buf[1..10] == b"ATARI7800" {
+        return Some(SystemId::Atari);
+    }
+    if (n >= 4 && &buf[0..4] == b"LYNX")
+        || (n >= 10 && buf[0] == 0x80 && buf[1] == 0x08 && &buf[6..10] == b"BS93")
+    {
+        return Some(SystemId::Lynx);
+    }
+    if n >= 2 && ((buf[0] == 0xAA && buf[1] == 0x55) || (buf[0] == 0x55 && buf[1] == 0xAA)) {
+        return Some(SystemId::Coleco);
+    }
+    None
+}
+
 /// Infers a [`SystemId`] from a media file's extension and optional disc/ELF header probe.
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
@@ -4205,6 +4668,20 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::C64)
     } else if ext.eq_ignore_ascii_case("adf") {
         Some(SystemId::Amiga)
+    } else if ext.eq_ignore_ascii_case("col") {
+        Some(SystemId::Coleco)
+    } else if ext.eq_ignore_ascii_case("a26")
+        || ext.eq_ignore_ascii_case("a78")
+        || ext.eq_ignore_ascii_case("hsc")
+    {
+        Some(SystemId::Atari)
+    } else if ext.eq_ignore_ascii_case("lnx")
+        || ext.eq_ignore_ascii_case("lyx")
+        || ext.eq_ignore_ascii_case("o")
+    {
+        Some(SystemId::Lynx)
+    } else if ext.eq_ignore_ascii_case("bin") {
+        probe_bin_phase21_system(path)
     } else {
         None
     }
@@ -4243,7 +4720,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb|dos|fmtowns|mcd|c64|amiga> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy/.com/.exe/.img/.ima/.vhd/.hd0/.cmos/.prg/.crt/.d64/.g64/.t64/.tap/.adf)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb|dos|fmtowns|mcd|c64|amiga|coleco|atari|lynx> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy/.com/.exe/.img/.ima/.vhd/.hd0/.cmos/.prg/.crt/.d64/.g64/.t64/.tap/.adf/.col/.a26/.a78/.lnx/.lyx/.o)",
     )))
 }
 
@@ -5067,6 +5544,21 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if matches!(system, SystemId::Coleco | SystemId::Atari | SystemId::Lynx) {
+            let slot_id = wasmulator_native_engine::resolve_media_slot_for_path(system, &path);
+            if slot_id == 0 {
+                return Err(CliError::InvalidArgument(format!(
+                    "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
+                    path.display()
+                )));
+            }
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -5094,6 +5586,11 @@ pub fn collect_all_media_slots(
                 || (system == SystemId::Mcd
                     && wasmulator_native_engine::resolve_media_slot_for_path(
                         SystemId::Mcd,
+                        save_path,
+                    ) == 2)
+                || (system == SystemId::Atari
+                    && wasmulator_native_engine::resolve_media_slot_for_path(
+                        SystemId::Atari,
                         save_path,
                     ) == 2)
             {
@@ -5763,7 +6260,13 @@ mod tests {
         assert_eq!(parse_system_id("C64").unwrap(), SystemId::C64);
         assert_eq!(parse_system_id("amiga").unwrap(), SystemId::Amiga);
         assert_eq!(parse_system_id("AMIGA").unwrap(), SystemId::Amiga);
-        let err = parse_system_id("coleco").unwrap_err().to_string();
+        assert_eq!(parse_system_id("coleco").unwrap(), SystemId::Coleco);
+        assert_eq!(parse_system_id("COLECO").unwrap(), SystemId::Coleco);
+        assert_eq!(parse_system_id("atari").unwrap(), SystemId::Atari);
+        assert_eq!(parse_system_id("ATARI").unwrap(), SystemId::Atari);
+        assert_eq!(parse_system_id("lynx").unwrap(), SystemId::Lynx);
+        assert_eq!(parse_system_id("LYNX").unwrap(), SystemId::Lynx);
+        let err = parse_system_id("unknown-sys").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -5786,6 +6289,9 @@ mod tests {
         assert!(err.contains("mcd"), "error should list mcd: {err}");
         assert!(err.contains("c64"), "error should list c64: {err}");
         assert!(err.contains("amiga"), "error should list amiga: {err}");
+        assert!(err.contains("coleco"), "error should list coleco: {err}");
+        assert!(err.contains("atari"), "error should list atari: {err}");
+        assert!(err.contains("lynx"), "error should list lynx: {err}");
     }
 
     #[test]
@@ -8286,5 +8792,164 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_coleco_atari_lynx_extensions_and_runtime_flags() {
+        for (file, expected) in [
+            ("demo.col", SystemId::Coleco),
+            ("game.a26", SystemId::Atari),
+            ("game.a78", SystemId::Atari),
+            ("scores.hsc", SystemId::Atari),
+            ("demo.lnx", SystemId::Lynx),
+            ("demo.lyx", SystemId::Lynx),
+            ("homebrew.o", SystemId::Lynx),
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(file)),
+                Some(expected),
+                "unexpected inference for {file}"
+            );
+        }
+
+        let cli_coleco = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "coleco",
+            "--region",
+            "pal",
+            "--coleco-sgm",
+            "--no-coleco-sprite-limit",
+            "--coleco-overscan-border",
+            "--coleco-bios-mode",
+            "hle",
+            "--coleco-controller",
+            "roller",
+            "--media",
+            "demo.col",
+            "--save",
+            "demo.eep",
+        ])
+        .unwrap();
+        let Command::Run(run_c) = cli_coleco.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(resolve_bool_override(run_c.coleco_sgm, run_c.no_coleco_sgm), Some(true));
+        assert_eq!(
+            resolve_bool_override(run_c.coleco_sprite_limit, run_c.no_coleco_sprite_limit),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(
+                run_c.coleco_overscan_border,
+                run_c.no_coleco_overscan_border
+            ),
+            Some(true)
+        );
+        assert_eq!(run_c.coleco_bios_mode.as_deref(), Some("hle"));
+        assert_eq!(run_c.coleco_controller.as_deref(), Some("roller"));
+        let (c_prim, c_extra) = collect_all_media_slots(
+            SystemId::Coleco,
+            &run_c.media,
+            run_c.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c_prim, Some(PathBuf::from("demo.col")));
+        assert_eq!(c_extra, vec![(1, PathBuf::from("demo.eep"))]);
+
+        let cli_atari = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "atari",
+            "--atari-model",
+            "atari7800",
+            "--region",
+            "pal",
+            "--atari-phosphor-blend",
+            "--atari-artifact-colors",
+            "--atari-controller",
+            "proline",
+            "--atari-pokey",
+            "0450",
+            "--no-atari-hsc",
+            "--media",
+            "demo.a78",
+            "--save",
+            "savekey.eep",
+        ])
+        .unwrap();
+        let Command::Run(run_a) = cli_atari.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_a.atari_model.as_deref(), Some("atari7800"));
+        assert_eq!(run_a.atari_pokey.as_deref(), Some("0450"));
+        assert_eq!(resolve_bool_override(run_a.atari_hsc, run_a.no_atari_hsc), Some(false));
+        let (a_prim, a_extra) = collect_all_media_slots(
+            SystemId::Atari,
+            &run_a.media,
+            run_a.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(a_prim, Some(PathBuf::from("demo.a78")));
+        assert_eq!(a_extra, vec![(2, PathBuf::from("savekey.eep"))]);
+
+        let cli_lynx = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "lynx",
+            "--lynx-model",
+            "lynx1",
+            "--lynx-orientation",
+            "left-90",
+            "--no-lynx-auto-rotate-controls",
+            "--no-lynx-lcd-color-correction",
+            "--lynx-lcd-grid",
+            "--lynx-bios-mode",
+            "hle",
+            "--media",
+            "demo.lnx",
+            "--save",
+            "demo.eep",
+        ])
+        .unwrap();
+        let Command::Run(run_l) = cli_lynx.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_l.lynx_model.as_deref(), Some("lynx1"));
+        assert_eq!(run_l.lynx_orientation.as_deref(), Some("left-90"));
+        assert_eq!(
+            resolve_bool_override(
+                run_l.lynx_auto_rotate_controls,
+                run_l.no_lynx_auto_rotate_controls
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(run_l.lynx_lcd_grid, run_l.no_lynx_lcd_grid),
+            Some(true)
+        );
+        let (l_prim, l_extra) = collect_all_media_slots(
+            SystemId::Lynx,
+            &run_l.media,
+            run_l.save.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(l_prim, Some(PathBuf::from("demo.lnx")));
+        assert_eq!(l_extra, vec![(1, PathBuf::from("demo.eep"))]);
     }
 }

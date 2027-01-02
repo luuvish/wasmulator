@@ -292,6 +292,40 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub amiga_cd32_pad: Option<bool>,
     #[serde(default)]
+    pub coleco_sgm: Option<bool>,
+    #[serde(default)]
+    pub coleco_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub coleco_overscan_border: Option<bool>,
+    #[serde(default)]
+    pub coleco_bios_mode: Option<String>,
+    #[serde(default)]
+    pub coleco_controller: Option<String>,
+    #[serde(default)]
+    pub atari_model: Option<String>,
+    #[serde(default)]
+    pub atari_phosphor_blend: Option<bool>,
+    #[serde(default)]
+    pub atari_artifact_colors: Option<bool>,
+    #[serde(default)]
+    pub atari_controller: Option<String>,
+    #[serde(default)]
+    pub atari_pokey: Option<String>,
+    #[serde(default)]
+    pub atari_hsc: Option<bool>,
+    #[serde(default)]
+    pub lynx_model: Option<String>,
+    #[serde(default)]
+    pub lynx_orientation: Option<String>,
+    #[serde(default)]
+    pub lynx_auto_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub lynx_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub lynx_lcd_grid: Option<bool>,
+    #[serde(default)]
+    pub lynx_bios_mode: Option<String>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -568,6 +602,40 @@ pub struct TestCaseSpec {
     pub amiga_floppy_turbo: Option<bool>,
     #[serde(default)]
     pub amiga_cd32_pad: Option<bool>,
+    #[serde(default)]
+    pub coleco_sgm: Option<bool>,
+    #[serde(default)]
+    pub coleco_sprite_limit: Option<bool>,
+    #[serde(default)]
+    pub coleco_overscan_border: Option<bool>,
+    #[serde(default)]
+    pub coleco_bios_mode: Option<String>,
+    #[serde(default)]
+    pub coleco_controller: Option<String>,
+    #[serde(default)]
+    pub atari_model: Option<String>,
+    #[serde(default)]
+    pub atari_phosphor_blend: Option<bool>,
+    #[serde(default)]
+    pub atari_artifact_colors: Option<bool>,
+    #[serde(default)]
+    pub atari_controller: Option<String>,
+    #[serde(default)]
+    pub atari_pokey: Option<String>,
+    #[serde(default)]
+    pub atari_hsc: Option<bool>,
+    #[serde(default)]
+    pub lynx_model: Option<String>,
+    #[serde(default)]
+    pub lynx_orientation: Option<String>,
+    #[serde(default)]
+    pub lynx_auto_rotate_controls: Option<bool>,
+    #[serde(default)]
+    pub lynx_lcd_color_correction: Option<bool>,
+    #[serde(default)]
+    pub lynx_lcd_grid: Option<bool>,
+    #[serde(default)]
+    pub lynx_bios_mode: Option<String>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -2068,6 +2136,11 @@ fn resolve_extra_media_map(
             || (system == SystemId::Mcd
                 && wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Mcd, &resolved)
                     == 2)
+            || (system == SystemId::Atari
+                && wasmulator_native_engine::resolve_media_slot_for_path(
+                    SystemId::Atari,
+                    &resolved,
+                ) == 2)
         {
             2
         } else {
@@ -2323,6 +2396,23 @@ pub fn execute_test_suite(
                     } else {
                         None
                     },
+                    coleco_sgm: det.coleco_sgm,
+                    coleco_sprite_limit: det.coleco_sprite_limit,
+                    coleco_overscan_border: det.coleco_overscan_border,
+                    coleco_bios_mode: det.coleco_bios_mode.clone(),
+                    coleco_controller: det.coleco_controller.clone(),
+                    atari_model: det.atari_model.clone(),
+                    atari_phosphor_blend: det.atari_phosphor_blend,
+                    atari_artifact_colors: det.atari_artifact_colors,
+                    atari_controller: det.atari_controller.clone(),
+                    atari_pokey: det.atari_pokey.clone(),
+                    atari_hsc: det.atari_hsc,
+                    lynx_model: det.lynx_model.clone(),
+                    lynx_orientation: det.lynx_orientation.clone(),
+                    lynx_auto_rotate_controls: det.lynx_auto_rotate_controls,
+                    lynx_lcd_color_correction: det.lynx_lcd_color_correction,
+                    lynx_lcd_grid: det.lynx_lcd_grid,
+                    lynx_bios_mode: det.lynx_bios_mode.clone(),
                     smoke_case: None,
                     writable_file_backing: false,
                 };
@@ -2583,6 +2673,23 @@ pub fn execute_test_suite(
             } else {
                 None
             },
+            coleco_sgm: case.coleco_sgm,
+            coleco_sprite_limit: case.coleco_sprite_limit,
+            coleco_overscan_border: case.coleco_overscan_border,
+            coleco_bios_mode: case.coleco_bios_mode.clone(),
+            coleco_controller: case.coleco_controller.clone(),
+            atari_model: case.atari_model.clone(),
+            atari_phosphor_blend: case.atari_phosphor_blend,
+            atari_artifact_colors: case.atari_artifact_colors,
+            atari_controller: case.atari_controller.clone(),
+            atari_pokey: case.atari_pokey.clone(),
+            atari_hsc: case.atari_hsc,
+            lynx_model: case.lynx_model.clone(),
+            lynx_orientation: case.lynx_orientation.clone(),
+            lynx_auto_rotate_controls: case.lynx_auto_rotate_controls,
+            lynx_lcd_color_correction: case.lynx_lcd_color_correction,
+            lynx_lcd_grid: case.lynx_lcd_grid,
+            lynx_bios_mode: case.lynx_bios_mode.clone(),
             smoke_case: if is_synthetic_smoke {
                 Some(case.name.clone())
             } else {

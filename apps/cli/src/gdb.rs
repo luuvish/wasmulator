@@ -1450,7 +1450,7 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::Msx | SystemId::Pc88 | SystemId::Sms, _)
+        (SystemId::Msx | SystemId::Pc88 | SystemId::Sms | SystemId::Coleco, _)
         | (
             SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
             1,
@@ -1587,7 +1587,7 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
-        (SystemId::C64, _) => M6510_GDB_REGS
+        (SystemId::C64 | SystemId::Atari | SystemId::Lynx, _) => M6510_GDB_REGS
             .iter()
             .map(|&(gdb_name, insp_name, bits)| {
                 let value = regs
@@ -1772,7 +1772,7 @@ fn build_target_xml(
             xml.push_str("<architecture>sh2</architecture>")
         }
         (SystemId::Saturn, 2) => xml.push_str("<architecture>scu-dsp</architecture>"),
-        (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms, _)
+        (SystemId::Msx | SystemId::Gb | SystemId::Pc88 | SystemId::Sms | SystemId::Coleco, _)
         | (
             SystemId::Md | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps | SystemId::Ngp,
             1,
@@ -1789,7 +1789,9 @@ fn build_target_xml(
         (SystemId::Ws, _) => xml.push_str("<architecture>i8086</architecture>"),
         (SystemId::Ngp, 0) => xml.push_str("<architecture>tlcs900h</architecture>"),
         (SystemId::Vb, _) => xml.push_str("<architecture>v810</architecture>"),
-        (SystemId::C64, _) => xml.push_str("<architecture>m6502</architecture>"),
+        (SystemId::C64 | SystemId::Atari | SystemId::Lynx, _) => {
+            xml.push_str("<architecture>m6502</architecture>")
+        }
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba)
@@ -1889,6 +1891,9 @@ const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'st
         (SystemId::C64, 0) => Some("MOS 6510"),
         (SystemId::C64, 1) => Some("1541 6502"),
         (SystemId::Amiga, 0) => Some("MC68000/MC68020"),
+        (SystemId::Coleco, 0) => Some("Z80A"),
+        (SystemId::Atari, 0) => Some("MOS 6507 / 6502C SALLY"),
+        (SystemId::Lynx, 0) => Some("WDC 65SC02"),
         _ => None,
     }
 }
@@ -2658,6 +2663,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::C64, 0) => "MOS 6510 (C64)",
                         (SystemId::C64, 1) => "MOS 6502 (1541 Drive)",
                         (SystemId::Amiga, _) => "MC68000/MC68020 (Amiga)",
+                        (SystemId::Coleco, _) => "Z80A (ColecoVision)",
+                        (SystemId::Atari, _) => "MOS 6507 / 6502C SALLY (Atari)",
+                        (SystemId::Lynx, _) => "WDC 65SC02 (Atari Lynx)",
                         _ => "CPU",
                     }
                 };
@@ -3302,6 +3310,41 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         } else {
             None
         },
+        coleco_sgm: resolve_bool_override(args.coleco_sgm, args.no_coleco_sgm),
+        coleco_sprite_limit: resolve_bool_override(
+            args.coleco_sprite_limit,
+            args.no_coleco_sprite_limit,
+        ),
+        coleco_overscan_border: resolve_bool_override(
+            args.coleco_overscan_border,
+            args.no_coleco_overscan_border,
+        ),
+        coleco_bios_mode: args.coleco_bios_mode.clone(),
+        coleco_controller: args.coleco_controller.clone(),
+        atari_model: args.atari_model.clone(),
+        atari_phosphor_blend: resolve_bool_override(
+            args.atari_phosphor_blend,
+            args.no_atari_phosphor_blend,
+        ),
+        atari_artifact_colors: resolve_bool_override(
+            args.atari_artifact_colors,
+            args.no_atari_artifact_colors,
+        ),
+        atari_controller: args.atari_controller.clone(),
+        atari_pokey: args.atari_pokey.clone(),
+        atari_hsc: resolve_bool_override(args.atari_hsc, args.no_atari_hsc),
+        lynx_model: args.lynx_model.clone(),
+        lynx_orientation: args.lynx_orientation.clone(),
+        lynx_auto_rotate_controls: resolve_bool_override(
+            args.lynx_auto_rotate_controls,
+            args.no_lynx_auto_rotate_controls,
+        ),
+        lynx_lcd_color_correction: resolve_bool_override(
+            args.lynx_lcd_color_correction,
+            args.no_lynx_lcd_color_correction,
+        ),
+        lynx_lcd_grid: resolve_bool_override(args.lynx_lcd_grid, args.no_lynx_lcd_grid),
+        lynx_bios_mode: args.lynx_bios_mode.clone(),
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -5327,5 +5370,121 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("MC68000/MC68020 (Amiga)"));
         assert!(text.contains("D0=0xCAFEBABE"));
+    }
+
+    #[cfg(feature = "sys-coleco")]
+    #[test]
+    fn gdb_session_coleco_z80_regs_memory_and_repl() {
+        let mut machine = wasmulator_coleco::ColecoMachine::new();
+        let mut session = GdbSession::new();
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected ColecoVision Z80 target.xml");
+        };
+        assert!(xml.contains("<architecture>z80</architecture>"));
+        // Write & read Z80 BC register (reg 1 = 16-bit LE) and Coleco WRAM at $7020
+        assert_eq!(
+            session.handle_command(&mut machine, "P1=3412").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p1").unwrap(),
+            RspAction::Reply(String::from("3412"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M7020,4:cafebabe")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m7020,4").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Z80A (ColecoVision)"));
+        assert!(text.contains("BC=0x1234"));
+    }
+
+    #[cfg(feature = "sys-atari")]
+    #[test]
+    fn gdb_session_atari_6507_and_sally_regs_memory_and_repl() {
+        let cfg = wasmulator_atari::AtariConfig {
+            model: wasmulator_atari::AtariModel::Atari7800,
+            ..Default::default()
+        };
+        let mut machine = wasmulator_atari::AtariMachine::with_config(cfg);
+        let mut session = GdbSession::new();
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Atari m6502 target.xml");
+        };
+        assert!(xml.contains("<architecture>m6502</architecture>"));
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=5a").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("5a"))
+        );
+        // 7800 Work RAM at $1820
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M1820,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m1820,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("MOS 6507 / 6502C SALLY (Atari)"));
+    }
+
+    #[cfg(feature = "sys-lynx")]
+    #[test]
+    fn gdb_session_lynx_65sc02_regs_memory_and_repl() {
+        let mut machine = wasmulator_lynx::LynxMachine::new();
+        let mut session = GdbSession::new();
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Atari Lynx m6502 target.xml");
+        };
+        assert!(xml.contains("<architecture>m6502</architecture>"));
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=a5").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("a5"))
+        );
+        // 64 KiB unified RAM at $0240
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M0240,4:12345678")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m0240,4").unwrap(),
+            RspAction::Reply(String::from("12345678"))
+        );
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("WDC 65SC02 (Atari Lynx)"));
     }
 }

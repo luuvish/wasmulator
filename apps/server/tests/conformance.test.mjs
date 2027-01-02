@@ -120,6 +120,9 @@ const EXPECTED_SYSTEMS_SUBSET = [
   "mcd",
   "c64",
   "amiga",
+  "coleco",
+  "atari",
+  "lynx",
 ];
 
 function encodeEnvelope(msgType, flags, channel, payloadBuf) {
@@ -2580,6 +2583,270 @@ async function runFullServerConformance({
     });
     assert.equal(amigaFwClear.ok, true, `Amiga firmware clear failed: ${amigaFwClear.error}`);
 
+    // =======================================================================
+    // 18. ColecoVision Live Emulation (NTSC 256x192 -> PAL SGM 288x216 Overscan,
+    //     BYO OS7 BIOS Clear)
+    // =======================================================================
+    const loadColeco = await callControl("load_system", {
+      system: "coleco",
+      syntheticSmoke: true,
+      colecoRegion: "ntsc",
+      colecoSgm: false,
+      colecoSpriteLimit: true,
+      colecoOverscanBorder: false,
+      colecoBiosMode: "hle",
+      colecoController: "standard",
+    });
+    assert.equal(loadColeco.ok, true, `Coleco load_system failed: ${loadColeco.error}`);
+    assert.equal(loadColeco.result.system, "coleco");
+
+    let colecoNtscFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(55 + i, (55 + i) * 16688));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Coleco initial frame must be keyframe");
+      }
+      colecoNtscFb = tierA.apply(vMsg.payload);
+      assert.equal(colecoNtscFb.width, 256);
+      assert.equal(colecoNtscFb.height, 192);
+      assert.equal(colecoNtscFb.rgba.length, 256 * 192 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.colecoNtscDimensions = `${colecoNtscFb.width}x${colecoNtscFb.height}`;
+    summary.colecoNtscRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(colecoNtscFb.rgba)
+      .digest("hex");
+
+    const colecoPalResp = await callControl("set_config", {
+      colecoRegion: "pal",
+      colecoSgm: true,
+      colecoSpriteLimit: false,
+      colecoOverscanBorder: true,
+      colecoBiosMode: "auto",
+      colecoController: "super-action",
+    });
+    assert.equal(colecoPalResp.ok, true, `Coleco set_config failed: ${colecoPalResp.error}`);
+    assert.equal(colecoPalResp.result.colecoConfig.region, "pal");
+    assert.equal(colecoPalResp.result.colecoConfig.sgm, true);
+    assert.equal(colecoPalResp.result.colecoConfig.spriteLimit, false);
+    assert.equal(colecoPalResp.result.colecoConfig.overscanBorder, true);
+    assert.equal(colecoPalResp.result.colecoConfig.biosMode, "auto");
+    assert.equal(colecoPalResp.result.colecoConfig.controller, "super-action");
+
+    let colecoPalFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(57 + i, (57 + i) * 20120));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Coleco overscan switch must emit keyframe");
+      }
+      colecoPalFb = tierA.apply(vMsg.payload);
+      assert.equal(colecoPalFb.width, 288);
+      assert.equal(colecoPalFb.height, 216);
+      assert.equal(colecoPalFb.rgba.length, 288 * 216 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.colecoPalOverscanDimensions = `${colecoPalFb.width}x${colecoPalFb.height}`;
+    summary.colecoPalOverscanRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(colecoPalFb.rgba)
+      .digest("hex");
+
+    const colecoFwClear = await callControl("mount_firmware", {
+      slotId: "coleco-bios",
+      clear: true,
+    });
+    assert.equal(colecoFwClear.ok, true, `Coleco firmware clear failed: ${colecoFwClear.error}`);
+
+    // =======================================================================
+    // 19. Atari 2600/7800 Live Emulation (2600 NTSC -> 7800 PAL POKEY/HSC,
+    //     BYO a7800-bios Clear)
+    // =======================================================================
+    const loadAtari = await callControl("load_system", {
+      system: "atari",
+      syntheticSmoke: true,
+      atariModel: "atari2600",
+      atariRegion: "ntsc",
+      atariPhosphorBlend: false,
+      atariArtifactColors: false,
+      atariController: "joystick",
+      atariPokey: "off",
+      atariHsc: false,
+    });
+    assert.equal(loadAtari.ok, true, `Atari load_system failed: ${loadAtari.error}`);
+    assert.equal(loadAtari.result.system, "atari");
+
+    let atari2600Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(59 + i, (59 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Atari 2600 initial frame must be keyframe");
+      }
+      atari2600Fb = tierA.apply(vMsg.payload);
+      assert.equal(atari2600Fb.width, 160);
+      assert.ok(atari2600Fb.height >= 192 && atari2600Fb.height <= 228);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.atari2600NtscDimensions = `${atari2600Fb.width}x${atari2600Fb.height}`;
+    summary.atari2600NtscRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(atari2600Fb.rgba)
+      .digest("hex");
+
+    const atari7800Resp = await callControl("set_config", {
+      atariModel: "atari7800",
+      atariRegion: "pal",
+      atariPhosphorBlend: true,
+      atariArtifactColors: true,
+      atariController: "proline",
+      atariPokey: "0450",
+      atariHsc: true,
+    });
+    assert.equal(atari7800Resp.ok, true, `Atari set_config failed: ${atari7800Resp.error}`);
+    assert.equal(atari7800Resp.result.atariConfig.model, "atari7800");
+    assert.equal(atari7800Resp.result.atariConfig.activeModel, "atari7800");
+    assert.equal(atari7800Resp.result.atariConfig.region, "pal");
+    assert.equal(atari7800Resp.result.atariConfig.phosphorBlend, true);
+    assert.equal(atari7800Resp.result.atariConfig.artifactColors, true);
+    assert.equal(atari7800Resp.result.atariConfig.controller, "proline");
+    assert.equal(atari7800Resp.result.atariConfig.pokey, "0450");
+    assert.equal(atari7800Resp.result.atariConfig.hscEnabled, true);
+
+    let atari7800Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(61 + i, (61 + i) * 20000));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Atari 7800 switch must emit keyframe");
+      }
+      atari7800Fb = tierA.apply(vMsg.payload);
+      assert.ok(atari7800Fb.width === 160 || atari7800Fb.width === 320);
+      assert.equal(atari7800Fb.height, 240);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.atari7800PalDimensions = `${atari7800Fb.width}x${atari7800Fb.height}`;
+    summary.atari7800PalRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(atari7800Fb.rgba)
+      .digest("hex");
+
+    const atariFwClear = await callControl("mount_firmware", {
+      slotId: "a7800-bios",
+      clear: true,
+    });
+    assert.equal(atariFwClear.ok, true, `Atari firmware clear failed: ${atariFwClear.error}`);
+
+    // =======================================================================
+    // 20. Atari Lynx Live Emulation (Normal 160x102 -> Live Left-90 TATE 102x160
+    //     without Rewind Wipe, BYO lynx-boot Clear)
+    // =======================================================================
+    const loadLynx = await callControl("load_system", {
+      system: "lynx",
+      syntheticSmoke: true,
+      lynxModel: "lynx2",
+      lynxOrientation: "normal",
+      lynxAutoRotateControls: true,
+      lynxLcdColorCorrection: true,
+      lynxLcdGrid: false,
+      lynxBiosMode: "hle",
+    });
+    assert.equal(loadLynx.ok, true, `Lynx load_system failed: ${loadLynx.error}`);
+    assert.equal(loadLynx.result.system, "lynx");
+
+    let lynxNormalFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(63 + i, (63 + i) * 16667));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Lynx initial frame must be keyframe");
+      }
+      lynxNormalFb = tierA.apply(vMsg.payload);
+      assert.equal(lynxNormalFb.width, 160);
+      assert.equal(lynxNormalFb.height, 102);
+      assert.equal(lynxNormalFb.rgba.length, 160 * 102 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.lynxNormalDimensions = `${lynxNormalFb.width}x${lynxNormalFb.height}`;
+    summary.lynxNormalRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(lynxNormalFb.rgba)
+      .digest("hex");
+
+    const lynxTateResp = await callControl("set_config", {
+      lynxOrientation: "left-90",
+      lynxAutoRotateControls: true,
+      lynxLcdColorCorrection: false,
+      lynxLcdGrid: true,
+    });
+    assert.equal(lynxTateResp.ok, true, `Lynx TATE set_config failed: ${lynxTateResp.error}`);
+    assert.equal(lynxTateResp.result.lynxConfig.orientation, "left-90");
+    assert.equal(lynxTateResp.result.lynxConfig.effectiveOrientation, "left-90");
+    assert.equal(lynxTateResp.result.lynxConfig.isVertical, true);
+    assert.equal(lynxTateResp.result.lynxConfig.lcdColorCorrection, false);
+    assert.equal(lynxTateResp.result.lynxConfig.lcdGrid, true);
+    assert.equal(lynxTateResp.result.lynxConfig.clearRewind, false);
+
+    let lynxTateFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(65 + i, (65 + i) * 16667));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Lynx TATE switch must emit keyframe");
+      }
+      lynxTateFb = tierA.apply(vMsg.payload);
+      assert.equal(lynxTateFb.width, 102);
+      assert.equal(lynxTateFb.height, 160);
+      assert.equal(lynxTateFb.rgba.length, 102 * 160 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.lynxTateDimensions = `${lynxTateFb.width}x${lynxTateFb.height}`;
+    summary.lynxTateRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(lynxTateFb.rgba)
+      .digest("hex");
+
+    const lynxFwClear = await callControl("mount_firmware", {
+      slotId: "lynx-boot",
+      clear: true,
+    });
+    assert.equal(lynxFwClear.ok, true, `Lynx firmware clear failed: ${lynxFwClear.error}`);
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -2603,7 +2870,7 @@ describe("@wasmulator/server native API & CLI flag parser", () => {
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
 
     const systems = availableSystems();
-    assert.equal(systems.length, 28);
+    assert.equal(systems.length, 31);
     for (const s of EXPECTED_SYSTEMS_SUBSET) {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }
@@ -3028,6 +3295,51 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.amigaA1200NtscRgbaSha256,
           napiSummary.amigaA1200NtscRgbaSha256,
           "Amiga A1200 NTSC AGA RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.colecoNtscDimensions, "256x192");
+        assert.equal(rustSummary.colecoNtscDimensions, napiSummary.colecoNtscDimensions);
+        assert.equal(
+          rustSummary.colecoNtscRgbaSha256,
+          napiSummary.colecoNtscRgbaSha256,
+          "ColecoVision NTSC 256x192 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.colecoPalOverscanDimensions, "288x216");
+        assert.equal(
+          rustSummary.colecoPalOverscanDimensions,
+          napiSummary.colecoPalOverscanDimensions,
+        );
+        assert.equal(
+          rustSummary.colecoPalOverscanRgbaSha256,
+          napiSummary.colecoPalOverscanRgbaSha256,
+          "ColecoVision PAL SGM 288x216 overscan RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.atari2600NtscDimensions);
+        assert.equal(rustSummary.atari2600NtscDimensions, napiSummary.atari2600NtscDimensions);
+        assert.equal(
+          rustSummary.atari2600NtscRgbaSha256,
+          napiSummary.atari2600NtscRgbaSha256,
+          "Atari 2600 NTSC RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.atari7800PalDimensions);
+        assert.equal(rustSummary.atari7800PalDimensions, napiSummary.atari7800PalDimensions);
+        assert.equal(
+          rustSummary.atari7800PalRgbaSha256,
+          napiSummary.atari7800PalRgbaSha256,
+          "Atari 7800 PAL RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.lynxNormalDimensions, "160x102");
+        assert.equal(rustSummary.lynxNormalDimensions, napiSummary.lynxNormalDimensions);
+        assert.equal(
+          rustSummary.lynxNormalRgbaSha256,
+          napiSummary.lynxNormalRgbaSha256,
+          "Atari Lynx Normal 160x102 RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.lynxTateDimensions, "102x160");
+        assert.equal(rustSummary.lynxTateDimensions, napiSummary.lynxTateDimensions);
+        assert.equal(
+          rustSummary.lynxTateRgbaSha256,
+          napiSummary.lynxTateRgbaSha256,
+          "Atari Lynx Left-90 TATE 102x160 RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

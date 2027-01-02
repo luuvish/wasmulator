@@ -347,6 +347,41 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
         } else {
             None
         },
+        coleco_sgm: resolve_bool_override(args.coleco_sgm, args.no_coleco_sgm),
+        coleco_sprite_limit: resolve_bool_override(
+            args.coleco_sprite_limit,
+            args.no_coleco_sprite_limit,
+        ),
+        coleco_overscan_border: resolve_bool_override(
+            args.coleco_overscan_border,
+            args.no_coleco_overscan_border,
+        ),
+        coleco_bios_mode: args.coleco_bios_mode.clone(),
+        coleco_controller: args.coleco_controller.clone(),
+        atari_model: args.atari_model.clone(),
+        atari_phosphor_blend: resolve_bool_override(
+            args.atari_phosphor_blend,
+            args.no_atari_phosphor_blend,
+        ),
+        atari_artifact_colors: resolve_bool_override(
+            args.atari_artifact_colors,
+            args.no_atari_artifact_colors,
+        ),
+        atari_controller: args.atari_controller.clone(),
+        atari_pokey: args.atari_pokey.clone(),
+        atari_hsc: resolve_bool_override(args.atari_hsc, args.no_atari_hsc),
+        lynx_model: args.lynx_model.clone(),
+        lynx_orientation: args.lynx_orientation.clone(),
+        lynx_auto_rotate_controls: resolve_bool_override(
+            args.lynx_auto_rotate_controls,
+            args.no_lynx_auto_rotate_controls,
+        ),
+        lynx_lcd_color_correction: resolve_bool_override(
+            args.lynx_lcd_color_correction,
+            args.no_lynx_lcd_color_correction,
+        ),
+        lynx_lcd_grid: resolve_bool_override(args.lynx_lcd_grid, args.no_lynx_lcd_grid),
+        lynx_bios_mode: args.lynx_bios_mode.clone(),
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -406,6 +441,21 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("c64-synthetic-smoke.prg")
             } else if system == wasmulator_core_api::SystemId::Amiga {
                 String::from("amiga-synthetic-smoke.adf")
+            } else if system == wasmulator_core_api::SystemId::Coleco {
+                String::from("coleco-synthetic-smoke.col")
+            } else if system == wasmulator_core_api::SystemId::Atari {
+                if config
+                    .atari_model
+                    .as_deref()
+                    .or(config.profile.as_deref())
+                    .is_some_and(|p| p.contains("7800"))
+                {
+                    String::from("atari7800-synthetic-smoke.a78")
+                } else {
+                    String::from("atari2600-synthetic-smoke.a26")
+                }
+            } else if system == wasmulator_core_api::SystemId::Lynx {
+                String::from("lynx-synthetic-smoke.lnx")
             } else {
                 system.as_str().to_string()
             }

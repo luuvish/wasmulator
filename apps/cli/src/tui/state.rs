@@ -14,11 +14,20 @@ use wasmulator_32x::{Sega32xEffectiveRegion, Sega32xMachine};
 use wasmulator_amiga::{
     AmigaAudioFilterMode, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
 };
+#[cfg(feature = "sys-atari")]
+use wasmulator_atari::{
+    system_flags as atari_system_flags, ActiveAtariHardware, AtariController, AtariMachine,
+    AtariRegion,
+};
 #[cfg(feature = "sys-c64")]
 use wasmulator_c64::{
     sid_model_slug, C64Machine, C64Region, C64_RESTORE_MATRIX_COL, C64_RESTORE_MATRIX_ROW,
     C64_SYSTEM_FLAG_RESTORE_NMI,
 };
+#[cfg(feature = "sys-coleco")]
+use wasmulator_coleco::{ColecoControllerMode, ColecoMachine, ColecoRegion};
+#[cfg(feature = "sys-lynx")]
+use wasmulator_lynx::{LynxMachine, LynxModel, LynxOrientation};
 use wasmulator_core_api::{
     button_bits, mic_flags, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
@@ -289,6 +298,15 @@ pub struct InspectorCache {
     pub amiga_chipset_summary: Option<String>,
     pub amiga_paula_summary: Option<String>,
     pub amiga_storage_summary: Option<String>,
+    pub coleco_vdp_summary: Option<String>,
+    pub coleco_audio_summary: Option<String>,
+    pub coleco_io_summary: Option<String>,
+    pub atari_video_summary: Option<String>,
+    pub atari_audio_summary: Option<String>,
+    pub atari_io_summary: Option<String>,
+    pub lynx_suzy_summary: Option<String>,
+    pub lynx_mikey_summary: Option<String>,
+    pub lynx_audio_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -602,6 +620,34 @@ pub struct TuiApp {
     pub amiga_floppy_turbo: bool,
     pub amiga_cd32_pad: bool,
     pub amiga_byo_kickstart: bool,
+
+    /// ColecoVision live hardware configuration badges & toggles (`F6`/`F11`/`F12`).
+    pub coleco_region_label: String,
+    pub coleco_sgm: bool,
+    pub coleco_sprite_limit: bool,
+    pub coleco_overscan_border: bool,
+    pub coleco_controller_label: String,
+    pub coleco_byo_bios: bool,
+
+    /// Atari 2600/7800 live hardware configuration badges & toggles (`F6`/`F11`/`F12`/`B`).
+    pub atari_is_7800: bool,
+    pub atari_model_label: String,
+    pub atari_region_label: String,
+    pub atari_phosphor_blend: bool,
+    pub atari_artifact_colors: bool,
+    pub atari_controller_label: String,
+    pub atari_pokey_label: String,
+    pub atari_hsc_enabled: bool,
+    pub atari_bw_mode: bool,
+
+    /// Atari Lynx live hardware configuration badges & toggles (`F6`/`F11`/`F12`).
+    pub lynx_model_label: String,
+    pub lynx_orientation_label: String,
+    pub lynx_is_vertical: bool,
+    pub lynx_auto_rotate_controls: bool,
+    pub lynx_lcd_cc: bool,
+    pub lynx_lcd_grid: bool,
+    pub lynx_byo_boot: bool,
 
     pub inspector_cache: InspectorCache,
     pub status_message: String,
@@ -1499,6 +1545,186 @@ impl TuiApp {
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
+        #[cfg(feature = "sys-coleco")]
+        let (
+            coleco_region_label,
+            coleco_sgm,
+            coleco_sprite_limit,
+            coleco_overscan_border,
+            coleco_controller_label,
+            coleco_byo_bios,
+        ) = machine
+            .as_any()
+            .downcast_ref::<ColecoMachine>()
+            .map(|c| {
+                let cfg = c.config();
+                (
+                    if cfg.region == ColecoRegion::Pal {
+                        String::from("PAL")
+                    } else {
+                        String::from("NTSC")
+                    },
+                    cfg.sgm,
+                    cfg.sprite_limit,
+                    cfg.overscan_border,
+                    String::from(cfg.controller.slug()),
+                    c.bus().byo_bios_active(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("NTSC"),
+                    false,
+                    true,
+                    false,
+                    String::from("standard"),
+                    false,
+                )
+            });
+        #[cfg(not(feature = "sys-coleco"))]
+        let (
+            coleco_region_label,
+            coleco_sgm,
+            coleco_sprite_limit,
+            coleco_overscan_border,
+            coleco_controller_label,
+            coleco_byo_bios,
+        ) = (
+            String::from("NTSC"),
+            false,
+            true,
+            false,
+            String::from("standard"),
+            false,
+        );
+
+        #[cfg(feature = "sys-atari")]
+        let (
+            atari_is_7800,
+            atari_model_label,
+            atari_region_label,
+            atari_phosphor_blend,
+            atari_artifact_colors,
+            atari_controller_label,
+            atari_pokey_label,
+            atari_hsc_enabled,
+        ) = machine
+            .as_any()
+            .downcast_ref::<AtariMachine>()
+            .map(|a| {
+                let cfg = a.config();
+                let is_7800 = a.active_hardware() == ActiveAtariHardware::Atari7800;
+                (
+                    is_7800,
+                    if is_7800 {
+                        String::from("7800")
+                    } else {
+                        String::from("2600")
+                    },
+                    if cfg.region == AtariRegion::Pal {
+                        String::from("PAL")
+                    } else {
+                        String::from("NTSC")
+                    },
+                    cfg.phosphor_blend,
+                    cfg.artifact_colors,
+                    String::from(cfg.controller.slug()),
+                    String::from(cfg.pokey.slug()),
+                    cfg.hsc_enabled,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    String::from("2600"),
+                    String::from("NTSC"),
+                    false,
+                    false,
+                    String::from("joystick"),
+                    String::from("auto"),
+                    true,
+                )
+            });
+        #[cfg(not(feature = "sys-atari"))]
+        let (
+            atari_is_7800,
+            atari_model_label,
+            atari_region_label,
+            atari_phosphor_blend,
+            atari_artifact_colors,
+            atari_controller_label,
+            atari_pokey_label,
+            atari_hsc_enabled,
+        ) = (
+            false,
+            String::from("2600"),
+            String::from("NTSC"),
+            false,
+            false,
+            String::from("joystick"),
+            String::from("auto"),
+            true,
+        );
+
+        #[cfg(feature = "sys-lynx")]
+        let (
+            lynx_model_label,
+            lynx_orientation_label,
+            lynx_is_vertical,
+            lynx_auto_rotate_controls,
+            lynx_lcd_cc,
+            lynx_lcd_grid,
+            lynx_byo_boot,
+        ) = machine
+            .as_any()
+            .downcast_ref::<LynxMachine>()
+            .map(|l| {
+                let cfg = l.config();
+                let eff = l.effective_orientation();
+                (
+                    if cfg.model == LynxModel::Lynx1 {
+                        String::from("Lynx1")
+                    } else {
+                        String::from("Lynx2")
+                    },
+                    String::from(eff.as_str()),
+                    eff.is_vertical(),
+                    cfg.auto_rotate_controls,
+                    cfg.lcd_color_correction,
+                    cfg.lcd_grid,
+                    l.bus().byo_boot_active(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("Lynx2"),
+                    String::from("normal"),
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+            });
+        #[cfg(not(feature = "sys-lynx"))]
+        let (
+            lynx_model_label,
+            lynx_orientation_label,
+            lynx_is_vertical,
+            lynx_auto_rotate_controls,
+            lynx_lcd_cc,
+            lynx_lcd_grid,
+            lynx_byo_boot,
+        ) = (
+            String::from("Lynx2"),
+            String::from("normal"),
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+
         let mut app = Self {
             machine,
             framebuffer,
@@ -1707,6 +1933,28 @@ impl TuiApp {
             amiga_floppy_turbo,
             amiga_cd32_pad,
             amiga_byo_kickstart,
+            coleco_region_label,
+            coleco_sgm,
+            coleco_sprite_limit,
+            coleco_overscan_border,
+            coleco_controller_label,
+            coleco_byo_bios,
+            atari_is_7800,
+            atari_model_label,
+            atari_region_label,
+            atari_phosphor_blend,
+            atari_artifact_colors,
+            atari_controller_label,
+            atari_pokey_label,
+            atari_hsc_enabled,
+            atari_bw_mode: false,
+            lynx_model_label,
+            lynx_orientation_label,
+            lynx_is_vertical,
+            lynx_auto_rotate_controls,
+            lynx_lcd_cc,
+            lynx_lcd_grid,
+            lynx_byo_boot,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -4907,6 +5155,196 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-coleco")]
+        let (coleco_vdp_summary, coleco_audio_summary, coleco_io_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<ColecoMachine>()
+            .map(|c| {
+                let cfg = c.config();
+                self.coleco_region_label = if cfg.region == ColecoRegion::Pal {
+                    String::from("PAL")
+                } else {
+                    String::from("NTSC")
+                };
+                self.coleco_sgm = cfg.sgm;
+                self.coleco_sprite_limit = cfg.sprite_limit;
+                self.coleco_overscan_border = cfg.overscan_border;
+                self.coleco_controller_label = String::from(cfg.controller.slug());
+                self.coleco_byo_bios = c.bus().byo_bios_active();
+
+                let b = c.bus();
+                let (w, h) = cfg.display_dimensions();
+                let vdp_sum = format!(
+                    "TMS9918A {} ({w}x{h}) SL:{:03} ST:${:02X} SprLim:{}",
+                    b.vdp.mode().name(),
+                    b.vdp.scanline,
+                    b.vdp.peek_status(),
+                    if cfg.sprite_limit { "4/ln" } else { "OFF" },
+                );
+                let aud_sum = format!(
+                    "SN76489 + SGM:{} (AY:{} 24K:{}) | BIOS:{}",
+                    if cfg.sgm { "ON" } else { "OFF" },
+                    if cfg.sgm { "ON" } else { "OFF" },
+                    if b.sgm_ram_24k_enabled { "ON" } else { "OFF" },
+                    if self.coleco_byo_bios { "BYO" } else { "HLE" },
+                );
+                let bank_info = b
+                    .cart
+                    .as_ref()
+                    .map(|cart| {
+                        format!(
+                            "Bank:{}/{} Save:{}",
+                            cart.fixed_bank,
+                            cart.upper_bank,
+                            if cart.is_persistent_dirty() {
+                                "DIRTY"
+                            } else {
+                                "CLN"
+                            }
+                        )
+                    })
+                    .unwrap_or_else(|| String::from("NoCart"));
+                let io_sum = format!("Ctrl:{} | {bank_info}", cfg.controller.slug());
+                (Some(vdp_sum), Some(aud_sum), Some(io_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-coleco"))]
+        let (coleco_vdp_summary, coleco_audio_summary, coleco_io_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
+        #[cfg(feature = "sys-atari")]
+        let (atari_video_summary, atari_audio_summary, atari_io_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<AtariMachine>()
+            .map(|a| {
+                let cfg = a.config();
+                self.atari_is_7800 = a.active_hardware() == ActiveAtariHardware::Atari7800;
+                self.atari_model_label = if self.atari_is_7800 {
+                    String::from("7800")
+                } else {
+                    String::from("2600")
+                };
+                self.atari_region_label = if cfg.region == AtariRegion::Pal {
+                    String::from("PAL")
+                } else {
+                    String::from("NTSC")
+                };
+                self.atari_phosphor_blend = cfg.phosphor_blend;
+                self.atari_artifact_colors = cfg.artifact_colors;
+                self.atari_controller_label = String::from(cfg.controller.slug());
+                self.atari_pokey_label = String::from(cfg.pokey.slug());
+                self.atari_hsc_enabled = cfg.hsc_enabled;
+
+                let b = a.bus();
+                let vid_sum = if self.atari_is_7800 {
+                    let (w, h) = b.maria.active_dimensions();
+                    format!(
+                        "MARIA {w}x{h} SL:{:03} DLL:${:04X} DMA:{}cyc Art:{}",
+                        b.maria.scanline,
+                        b.maria.dll_ptr,
+                        b.maria.total_frame_dma_cycles,
+                        if cfg.artifact_colors { "ON" } else { "OFF" },
+                    )
+                } else {
+                    format!(
+                        "TIA 160x{} SL:{:03} CLK:{:03} BK:${:02X} Phos:{}",
+                        b.tia.presented_height,
+                        b.tia.scanline,
+                        b.tia.horiz_clock,
+                        b.tia.colubk,
+                        if cfg.phosphor_blend { "ON" } else { "OFF" },
+                    )
+                };
+                let aud_sum = format!(
+                    "TIA V0:{} V1:{} | POKEY:${:04X} | RIOT INTIM:${:02X}",
+                    b.tia.audio_ch[0].audv,
+                    b.tia.audio_ch[1].audv,
+                    b.effective_pokey_addr(),
+                    b.riot.timer,
+                );
+                let io_sum = format!(
+                    "Ctrl:{} SWCHB:${:02X} | HSC:{} BIOS:{}",
+                    cfg.controller.slug(),
+                    b.riot.effective_swchb(),
+                    if cfg.hsc_enabled { "ON" } else { "OFF" },
+                    if b.byo_bios.is_some() { "BYO" } else { "DIRECT" },
+                );
+                (Some(vid_sum), Some(aud_sum), Some(io_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-atari"))]
+        let (atari_video_summary, atari_audio_summary, atari_io_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
+        #[cfg(feature = "sys-lynx")]
+        let (lynx_suzy_summary, lynx_mikey_summary, lynx_audio_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<LynxMachine>()
+            .map(|l| {
+                let cfg = l.config();
+                let eff = l.effective_orientation();
+                self.lynx_model_label = if cfg.model == LynxModel::Lynx1 {
+                    String::from("Lynx1")
+                } else {
+                    String::from("Lynx2")
+                };
+                self.lynx_orientation_label = String::from(eff.as_str());
+                self.lynx_is_vertical = eff.is_vertical();
+                self.lynx_auto_rotate_controls = cfg.auto_rotate_controls;
+                self.lynx_lcd_cc = cfg.lcd_color_correction;
+                self.lynx_lcd_grid = cfg.lcd_grid;
+                self.lynx_byo_boot = l.bus().byo_boot_active();
+
+                let b = l.bus();
+                let (w, h) = eff.dimensions();
+                let suzy_sum = format!(
+                    "Suzy SCB:{} px:{} DMA:{}cyc | VID:${:04X} MAPCTL:${:02X}",
+                    b.suzy.last_burst.scbs_processed,
+                    b.suzy.last_burst.pixels_drawn,
+                    b.suzy.last_burst.dma_cycles,
+                    b.suzy.vidbas,
+                    b.mapctl,
+                );
+                let mikey_sum = format!(
+                    "LCD {w}x{h} ({}) Rot:{} CC:{} Grid:{} | T0:{:02X} T2:{:02X}",
+                    eff.as_str(),
+                    if cfg.auto_rotate_controls { "Auto" } else { "Raw" },
+                    if cfg.lcd_color_correction { "ON" } else { "OFF" },
+                    if cfg.lcd_grid { "ON" } else { "OFF" },
+                    b.mikey.timers[0].count,
+                    b.mikey.timers[2].count,
+                );
+                let aud_sum = format!(
+                    "{} ({}) MPAN:${:02X} MSTEREO:${:02X} | Boot:{}",
+                    self.lynx_model_label,
+                    if cfg.model.is_stereo() {
+                        "Stereo"
+                    } else {
+                        "Mono"
+                    },
+                    b.mikey.audio.mpan,
+                    b.mikey.audio.mstereo,
+                    if self.lynx_byo_boot { "BYO" } else { "HLE" },
+                );
+                (Some(suzy_sum), Some(mikey_sum), Some(aud_sum))
+            })
+            .unwrap_or((None, None, None));
+        #[cfg(not(feature = "sys-lynx"))]
+        let (lynx_suzy_summary, lynx_mikey_summary, lynx_audio_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -5105,6 +5543,15 @@ impl TuiApp {
                     String::from("MC68000 (OCS)")
                 }
             }
+            (SystemId::Coleco, _) => String::from("Z80A (Coleco)"),
+            (SystemId::Atari, _) => {
+                if self.atari_is_7800 {
+                    String::from("6502C SALLY (7800)")
+                } else {
+                    String::from("MOS 6507 (2600)")
+                }
+            }
+            (SystemId::Lynx, _) => String::from("WDC 65SC02 (Lynx)"),
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -5229,6 +5676,15 @@ impl TuiApp {
             amiga_chipset_summary,
             amiga_paula_summary,
             amiga_storage_summary,
+            coleco_vdp_summary,
+            coleco_audio_summary,
+            coleco_io_summary,
+            atari_video_summary,
+            atari_audio_summary,
+            atari_io_summary,
+            lynx_suzy_summary,
+            lynx_mikey_summary,
+            lynx_audio_summary,
         };
     }
 
@@ -6147,6 +6603,198 @@ impl TuiApp {
         }
     }
 
+    /// Cycles ColecoVision controller mode (`standard` -> `super-action` -> `roller`) live (`F6`).
+    pub fn cycle_coleco_controller(&mut self) {
+        #[cfg(feature = "sys-coleco")]
+        {
+            let Some(c) = self.machine.as_any_mut().downcast_mut::<ColecoMachine>() else {
+                return;
+            };
+            let next = match c.config().controller {
+                ColecoControllerMode::Standard => ColecoControllerMode::SuperAction,
+                ColecoControllerMode::SuperAction => ColecoControllerMode::Roller,
+                ColecoControllerMode::Roller => ColecoControllerMode::Standard,
+            };
+            let _ = c.set_controller(next);
+            self.coleco_controller_label = String::from(next.slug());
+            self.refresh_inspector_cache();
+            self.status_message = format!("ColecoVision Controller: {}", next.slug());
+        }
+    }
+
+    /// Toggles ColecoVision TMS9918A 4-sprites-per-scanline limit live (`F11`).
+    pub fn toggle_coleco_sprite_limit(&mut self) {
+        #[cfg(feature = "sys-coleco")]
+        {
+            let Some(c) = self.machine.as_any_mut().downcast_mut::<ColecoMachine>() else {
+                return;
+            };
+            let cfg = c.config();
+            let next = !cfg.sprite_limit;
+            c.set_video_options(next, cfg.overscan_border);
+            self.coleco_sprite_limit = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "ColecoVision Sprite Limit: {}",
+                if next { "ON (4/line)" } else { "OFF (Unlimited)" }
+            );
+        }
+    }
+
+    /// Toggles ColecoVision `288x216` overscan border vs `256x192` active viewport live (`F12`).
+    pub fn toggle_coleco_overscan_border(&mut self) {
+        #[cfg(feature = "sys-coleco")]
+        {
+            let Some(c) = self.machine.as_any_mut().downcast_mut::<ColecoMachine>() else {
+                return;
+            };
+            let cfg = c.config();
+            let next = !cfg.overscan_border;
+            c.set_video_options(cfg.sprite_limit, next);
+            self.coleco_overscan_border = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("ColecoVision Overscan Border ON (288x216)")
+            } else {
+                String::from("ColecoVision Overscan Border OFF (256x192)")
+            };
+        }
+    }
+
+    /// Cycles Atari controller mode (`joystick` -> `paddle` -> `proline`) live (`F6`).
+    pub fn cycle_atari_controller(&mut self) {
+        #[cfg(feature = "sys-atari")]
+        {
+            let Some(a) = self.machine.as_any_mut().downcast_mut::<AtariMachine>() else {
+                return;
+            };
+            let next = match a.config().controller {
+                AtariController::Joystick => AtariController::Paddle,
+                AtariController::Paddle => AtariController::ProLine,
+                AtariController::ProLine => AtariController::Joystick,
+            };
+            a.set_controller(next);
+            self.atari_controller_label = String::from(next.slug());
+            self.refresh_inspector_cache();
+            self.status_message = format!("Atari Controller: {}", next.slug());
+        }
+    }
+
+    /// Toggles Atari 2600 CRT phosphor-persistence frame blend live (`F11`).
+    pub fn toggle_atari_phosphor_blend(&mut self) {
+        #[cfg(feature = "sys-atari")]
+        {
+            let Some(a) = self.machine.as_any_mut().downcast_mut::<AtariMachine>() else {
+                return;
+            };
+            let cfg = a.config();
+            let next = !cfg.phosphor_blend;
+            a.set_video_options(next, cfg.artifact_colors);
+            self.atari_phosphor_blend = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Atari 2600 Phosphor Blend: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Toggles Atari 7800 NTSC artifact-color blend live (`F12`).
+    pub fn toggle_atari_artifact_colors(&mut self) {
+        #[cfg(feature = "sys-atari")]
+        {
+            let Some(a) = self.machine.as_any_mut().downcast_mut::<AtariMachine>() else {
+                return;
+            };
+            let cfg = a.config();
+            let next = !cfg.artifact_colors;
+            a.set_video_options(cfg.phosphor_blend, next);
+            self.atari_artifact_colors = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Atari 7800 Artifact Colors: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Toggles Atari 2600 Color / B&W console switch live (`B`).
+    pub fn toggle_atari_bw_mode(&mut self) {
+        self.atari_bw_mode = !self.atari_bw_mode;
+        self.status_message = format!(
+            "Atari TV Type Switch: {}",
+            if self.atari_bw_mode { "B&W" } else { "Color" }
+        );
+    }
+
+    /// Cycles Atari Lynx orientation (`normal` -> `left-90` -> `right-90` -> `auto`) live (`F6`).
+    pub fn cycle_lynx_orientation(&mut self) {
+        #[cfg(feature = "sys-lynx")]
+        {
+            let Some(l) = self.machine.as_any_mut().downcast_mut::<LynxMachine>() else {
+                return;
+            };
+            let cfg = l.config();
+            let next = match cfg.orientation {
+                LynxOrientation::Auto | LynxOrientation::Normal => LynxOrientation::Left90,
+                LynxOrientation::Left90 => LynxOrientation::Right90,
+                LynxOrientation::Right90 => LynxOrientation::Normal,
+            };
+            l.set_orientation(next, cfg.auto_rotate_controls);
+            let eff = l.effective_orientation();
+            self.lynx_orientation_label = String::from(eff.as_str());
+            self.lynx_is_vertical = eff.is_vertical();
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Atari Lynx Orientation: {} ({})",
+                eff.as_str(),
+                if self.lynx_is_vertical {
+                    "102x160 TATE"
+                } else {
+                    "160x102"
+                }
+            );
+        }
+    }
+
+    /// Toggles Atari Lynx LCD dot-grid overlay live (`F11`).
+    pub fn toggle_lynx_lcd_grid(&mut self) {
+        #[cfg(feature = "sys-lynx")]
+        {
+            let Some(l) = self.machine.as_any_mut().downcast_mut::<LynxMachine>() else {
+                return;
+            };
+            let cfg = l.config();
+            let next = !cfg.lcd_grid;
+            l.set_video_options(cfg.lcd_color_correction, next);
+            self.lynx_lcd_grid = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Atari Lynx LCD Grid: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
+    /// Toggles Atari Lynx backlit STN LCD color correction live (`F12`).
+    pub fn toggle_lynx_lcd_color_correction(&mut self) {
+        #[cfg(feature = "sys-lynx")]
+        {
+            let Some(l) = self.machine.as_any_mut().downcast_mut::<LynxMachine>() else {
+                return;
+            };
+            let cfg = l.config();
+            let next = !cfg.lcd_color_correction;
+            l.set_video_options(next, cfg.lcd_grid);
+            self.lynx_lcd_cc = next;
+            self.refresh_inspector_cache();
+            self.status_message = format!(
+                "Atari Lynx LCD Color Correction: {}",
+                if next { "ON" } else { "OFF" }
+            );
+        }
+    }
+
     /// Toggles DOS CGA NTSC composite artifact-color decoding live without resetting (`F12`).
     pub fn toggle_dos_cga_composite(&mut self) {
         #[cfg(feature = "sys-dos")]
@@ -6622,21 +7270,16 @@ impl TuiApp {
             }
             self.current_input.keyboard_matrix[row] = bits;
         }
+        self.current_input.system_flags = 0;
         #[cfg(feature = "sys-c64")]
-        if self.machine.descriptor().id == SystemId::C64 {
-            if self.c64_restore_hold_frames > 0 {
-                self.current_input.keyboard_matrix[usize::from(C64_RESTORE_MATRIX_ROW)] |=
-                    1u8 << C64_RESTORE_MATRIX_COL;
-                self.current_input.system_flags = C64_SYSTEM_FLAG_RESTORE_NMI;
-            } else {
-                self.current_input.system_flags = 0;
-            }
-        } else {
-            self.current_input.system_flags = 0;
+        if self.machine.descriptor().id == SystemId::C64 && self.c64_restore_hold_frames > 0 {
+            self.current_input.keyboard_matrix[usize::from(C64_RESTORE_MATRIX_ROW)] |=
+                1u8 << C64_RESTORE_MATRIX_COL;
+            self.current_input.system_flags = C64_SYSTEM_FLAG_RESTORE_NMI;
         }
-        #[cfg(not(feature = "sys-c64"))]
-        {
-            self.current_input.system_flags = 0;
+        #[cfg(feature = "sys-atari")]
+        if self.machine.descriptor().id == SystemId::Atari && self.atari_bw_mode {
+            self.current_input.system_flags |= atari_system_flags::BW_MODE;
         }
         if self.has_snes_mouse && self.snes_mouse_mode {
             self.current_input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
@@ -6999,6 +7642,147 @@ impl TuiApp {
         let is_mcd = self.machine.descriptor().id == SystemId::Mcd;
         let is_c64 = self.machine.descriptor().id == SystemId::C64;
         let is_amiga = self.machine.descriptor().id == SystemId::Amiga;
+        let is_coleco = self.machine.descriptor().id == SystemId::Coleco;
+        let is_atari = self.machine.descriptor().id == SystemId::Atari;
+        let is_lynx = self.machine.descriptor().id == SystemId::Lynx;
+
+        if is_coleco {
+            match key.code {
+                KeyCode::F(6) => {
+                    self.cycle_coleco_controller();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_coleco_sprite_limit();
+                    return Ok(());
+                }
+                KeyCode::F(12) => {
+                    self.toggle_coleco_overscan_border();
+                    return Ok(());
+                }
+                KeyCode::Char('a') => {
+                    self.press_gamepad_bit(6); // Super Action Purple
+                    return Ok(());
+                }
+                KeyCode::Char('d') => {
+                    self.press_gamepad_bit(7); // Super Action Blue
+                    return Ok(());
+                }
+                KeyCode::Char('0') => {
+                    self.press_gamepad_bit(8);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(9); // Keypad 1 (standard game start)
+                    return Ok(());
+                }
+                KeyCode::Char('5') => {
+                    self.press_gamepad_bit(13);
+                    return Ok(());
+                }
+                KeyCode::Char('6') => {
+                    self.press_gamepad_bit(14);
+                    return Ok(());
+                }
+                KeyCode::Char('7') => {
+                    self.press_gamepad_bit(15);
+                    return Ok(());
+                }
+                KeyCode::Char('8') => {
+                    self.press_gamepad_bit(16);
+                    return Ok(());
+                }
+                KeyCode::Char('9') => {
+                    self.press_gamepad_bit(17);
+                    return Ok(());
+                }
+                KeyCode::Char('*') => {
+                    self.press_gamepad_bit(18);
+                    return Ok(());
+                }
+                KeyCode::Char('#') => {
+                    self.press_gamepad_bit(19);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if is_atari {
+            match key.code {
+                KeyCode::F(6) => {
+                    self.cycle_atari_controller();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_atari_phosphor_blend();
+                    return Ok(());
+                }
+                KeyCode::F(12) => {
+                    self.toggle_atari_artifact_colors();
+                    return Ok(());
+                }
+                KeyCode::Char('B') => {
+                    self.toggle_atari_bw_mode();
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if is_lynx {
+            match key.code {
+                KeyCode::F(6) => {
+                    self.cycle_lynx_orientation();
+                    return Ok(());
+                }
+                KeyCode::F(11) => {
+                    self.toggle_lynx_lcd_grid();
+                    return Ok(());
+                }
+                KeyCode::F(12) => {
+                    self.toggle_lynx_lcd_color_correction();
+                    return Ok(());
+                }
+                KeyCode::Up => {
+                    self.press_gamepad_bit(0);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    self.press_gamepad_bit(1);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    self.press_gamepad_bit(2);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    self.press_gamepad_bit(3);
+                    return Ok(());
+                }
+                KeyCode::Char('z') => {
+                    self.press_gamepad_bit(4);
+                    return Ok(());
+                }
+                KeyCode::Char('x') => {
+                    self.press_gamepad_bit(5);
+                    return Ok(());
+                }
+                KeyCode::Char('w') | KeyCode::Char('a') => {
+                    self.press_gamepad_bit(6); // OPT1
+                    return Ok(());
+                }
+                KeyCode::Char('e') | KeyCode::Char('s') => {
+                    self.press_gamepad_bit(7); // OPT2
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    self.press_gamepad_bit(8); // PAUSE
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
 
         if is_c64 {
             if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
@@ -10247,5 +11031,73 @@ mod tests {
         assert!(app.status_message.contains("Ejected DF0"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(feature = "sys-coleco", feature = "sys-atari", feature = "sys-lynx"))]
+    #[test]
+    fn phase21_tui_coleco_atari_lynx_hotkeys_and_controls() {
+        // 1. ColecoVision: F6 controller, F11 sprite limit, F12 overscan border, keypad `*`/`#`
+        let mut coleco_app = TuiApp::new(
+            Box::new(ColecoMachine::new()),
+            String::from("coleco-synthetic-smoke.col"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert_eq!(coleco_app.inspector_cache.cpu_label, "Z80A (Coleco)");
+        assert!(coleco_app.coleco_sprite_limit);
+        assert!(!coleco_app.coleco_overscan_border);
+        coleco_app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert_eq!(coleco_app.coleco_controller_label, "super-action");
+        coleco_app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        assert!(!coleco_app.coleco_sprite_limit);
+        coleco_app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        assert!(coleco_app.coleco_overscan_border);
+        coleco_app.handle_key(KeyEvent::from(KeyCode::Char('*'))).unwrap();
+        coleco_app.step_frame().unwrap();
+        assert_ne!(coleco_app.current_input.pad_buttons[0] & (1 << 18), 0);
+
+        // 2. Atari 2600/7800: F6 controller, F11 phosphor, F12 artifact, B TV switch
+        let mut atari_app = TuiApp::new(
+            Box::new(AtariMachine::new()),
+            String::from("atari2600-synthetic-smoke.a26"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert_eq!(atari_app.inspector_cache.cpu_label, "MOS 6507 (2600)");
+        atari_app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert_eq!(atari_app.atari_controller_label, "paddle");
+        atari_app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        assert!(atari_app.atari_phosphor_blend);
+        atari_app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        assert!(atari_app.atari_artifact_colors);
+        atari_app.handle_key(KeyEvent::from(KeyCode::Char('B'))).unwrap();
+        atari_app.step_frame().unwrap();
+        assert_ne!(atari_app.current_input.system_flags & atari_system_flags::BW_MODE, 0);
+
+        // 3. Atari Lynx: F6 TATE rotation (left-90 -> right-90 -> normal), F11 grid, F12 LCD CC, OPT1/OPT2/PAUSE
+        let mut lynx_app = TuiApp::new(
+            Box::new(LynxMachine::new()),
+            String::from("lynx-synthetic-smoke.lnx"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert_eq!(lynx_app.inspector_cache.cpu_label, "WDC 65SC02 (Lynx)");
+        assert!(!lynx_app.lynx_is_vertical);
+        lynx_app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(lynx_app.lynx_is_vertical);
+        assert_eq!(lynx_app.lynx_orientation_label, "left-90");
+        lynx_app.handle_key(KeyEvent::from(KeyCode::F(11))).unwrap();
+        assert!(lynx_app.lynx_lcd_grid);
+        lynx_app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        assert!(!lynx_app.lynx_lcd_cc);
+        lynx_app.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        lynx_app.step_frame().unwrap();
+        assert_ne!(lynx_app.current_input.pad_buttons[0] & (1 << 8), 0);
     }
 }

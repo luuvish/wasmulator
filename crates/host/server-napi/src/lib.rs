@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(local_server_protocol_version(), 1);
 
         let systems = available_systems();
-        assert_eq!(systems.len(), 28);
+        assert_eq!(systems.len(), 31);
         assert!(systems.iter().any(|s| s == "nes"));
         assert!(systems.iter().any(|s| s == "nds"));
         assert!(systems.iter().any(|s| s == "psp"));
@@ -285,6 +285,9 @@ mod tests {
         assert!(systems.iter().any(|s| s == "mcd"));
         assert!(systems.iter().any(|s| s == "c64"));
         assert!(systems.iter().any(|s| s == "amiga"));
+        assert!(systems.iter().any(|s| s == "coleco"));
+        assert!(systems.iter().any(|s| s == "atari"));
+        assert!(systems.iter().any(|s| s == "lynx"));
     }
 
     #[test]

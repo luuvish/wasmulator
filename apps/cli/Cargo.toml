@@ -44,7 +44,10 @@ sys-fmtowns = ["dep:wasmulator-fmtowns", "dep:wasmulator-cdrom-drive", "wasmulat
 sys-mcd = ["dep:wasmulator-mcd", "dep:wasmulator-cdrom-drive", "wasmulator-native-engine/sys-mcd"]
 sys-c64 = ["dep:wasmulator-c64", "wasmulator-native-engine/sys-c64"]
 sys-amiga = ["dep:wasmulator-amiga", "wasmulator-native-engine/sys-amiga"]
-all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64", "sys-dc", "sys-saturn", "sys-32x", "sys-neogeo", "sys-cps", "sys-ws", "sys-ngp", "sys-vb", "sys-dos", "sys-fmtowns", "sys-mcd", "sys-c64", "sys-amiga"]
+sys-coleco = ["dep:wasmulator-coleco", "wasmulator-native-engine/sys-coleco"]
+sys-atari = ["dep:wasmulator-atari", "wasmulator-native-engine/sys-atari"]
+sys-lynx = ["dep:wasmulator-lynx", "wasmulator-native-engine/sys-lynx"]
+all-systems = ["sys-nes", "sys-msx", "sys-snes", "sys-nds", "sys-psp", "sys-gba", "sys-gb", "sys-psx", "sys-pce", "sys-pc88", "sys-md", "sys-sms", "sys-x68k", "sys-pc98", "sys-n64", "sys-dc", "sys-saturn", "sys-32x", "sys-neogeo", "sys-cps", "sys-ws", "sys-ngp", "sys-vb", "sys-dos", "sys-fmtowns", "sys-mcd", "sys-c64", "sys-amiga", "sys-coleco", "sys-atari", "sys-lynx"]
 # Opt-in live native audio playback for `wasmulator tui`. Disabled by default so
 # headless CI builds carry zero OS audio library dependencies.
 tui-audio = ["dep:cpal"]
@@ -82,6 +85,9 @@ wasmulator-fmtowns = { workspace = true, default-features = false, optional = tr
 wasmulator-mcd = { workspace = true, default-features = false, optional = true }
 wasmulator-c64 = { workspace = true, default-features = false, optional = true }
 wasmulator-amiga = { workspace = true, default-features = false, optional = true }
+wasmulator-coleco = { workspace = true, default-features = false, optional = true }
+wasmulator-atari = { workspace = true, default-features = false, optional = true }
+wasmulator-lynx = { workspace = true, default-features = false, optional = true }
 wasmulator-cdrom-drive = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
