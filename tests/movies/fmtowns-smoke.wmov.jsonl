@@ -1,0 +1,14 @@
+{"type":"header","version":2,"system":"fmtowns","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":10}
+{"frame":10,"repeat":8,"keyboard_matrix":[1,2,4,8,16,32,0,0,0,0,0,0,0,0,0,0],"keyboard_layout":0}
+{"frame":18,"repeat":8,"keyboard_matrix":[0,0,0,0,0,0,64,128,1,2,4,8,0,0,0,0],"keyboard_layout":0}
+{"frame":26,"repeat":8,"keyboard_matrix":[0,0,0,0,0,0,0,0,0,0,0,0,16,32,64,128],"keyboard_layout":1}
+{"frame":34,"repeat":6}
+{"frame":40,"repeat":10,"pad0":1369,"pad1":8391334}
+{"frame":50,"repeat":10,"pad0":8391334,"pad1":1369}
+{"frame":60,"repeat":6}
+{"frame":66,"repeat":10,"pointer_x":16,"pointer_y":-10,"pointer_buttons":1,"pointer_flags":3}
+{"frame":76,"repeat":10,"pointer_x":-12,"pointer_y":14,"pointer_buttons":2,"pointer_flags":3}
+{"frame":86,"repeat":8,"pointer_x":6,"pointer_y":6,"pointer_buttons":3,"pointer_flags":3}
+{"frame":94,"repeat":12,"pad0":2065,"pad1":1058,"pointer_x":-4,"pointer_y":-4,"pointer_buttons":1,"pointer_flags":3,"keyboard_matrix":[0,0,2,0,0,0,32,0,0,0,2,0,4,0,0,0],"keyboard_layout":1}
+{"frame":106,"repeat":14}

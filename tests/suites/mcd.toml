@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Sega Mega-CD / Sega CD (`SystemId = 31`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/mcd.toml [--filter <name>]
+#
+# Policy (docs/systems/mcd.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room HLE CD Boot Stub default (IP/SP bootstrap, PRG-RAM/Word RAM
+#   setup & documented `_CDBIOS` / `_CDBOOT` / BRAM entry stubs) + optional
+#   local BYO Mega-CD BIOS (`mcd-bios-jp`, `mcd-bios-us`, `mcd-bios-eu`, 128 KiB
+#   each). Zero proprietary BIOS bytes, commercial game titles, or commercial
+#   disc hashes are committed to Git.
+# - Section 1 (`mcd-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-mcd's built-in clean-room HLE CD boot stub + synthetic
+#   Main M68k (7.67 MHz) + Sub M68k (12.5 MHz) + Z80 / Gate Array IPC + Word
+#   RAM `2M` ASIC affine stamp rotation/scaling blitter + `1M` cell-remap
+#   swizzling + Font Color Expansion / CDD & Sanyo LC89510 CDC DMA / Ricoh
+#   RF5C68 (RF5C164) 8-ch PCM + CD-DA + YM2612 + PSG / Internal 8 KiB BRAM +
+#   128 KiB BRAM Cart smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT / CC0-1.0)
+#   source-built open Mega-CD homebrew & hardware test discs targeting
+#   git-ignored `local/test-suites/mcd/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `mcd-control.ts` & LocalServer camelCase):
+#   - `region`: `"auto" | "us" | "jp" | "eu"` (maps to `mcdRegion`)
+#   - `mcd_pad_mode`: `"3-button" | "6-button"` (maps to `mcdPadMode`)
+#   - `mcd_deinterlace`: `"weave" | "bob"` (maps to `mcdDeinterlace`)
+#   - `mcd_composite_blend`: `bool` (default `false`; maps to `mcdCompositeBlend`)
+#   - `mcd_bram_cart`: `bool` (default `true`; maps to `mcdBramCart`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `wasmulator-md` core
+# library: Main `cpu-m68k` + `cpu-z80` + YM7101 VDP + `sound-opn` YM2612 +
+# `sound-sn76489` PSG with `--no-default-features`, second `cpu-m68k` Sub-CPU
+# @ 12.5 MHz, Phase 19 `sound-rf5c68` 8-ch PCM, Phase 8 `cdrom-drive`, Gate
+# Array IPC + Word RAM 1M/2M + ASIC affine stamp engine + CDC/CDD + BRAM,
+# Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-m68k --release
+#   cargo test -p wasmulator-sound-rf5c68 --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-md --no-default-features --release
+#   cargo test -p wasmulator-mcd --release
+
+schema_version = 1
+system = "mcd"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying Main 68k + Sub 68k + Z80 + MD VDP RGBA8888 output (59.9227 Hz NTSC
+#   / 49.7015 Hz PAL), mixed RF5C68 8-ch PCM + CD-DA + YM2612 + PSG 48 kHz DRC
+#   audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 1-4 4 KiB Dirty-Page XOR+LZ4
+#   over 512 KiB PRG-RAM + 256 KiB Word RAM + 64 KiB PCM Wave RAM + 64 KiB
+#   Main RAM + MD VRAM/Z80 RAM, 64 MiB cap): run(N), rewind(K), replay(K) ==
+#   bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/mcd-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 12 Mega Drive / Mega-CD 6-button pad inputs (D-Pad, A/B/C/X/Y/Z,
+#   Start, Mode; mask `0x0180_0AFF` with `C -> R`) across both Player 1 & Player 2
+#   ports plus 4P multitap ports (`pad2`/`pad3`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/mcd-smoke.wmov.jsonl"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE CD Boot & Synthetic Dual-68k / ASIC / RF5C68 / BRAM Smoke
+# =============================================================================
+
+[[cases]]
+name = "mcd-smoke-us-ntsc-asic-2m-6button-120f"
+suite = "mcd-clean-room"
+category = "boot-asic-2m"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 120
+required = true
+description = "Clean-room HLE CD boot (US NTSC 59.92 Hz) + Main 68k 7.67 MHz + Sub 68k 12.5 MHz + Z80 + Gate Array IPC + 2M Word RAM ASIC affine stamp rotation/scaling trace vectors (INT1 GFX) + RF5C68 8-ch PCM + YM2612 + PSG + CD-DA 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-smoke-jp-ntsc-3button-120f"
+suite = "mcd-clean-room"
+category = "region-jp"
+region = "jp"
+mcd_pad_mode = "3-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = false
+frames = 120
+required = true
+description = "Clean-room Mega-CD Japan NTSC-J (59.92 Hz) HLE CD boot stub, 3-button pad compatibility, Internal 8 KiB BRAM standalone (128 KiB Cart disabled) & hardware 1bpp->4bpp Font Color Expansion ($FF804C-$FF8056) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-smoke-eu-pal-50hz-120f"
+suite = "mcd-clean-room"
+category = "timing-pal"
+region = "eu"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 120
+required = true
+description = "Clean-room Mega-CD Europe PAL (49.70 Hz, 313 lines, Main 68k 7.60 MHz + Sub 68k 12.5 MHz) timing, 75 Hz CDD sector cadence & mixed RF5C68/CD-DA/YM2612/PSG 48 kHz DRC determinism smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-smoke-1m-cell-remap-cdc-dma-180f"
+suite = "mcd-clean-room"
+category = "wordram-1m-dma"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "bob"
+mcd_composite_blend = true
+mcd_bram_cart = true
+frames = 180
+required = true
+description = "Sustained 180-frame Mega-CD 1M Word RAM dual 128 KiB bank swap & linear-to-VDP-tile hardware swizzling, Sanyo LC89510 CDC 16 KiB ring-buffer DMA (PRG/Word/PCM RAM), RF5C68 PCM + CD-DA fader, Bob deinterlace & composite blend smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-smoke-bram-internal-cart-persistence-120f"
+suite = "mcd-clean-room"
+category = "bram-persistence"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 120
+required = true
+description = "Clean-room _CDBIOS / BRAM format, read/write & persistence smoke verifying both Internal 8 KiB Backup RAM and 128 KiB Backup RAM Cartridge alongside Sub-CPU 12-bit Stopwatch & Level 1-6 IRQ priorities"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Sega Mega-CD Hardware Test Discs (MIT / CC0-1.0)
+# Populated on demand in git-ignored `local/test-suites/mcd/open-tests/` via
+# local/CI permissive upstream source builds (`drojaazu/megadev` MIT,
+# `jvisser/md-mode1-mcd-asic-test` CC0-1.0 & `Stephane-D/SGDK` MIT; see
+# `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "mcd-open-sub68k-comm-ipc"
+suite = "mcd-open-tests"
+category = "cpu-ipc"
+rom = "mcd/open-tests/sub68k_comm_ipc.cue"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: Main/Sub 68k Gate Array COMFLAGS, COMCMD0-7 / COMSTAT0-7 IPC mailboxes, 512 KiB PRG-RAM banking & Sub-CPU timer/stopwatch IRQs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-open-wordram-1m-2m-swap"
+suite = "mcd-open-tests"
+category = "wordram"
+rom = "mcd/open-tests/wordram_1m_2m_swap.cue"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: Word RAM 2M ownership handoff, 1M dual 128 KiB bank swap, hardware cell-remap swizzling & 1bpp->4bpp Font Color Expansion"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-open-asic-stamp-trace-vector"
+suite = "mcd-open-tests"
+category = "asic-gfx"
+rom = "mcd/open-tests/asic_stamp_trace_vector.cue"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: Gate Array ASIC 16x16/32x32 stamp map rotation/scaling, per-scanline Trace Vector Table & INT1 GFX completion IRQ"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-open-rf5c68-pcm-cdda-fader"
+suite = "mcd-open-tests"
+category = "audio-rf5c68"
+rom = "mcd/open-tests/rf5c68_pcm_cdda_fader.cue"
+region = "us"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: Ricoh RF5C68 (RF5C164) 8-ch sign-magnitude PCM, 64 KiB banked Wave RAM, $FF loop-stop & Red Book CD-DA volume/fader mixing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-open-cdc-sector-dma-pal"
+suite = "mcd-open-tests"
+category = "cdc-dma"
+rom = "mcd/open-tests/cdc_sector_dma.cue"
+region = "eu"
+mcd_pad_mode = "6-button"
+mcd_deinterlace = "bob"
+mcd_composite_blend = true
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: CDD 75 Hz sector cadence, Sanyo LC89510 CDC 16 KiB ring-buffer DMA (PRG/Word/PCM/Main host) & PAL 49.70 Hz timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "mcd-open-bram-internal-cart"
+suite = "mcd-open-tests"
+category = "save-bram"
+rom = "mcd/open-tests/bram_internal_cart.cue"
+region = "jp"
+mcd_pad_mode = "3-button"
+mcd_deinterlace = "weave"
+mcd_composite_blend = false
+mcd_bram_cart = true
+frames = 180
+required = false
+description = "Open MIT/CC0 Mega-CD hardware test: Internal 8 KiB Backup RAM & 128 KiB Backup RAM Cartridge format/save/reload verification under clean-room HLE _CDBIOS"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

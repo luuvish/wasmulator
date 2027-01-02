@@ -6021,3 +6021,93 @@ sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"
 #   - `local/test-suites/vb/open-tests/vip_direct_fb_column_table.vb`
 #   - `local/test-suites/vb/open-tests/vsu_6ch_sweep_noise.vb`
 #   - `local/test-suites/vb/open-tests/sram_timer_gamepad.vb`
+#
+# =============================================================================
+# Phase 19 — IBM PC / MS-DOS (`dos`, SystemId = 23), Fujitsu FM Towns
+# (`fmtowns`, SystemId = 24) & Sega Mega-CD / Sega CD (`mcd`, SystemId = 31)
+# Open-Source Hardware Test Metadata (Source-Built Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/dos.md, docs/systems/fmtowns.md,
+# docs/systems/mcd.md, docs/compliance/trademark-and-assets.md):
+# - Tier 1 CPU & silicon verification coverage across all three Phase 19 systems:
+#   - Motorola 68000 (`sys-mcd` Main 68k @ 7.67/7.60 MHz & Sub 68k @ 12.5 MHz):
+#     already pinned above in `x68k-single-step-m68000` (`SingleStepTests/m68000`,
+#     MIT).
+#   - Zilog Z80A (`sys-mcd` sound CPU @ 3.58 MHz): already pinned above in
+#     `single-step-z80` (`SingleStepTests/z80`, MIT) and `z80test`
+#     (`raxoft/z80test`, MIT).
+#   - Intel 8086 / 8088 / 80286 / 80386DX + 80387 x87 FPU (`sys-dos` &
+#     `sys-fmtowns`): verified by `wasmulator-cpu-x86` Tier 1 ISA, protected-mode,
+#     4 KiB paging/TLB, V86, x87 FPU, and Stage 2 `jit-wasm`/`jit-native` parity
+#     suites (optional upstream references: `SingleStepTests/8088`,
+#     `SingleStepTests/8086`, `SingleStepTests/80286`, `SingleStepTests/80386`,
+#     MIT, https://github.com/SingleStepTests — not pinned until verified online).
+#   - Ricoh RF5C68 / RF5C164 8-channel PCM (`sys-fmtowns` & `sys-mcd`): verified
+#     by new Tier 1 `wasmulator-sound-rf5c68` unit & golden PCM suites alongside
+#     `wasmulator-sound-opl4` (OPL2/OPL3), `wasmulator-sound-opn` (YM2612),
+#     `wasmulator-sound-sn76489`, `wasmulator-fdc-disk` (uPD765A),
+#     `wasmulator-cdrom-drive`, `wasmulator-jis-font`, and `CowBlockStorage`.
+# - ZERO proprietary PC/VGA BIOSes (`dos-bios`, `dos-vgabios`), Fujitsu FM Towns
+#   ROMs (`fmtowns-sys`, `fmtowns-dos`, `fmtowns-f20`, `fmtowns-fnt`), Sega
+#   Mega-CD BIOSes (`mcd-bios-jp`, `mcd-bios-us`, `mcd-bios-eu`), commercial game
+#   titles, commercial ROM/disc hashes, or cryptographic keys are committed to Git
+#   or fetched by this manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (GPL-2.0 / GPL-3.0 / LGPL): `barotto/test386.asm` (GPL-3.0-or-later),
+#     DOSBox / DOSBox-X / 86Box / Bochs / QEMU / PCem, FreeDOS kernel/utilities,
+#     SeaBIOS (LGPL-3.0), Genesis Plus GX / BlastEm / Picodrive / Mednafen / Ares /
+#     MAME, ArtemioUrbina/240pTestSuite (GPL-2.0), and any GPL/LGPL DOS, FM Towns,
+#     or Mega-CD test suites.
+#   - Unlicensed or proprietary SDKs: `krikzz/mcd-verificator` (no explicit OSI
+#     permissive LICENSE file in repository), proprietary vendor devkits, retail
+#     OS/BIOS dumps, or commercial-IP fan ports.
+#
+# Verified permissive upstream source-built IBM PC / MS-DOS assembler & toolkit
+# (build locally/in CI into git-ignored `local/test-suites/dos/open-tests/` for
+# optional Tier 2 cases declared in `tests/suites/dos.toml`):
+# - netwide-assembler/nasm (BSD-2-Clause, NASM authors):
+#   https://github.com/netwide-assembler/nasm
+#   Permissive 16/32-bit x86 assembler for clean-room DOS hardware tests targeting:
+#   - `local/test-suites/dos/open-tests/x86_386_pm_fpu.img`
+#   - `local/test-suites/dos/open-tests/vga_mode13h_modex.com`
+#   - `local/test-suites/dos/open-tests/cga_ega_cp437_text.com`
+#   - `local/test-suites/dos/open-tests/svga_vbe2_lfb.exe`
+#   - `local/test-suites/dos/open-tests/opl3_sb16_dma_pit.com`
+#   - `local/test-suites/dos/open-tests/hle_int21_dpmi_mscdex.exe`
+#
+# Verified permissive upstream source-built Fujitsu FM Towns open environment
+# (build locally/in CI into git-ignored `local/test-suites/fmtowns/open-tests/`
+# for optional Tier 2 cases declared in `tests/suites/fmtowns.toml`; per
+# `docs/compliance/clean-room.md`, never inspect external emulator source code):
+# - captainys/FreeTOWNSOS (BSD-3-Clause, Soji Yamakawa / CaptainYS) +
+#   netwide-assembler/nasm (BSD-2-Clause):
+#   https://github.com/captainys/FreeTOWNSOS
+#   Clean-room copyright-free FM Towns OS/homebrew environment targeting:
+#   - `local/test-suites/fmtowns/open-tests/386_flat_windows.iso`
+#   - `local/test-suites/fmtowns/open-tests/crtc_dual_layer_zoom.iso`
+#   - `local/test-suites/fmtowns/open-tests/sprites_1024_rgb555.iso`
+#   - `local/test-suites/fmtowns/open-tests/rf5c68_ym2612_audio.cue`
+#   - `local/test-suites/fmtowns/open-tests/cdc_fdd_scsi_cow.fdi`
+#   - `local/test-suites/fmtowns/open-tests/hle_bios_jis_cmos.iso`
+#
+# Verified permissive upstream source-built Sega Mega-CD / Sega CD toolkits
+# (build locally/in CI into git-ignored `local/test-suites/mcd/open-tests/` for
+# optional Tier 2 cases declared in `tests/suites/mcd.toml`):
+# - drojaazu/megadev (MIT, MegaDev contributors):
+#   https://github.com/drojaazu/megadev
+# - jvisser/md-mode1-mcd-asic-test (CC0-1.0, jvisser):
+#   https://github.com/jvisser/md-mode1-mcd-asic-test
+# - Stephane-D/SGDK (MIT, Stephane Dallongeville & SGDK contributors):
+#   https://github.com/Stephane-D/SGDK
+#   Open-source Mega-CD C/M68k framework & ASIC hardware verification suites targeting:
+#   - `local/test-suites/mcd/open-tests/sub68k_comm_ipc.cue`
+#   - `local/test-suites/mcd/open-tests/wordram_1m_2m_swap.cue`
+#   - `local/test-suites/mcd/open-tests/asic_stamp_trace_vector.cue`
+#   - `local/test-suites/mcd/open-tests/rf5c68_pcm_cdda_fader.cue`
+#   - `local/test-suites/mcd/open-tests/cdc_sector_dma.cue`
+#   - `local/test-suites/mcd/open-tests/bram_internal_cart.cue`

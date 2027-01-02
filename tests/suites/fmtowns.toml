@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Fujitsu FM Towns (`SystemId = 24`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/fmtowns.toml [--filter <name>]
+#
+# Policy (docs/systems/fmtowns.md, docs/architecture/04-verification-and-oracle.md):
+# - Full Clean-Room HLE Towns BIOS / Towns OS Boot Stub (`$FFFC0000`+) +
+#   Embedded Permissive JIS Kanji Font (`crates/chips/jis-font`) default +
+#   optional local BYO ROM slots (`fmtowns-sys`, `fmtowns-dos`, `fmtowns-f20`,
+#   `fmtowns-fnt`). Zero proprietary FM Towns ROMs, commercial game titles, or
+#   commercial disc/disk hashes are committed to Git.
+# - Section 1 (`fmtowns-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-fmtowns's built-in clean-room HLE Towns BIOS + synthetic
+#   80386DX + 80387 x87 FPU (`$80000000`+ VRAM/Sprite windows) / Dual-Layer
+#   Towns CRTC (Page 0/Page 1 independent scroll/zoom 1x-16x, 16/256/32768
+#   colors, up to 640x480) / 1024-Sprite engine (`128 KiB` Sprite RAM) /
+#   YM2612 OPN2 (`sound-opn`) + Ricoh RF5C68 8-ch PCM (`sound-rf5c68`) + CD-DA /
+#   uPD71071 4-ch DMAC / CDC CD-ROM / uPD765A FDD / CoW SCSI HDD + CMOS RAM
+#   smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (BSD-3-Clause /
+#   BSD-2-Clause) source-built open FM Towns hardware verification images
+#   targeting git-ignored `local/test-suites/fmtowns/` (documented in
+#   `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `fmtowns-control.ts` & LocalServer camelCase):
+#   - `profile`: `"fmtowns16" | "fmtowns20" | "fmtowns33"` (maps to `fmtownsProfile`)
+#   - `fmtowns_ram_mb`: `u8` (`2 | 4 | 6 | 8 | 10 | 16 | 32`; maps to `fmtownsRamMb`)
+#   - `fmtowns_scanlines`: `"off" | "15khz" | "31khz"` (maps to `fmtownsScanlines`)
+#   - `fmtowns_wasm_jit`: `bool` (default `false`; maps to `fmtownsWasmJit` / `useWasmJit`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `cpu-x86` 80386DX +
+# 80387 x87 FPU + Stage 2 `jit-wasm` & Cranelift `jit-native` parity, new
+# `sound-rf5c68` Ricoh 8-ch PCM, `sound-opn` YM2612, `cdrom-drive`, `fdc-disk`
+# uPD765A, `jis-font`, `CowBlockStorage`, Dirty-Page XOR+LZ4 Rewind & WMLT
+# SaveState) run via:
+#   cargo test -p wasmulator-cpu-x86 --release
+#   cargo test -p wasmulator-sound-rf5c68 --release
+#   cargo test -p wasmulator-sound-opn --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-fdc-disk --release
+#   cargo test -p wasmulator-jis-font --release
+#   cargo test -p wasmulator-fmtowns --release
+
+schema_version = 1
+system = "fmtowns"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying 80386DX+x87 + Dual-Layer Towns CRTC & 1024-Sprite RGBA8888 output
+#   (59.94 / 60.0 Hz), YM2612 + RF5C68 8-ch PCM + CD-DA + PIT 48 kHz DRC audio,
+#   and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 4-8 4 KiB Dirty-Page XOR+LZ4
+#   over 2-32 MiB RAM + 512 KiB VRAM + 128 KiB Sprite RAM + 64 KiB RF5C68 Wave
+#   RAM + CMOS RAM, 64 MiB cap): run(N), rewind(K), replay(K) == bit-exact.
+# - Smoke movie (`tests/movies/fmtowns-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 16 rows of the FM Towns JIS/Intl keyboard matrix (both Intl
+#   layout=0 and JIS layout=1), 2P 6-button Towns Pads (D-Pad + A/B/X/Y/L/R/
+#   Select/Run/Z = 0x0080_0FFF on ports 0 & 1), and 2-button Bus Mouse (+/- dx/dy,
+#   L/R buttons).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/fmtowns-smoke.wmov.jsonl"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE Towns BIOS & Synthetic 386DX / CRTC / 1024-Sprite / RF5C68 Smoke
+# =============================================================================
+
+[[cases]]
+name = "fmtowns-smoke-33-crtc-sprites-rf5c68-120f"
+suite = "fmtowns-clean-room"
+category = "crtc-sprites"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room HLE Towns BIOS + embedded jis-font on FmTowns33 (80386DX 33 MHz + x87, 16 MiB RAM): Dual-layer CRTC Page 0/1 zoom (1x-16x) & priority, 1024-sprite RAM engine, YM2612 + Ricoh RF5C68 8-ch PCM + CD-DA 48 kHz DRC 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-smoke-16-dual-layer-15khz-120f"
+suite = "fmtowns-clean-room"
+category = "crtc-15khz"
+profile = "fmtowns16"
+fmtowns_ram_mb = 4
+fmtowns_scanlines = "15khz"
+fmtowns_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room FmTowns16 (80386DX 16 MHz, Model 2/20F class, 4 MiB RAM) 320x240 dual-layer 16/256/32768-color CRTC with 15 kHz scanlines, uPD71071 4-ch 16-bit DMAC, dual i8259A PIC & 2P 6-button Towns Pad 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-smoke-20-hicolor-640x480-jis-120f"
+suite = "fmtowns-clean-room"
+category = "hicolor-jis"
+profile = "fmtowns20"
+fmtowns_ram_mb = 8
+fmtowns_scanlines = "31khz"
+fmtowns_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room FmTowns20 (80386DX 20 MHz, II CX/HG class, 8 MiB RAM) high-res 640x480 256-color & RGB555 direct-color CRTC with 31 kHz scanlines, embedded jis-font Kanji ROM window & JIS keyboard/Bus Mouse 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-smoke-33-rf5c68-ym2612-cdda-180f"
+suite = "fmtowns-clean-room"
+category = "audio-mix"
+profile = "fmtowns33"
+fmtowns_ram_mb = 32
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 180
+required = true
+description = "Sustained 180-frame 80386DX 32-bit flat/paging ($80000000+ VRAM/Sprite windows) workload exercising Ricoh RF5C68 8-ch PCM (64 KiB banked Wave RAM, $FF loop-stop, stereo pan), YM2612 6-ch FM + Timer IRQ, CD-DA & PIT beeper"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-smoke-cow-scsi-fdd-cmos-120f"
+suite = "fmtowns-clean-room"
+category = "storage-cow"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room storage persistence smoke exercising Towns CDC CD-ROM boot (cdrom-drive), uPD765A writable FDD (.bin/.d88/.fdi), CoW SCSI HDD (CowBlockStorage WCOV .hdi/.hd0 overlay), Ricoh RF5C01 RTC & battery-backed CMOS RAM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Fujitsu FM Towns Verification Images (BSD-2/3-Clause)
+# Populated on demand in git-ignored `local/test-suites/fmtowns/open-tests/` via
+# local/CI permissive upstream source builds (`captainys/FreeTOWNSOS`,
+# BSD-3-Clause & `netwide-assembler/nasm`, BSD-2-Clause; see `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "fmtowns-open-386-flat-windows"
+suite = "fmtowns-open-tests"
+category = "cpu-386"
+rom = "fmtowns/open-tests/386_flat_windows.iso"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: 80386DX 32-bit flat/paging, $80000000+ VRAM/Sprite/ROM windows, uPD71071 DMAC & dual i8259A IRQs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-open-crtc-dual-layer-zoom"
+suite = "fmtowns-open-tests"
+category = "crtc-zoom"
+rom = "fmtowns/open-tests/crtc_dual_layer_zoom.iso"
+profile = "fmtowns20"
+fmtowns_ram_mb = 8
+fmtowns_scanlines = "15khz"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: Dual-layer Towns CRTC Page 0/1 independent scroll, 1x-16x integer zoom, 16/256/32768-color priority & HSYNC/VSYNC raster compare"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-open-sprites-1024-rgb555"
+suite = "fmtowns-open-tests"
+category = "sprites"
+rom = "fmtowns/open-tests/sprites_1024_rgb555.iso"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: 1024 hardware 16x16 sprites (16-color indexed & RGB555), double-buffered Page 1 sprite transfer, H/V flip & half-scale"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-open-rf5c68-ym2612-audio"
+suite = "fmtowns-open-tests"
+category = "audio-rf5c68"
+rom = "fmtowns/open-tests/rf5c68_ym2612_audio.cue"
+profile = "fmtowns33"
+fmtowns_ram_mb = 16
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: Ricoh RF5C68 8-ch PCM (64 KiB banked Wave RAM, loop/sentinel, stereo pan), YM2612 OPN2 FM + Timer IRQ & Red Book CD-DA"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-open-cdc-fdd-scsi-cow"
+suite = "fmtowns-open-tests"
+category = "storage"
+rom = "fmtowns/open-tests/cdc_fdd_scsi_cow.fdi"
+profile = "fmtowns16"
+fmtowns_ram_mb = 4
+fmtowns_scanlines = "31khz"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: Towns CDC CD-ROM sector read, uPD765A writable FDD R/W & CoW SCSI HDD overlay persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "fmtowns-open-hle-bios-jis-cmos"
+suite = "fmtowns-open-tests"
+category = "hle-bios"
+rom = "fmtowns/open-tests/hle_bios_jis_cmos.iso"
+profile = "fmtowns20"
+fmtowns_ram_mb = 8
+fmtowns_scanlines = "off"
+fmtowns_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD FM Towns hardware test: Clean-room HLE Towns BIOS IPL stub, embedded jis-font Kanji ROM readout, Ricoh RF5C01 RTC & CMOS RAM persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source IBM PC / MS-DOS (`SystemId = 23`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/dos.toml [--filter <name>]
+#
+# Policy (docs/systems/dos.md, docs/architecture/04-verification-and-oracle.md):
+# - Full Clean-Room HLE PC BIOS & DOS Kernel (`INT 10h/13h/15h/16h/1Ah/21h/33h`
+#   + EMS 4.0 / XMS 3.0 / DPMI 0.9 / MSCDEX) + Embedded Permissive CP437 Bitmap
+#   Font (8x8 / 8x14 / 8x16) default + optional local BYO BIOS (`dos-bios`,
+#   `dos-vgabios`). Zero proprietary BIOS bytes, commercial game titles, or
+#   commercial ROM/disk hashes are committed to Git.
+# - Section 1 (`dos-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-dos's built-in clean-room HLE BIOS/DOS + synthetic
+#   8086 / 80286 / 80386DX + 80387 x87 FPU / CGA (incl. NTSC composite) / EGA /
+#   VGA (Mode 13h, unchained Mode X, 80x25 CP437 text) / SVGA VESA VBE 2.0 LFB /
+#   AdLib OPL2 & SB16 OPL3 (`sound-opl4`) + SB16 8/16-bit DMA PCM + PIT PC
+#   Speaker / uPD765A FDD / CoW IDE HDD (`CowBlockStorage`) / CD-ROM MSCDEX
+#   smoke workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (BSD-2-Clause /
+#   MIT) source-built open DOS hardware verification programs targeting
+#   git-ignored `local/test-suites/dos/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `dos-control.ts` & LocalServer camelCase):
+#   - `profile`: `"pcxt8086" | "pcat286" | "pc386dx"` (maps to `dosProfile`)
+#   - `dos_ram_mb`: `u8` (`1 | 4 | 16 | 32 | 64`; maps to `dosRamMb`)
+#   - `dos_cga_composite`: `bool` (default `false`; maps to `dosCgaComposite`)
+#   - `dos_wasm_jit`: `bool` (default `false`; maps to `dosWasmJit` / `useWasmJit`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `cpu-x86` 8086/286/386DX
+# + 80387 x87 FPU + Stage 2 `jit-wasm` & Cranelift `jit-native` parity,
+# `sound-opl4` OPL2/OPL3, SB16 DMA DSP, `fdc-disk` uPD765A, `CowBlockStorage`,
+# `cdrom-drive`, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-x86 --release
+#   cargo test -p wasmulator-sound-opl4 --release
+#   cargo test -p wasmulator-fdc-disk --release
+#   cargo test -p wasmulator-cdrom-drive --release
+#   cargo test -p wasmulator-dos --release
+
+schema_version = 1
+system = "dos"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying 80386DX+x87 + CGA/EGA/VGA/VBE RGBA8888 framebuffer (70.086 Hz /
+#   59.94 Hz), OPL2/OPL3 + SB16 DMA PCM + PIT PC Speaker + CD-DA 48 kHz DRC
+#   audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (adaptive stride 4-8 4 KiB Dirty-Page XOR+LZ4
+#   over 1-64 MiB RAM + VRAM + chipset state, 64 MiB cap): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/dos-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 16 rows of the 128-key US/Intl PC keyboard matrix, PS/2 &
+#   Serial relative mouse (+/- dx/dy, L/R/M buttons), and 2P Analog/Digital
+#   Gameport ($201) joysticks (D-Pad + A/B = 0x3F + +/- LX/LY on ports 0 & 1).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/dos-smoke.wmov.jsonl"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE BIOS/DOS & Synthetic 8086/286/386DX / VGA / VBE / SB16 Smoke
+# =============================================================================
+
+[[cases]]
+name = "dos-smoke-386dx-vga-mode13h-sb16-120f"
+suite = "dos-clean-room"
+category = "vga-sb16"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room HLE PC BIOS & DOS Kernel on Pc386Dx (80386DX + x87 FPU, 16 MiB RAM, VGA Mode 13h 320x200 + 80x25 CP437 text, AdLib OPL2/OPL3 + SB16 8/16-bit DMA PCM + PIT speaker, PS/2 mouse & 2P Gameport) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-smoke-xt8086-cga-composite-120f"
+suite = "dos-clean-room"
+category = "cga-composite"
+profile = "pcxt8086"
+dos_ram_mb = 1
+dos_cga_composite = true
+dos_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room PC/XT 8086 (640 KiB Conventional RAM) Motorola 6845 CRTC CGA 320x200 4-color / 640x200 with NTSC composite artifact-color decoder, i8259A PIC, i8253 PIT PC Speaker & HLE INT 10h/21h 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-smoke-at286-ega-modex-opl3-120f"
+suite = "dos-clean-room"
+category = "ega-modex"
+profile = "pcat286"
+dos_ram_mb = 4
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room PC/AT 80286 (4 MiB RAM, A20 gate, XMS 3.0 / EMS 4.0) EGA 16-of-64 planar & unchained VGA Mode X (320x240 page flip, split-screen line compare, smooth pel panning) + YMF262 OPL3 stereo FM 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-smoke-386dx-vbe2-lfb-dpmi-180f"
+suite = "dos-clean-room"
+category = "svga-dpmi"
+profile = "pc386dx"
+dos_ram_mb = 32
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = true
+description = "Sustained 180-frame 80386DX 32-bit protected mode + 4 KiB hardware paging/TLB + 80387 x87 FPU + DPMI 0.9 + SVGA VESA VBE 2.0 640x480 256-color Linear Framebuffer (LFB) & dual i8237A DMA / SB16 stereo 48 kHz DRC smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-smoke-cow-hdd-fdd-mscdex-120f"
+suite = "dos-clean-room"
+category = "storage-cow"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 120
+required = true
+description = "Clean-room storage persistence smoke exercising uPD765A writable FDD (INT 13h), CoW IDE HDD (CowBlockStorage WCOV overlay R/W), CD-ROM MSCDEX + Red Book CD-DA, direct .com/.exe FAT VFS mount & MC146818 CMOS/RTC"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive IBM PC / MS-DOS Hardware Verification Tests (BSD/MIT)
+# Populated on demand in git-ignored `local/test-suites/dos/open-tests/` via
+# local/CI permissive upstream source builds (`netwide-assembler/nasm`,
+# BSD-2-Clause; see `tests/fetch-suites.toml`).
+# =============================================================================
+
+[[cases]]
+name = "dos-open-x86-386-pm-fpu"
+suite = "dos-open-tests"
+category = "cpu-x86"
+rom = "dos/open-tests/x86_386_pm_fpu.img"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: 80386DX 32-bit protected mode, GDT/IDT, 4 KiB paging/TLB, V86 mode & 80387 x87 FPU verification"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-open-vga-mode13h-modex"
+suite = "dos-open-tests"
+category = "video-vga"
+rom = "dos/open-tests/vga_mode13h_modex.com"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: VGA Mode 13h, unchained Mode X 320x240 latches/write modes 0-3, split-screen line compare & pel pan"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-open-cga-ega-cp437-text"
+suite = "dos-open-tests"
+category = "video-cga"
+rom = "dos/open-tests/cga_ega_cp437_text.com"
+profile = "pcxt8086"
+dos_ram_mb = 1
+dos_cga_composite = true
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: CGA 6845 CRTC 4-color/composite, EGA 16-of-64 planar & 80x25 CP437 text/soft-font rendering"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-open-svga-vbe2-lfb"
+suite = "dos-open-tests"
+category = "video-vbe"
+rom = "dos/open-tests/svga_vbe2_lfb.exe"
+profile = "pc386dx"
+dos_ram_mb = 32
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: SVGA VESA VBE 2.0 mode query, 640x480 / 800x600 256-color banked & Linear Framebuffer display start"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-open-opl3-sb16-dma-pit"
+suite = "dos-open-tests"
+category = "audio-sb16"
+rom = "dos/open-tests/opl3_sb16_dma_pit.com"
+profile = "pcat286"
+dos_ram_mb = 4
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: AdLib YM3812 OPL2, SB Pro/SB16 YMF262 OPL3, SB16 8/16-bit auto-init DMA PCM, CT1745 mixer & PIT/PIC IRQs"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "dos-open-hle-int21-dpmi-mscdex"
+suite = "dos-open-tests"
+category = "hle-storage"
+rom = "dos/open-tests/hle_int21_dpmi_mscdex.exe"
+profile = "pc386dx"
+dos_ram_mb = 16
+dos_cga_composite = false
+dos_wasm_jit = false
+frames = 180
+required = false
+description = "Open BSD-2-Clause/MIT DOS hardware test: Clean-room HLE INT 10h/13h/15h/16h/21h/33h, EMS 4.0, XMS 3.0, DPMI 0.9, MSCDEX & CoW HDD FAT I/O"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

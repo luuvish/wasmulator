@@ -1740,6 +1740,367 @@ class FetchSuitesTests(unittest.TestCase):
             f"VB smoke movie pad0 must exercise exact bits 0..13 (0x3FFF), got 0x{vb_pad0_union:04X}",
         )
 
+        # Verify Phase 19 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 asset entries.
+        self.assertIn("Phase 19", fetch_manifest_text)
+        self.assertIn("netwide-assembler/nasm", fetch_manifest_text)
+        self.assertIn("captainys/FreeTOWNSOS", fetch_manifest_text)
+        self.assertIn("drojaazu/megadev", fetch_manifest_text)
+        self.assertIn("jvisser/md-mode1-mcd-asic-test", fetch_manifest_text)
+        self.assertNotIn(f'"{fetch_suites.UNVERIFIED_SENTINEL}"', fetch_manifest_text)
+
+        # Cross-validate Phase 19 tests/suites/dos.toml and WMOV v2 keyboard/mouse/2P-gameport smoke movie.
+        dos_suite_path = repo_root / "tests" / "suites" / "dos.toml"
+        self.assertTrue(dos_suite_path.is_file())
+        dos_suite_text = dos_suite_path.read_text(encoding="utf-8")
+        dos_suite = fetch_suites.loads_toml(dos_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(dos_suite_text), dos_suite)
+        self.assertEqual(dos_suite["schema_version"], 1)
+        self.assertEqual(dos_suite["system"], "dos")
+        self.assertEqual(dos_suite["asset_root"], "local/test-suites")
+        self.assertEqual(dos_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_dos_profiles = {"pcxt8086", "pcat286", "pc386dx"}
+        valid_dos_ram_mb = {1, 4, 16, 32, 64}
+        dos_det = dos_suite["determinism"]
+        self.assertEqual(dos_det["smoke_rom"], "")
+        self.assertEqual(dos_det["smoke_movie"], "tests/movies/dos-smoke.wmov.jsonl")
+        self.assertIn(dos_det["profile"], valid_dos_profiles)
+        self.assertIn(dos_det["dos_ram_mb"], valid_dos_ram_mb)
+        self.assertIsInstance(dos_det["dos_cga_composite"], bool)
+        self.assertIs(dos_det["dos_wasm_jit"], False)
+        self.assertEqual(dos_det["total_frames"], 120)
+        self.assertEqual(dos_det["save_state_split_frame"], 60)
+        self.assertEqual(dos_det["rewind_frames"], 30)
+
+        seen_dos_cases: set[str] = set()
+        required_dos_cases = 0
+        required_dos_profiles: set[str] = set()
+        required_dos_cga_composite: set[bool] = set()
+        required_dos_categories: set[str] = set()
+        optional_dos_cases = 0
+        for case in dos_suite["cases"]:
+            self.assertNotIn(case["name"], seen_dos_cases)
+            seen_dos_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_dos_profiles)
+            self.assertIn(case.get("dos_ram_mb", 16), valid_dos_ram_mb)
+            self.assertIsInstance(case.get("dos_cga_composite", False), bool)
+            self.assertIs(case.get("dos_wasm_jit", False), False)
+            if case.get("required", True):
+                required_dos_cases += 1
+                required_dos_profiles.add(case["profile"])
+                required_dos_cga_composite.add(bool(case.get("dos_cga_composite", False)))
+                required_dos_categories.add(case["category"])
+                self.assertNotIn("rom", case)
+            else:
+                optional_dos_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("dos/open-tests/")
+                    and rom_rel.endswith((".img", ".com", ".exe")),
+                    f"Optional DOS case {case['name']} must target dos/open-tests/*.img|com|exe, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_dos_cases, 5)
+        self.assertEqual(required_dos_profiles, valid_dos_profiles)
+        self.assertEqual(required_dos_cga_composite, {False, True})
+        self.assertIn("storage-cow", required_dos_categories)
+        self.assertGreaterEqual(optional_dos_cases, 6)
+
+        dos_movie_path = repo_root / dos_det["smoke_movie"]
+        self.assertTrue(dos_movie_path.is_file())
+        dos_movie_lines = [
+            json.loads(line)
+            for line in dos_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        dos_hdr = dos_movie_lines[0]
+        self.assertEqual(dos_hdr["type"], "header")
+        self.assertEqual(dos_hdr["version"], 2)
+        self.assertEqual(dos_hdr["system"], "dos")
+        self.assertEqual(dos_hdr["total_frames"], dos_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(dos_hdr[fp_key]))
+
+        dos_cursor = 0
+        dos_pad_unions = [0, 0]
+        dos_lx: list[list[int]] = [[], []]
+        dos_ly: list[list[int]] = [[], []]
+        dos_kbd_rows_hit = [0] * 16
+        dos_mouse_dx: list[int] = []
+        dos_mouse_dy: list[int] = []
+        dos_mouse_btns = 0
+        for entry in dos_movie_lines[1:]:
+            self.assertEqual(entry["frame"], dos_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            dos_cursor += rep
+            for port_idx in range(2):
+                dos_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes:
+                        self.assertIsInstance(val, int)
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    dos_lx[port_idx].append(axes[0])
+                    dos_ly[port_idx].append(axes[1])
+            if "keyboard_matrix" in entry:
+                mat = entry["keyboard_matrix"]
+                self.assertEqual(len(mat), 16)
+                for row_idx in range(16):
+                    dos_kbd_rows_hit[row_idx] |= int(mat[row_idx])
+            if entry.get("pointer_flags", 0) & 0x03:
+                dos_mouse_dx.append(int(entry.get("pointer_x", 0)))
+                dos_mouse_dy.append(int(entry.get("pointer_y", 0)))
+                dos_mouse_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(dos_cursor, dos_hdr["total_frames"])
+        for row_idx, bits in enumerate(dos_kbd_rows_hit):
+            self.assertNotEqual(bits, 0, f"DOS smoke movie must exercise keyboard row {row_idx}")
+        for port_idx in range(2):
+            self.assertEqual(
+                dos_pad_unions[port_idx] & 0x3F,
+                0x3F,
+                f"DOS smoke movie gameport P{port_idx + 1} must exercise D-Pad + A/B (0x3F), got 0x{dos_pad_unions[port_idx]:02X}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in dos_lx[port_idx]) and any(v < 0 for v in dos_lx[port_idx]),
+                f"DOS smoke movie gameport P{port_idx + 1} must exercise +/- LX analog axis",
+            )
+            self.assertTrue(
+                any(v > 0 for v in dos_ly[port_idx]) and any(v < 0 for v in dos_ly[port_idx]),
+                f"DOS smoke movie gameport P{port_idx + 1} must exercise +/- LY analog axis",
+            )
+        self.assertTrue(any(v > 0 for v in dos_mouse_dx) and any(v < 0 for v in dos_mouse_dx))
+        self.assertTrue(any(v > 0 for v in dos_mouse_dy) and any(v < 0 for v in dos_mouse_dy))
+        self.assertEqual(dos_mouse_btns & 0x07, 0x07)
+
+        # Cross-validate Phase 19 tests/suites/fmtowns.toml and WMOV v2 JIS-kbd/Towns-Pad/mouse smoke movie.
+        fmtowns_suite_path = repo_root / "tests" / "suites" / "fmtowns.toml"
+        self.assertTrue(fmtowns_suite_path.is_file())
+        fmtowns_suite_text = fmtowns_suite_path.read_text(encoding="utf-8")
+        fmtowns_suite = fetch_suites.loads_toml(fmtowns_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(fmtowns_suite_text), fmtowns_suite)
+        self.assertEqual(fmtowns_suite["schema_version"], 1)
+        self.assertEqual(fmtowns_suite["system"], "fmtowns")
+        self.assertEqual(fmtowns_suite["asset_root"], "local/test-suites")
+        self.assertEqual(fmtowns_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_fmtowns_profiles = {"fmtowns16", "fmtowns20", "fmtowns33"}
+        valid_fmtowns_ram_mb = {2, 4, 6, 8, 10, 16, 32}
+        valid_fmtowns_scanlines = {"off", "15khz", "31khz"}
+        fmtowns_det = fmtowns_suite["determinism"]
+        self.assertEqual(fmtowns_det["smoke_rom"], "")
+        self.assertEqual(fmtowns_det["smoke_movie"], "tests/movies/fmtowns-smoke.wmov.jsonl")
+        self.assertIn(fmtowns_det["profile"], valid_fmtowns_profiles)
+        self.assertIn(fmtowns_det["fmtowns_ram_mb"], valid_fmtowns_ram_mb)
+        self.assertIn(fmtowns_det["fmtowns_scanlines"], valid_fmtowns_scanlines)
+        self.assertIs(fmtowns_det["fmtowns_wasm_jit"], False)
+        self.assertEqual(fmtowns_det["total_frames"], 120)
+        self.assertEqual(fmtowns_det["save_state_split_frame"], 60)
+        self.assertEqual(fmtowns_det["rewind_frames"], 30)
+
+        seen_fmtowns_cases: set[str] = set()
+        required_fmtowns_cases = 0
+        required_fmtowns_profiles: set[str] = set()
+        required_fmtowns_scanlines: set[str] = set()
+        required_fmtowns_categories: set[str] = set()
+        optional_fmtowns_cases = 0
+        for case in fmtowns_suite["cases"]:
+            self.assertNotIn(case["name"], seen_fmtowns_cases)
+            seen_fmtowns_cases.add(case["name"])
+            self.assertIn(case.get("profile", ""), valid_fmtowns_profiles)
+            self.assertIn(case.get("fmtowns_ram_mb", 16), valid_fmtowns_ram_mb)
+            self.assertIn(case.get("fmtowns_scanlines", "off"), valid_fmtowns_scanlines)
+            self.assertIs(case.get("fmtowns_wasm_jit", False), False)
+            if case.get("required", True):
+                required_fmtowns_cases += 1
+                required_fmtowns_profiles.add(case["profile"])
+                required_fmtowns_scanlines.add(case.get("fmtowns_scanlines", "off"))
+                required_fmtowns_categories.add(case["category"])
+                self.assertNotIn("rom", case)
+            else:
+                optional_fmtowns_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("fmtowns/open-tests/")
+                    and rom_rel.endswith((".iso", ".cue", ".fdi", ".hdi")),
+                    f"Optional FM Towns case {case['name']} must target fmtowns/open-tests/*.iso|cue|fdi|hdi, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_fmtowns_cases, 5)
+        self.assertEqual(required_fmtowns_profiles, valid_fmtowns_profiles)
+        self.assertEqual(required_fmtowns_scanlines, valid_fmtowns_scanlines)
+        self.assertIn("storage-cow", required_fmtowns_categories)
+        self.assertGreaterEqual(optional_fmtowns_cases, 6)
+
+        fmtowns_movie_path = repo_root / fmtowns_det["smoke_movie"]
+        self.assertTrue(fmtowns_movie_path.is_file())
+        fmtowns_movie_lines = [
+            json.loads(line)
+            for line in fmtowns_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        fmtowns_hdr = fmtowns_movie_lines[0]
+        self.assertEqual(fmtowns_hdr["type"], "header")
+        self.assertEqual(fmtowns_hdr["version"], 2)
+        self.assertEqual(fmtowns_hdr["system"], "fmtowns")
+        self.assertEqual(fmtowns_hdr["total_frames"], fmtowns_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(fmtowns_hdr[fp_key]))
+
+        fmtowns_cursor = 0
+        fmtowns_pad_unions = [0, 0]
+        fmtowns_kbd_rows_hit = [0] * 16
+        fmtowns_kbd_layouts: set[int] = set()
+        fmtowns_mouse_dx: list[int] = []
+        fmtowns_mouse_dy: list[int] = []
+        fmtowns_mouse_btns = 0
+        for entry in fmtowns_movie_lines[1:]:
+            self.assertEqual(entry["frame"], fmtowns_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            fmtowns_cursor += rep
+            for port_idx in range(2):
+                fmtowns_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+            if "keyboard_matrix" in entry:
+                mat = entry["keyboard_matrix"]
+                self.assertEqual(len(mat), 16)
+                for row_idx in range(16):
+                    fmtowns_kbd_rows_hit[row_idx] |= int(mat[row_idx])
+                fmtowns_kbd_layouts.add(int(entry.get("keyboard_layout", 0)))
+            if entry.get("pointer_flags", 0) & 0x03:
+                fmtowns_mouse_dx.append(int(entry.get("pointer_x", 0)))
+                fmtowns_mouse_dy.append(int(entry.get("pointer_y", 0)))
+                fmtowns_mouse_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(fmtowns_cursor, fmtowns_hdr["total_frames"])
+        for row_idx, bits in enumerate(fmtowns_kbd_rows_hit):
+            self.assertNotEqual(bits, 0, f"FM Towns smoke movie must exercise keyboard row {row_idx}")
+        self.assertEqual(fmtowns_kbd_layouts, {0, 1})
+        # 2P 6-button Towns Pads (D-Pad + A/B/X/Y/L/R/Select/Run/Z = 0x0080_0FFF)
+        expected_towns_pad = 0x0080_0FFF
+        for port_idx in range(2):
+            self.assertEqual(
+                fmtowns_pad_unions[port_idx] & expected_towns_pad,
+                expected_towns_pad,
+                f"FM Towns smoke movie P{port_idx + 1} must exercise 6-button Towns Pad (0x{expected_towns_pad:08X}), got 0x{fmtowns_pad_unions[port_idx]:08X}",
+            )
+        self.assertTrue(any(v > 0 for v in fmtowns_mouse_dx) and any(v < 0 for v in fmtowns_mouse_dx))
+        self.assertTrue(any(v > 0 for v in fmtowns_mouse_dy) and any(v < 0 for v in fmtowns_mouse_dy))
+        self.assertEqual(fmtowns_mouse_btns & 0x03, 0x03)
+
+        # Cross-validate Phase 19 tests/suites/mcd.toml and WMOV v2 4P 6-button smoke movie.
+        mcd_suite_path = repo_root / "tests" / "suites" / "mcd.toml"
+        self.assertTrue(mcd_suite_path.is_file())
+        mcd_suite_text = mcd_suite_path.read_text(encoding="utf-8")
+        mcd_suite = fetch_suites.loads_toml(mcd_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(mcd_suite_text), mcd_suite)
+        self.assertEqual(mcd_suite["schema_version"], 1)
+        self.assertEqual(mcd_suite["system"], "mcd")
+        self.assertEqual(mcd_suite["asset_root"], "local/test-suites")
+        self.assertEqual(mcd_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_mcd_regions = {"auto", "us", "jp", "eu"}
+        valid_mcd_pad_modes = {"3-button", "6-button"}
+        valid_mcd_deinterlace = {"weave", "bob"}
+        mcd_det = mcd_suite["determinism"]
+        self.assertEqual(mcd_det["smoke_rom"], "")
+        self.assertEqual(mcd_det["smoke_movie"], "tests/movies/mcd-smoke.wmov.jsonl")
+        self.assertIn(mcd_det["region"], valid_mcd_regions)
+        self.assertIn(mcd_det["mcd_pad_mode"], valid_mcd_pad_modes)
+        self.assertIn(mcd_det["mcd_deinterlace"], valid_mcd_deinterlace)
+        self.assertIsInstance(mcd_det["mcd_composite_blend"], bool)
+        self.assertIsInstance(mcd_det["mcd_bram_cart"], bool)
+        self.assertEqual(mcd_det["total_frames"], 120)
+        self.assertEqual(mcd_det["save_state_split_frame"], 60)
+        self.assertEqual(mcd_det["rewind_frames"], 30)
+
+        seen_mcd_cases: set[str] = set()
+        required_mcd_cases = 0
+        required_mcd_regions: set[str] = set()
+        required_mcd_pad_modes: set[str] = set()
+        required_mcd_deinterlace: set[str] = set()
+        required_mcd_composite: set[bool] = set()
+        required_mcd_bram_cart: set[bool] = set()
+        optional_mcd_cases = 0
+        for case in mcd_suite["cases"]:
+            self.assertNotIn(case["name"], seen_mcd_cases)
+            seen_mcd_cases.add(case["name"])
+            self.assertIn(case.get("region", "us"), valid_mcd_regions)
+            self.assertIn(case.get("mcd_pad_mode", "6-button"), valid_mcd_pad_modes)
+            self.assertIn(case.get("mcd_deinterlace", "weave"), valid_mcd_deinterlace)
+            self.assertIsInstance(case.get("mcd_composite_blend", False), bool)
+            self.assertIsInstance(case.get("mcd_bram_cart", True), bool)
+            if case.get("required", True):
+                required_mcd_cases += 1
+                required_mcd_regions.add(case["region"])
+                required_mcd_pad_modes.add(case["mcd_pad_mode"])
+                required_mcd_deinterlace.add(case["mcd_deinterlace"])
+                required_mcd_composite.add(bool(case["mcd_composite_blend"]))
+                required_mcd_bram_cart.add(bool(case["mcd_bram_cart"]))
+                self.assertNotIn("rom", case)
+            else:
+                optional_mcd_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("mcd/open-tests/") and rom_rel.endswith((".cue", ".iso")),
+                    f"Optional MCD case {case['name']} must target mcd/open-tests/*.cue|iso, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertGreaterEqual(required_mcd_cases, 5)
+        self.assertEqual(required_mcd_regions, {"us", "jp", "eu"})
+        self.assertEqual(required_mcd_pad_modes, {"3-button", "6-button"})
+        self.assertEqual(required_mcd_deinterlace, {"weave", "bob"})
+        self.assertEqual(required_mcd_composite, {False, True})
+        self.assertEqual(required_mcd_bram_cart, {False, True})
+        self.assertGreaterEqual(optional_mcd_cases, 6)
+
+        mcd_movie_path = repo_root / mcd_det["smoke_movie"]
+        self.assertTrue(mcd_movie_path.is_file())
+        mcd_movie_lines = [
+            json.loads(line)
+            for line in mcd_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        mcd_hdr = mcd_movie_lines[0]
+        self.assertEqual(mcd_hdr["type"], "header")
+        self.assertEqual(mcd_hdr["version"], 2)
+        self.assertEqual(mcd_hdr["system"], "mcd")
+        self.assertEqual(mcd_hdr["total_frames"], mcd_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(mcd_hdr[fp_key]))
+
+        mcd_cursor = 0
+        mcd_pad_unions = [0, 0, 0, 0]
+        for entry in mcd_movie_lines[1:]:
+            self.assertEqual(entry["frame"], mcd_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            mcd_cursor += rep
+            for port_idx in range(4):
+                mcd_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+        self.assertEqual(mcd_cursor, mcd_hdr["total_frames"])
+        # All 12 Mega Drive / Mega-CD 6-button pad bits:
+        # UP..RIGHT (0..3), A/B/X/Y (4..7), C -> R (9), START (11), Z (23), MODE (24)
+        expected_mcd_buttons = 0x0180_0AFF
+        for port_idx in range(2):
+            self.assertEqual(
+                mcd_pad_unions[port_idx],
+                expected_mcd_buttons,
+                f"MCD smoke movie port {port_idx} must exercise exact 12 buttons "
+                f"(0x{expected_mcd_buttons:08X}), got 0x{mcd_pad_unions[port_idx]:08X}",
+            )
+        self.assertNotEqual(mcd_pad_unions[2], 0, "MCD smoke movie must exercise 4P multitap pad2")
+        self.assertNotEqual(mcd_pad_unions[3], 0, "MCD smoke movie must exercise 4P multitap pad3")
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
