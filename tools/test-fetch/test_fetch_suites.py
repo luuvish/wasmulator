@@ -2454,6 +2454,421 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertTrue(any(v > 0 for v in amiga_mouse_dy) and any(v < 0 for v in amiga_mouse_dy))
         self.assertEqual(amiga_mouse_btns & 0x03, 0x03)
 
+        # Verify Phase 21 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 asset entries.
+        self.assertIn("Phase 21", fetch_manifest_text)
+        self.assertIn("alekmaul/pvcollib", fetch_manifest_text)
+        self.assertIn("z00m128/sjasmplus", fetch_manifest_text)
+        self.assertIn("stoatworks-labs/av-test-roms", fetch_manifest_text)
+        self.assertIn("single-step-65x02-wdc65c02", fetch_manifest_text)
+        self.assertNotIn(f'"{fetch_suites.UNVERIFIED_SENTINEL}"', fetch_manifest_text)
+
+        # Cross-validate Phase 21 tests/suites/coleco.toml and WMOV v2 2P joystick + 12-key keypad + roller smoke movie.
+        coleco_suite_path = repo_root / "tests" / "suites" / "coleco.toml"
+        self.assertTrue(coleco_suite_path.is_file())
+        coleco_suite_text = coleco_suite_path.read_text(encoding="utf-8")
+        coleco_suite = fetch_suites.loads_toml(coleco_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(coleco_suite_text), coleco_suite)
+        self.assertEqual(coleco_suite["schema_version"], 1)
+        self.assertEqual(coleco_suite["system"], "coleco")
+        self.assertEqual(coleco_suite["asset_root"], "local/test-suites")
+        self.assertEqual(coleco_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_coleco_regions = {"ntsc", "pal"}
+        valid_coleco_bios_modes = {"auto", "hle", "bios"}
+        valid_coleco_controllers = {"standard", "super-action", "roller"}
+        coleco_det = coleco_suite["determinism"]
+        self.assertEqual(coleco_det["smoke_rom"], "")
+        self.assertEqual(coleco_det["smoke_movie"], "tests/movies/coleco-smoke.wmov.jsonl")
+        self.assertEqual(coleco_det["region"], "ntsc")
+        self.assertIs(coleco_det["coleco_sgm"], False)
+        self.assertIs(coleco_det["coleco_sprite_limit"], True)
+        self.assertIs(coleco_det["coleco_overscan_border"], False)
+        self.assertEqual(coleco_det["coleco_bios_mode"], "hle")
+        self.assertEqual(coleco_det["coleco_controller"], "standard")
+        self.assertEqual(coleco_det["total_frames"], 120)
+        self.assertEqual(coleco_det["save_state_split_frame"], 60)
+        self.assertEqual(coleco_det["rewind_frames"], 30)
+
+        expected_coleco_required_names = {
+            "coleco-smoke-ntsc-tms9918a-modes-120f",
+            "coleco-smoke-pal-sn76489-overscan-120f",
+            "coleco-smoke-sgm-32k-ay8910-120f",
+            "coleco-smoke-megacart-eeprom-120f",
+            "coleco-smoke-keypad-roller-hle-os7-180f",
+        }
+        seen_coleco_cases: set[str] = set()
+        required_coleco_names: set[str] = set()
+        required_coleco_regions: set[str] = set()
+        required_coleco_sgm: set[bool] = set()
+        required_coleco_sprite_limit: set[bool] = set()
+        required_coleco_overscan: set[bool] = set()
+        required_coleco_bios_modes: set[str] = set()
+        required_coleco_controllers: set[str] = set()
+        optional_coleco_cases = 0
+        for case in coleco_suite["cases"]:
+            self.assertNotIn(case["name"], seen_coleco_cases)
+            seen_coleco_cases.add(case["name"])
+            self.assertIn(case.get("region", "ntsc"), valid_coleco_regions)
+            self.assertIn(case.get("coleco_bios_mode", "hle"), valid_coleco_bios_modes)
+            self.assertIn(case.get("coleco_controller", "standard"), valid_coleco_controllers)
+            for bool_key in ("coleco_sgm", "coleco_sprite_limit", "coleco_overscan_border"):
+                self.assertIsInstance(case.get(bool_key, False), bool)
+            if case.get("required", True):
+                required_coleco_names.add(case["name"])
+                required_coleco_regions.add(case["region"])
+                required_coleco_sgm.add(bool(case["coleco_sgm"]))
+                required_coleco_sprite_limit.add(bool(case["coleco_sprite_limit"]))
+                required_coleco_overscan.add(bool(case["coleco_overscan_border"]))
+                required_coleco_bios_modes.add(case["coleco_bios_mode"])
+                required_coleco_controllers.add(case["coleco_controller"])
+                self.assertNotIn("rom", case)
+            else:
+                optional_coleco_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("coleco/open-tests/") and rom_rel.endswith(".col"),
+                    f"Optional ColecoVision case {case['name']} must target coleco/open-tests/*.col, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(required_coleco_names, expected_coleco_required_names)
+        self.assertEqual(required_coleco_regions, valid_coleco_regions)
+        self.assertEqual(required_coleco_sgm, {False, True})
+        self.assertEqual(required_coleco_sprite_limit, {False, True})
+        self.assertEqual(required_coleco_overscan, {False, True})
+        self.assertEqual(required_coleco_bios_modes, {"hle", "auto"})
+        self.assertEqual(required_coleco_controllers, valid_coleco_controllers)
+        self.assertGreaterEqual(optional_coleco_cases, 6)
+
+        coleco_movie_path = repo_root / coleco_det["smoke_movie"]
+        self.assertTrue(coleco_movie_path.is_file())
+        coleco_movie_lines = [
+            json.loads(line)
+            for line in coleco_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        coleco_hdr = coleco_movie_lines[0]
+        self.assertEqual(coleco_hdr["type"], "header")
+        self.assertEqual(coleco_hdr["version"], 2)
+        self.assertEqual(coleco_hdr["system"], "coleco")
+        self.assertEqual(coleco_hdr["total_frames"], coleco_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(coleco_hdr[fp_key]))
+
+        coleco_cursor = 0
+        coleco_pad_unions = [0, 0]
+        coleco_roller_dx: list[int] = []
+        coleco_roller_dy: list[int] = []
+        coleco_roller_btns = 0
+        for entry in coleco_movie_lines[1:]:
+            self.assertEqual(entry["frame"], coleco_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            coleco_cursor += rep
+            for port_idx in range(2):
+                coleco_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+            if entry.get("pointer_flags", 0) & 0x03:
+                coleco_roller_dx.append(int(entry.get("pointer_x", 0)))
+                coleco_roller_dy.append(int(entry.get("pointer_y", 0)))
+                coleco_roller_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(coleco_cursor, coleco_hdr["total_frames"])
+        # All 20 ColecoVision bits per player: UP..RIGHT (0..3), Fire L/R (4..5),
+        # Super Action Purple/Blue (6..7), and 12-key Numeric Keypad 0-9/*/pound (8..19) = 0x000FFFFF
+        expected_coleco_pad = 0x000F_FFFF
+        for port_idx in range(2):
+            self.assertEqual(
+                coleco_pad_unions[port_idx],
+                expected_coleco_pad,
+                f"ColecoVision smoke movie P{port_idx + 1} must exercise all 20 joystick/fire/12-key keypad bits "
+                f"(0x{expected_coleco_pad:05X}), got 0x{coleco_pad_unions[port_idx]:05X}",
+            )
+        self.assertTrue(any(v > 0 for v in coleco_roller_dx) and any(v < 0 for v in coleco_roller_dx))
+        self.assertTrue(any(v > 0 for v in coleco_roller_dy) and any(v < 0 for v in coleco_roller_dy))
+        self.assertEqual(coleco_roller_btns & 0x03, 0x03)
+
+        # Cross-validate Phase 21 tests/suites/atari.toml and WMOV v2 2600/7800 joystick/ProLine/paddle/switch smoke movie.
+        atari_suite_path = repo_root / "tests" / "suites" / "atari.toml"
+        self.assertTrue(atari_suite_path.is_file())
+        atari_suite_text = atari_suite_path.read_text(encoding="utf-8")
+        atari_suite = fetch_suites.loads_toml(atari_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(atari_suite_text), atari_suite)
+        self.assertEqual(atari_suite["schema_version"], 1)
+        self.assertEqual(atari_suite["system"], "atari")
+        self.assertEqual(atari_suite["asset_root"], "local/test-suites")
+        self.assertEqual(atari_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_atari_profiles = {"auto", "atari2600", "atari7800"}
+        valid_atari_regions = {"ntsc", "pal"}
+        valid_atari_controllers = {"joystick", "paddle", "proline"}
+        valid_atari_pokey = {"auto", "off", "4000", "0450"}
+        atari_det = atari_suite["determinism"]
+        self.assertEqual(atari_det["smoke_rom"], "")
+        self.assertEqual(atari_det["smoke_movie"], "tests/movies/atari-smoke.wmov.jsonl")
+        self.assertEqual(atari_det["profile"], "atari2600")
+        self.assertEqual(atari_det["region"], "ntsc")
+        self.assertIs(atari_det["atari_phosphor_blend"], False)
+        self.assertIs(atari_det["atari_artifact_colors"], False)
+        self.assertEqual(atari_det["atari_controller"], "joystick")
+        self.assertEqual(atari_det["atari_pokey"], "auto")
+        self.assertIs(atari_det["atari_hsc"], True)
+        self.assertEqual(atari_det["total_frames"], 120)
+        self.assertEqual(atari_det["save_state_split_frame"], 60)
+        self.assertEqual(atari_det["rewind_frames"], 30)
+
+        expected_atari_required_names = {
+            "atari-smoke-2600-ntsc-tia-hmove-vdel-120f",
+            "atari-smoke-2600-pal-mappers-dpcplus-paddle-120f",
+            "atari-smoke-7800-ntsc-maria-160ab-dli-dma-120f",
+            "atari-smoke-7800-ntsc-maria-320abcd-artifact-120f",
+            "atari-smoke-7800-pal-pokey-0450-hsc-nvram-180f",
+        }
+        seen_atari_cases: set[str] = set()
+        required_atari_names: set[str] = set()
+        required_atari_profiles: set[str] = set()
+        required_atari_regions: set[str] = set()
+        required_atari_phosphor: set[bool] = set()
+        required_atari_artifact: set[bool] = set()
+        required_atari_controllers: set[str] = set()
+        required_atari_pokey: set[str] = set()
+        required_atari_hsc: set[bool] = set()
+        optional_atari_cases = 0
+        for case in atari_suite["cases"]:
+            self.assertNotIn(case["name"], seen_atari_cases)
+            seen_atari_cases.add(case["name"])
+            self.assertIn(case.get("profile", "atari2600"), valid_atari_profiles)
+            self.assertIn(case.get("region", "ntsc"), valid_atari_regions)
+            self.assertIn(case.get("atari_controller", "joystick"), valid_atari_controllers)
+            self.assertIn(case.get("atari_pokey", "auto"), valid_atari_pokey)
+            for bool_key in ("atari_phosphor_blend", "atari_artifact_colors", "atari_hsc"):
+                self.assertIsInstance(case.get(bool_key, False), bool)
+            if case.get("required", True):
+                required_atari_names.add(case["name"])
+                required_atari_profiles.add(case["profile"])
+                required_atari_regions.add(case["region"])
+                required_atari_phosphor.add(bool(case["atari_phosphor_blend"]))
+                required_atari_artifact.add(bool(case["atari_artifact_colors"]))
+                required_atari_controllers.add(case["atari_controller"])
+                required_atari_pokey.add(case["atari_pokey"])
+                required_atari_hsc.add(bool(case["atari_hsc"]))
+                self.assertNotIn("rom", case)
+            else:
+                optional_atari_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("atari/open-tests/")
+                    and rom_rel.endswith((".a26", ".bin", ".a78")),
+                    f"Optional Atari case {case['name']} must target atari/open-tests/*.a26|bin|a78, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(required_atari_names, expected_atari_required_names)
+        self.assertEqual(required_atari_profiles, {"atari2600", "atari7800"})
+        self.assertEqual(required_atari_regions, valid_atari_regions)
+        self.assertEqual(required_atari_phosphor, {False, True})
+        self.assertEqual(required_atari_artifact, {False, True})
+        self.assertEqual(required_atari_controllers, valid_atari_controllers)
+        self.assertEqual(required_atari_pokey, valid_atari_pokey)
+        self.assertEqual(required_atari_hsc, {False, True})
+        self.assertGreaterEqual(optional_atari_cases, 7)
+
+        atari_movie_path = repo_root / atari_det["smoke_movie"]
+        self.assertTrue(atari_movie_path.is_file())
+        atari_movie_lines = [
+            json.loads(line)
+            for line in atari_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        atari_hdr = atari_movie_lines[0]
+        self.assertEqual(atari_hdr["type"], "header")
+        self.assertEqual(atari_hdr["version"], 2)
+        self.assertEqual(atari_hdr["system"], "atari")
+        self.assertEqual(atari_hdr["total_frames"], atari_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(atari_hdr[fp_key]))
+
+        atari_cursor = 0
+        atari_pad_unions = [0, 0]
+        atari_lx: list[list[int]] = [[], []]
+        atari_ly: list[list[int]] = [[], []]
+        atari_ptr_dx: list[int] = []
+        atari_ptr_dy: list[int] = []
+        atari_ptr_btns = 0
+        atari_sys_flags = 0
+        for entry in atari_movie_lines[1:]:
+            self.assertEqual(entry["frame"], atari_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            atari_cursor += rep
+            atari_sys_flags |= int(entry.get("system_flags", 0))
+            for port_idx in range(2):
+                atari_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes:
+                        self.assertIsInstance(val, int)
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    atari_lx[port_idx].append(axes[0])
+                    atari_ly[port_idx].append(axes[1])
+            if entry.get("pointer_flags", 0) & 0x03:
+                atari_ptr_dx.append(int(entry.get("pointer_x", 0)))
+                atari_ptr_dy.append(int(entry.get("pointer_y", 0)))
+                atari_ptr_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(atari_cursor, atari_hdr["total_frames"])
+        # P1: UP..RIGHT + Fire L/R (A/B) + Select + Start/Reset/Pause (0x0C3F); P2: UP..RIGHT + Fire L/R (0x003F)
+        self.assertEqual(
+            atari_pad_unions[0] & 0x0C3F,
+            0x0C3F,
+            f"Atari smoke movie P1 must exercise joystick/ProLine/Select/Start (0x0C3F), got 0x{atari_pad_unions[0]:04X}",
+        )
+        self.assertEqual(
+            atari_pad_unions[1] & 0x003F,
+            0x003F,
+            f"Atari smoke movie P2 must exercise joystick/ProLine (0x003F), got 0x{atari_pad_unions[1]:04X}",
+        )
+        # All 6 Atari 2600/7800 console hardware switches in system_flags (0x003F)
+        self.assertEqual(
+            atari_sys_flags & 0x003F,
+            0x003F,
+            f"Atari smoke movie must exercise all 6 console switch bits in system_flags (0x003F), got 0x{atari_sys_flags:04X}",
+        )
+        for port_idx in range(2):
+            self.assertTrue(
+                any(v > 0 for v in atari_lx[port_idx]) and any(v < 0 for v in atari_lx[port_idx]),
+                f"Atari smoke movie paddle P{port_idx + 1} must exercise +/- LX axis",
+            )
+            self.assertTrue(
+                any(v > 0 for v in atari_ly[port_idx]) and any(v < 0 for v in atari_ly[port_idx]),
+                f"Atari smoke movie paddle P{port_idx + 1} must exercise +/- LY axis",
+            )
+        self.assertTrue(any(v > 0 for v in atari_ptr_dx) and any(v < 0 for v in atari_ptr_dx))
+        self.assertTrue(any(v > 0 for v in atari_ptr_dy) and any(v < 0 for v in atari_ptr_dy))
+        self.assertEqual(atari_ptr_btns & 0x03, 0x03)
+
+        # Cross-validate Phase 21 tests/suites/lynx.toml and WMOV v2 9-button + screen-flip smoke movie.
+        lynx_suite_path = repo_root / "tests" / "suites" / "lynx.toml"
+        self.assertTrue(lynx_suite_path.is_file())
+        lynx_suite_text = lynx_suite_path.read_text(encoding="utf-8")
+        lynx_suite = fetch_suites.loads_toml(lynx_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(lynx_suite_text), lynx_suite)
+        self.assertEqual(lynx_suite["schema_version"], 1)
+        self.assertEqual(lynx_suite["system"], "lynx")
+        self.assertEqual(lynx_suite["asset_root"], "local/test-suites")
+        self.assertEqual(lynx_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_lynx_profiles = {"lynx1", "lynx2"}
+        valid_lynx_orientations = {"auto", "normal", "left-90", "right-90"}
+        valid_lynx_bios_modes = {"auto", "hle", "bios"}
+        lynx_det = lynx_suite["determinism"]
+        self.assertEqual(lynx_det["smoke_rom"], "")
+        self.assertEqual(lynx_det["smoke_movie"], "tests/movies/lynx-smoke.wmov.jsonl")
+        self.assertEqual(lynx_det["profile"], "lynx2")
+        self.assertEqual(lynx_det["lynx_orientation"], "normal")
+        self.assertIs(lynx_det["lynx_auto_rotate_controls"], True)
+        self.assertIs(lynx_det["lynx_lcd_color_correction"], True)
+        self.assertIs(lynx_det["lynx_lcd_grid"], False)
+        self.assertEqual(lynx_det["lynx_bios_mode"], "hle")
+        self.assertEqual(lynx_det["total_frames"], 120)
+        self.assertEqual(lynx_det["save_state_split_frame"], 60)
+        self.assertEqual(lynx_det["rewind_frames"], 30)
+
+        expected_lynx_required_names = {
+            "lynx-smoke-lynx2-suzy-scb-math-120f",
+            "lynx-smoke-lynx2-mikey-timers-hblank-stereo-120f",
+            "lynx-smoke-tate-left90-remap-120f",
+            "lynx-smoke-tate-right90-lynx1-mono-120f",
+            "lynx-smoke-lnx-o-eeprom-93cxx-180f",
+        }
+        seen_lynx_cases: set[str] = set()
+        required_lynx_names: set[str] = set()
+        required_lynx_profiles: set[str] = set()
+        required_lynx_orientations: set[str] = set()
+        required_lynx_auto_rotate: set[bool] = set()
+        required_lynx_lcd_cc: set[bool] = set()
+        required_lynx_lcd_grid: set[bool] = set()
+        required_lynx_bios_modes: set[str] = set()
+        optional_lynx_cases = 0
+        for case in lynx_suite["cases"]:
+            self.assertNotIn(case["name"], seen_lynx_cases)
+            seen_lynx_cases.add(case["name"])
+            self.assertIn(case.get("profile", "lynx2"), valid_lynx_profiles)
+            self.assertIn(case.get("lynx_orientation", "normal"), valid_lynx_orientations)
+            self.assertIn(case.get("lynx_bios_mode", "hle"), valid_lynx_bios_modes)
+            for bool_key in ("lynx_auto_rotate_controls", "lynx_lcd_color_correction", "lynx_lcd_grid"):
+                self.assertIsInstance(case.get(bool_key, False), bool)
+            if case.get("required", True):
+                required_lynx_names.add(case["name"])
+                required_lynx_profiles.add(case["profile"])
+                required_lynx_orientations.add(case["lynx_orientation"])
+                required_lynx_auto_rotate.add(bool(case["lynx_auto_rotate_controls"]))
+                required_lynx_lcd_cc.add(bool(case["lynx_lcd_color_correction"]))
+                required_lynx_lcd_grid.add(bool(case["lynx_lcd_grid"]))
+                required_lynx_bios_modes.add(case["lynx_bios_mode"])
+                self.assertNotIn("rom", case)
+            else:
+                optional_lynx_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("lynx/open-tests/")
+                    and rom_rel.endswith((".lnx", ".o", ".lyx")),
+                    f"Optional Atari Lynx case {case['name']} must target lynx/open-tests/*.lnx|o|lyx, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(required_lynx_names, expected_lynx_required_names)
+        self.assertEqual(required_lynx_profiles, valid_lynx_profiles)
+        self.assertEqual(required_lynx_orientations, valid_lynx_orientations)
+        self.assertEqual(required_lynx_auto_rotate, {False, True})
+        self.assertEqual(required_lynx_lcd_cc, {False, True})
+        self.assertEqual(required_lynx_lcd_grid, {False, True})
+        self.assertEqual(required_lynx_bios_modes, {"hle", "auto"})
+        self.assertGreaterEqual(optional_lynx_cases, 6)
+
+        lynx_movie_path = repo_root / lynx_det["smoke_movie"]
+        self.assertTrue(lynx_movie_path.is_file())
+        lynx_movie_lines = [
+            json.loads(line)
+            for line in lynx_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        lynx_hdr = lynx_movie_lines[0]
+        self.assertEqual(lynx_hdr["type"], "header")
+        self.assertEqual(lynx_hdr["version"], 2)
+        self.assertEqual(lynx_hdr["system"], "lynx")
+        self.assertEqual(lynx_hdr["total_frames"], lynx_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(lynx_hdr[fp_key]))
+
+        lynx_cursor = 0
+        lynx_pad0_union = 0
+        lynx_flip_combo_seen = False
+        for entry in lynx_movie_lines[1:]:
+            self.assertEqual(entry["frame"], lynx_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            lynx_cursor += rep
+            pad0_val = int(entry.get("pad0", 0))
+            lynx_pad0_union |= pad0_val
+            if (pad0_val & 0x0180) == 0x0180:
+                lynx_flip_combo_seen = True
+        self.assertEqual(lynx_cursor, lynx_hdr["total_frames"])
+        # All 9 locked Atari Lynx buttons (UP..RIGHT, A, B, OPT1, OPT2, PAUSE = 0x01FF)
+        self.assertEqual(
+            lynx_pad0_union,
+            0x01FF,
+            f"Atari Lynx smoke movie must exercise exact 9 hardware buttons (0x01FF), got 0x{lynx_pad0_union:04X}",
+        )
+        self.assertTrue(
+            lynx_flip_combo_seen,
+            "Atari Lynx smoke movie must exercise the hardware screen-flip combo (OPT2 | PAUSE = 0x0180)",
+        )
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Atari 2600 (VCS) & Atari 7800 (ProSystem)
+# (`SystemId = 28`) verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/atari.toml [--filter <name>]
+#
+# Policy (docs/systems/atari.md, docs/architecture/04-verification-and-oracle.md):
+# - Direct clean-room cartridge boot for both Atari 2600 (`.a26`/`.bin`) and
+#   Atari 7800 (`.a78`) with zero BIOS required + optional local BYO BIOS slot
+#   (`a7800-bios`). Zero proprietary BIOS bytes, commercial game titles, or
+#   commercial ROM hashes are committed to Git.
+# - Section 1 (`atari-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-atari's built-in clean-room synthetic Atari 2600 (MOS
+#   6507 @ 1.193/1.182 MHz 13-bit bus + `RDY`/`WSYNC`, color-clock TIA 3.579545
+#   MHz racing-the-beam `HMOVE`/`VDEL`/asymmetric playfield/15 collision latches/
+#   2-ch polynomial audio, MOS 6532 RIOT timers & switches, bankswitching mappers
+#   `2K/4K`/`F8`/`F6`/`F4`/`FE`/`E0`/`E7`/`3F`/`FA`/`UA`/`DPC`/`DPC+`) and Atari
+#   7800 (6502C SALLY @ 1.790/1.773 MHz with MARIA DMA `HALT` bus-stealing &
+#   1.19 MHz TIA/RIOT slowdown, MARIA DLL/DL renderer across `160A/B` & `320A-D`,
+#   `DLI` raster interrupts, optional cartridge POKEY `$4000`/`$0450`, SaveKey
+#   `I2C` EEPROM & High Score Cart 4 KiB NVRAM) smoke workload with ZERO external
+#   assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (Zlib / MIT)
+#   source-built open Atari 2600/7800 hardware verification ROMs targeting
+#   git-ignored `local/test-suites/atari/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `atari-control.ts` & LocalServer camelCase):
+#   - `profile`: `"auto" | "atari2600" | "atari7800"` (default `"atari2600"`; maps to `atariModel`)
+#   - `region`: `"ntsc" | "pal"` (default `"ntsc"`; maps to `atariRegion`)
+#   - `atari_phosphor_blend`: `bool` (default `false`; maps to `atariPhosphorBlend`)
+#   - `atari_artifact_colors`: `bool` (default `false`; maps to `atariArtifactColors`)
+#   - `atari_controller`: `"joystick" | "paddle" | "proline"` (default `"joystick"`; maps to `atariController`)
+#   - `atari_pokey`: `"auto" | "off" | "4000" | "0450"` (default `"auto"`; maps to `atariPokey`)
+#   - `atari_hsc`: `bool` (default `true`; maps to `atariHsc`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `cpu-6502` MOS 6507 &
+# 6502C SALLY `RDY`/`HALT`, MOS 6532 RIOT, color-clock TIA audio/video, MARIA
+# display-list renderer, cartridge POKEY, SaveKey/High Score Cart persistence,
+# Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-6502 --release
+#   cargo test -p wasmulator-atari --release
+
+schema_version = 1
+system = "atari"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying 6507/SALLY + TIA/MARIA RGBA8888 framebuffer (59.94 Hz NTSC / 50.00 Hz
+#   PAL), TIA + optional cartridge POKEY 48 kHz DRC audio, and guest-only WMLT
+#   SaveState.
+# - Rewind round-trip determinism (1-frame stride 4 KiB Dirty-Page XOR+LZ4 over
+#   RIOT 128 B / 7800 4 KiB RAM + Superchip/SuperGame RAM + TIA/MARIA/POKEY/HSC
+#   state): run(N), rewind(K), replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/atari-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises 2P Atari 2600/7800 joysticks & 2-button ProLine controls (`pad0`
+#   `0x0C3F`: UP..RIGHT, A/Left Fire, B/Right Fire, SELECT, START; `pad1` `0x003F`),
+#   2P analog paddles (+/- LX/LY on `pad0_axes`/`pad1_axes` + relative pointer),
+#   and all 6 console hardware switches in `system_flags` (`0x003F`: Reset,
+#   Select, Color/B&W, Left Diff A/B, Right Diff A/B, 7800 Pause).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/atari-smoke.wmov.jsonl"
+profile = "atari2600"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "joystick"
+atari_pokey = "auto"
+atari_hsc = true
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room Synthetic Atari 2600 (TIA/RIOT/DPC+) & 7800 (MARIA/POKEY/HSC)
+# =============================================================================
+
+[[cases]]
+name = "atari-smoke-2600-ntsc-tia-hmove-vdel-120f"
+suite = "atari-clean-room"
+category = "2600-tia-beam"
+profile = "atari2600"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "joystick"
+atari_pokey = "off"
+atari_hsc = false
+frames = 120
+required = true
+description = "Clean-room Atari 2600 NTSC (6507 1.193 MHz 13-bit bus + RDY/WSYNC, 59.94 Hz 262 lines): color-clock TIA (228 clocks/line) asymmetric/reflected PF0-PF2, P0/P1 NUSIZ/VDELP, M0/M1/BL VDELBL, early/normal HMOVE comb/starfield, all 15 collision latches, RIOT 6532 timers & 2-ch polynomial audio 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-smoke-2600-pal-mappers-dpcplus-paddle-120f"
+suite = "atari-clean-room"
+category = "2600-mappers-dpc"
+profile = "atari2600"
+region = "pal"
+atari_phosphor_blend = true
+atari_artifact_colors = false
+atari_controller = "paddle"
+atari_pokey = "off"
+atari_hsc = false
+frames = 120
+required = true
+description = "Clean-room Atari 2600 PAL (50.00 Hz 312 lines, 104-color PAL TIA palette, phosphor-persistence blend enabled): bankswitching mappers (2K/4K, F8/F6/F4+SC, FE, E0, E7, 3F, FA, UA, DPC/DPC+ data & 3-voice music fetchers) & 2P RC analog paddles 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-smoke-7800-ntsc-maria-160ab-dli-dma-120f"
+suite = "atari-clean-room"
+category = "7800-maria-160"
+profile = "atari7800"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "proline"
+atari_pokey = "auto"
+atari_hsc = true
+frames = 120
+required = true
+description = "Clean-room Atari 7800 NTSC (6502C SALLY 1.79 MHz with MARIA DMA HALT bus-stealing & 1.19 MHz TIA/RIOT slowdown, 4 KiB RAM): MARIA DLL/DL 4-byte & 5-byte extended headers, 160A/160B objects, kangaroo transparency, DLI raster interrupts & 2-button ProLine joystick 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-smoke-7800-ntsc-maria-320abcd-artifact-120f"
+suite = "atari-clean-room"
+category = "7800-maria-320"
+profile = "atari7800"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = true
+atari_controller = "proline"
+atari_pokey = "4000"
+atari_hsc = false
+frames = 120
+required = true
+description = "Clean-room Atari 7800 NTSC 320x240 high-resolution MARIA modes (320A, 320B, 320C, 320D), indirect character/tile mode, NTSC artifact-color blend, SuperGame .a78 banking & cartridge POKEY ($4000) 4-ch audio 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-smoke-7800-pal-pokey-0450-hsc-nvram-180f"
+suite = "atari-clean-room"
+category = "7800-pokey-hsc"
+profile = "atari7800"
+region = "pal"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "proline"
+atari_pokey = "0450"
+atari_hsc = true
+frames = 180
+required = true
+description = "Sustained 180-frame Atari 7800 PAL (50.00 Hz, 256-color PAL MARIA palette) exercising simultaneous cartridge POKEY ($0450, 8/16-bit paired dividers, 4/5/9/17-bit poly-noise, high-pass filter, 4-bit PCM) + TIA audio, SaveKey/AtariVox I2C EEPROM & High Score Cart (4 KiB NVRAM) persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Atari 2600 & 7800 Hardware Tests (Zlib / MIT)
+# Populated on demand in git-ignored `local/test-suites/atari/open-tests/` via
+# local/CI permissive upstream source builds (`cc65/cc65` Zlib `atari2600` &
+# `atari7800` targets & `stoatworks-labs/av-test-roms` MIT; see
+# `tests/fetch-suites.toml`). ZERO GPL assemblers/emulators, ZERO commercial ROMs.
+# =============================================================================
+
+[[cases]]
+name = "atari-open-2600-tia-hmove-vdel-pf"
+suite = "atari-open-tests"
+category = "2600-tia"
+rom = "atari/open-tests/a2600_tia_hmove_vdel_pf.a26"
+profile = "atari2600"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "joystick"
+atari_pokey = "off"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 2600 hardware test: color-clock TIA racing-the-beam, early/normal HMOVE, VDELP/VDELBL, asymmetric PF0-PF2 & all 15 collision latches"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-2600-riot-timers-audio"
+suite = "atari-open-tests"
+category = "2600-riot"
+rom = "atari/open-tests/a2600_riot_timers_audio.a26"
+profile = "atari2600"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "paddle"
+atari_pokey = "off"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 2600 hardware test: MOS 6532 RIOT 1x/8x/64x/1024x interval timers & underflow, console switches SWCHA/SWCHB, RC paddles & TIA 2-ch audio"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-2600-mappers-dpcplus"
+suite = "atari-open-tests"
+category = "2600-mappers"
+rom = "atari/open-tests/a2600_mappers_dpcplus.a26"
+profile = "atari2600"
+region = "pal"
+atari_phosphor_blend = true
+atari_artifact_colors = false
+atari_controller = "joystick"
+atari_pokey = "off"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 2600 hardware test: F8/F6/F4+Superchip, FE, E0, E7, 3F, FA, UA bankswitching & DPC/DPC+ fractional data & 3-voice music fetchers"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-2600-av-test-card"
+suite = "atari-open-tests"
+category = "2600-video"
+rom = "atari/open-tests/a2600_av_test_card.a26"
+profile = "atari2600"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "joystick"
+atari_pokey = "off"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open MIT (`stoatworks-labs/av-test-roms`) zero-BIOS Atari 2600 color-clock video path, overscan framing & controller mapping test card"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-7800-maria-160ab-320abcd"
+suite = "atari-open-tests"
+category = "7800-maria"
+rom = "atari/open-tests/a7800_maria_160_320_modes.a78"
+profile = "atari7800"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = true
+atari_controller = "proline"
+atari_pokey = "auto"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 7800 hardware test: MARIA DLL/DL 4-byte & 5-byte extended headers, 160A/160B & 320A-320D modes, indirect tiles & kangaroo transparency"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-7800-dli-sally-dma"
+suite = "atari-open-tests"
+category = "7800-dma"
+rom = "atari/open-tests/a7800_dli_sally_dma.a78"
+profile = "atari7800"
+region = "ntsc"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "proline"
+atari_pokey = "auto"
+atari_hsc = false
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 7800 hardware test: 6502C SALLY hardware HALT DMA bus-stealing cycle accounting, 1.19 MHz TIA/RIOT slowdown & DLI raster splits"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "atari-open-7800-pokey-hsc-savekey"
+suite = "atari-open-tests"
+category = "7800-pokey-hsc"
+rom = "atari/open-tests/a7800_pokey_hsc_savekey.a78"
+profile = "atari7800"
+region = "pal"
+atari_phosphor_blend = false
+atari_artifact_colors = false
+atari_controller = "proline"
+atari_pokey = "4000"
+atari_hsc = true
+frames = 180
+required = false
+description = "Open Zlib/MIT Atari 7800 hardware test: cartridge POKEY ($4000/$0450) 4-ch poly-noise/PCM, SuperGame .a78 banking, High Score Cart (4 KiB NVRAM) & SaveKey I2C EEPROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

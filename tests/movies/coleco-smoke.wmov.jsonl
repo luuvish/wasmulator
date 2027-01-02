@@ -1,0 +1,15 @@
+{"type":"header","version":2,"system":"coleco","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":8}
+{"frame":8,"repeat":8,"pad0":529,"pad1":1058}
+{"frame":16,"repeat":8,"pad0":3106,"pad1":785}
+{"frame":24,"repeat":8,"pad0":4420,"pad1":10376}
+{"frame":32,"repeat":8,"pad0":24712,"pad1":20548}
+{"frame":40,"repeat":8,"pad0":98304,"pad1":163840}
+{"frame":48,"repeat":8,"pad0":393216,"pad1":327680}
+{"frame":56,"repeat":8,"pad0":524304,"pad1":524320}
+{"frame":64,"repeat":6}
+{"frame":70,"repeat":10,"pointer_x":18,"pointer_y":-12,"pointer_buttons":1,"pointer_flags":3}
+{"frame":80,"repeat":10,"pointer_x":-16,"pointer_y":14,"pointer_buttons":2,"pointer_flags":3}
+{"frame":90,"repeat":10,"pad0":17,"pad1":34,"pointer_x":8,"pointer_y":8,"pointer_buttons":3,"pointer_flags":3}
+{"frame":100,"repeat":10,"pad0":262160,"pad1":524320,"pointer_x":-8,"pointer_y":-6,"pointer_buttons":1,"pointer_flags":3}
+{"frame":110,"repeat":10}

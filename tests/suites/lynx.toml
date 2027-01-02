@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Atari Lynx (I / II) (`SystemId = 29`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/lynx.toml [--filter <name>]
+#
+# Policy (docs/systems/lynx.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room HLE Boot default (loads `.lnx`/`.o`/`.lyx` boot directories
+#   directly into `64 KiB` RAM with exact post-boot Mikey/Suzy state — zero
+#   proprietary Boot ROMs or cryptographic decryption keys) + optional local BYO
+#   Boot ROM slot (`lynx-boot`, 512 B). Zero proprietary ROM bytes, cryptographic
+#   keys, commercial game titles, or commercial ROM hashes are committed to Git.
+# - Section 1 (`lynx-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-lynx's built-in clean-room HLE Boot + synthetic WDC
+#   65SC02 (Mikey @ `4.00 MHz`, `MAPCTL` `$FFF9`, 64 KiB RAM, Suzy `SPRGO` DMA
+#   bus-halt) / Suzy hardware sprite blitter (SCB linked lists, all 8 sprite
+#   types, 1/2/4 bpp literal & RLE streams, 8.8 scaling/stretching/tilting, 4-bit
+#   collision buffer & depository writeback, 16x16->32 multiply + 32/16 divide
+#   math unit) / Mikey 8x cascadable timers (`TIM0`-`TIM7`), `160x102` 12-bit
+#   RGB444 LCD (`4,096` colors, `TIM0` HBlank palette splits, dynamic Normal /
+#   Left-90 / Right-90 TATE orientation with automatic D-Pad remapping) / 4-ch
+#   LFSR & 8-bit PCM stereo audio (Lynx I Mono & Lynx II `MPAN`/`MSTEREO`) /
+#   `.lnx`/`.o`/`AUDIN` banking & `93C46`-`93C86` serial EEPROM smoke workload
+#   with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (Zlib)
+#   source-built open Atari Lynx hardware verification ROMs targeting git-ignored
+#   `local/test-suites/lynx/` (documented in `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `lynx-control.ts` & LocalServer camelCase):
+#   - `profile`: `"lynx1" | "lynx2"` (default `"lynx2"`; maps to `lynxModel`)
+#   - `lynx_orientation`: `"auto" | "normal" | "left-90" | "right-90"` (default `"normal"`; maps to `lynxOrientation`)
+#   - `lynx_auto_rotate_controls`: `bool` (default `true`; maps to `lynxAutoRotateControls`)
+#   - `lynx_lcd_color_correction`: `bool` (default `true`; maps to `lynxLcdColorCorrection`)
+#   - `lynx_lcd_grid`: `bool` (default `false`; maps to `lynxLcdGrid`)
+#   - `lynx_bios_mode`: `"auto" | "hle" | "bios"` (default `"hle"`; maps to `lynxBiosMode`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `cpu-6502` WDC 65SC02
+# CMOS profile, Suzy SCB blitter & 16x16 math unit, Mikey timers/LCD/TATE, 4-ch
+# LFSR/PCM Lynx II stereo audio, 93Cxx EEPROM, Dirty-Page XOR+LZ4 Rewind & WMLT
+# SaveState) run via:
+#   cargo test -p wasmulator-cpu-6502 --release
+#   cargo test -p wasmulator-lynx --release
+
+schema_version = 1
+system = "lynx"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying 65SC02 + Suzy + Mikey RGBA8888 framebuffer (`160x102` Normal or
+#   `102x160` Left-90/Right-90 TATE, programmable Timer 2 50/60/75 Hz refresh),
+#   4-ch LFSR/PCM stereo 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (1-frame stride 4 KiB Dirty-Page XOR+LZ4 over
+#   64 KiB unified RAM + Suzy/Mikey/93Cxx EEPROM state): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/lynx-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 9 locked Atari Lynx buttons on `pad0` (`0x01FF`: bits 0..3
+#   UP/DOWN/LEFT/RIGHT, bit 4 A, bit 5 B, bit 6 OPT1, bit 7 OPT2, bit 8 PAUSE)
+#   including the hardware screen-flip combo (`OPT2 | PAUSE = 0x0180`).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/lynx-smoke.wmov.jsonl"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE Boot & Synthetic 65SC02 / Suzy / Mikey / TATE / Stereo Smoke
+# =============================================================================
+
+[[cases]]
+name = "lynx-smoke-lynx2-suzy-scb-math-120f"
+suite = "lynx-clean-room"
+category = "suzy-scb-math"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room HLE Boot on Atari Lynx II (65SC02 4.00 MHz, 64 KiB RAM, MAPCTL $FFF9, 160x102 12-bit RGB444 LCD): Suzy SCB linked-list blitter (all 8 sprite types, literal/RLE 1/2/4 bpp, 8.8 scaling/stretching/tilting, 4-bit collision buffer + depository) & 16x16->32 multiply / 32/16 divide math unit 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-smoke-lynx2-mikey-timers-hblank-stereo-120f"
+suite = "lynx-clean-room"
+category = "mikey-hblank-stereo"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = false
+lynx_lcd_grid = true
+lynx_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room Atari Lynx II Mikey 8x cascadable timers (TIM0 HBlank, TIM2 50/60/75 Hz refresh, TIM4 ComLynx loopback), TIM0 HBlank palette splits (>16 colors/frame), LCD dot-grid toggle & 4-ch LFSR + 8-bit PCM DAC stereo audio (MPAN/MSTEREO) into 48 kHz DRC 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-smoke-tate-left90-remap-120f"
+suite = "lynx-clean-room"
+category = "tate-left90"
+profile = "lynx2"
+lynx_orientation = "left-90"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room Atari Lynx II dynamic Left-90 TATE vertical orientation (102x160 DisplayDescriptor rotation) with automatic D-Pad axis remapping & .lnx header rotation metadata 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-smoke-tate-right90-lynx1-mono-120f"
+suite = "lynx-clean-room"
+category = "tate-right90-lynx1"
+profile = "lynx1"
+lynx_orientation = "right-90"
+lynx_auto_rotate_controls = false
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 120
+required = true
+description = "Clean-room Atari Lynx I Mono profile in Right-90 TATE vertical orientation (102x160, raw unrotated D-Pad mode) + 65SC02 bus-halt arbitration during Suzy SPRGO RAM DMA bursts 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-smoke-lnx-o-eeprom-93cxx-180f"
+suite = "lynx-clean-room"
+category = "loader-eeprom"
+profile = "lynx2"
+lynx_orientation = "auto"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "auto"
+frames = 180
+required = true
+description = "Sustained 180-frame Atari Lynx II workload exercising .lnx (64-byte header, bank0/bank1 page sizes, AUDIN bankswitching) & .o direct HLE RAM boot, 93C46/93C56/93C66/93C76/93C86 8/16-bit serial EEPROM OPFS persistence & hardware screen-flip combo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Atari Lynx Hardware Tests (Zlib Source-Built)
+# Populated on demand in git-ignored `local/test-suites/lynx/open-tests/` via
+# local/CI permissive upstream source builds (`cc65/cc65` Zlib `lynx` target;
+# see `tests/fetch-suites.toml`). ZERO GPL/Apache-2.0/unlicensed assets, ZERO
+# proprietary Boot ROMs or cryptographic decryption keys, ZERO commercial ROMs.
+# =============================================================================
+
+[[cases]]
+name = "lynx-open-65sc02-mapctl-bus"
+suite = "lynx-open-tests"
+category = "cpu-65sc02"
+rom = "lynx/open-tests/cpu65sc02_mapctl_bus.lnx"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: WDC 65SC02 CMOS opcodes (BRA, PHX/PHY/PLX/PLY, STZ, TRB/TSB, (zp), BBR/BBS/RMB/SMB, WAI/STP), MAPCTL $FFF9 & Suzy SPRGO DMA bus-halt"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-open-suzy-scb-scale-tilt-coll"
+suite = "lynx-open-tests"
+category = "suzy-scb"
+rom = "lynx/open-tests/suzy_scb_scale_tilt_coll.lnx"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: Suzy SCB linked-list blitter (8 sprite types, 1/2/4 bpp literal/RLE, 8.8 scaling/stretching/tilting, window clipping & 4-bit collision depository)"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-open-suzy-math-mul-div"
+suite = "lynx-open-tests"
+category = "suzy-math"
+rom = "lynx/open-tests/suzy_math_mul_div.lnx"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: Suzy hardware math unit 16x16->32 signed/unsigned multiply + accumulate & 32/16->32 divide with SPRSYS sign/overflow flags"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-open-mikey-timers-hblank-pal"
+suite = "lynx-open-tests"
+category = "mikey-video"
+rom = "lynx/open-tests/mikey_timers_hblank_pal.lnx"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = false
+lynx_lcd_grid = true
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: Mikey TIM0-TIM7 cascadable timers, TIM0 HBlank palette splits (>16 simultaneous RGB444 colors) & 50/60/75 Hz refresh"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-open-tate-orientation-controls"
+suite = "lynx-open-tests"
+category = "tate"
+rom = "lynx/open-tests/tate_orientation_controls.lnx"
+profile = "lynx2"
+lynx_orientation = "left-90"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: dynamic Left-90 / Right-90 TATE screen rotation from .lnx header, automatic D-Pad remapping & hardware screen-flip combo"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "lynx-open-audio-stereo-eeprom"
+suite = "lynx-open-tests"
+category = "audio-eeprom"
+rom = "lynx/open-tests/audio_stereo_eeprom.o"
+profile = "lynx2"
+lynx_orientation = "normal"
+lynx_auto_rotate_controls = true
+lynx_lcd_color_correction = true
+lynx_lcd_grid = false
+lynx_bios_mode = "hle"
+frames = 180
+required = false
+description = "Open Zlib Atari Lynx hardware test: Mikey 4-ch programmable LFSR / 8-bit PCM DAC, Lynx II MPAN/MSTEREO panning, .o executable boot & 93C46-93C86 8/16-bit EEPROM"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

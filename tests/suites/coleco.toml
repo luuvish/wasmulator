@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source ColecoVision (`SystemId = 27`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/coleco.toml [--filter <name>]
+#
+# Policy (docs/systems/coleco.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room HLE OS7 BIOS default (`$1F61`-`$1FFF` vector table + permissive
+#   8x8 bitmap font + `$AA55`/`$55AA` cartridge boot handoff) + optional local
+#   BYO BIOS slot (`coleco-bios`, 8 KiB). Zero proprietary BIOS bytes,
+#   commercial game titles, or commercial ROM hashes are committed to Git.
+# - Section 1 (`coleco-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-coleco's built-in clean-room HLE OS7 BIOS + synthetic
+#   Zilog Z80A (`3.579545 MHz` NTSC / `3.546893 MHz` PAL, 1 KiB mirrored WRAM) /
+#   TMS9918A VDP (all 4 modes: Graphics I, Graphics II, Multicolor 64x48, Text
+#   40x24; 32 sprites, 4-sprites-per-scanline 5th-sprite flag, collision latch,
+#   VBlank NMI) / TI SN76489AN (`$E0`-`$FF`) / optional Super Game Module (32 KiB
+#   RAM overlay `$53`/`$7F` + AY-3-8910 `$50`-`$52`) / MegaCart (`$FFC0`-`$FFFF`)
+#   & `24C08`/`24C256` serial EEPROM / 2P joystick + 12-key numeric keypad smoke
+#   workload with ZERO external assets required offline.
+# - Section 2 (`required = false`) declares strictly permissive (MIT /
+#   BSD-3-Clause) source-built open ColecoVision hardware verification ROMs
+#   targeting git-ignored `local/test-suites/coleco/` (documented in
+#   `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `coleco-control.ts` & LocalServer camelCase):
+#   - `region`: `"ntsc" | "pal"` (default `"ntsc"`; maps to `colecoRegion`)
+#   - `coleco_sgm`: `bool` (default `false`; maps to `colecoSgm`)
+#   - `coleco_sprite_limit`: `bool` (default `true`; maps to `colecoSpriteLimit`)
+#   - `coleco_overscan_border`: `bool` (default `false`; maps to `colecoOverscanBorder`)
+#   - `coleco_bios_mode`: `"auto" | "hle" | "bios"` (default `"hle"`; maps to `colecoBiosMode`)
+#   - `coleco_controller`: `"standard" | "super-action" | "roller"` (default `"standard"`; maps to `colecoController`)
+#
+# Full Tier 1 shared silicon & subsystem suites (100% reused `cpu-z80`,
+# `sound-sn76489`, `sound-psg` SGM AY-3-8910, TMS9918A VDP, MegaCart/EEPROM,
+# HLE OS7 vectors, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-z80 --release
+#   cargo test -p wasmulator-sound-sn76489 --release
+#   cargo test -p wasmulator-sound-psg --release
+#   cargo test -p wasmulator-coleco --release
+
+schema_version = 1
+system = "coleco"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying Z80A + TMS9918A RGBA8888 framebuffer (`256x192`, 59.9227 Hz NTSC /
+#   49.7015 Hz PAL), SN76489 + optional SGM AY-3-8910 48 kHz DRC audio, and
+#   guest-only WMLT SaveState.
+# - Rewind round-trip determinism (1-frame stride 4 KiB Dirty-Page XOR+LZ4 over
+#   1 KiB WRAM / 32 KiB SGM RAM + 16 KiB VRAM + MegaCart/EEPROM state):
+#   run(N), rewind(K), replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/coleco-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 20 locked ColecoVision controller bits on BOTH `pad0` & `pad1`
+#   (`0x000FFFFF`: bits 0..3 UP/DOWN/LEFT/RIGHT, bits 4..5 Left/Right Fire,
+#   bits 6..7 Super Action Purple/Blue Fire, bits 8..19 12-key numeric keypad
+#   `0`-`9`, `*`, `#`) plus Roller/Spinner relative pointer (+/- dx/dy, L/R).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/coleco-smoke.wmov.jsonl"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE OS7 BIOS & Synthetic Z80A / TMS9918A / SN76489 / SGM Smoke
+# =============================================================================
+
+[[cases]]
+name = "coleco-smoke-ntsc-tms9918a-modes-120f"
+suite = "coleco-clean-room"
+category = "tms9918a-modes"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 120
+required = true
+description = "Clean-room HLE OS7 BIOS on NTSC ColecoVision (59.9227 Hz, Z80A 3.579545 MHz, 1 KiB mirrored WRAM): TMS9918A all 4 modes (Graphics I, Graphics II, Multicolor 64x48, Text 40x24), 32 sprites, 4-per-line 5th-sprite flag, collision latch & VBlank NMI 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-smoke-pal-sn76489-overscan-120f"
+suite = "coleco-clean-room"
+category = "pal-sn76489"
+region = "pal"
+coleco_sgm = false
+coleco_sprite_limit = false
+coleco_overscan_border = true
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 120
+required = true
+description = "Clean-room PAL ColecoVision (49.7015 Hz, Z80A 3.546893 MHz) with overscan border enabled, optional no-sprite-limit toggle & TI SN76489AN ($E0-$FF) 3-tone + 15-bit LFSR noise 48 kHz DRC audio 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-smoke-sgm-32k-ay8910-120f"
+suite = "coleco-clean-room"
+category = "sgm-ay8910"
+region = "ntsc"
+coleco_sgm = true
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 120
+required = true
+description = "Clean-room Super Game Module (SGM) expansion profile: 32 KiB RAM ($0000-$1FFF switchable overlay + $2000-$7FFF linear via ports $53/$7F) & dual SN76489 + AY-3-8910 (sound-psg ports $50/$51/$52) mixed audio 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-smoke-megacart-eeprom-120f"
+suite = "coleco-clean-room"
+category = "megacart-eeprom"
+region = "ntsc"
+coleco_sgm = true
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "super-action"
+frames = 120
+required = true
+description = "Clean-room MegaCart bankswitching ($FFC0-$FFFF 16 KiB upper-bank select, fixed lower 16 KiB up to 512 KiB/1 MiB), 24C08/24C256 serial EEPROM & SRAM persistence, $AA55/$55AA boot handoff & Super Action 4-button controller 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-smoke-keypad-roller-hle-os7-180f"
+suite = "coleco-clean-room"
+category = "keypad-hle-os7"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "auto"
+coleco_controller = "roller"
+frames = 180
+required = true
+description = "Sustained 180-frame Clean-Room HLE OS7 BIOS vector table ($1F61-$1FFF VDP/font/sound/timer/RNG), 2P 12-key numeric keypad (0-9, *, #) + joystick decoding & Roller/Spinner relative pointer input smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive ColecoVision Hardware Tests (MIT / BSD-3-Clause)
+# Populated on demand in git-ignored `local/test-suites/coleco/open-tests/` via
+# local/CI permissive upstream source builds (`alekmaul/pvcollib` MIT &
+# `z00m128/sjasmplus` BSD-3-Clause; see `tests/fetch-suites.toml`). ZERO
+# LGPL/GPL toolchains, ZERO proprietary OS7 BIOS bytes, ZERO commercial ROMs.
+# =============================================================================
+
+[[cases]]
+name = "coleco-open-tms9918a-4modes"
+suite = "coleco-open-tests"
+category = "vdp-modes"
+rom = "coleco/open-tests/tms9918a_4modes.col"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: TMS9918A Graphics I, Graphics II, Multicolor (64x48) & Text (40x24) modes and 15-color palette"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-open-tms9918a-sprites-5th-coll"
+suite = "coleco-open-tests"
+category = "vdp-sprites"
+rom = "coleco/open-tests/tms9918a_sprites_5th_coll.col"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: 32 sprites (8x8/16x16, 1x/2x mag), 4-sprites-per-scanline 5th-sprite flag, collision latch & VBlank NMI"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-open-sn76489-psg"
+suite = "coleco-open-tests"
+category = "audio-sn76489"
+rom = "coleco/open-tests/sn76489_psg.col"
+region = "pal"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = true
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: TI SN76489AN ($E0-$FF) 3 square tone channels + 15-bit tapped LFSR periodic/white noise"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-open-sgm-ram32k-ay8910"
+suite = "coleco-open-tests"
+category = "sgm"
+rom = "coleco/open-tests/sgm_ram32k_ay8910.col"
+region = "ntsc"
+coleco_sgm = true
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "standard"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: Super Game Module $53/$7F 32 KiB RAM overlay & $50/$51/$52 AY-3-8910 tone/noise/envelope PSG"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-open-megacart-eeprom-sram"
+suite = "coleco-open-tests"
+category = "mapper-save"
+rom = "coleco/open-tests/megacart_eeprom_sram.col"
+region = "ntsc"
+coleco_sgm = true
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "super-action"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: MegaCart $FFC0-$FFFF 16 KiB upper-bank switching & 24C08/24C256 serial EEPROM / SRAM persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "coleco-open-keypad-hle-os7"
+suite = "coleco-open-tests"
+category = "input-os7"
+rom = "coleco/open-tests/keypad_hle_os7.col"
+region = "ntsc"
+coleco_sgm = false
+coleco_sprite_limit = true
+coleco_overscan_border = false
+coleco_bios_mode = "hle"
+coleco_controller = "roller"
+frames = 180
+required = false
+description = "Open MIT/BSD-3-Clause ColecoVision hardware test: 2P 12-key numeric keypad (0-9, *, #), Super Action 4-button, Roller/Spinner & Clean-Room HLE OS7 vectors"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

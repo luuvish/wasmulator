@@ -1,0 +1,13 @@
+{"type":"header","version":2,"system":"atari","media_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","firmware_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","cheat_table_hash":"0000000000000000000000000000000000000000000000000000000000000000","total_frames":120}
+{"frame":0,"repeat":8}
+{"frame":8,"repeat":8,"pad0":1024,"system_flags":2}
+{"frame":16,"repeat":8,"pad0":2048,"system_flags":1}
+{"frame":24,"repeat":10,"pad0":25,"pad1":21,"pad0_axes":[24576,-16384,0,0,0,0],"pad1_axes":[-24576,16384,0,0,0,0],"system_flags":12}
+{"frame":34,"repeat":10,"pad0":38,"pad1":42,"pad0_axes":[-24576,24576,0,0,0,0],"pad1_axes":[24576,-24576,0,0,0,0],"system_flags":48}
+{"frame":44,"repeat":10,"pad0":49,"pad1":50,"pad0_axes":[12288,12288,0,0,0,0],"pad1_axes":[-12288,-12288,0,0,0,0]}
+{"frame":54,"repeat":6}
+{"frame":60,"repeat":12,"pointer_x":20,"pointer_y":-10,"pointer_buttons":1,"pointer_flags":3}
+{"frame":72,"repeat":12,"pointer_x":-18,"pointer_y":14,"pointer_buttons":2,"pointer_flags":3}
+{"frame":84,"repeat":10,"pad0":2065,"pad1":34,"pointer_x":8,"pointer_y":6,"pointer_buttons":3,"pointer_flags":3,"system_flags":24}
+{"frame":94,"repeat":12,"pad0":1060,"pad1":24,"pad0_axes":[-16384,-8192,0,0,0,0],"pad1_axes":[16384,8192,0,0,0,0],"pointer_x":-6,"pointer_y":-8,"pointer_buttons":1,"pointer_flags":3}
+{"frame":106,"repeat":14}

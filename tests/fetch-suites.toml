@@ -6200,3 +6200,116 @@ sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"
 #   - `local/test-suites/amiga/open-tests/aga_ham8_256color_68020.adf`
 #   - `local/test-suites/amiga/open-tests/paula_adkcon_cia8520.adf`
 #   - `local/test-suites/amiga/open-tests/adf_gayle_cow_hdf.hdf`
+#
+# =============================================================================
+# Phase 21 — ColecoVision (`coleco`, SystemId = 27), Atari 2600 / 7800 (`atari`,
+# SystemId = 28) & Atari Lynx (`lynx`, SystemId = 29) Open-Source Hardware Test
+# Metadata (Source-Built Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/coleco.md, docs/systems/atari.md,
+# docs/systems/lynx.md, docs/compliance/trademark-and-assets.md):
+# - Tier 1 CPU & silicon verification coverage across all three Phase 21 systems
+#   (100% reused Tier 1 CPU and PSG silicon):
+#   - Zilog Z80A (`sys-coleco` @ 3.579545 MHz NTSC / 3.546893 MHz PAL): already
+#     pinned above in `single-step-z80` (`SingleStepTests/z80`, MIT) and
+#     `z80test` (`raxoft/z80test`, MIT), paired with `wasmulator-cpu-z80`,
+#     `wasmulator-sound-sn76489`, and `wasmulator-sound-psg` (Super Game Module
+#     AY-3-8910) unit suites.
+#   - MOS 6507 & Atari 6502C SALLY (`sys-atari` @ 1.193/1.182 MHz 2600 &
+#     1.790/1.773 MHz 7800): `single-step-65x02-nes` (`SingleStepTests/65x02`,
+#     MIT) is already pinned above alongside `wasmulator-cpu-6502` suites
+#     covering 13-bit 6507 address masking, `RDY` `WSYNC` stalls, BCD decimal
+#     mode, and 6502C SALLY `HALT` DMA bus-stealing (optional upstream reference:
+#     `SingleStepTests/65x02` `6502/v1` full NMOS 6502 with BCD enabled, MIT,
+#     https://github.com/SingleStepTests/65x02 — not pinned until verified online),
+#     plus RIOT 6532, TIA 2-ch polynomial audio, and cartridge POKEY unit suites.
+#   - WDC 65SC02 Mikey (`sys-lynx` @ 4.00 MHz): already pinned above in
+#     `single-step-65x02-wdc65c02` (`SingleStepTests/65x02` `wdc65c02/v1`, MIT)
+#     alongside `wasmulator-cpu-6502` 65SC02 CMOS instruction suites (`BRA`,
+#     `PHX/PHY/PLX/PLY`, `STZ`, `TRB/TSB`, `(zp)`, `BBR/BBS/RMB/SMB`, `WAI`/`STP`),
+#     Suzy 16x16 hardware multiply/divide math unit, Mikey timers (`TIM0`-`TIM7`),
+#     and 4-channel LFSR/PCM Lynx II stereo audio unit suites.
+# - ZERO proprietary ColecoVision OS7 BIOS ROMs (`coleco-bios`), ZERO proprietary
+#   Atari 7800 BIOS ROMs (`a7800-bios`), ZERO proprietary Atari Lynx Boot ROMs
+#   (`lynx-boot`) or cryptographic decryption keys, ZERO commercial game titles,
+#   and ZERO commercial ROM hashes are committed to Git or fetched by this
+#   manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (`GPL-2.0` / `GPL-3.0` / `LGPL-2.1`) & non-allowlisted licenses:
+#     - ColecoVision: `8bitworkshop/cvlibc` (`LGPL-2.1`), `compilersoftware/pasmo`
+#       (`GPL-3.0`), `drhelius/Gearcoleco` (`GPL-3.0`), `z88dk/z88dk` (Clarified
+#       Artistic License — outside allowlist), blueMSX / CoolCV / ColEm / MAME,
+#       and any GPL/LGPL ColecoVision test suites.
+#     - Atari 2600 / 7800: `dasm-assembler/dasm` (`GPL-2.0`),
+#       `stella-emu/stella` (`GPL-2.0`), `7800-devtools/a7800` (`GPL-2.0`),
+#       `JetSetIlly/test7800` (`GPL-3.0`), `ProSystem` (`GPL-2.0`),
+#       `7800-devtools/7800basic` (custom non-redistribution terms — outside
+#       allowlist), `Klaus2m5/6502_65C02_functional_tests` (`GPL-3.0`), and any
+#       GPL/LGPL Atari 2600/7800 test suites.
+#     - Atari Lynx: `drhelius/Gearlynx` (`GPL-3.0`), `Mednafen` (`GPL-2.0`),
+#       `42Bastian/new_bll` & `42Bastian/lynx_hacking` (`Apache-2.0` — outside
+#       allowlist), and any GPL/LGPL or external-emulator Lynx sources (per
+#       `docs/compliance/clean-room.md`, never inspect external emulator sources
+#       such as Handy).
+#   - Unlicensed or proprietary SDKs: `tursilion/colecotests` (proprietary
+#     default without explicit OSI license), `AtariLynx/programming-tutorial`
+#     (no explicit root OSI license file), proprietary vendor devkits, commercial
+#     ROM dumps, or commercial-IP fan ports.
+#
+# Verified permissive upstream source-built ColecoVision SDK & Z80 assembler
+# (build locally/in CI into git-ignored `local/test-suites/coleco/open-tests/`
+# for optional Tier 2 cases declared in `tests/suites/coleco.toml`):
+# - alekmaul/pvcollib (MIT, Alekmaul & PVColLib contributors — ColecoVision C
+#   library & build tooling):
+#   https://github.com/alekmaul/pvcollib
+# - z00m128/sjasmplus (BSD-3-Clause, SjASMPlus contributors — Z80 macro
+#   assembler for clean-room `.col` hardware tests):
+#   https://github.com/z00m128/sjasmplus
+#   Clean-room ColecoVision hardware test targets:
+#   - `local/test-suites/coleco/open-tests/tms9918a_4modes.col`
+#   - `local/test-suites/coleco/open-tests/tms9918a_sprites_5th_coll.col`
+#   - `local/test-suites/coleco/open-tests/sn76489_psg.col`
+#   - `local/test-suites/coleco/open-tests/sgm_ram32k_ay8910.col`
+#   - `local/test-suites/coleco/open-tests/megacart_eeprom_sram.col`
+#   - `local/test-suites/coleco/open-tests/keypad_hle_os7.col`
+#
+# Verified permissive upstream source-built Atari 2600 & Atari 7800 compiler/
+# assembler & video-path test ROMs (build locally/in CI into git-ignored
+# `local/test-suites/atari/open-tests/` for optional Tier 2 cases declared in
+# `tests/suites/atari.toml`):
+# - cc65/cc65 (Zlib, Ullrich von Bassewitz & cc65 contributors — native
+#   `atari2600` & `atari7800` targets with `ca65`/`ld65`, `atari2600.h`, `.a78`
+#   header & MARIA libraries):
+#   https://github.com/cc65/cc65
+# - stoatworks-labs/av-test-roms (MIT, Stoatworks Labs — original zero-BIOS
+#   Atari 2600 video/overscan/input test card):
+#   https://github.com/stoatworks-labs/av-test-roms
+#   Clean-room Atari 2600 & 7800 hardware test targets:
+#   - `local/test-suites/atari/open-tests/a2600_tia_hmove_vdel_pf.a26`
+#   - `local/test-suites/atari/open-tests/a2600_riot_timers_audio.a26`
+#   - `local/test-suites/atari/open-tests/a2600_mappers_dpcplus.a26`
+#   - `local/test-suites/atari/open-tests/a2600_av_test_card.a26`
+#   - `local/test-suites/atari/open-tests/a7800_maria_160_320_modes.a78`
+#   - `local/test-suites/atari/open-tests/a7800_dli_sally_dma.a78`
+#   - `local/test-suites/atari/open-tests/a7800_pokey_hsc_savekey.a78`
+#
+# Verified permissive upstream source-built Atari Lynx compiler/assembler &
+# hardware libraries (build locally/in CI into git-ignored
+# `local/test-suites/lynx/open-tests/` for optional Tier 2 cases declared in
+# `tests/suites/lynx.toml`):
+# - cc65/cc65 (Zlib, Ullrich von Bassewitz & cc65 contributors — native `lynx`
+#   target with `ca65`/`ld65`, `lynx.h`, `_suzy.h`, `_mikey.h`, TGI graphics &
+#   `.lnx`/`.o` loader generation):
+#   https://github.com/cc65/cc65
+#   Clean-room Atari Lynx hardware test targets:
+#   - `local/test-suites/lynx/open-tests/cpu65sc02_mapctl_bus.lnx`
+#   - `local/test-suites/lynx/open-tests/suzy_scb_scale_tilt_coll.lnx`
+#   - `local/test-suites/lynx/open-tests/suzy_math_mul_div.lnx`
+#   - `local/test-suites/lynx/open-tests/mikey_timers_hblank_pal.lnx`
+#   - `local/test-suites/lynx/open-tests/tate_orientation_controls.lnx`
+#   - `local/test-suites/lynx/open-tests/audio_stereo_eeprom.o`
