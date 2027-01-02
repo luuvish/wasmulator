@@ -2101,6 +2101,359 @@ class FetchSuitesTests(unittest.TestCase):
         self.assertNotEqual(mcd_pad_unions[2], 0, "MCD smoke movie must exercise 4P multitap pad2")
         self.assertNotEqual(mcd_pad_unions[3], 0, "MCD smoke movie must exercise 4P multitap pad3")
 
+        # Verify Phase 20 permissive metadata/audit notes exist in tests/fetch-suites.toml
+        # without introducing any unverified/placeholder SHA-256 asset entries.
+        self.assertIn("Phase 20", fetch_manifest_text)
+        self.assertIn("cc65/cc65", fetch_manifest_text)
+        self.assertIn("bitbarista/dramscope", fetch_manifest_text)
+        self.assertIn("keirf/Amiga-Stuff", fetch_manifest_text)
+        self.assertIn("png2amiga/png2amiga", fetch_manifest_text)
+        self.assertIn("reasm/reasm-m68k", fetch_manifest_text)
+        self.assertNotIn(f'"{fetch_suites.UNVERIFIED_SENTINEL}"', fetch_manifest_text)
+
+        # Cross-validate Phase 20 tests/suites/c64.toml and WMOV v2 keyboard/2P-joystick/1351-mouse smoke movie.
+        c64_suite_path = repo_root / "tests" / "suites" / "c64.toml"
+        self.assertTrue(c64_suite_path.is_file())
+        c64_suite_text = c64_suite_path.read_text(encoding="utf-8")
+        c64_suite = fetch_suites.loads_toml(c64_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(c64_suite_text), c64_suite)
+        self.assertEqual(c64_suite["schema_version"], 1)
+        self.assertEqual(c64_suite["system"], "c64")
+        self.assertEqual(c64_suite["asset_root"], "local/test-suites")
+        self.assertEqual(c64_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_c64_regions = {"pal", "ntsc"}
+        valid_c64_sid_models = {"6581", "8580"}
+        c64_det = c64_suite["determinism"]
+        self.assertEqual(c64_det["smoke_rom"], "")
+        self.assertEqual(c64_det["smoke_movie"], "tests/movies/c64-smoke.wmov.jsonl")
+        self.assertEqual(c64_det["region"], "pal")
+        self.assertEqual(c64_det["c64_sid_model"], "6581")
+        self.assertIs(c64_det["c64_digi_boost"], False)
+        self.assertIs(c64_det["c64_show_borders"], True)
+        self.assertIs(c64_det["c64_joy_swap"], False)
+        self.assertIs(c64_det["c64_mouse_1351"], False)
+        self.assertIs(c64_det["c64_true_drive_1541"], False)
+        self.assertEqual(c64_det["total_frames"], 120)
+        self.assertEqual(c64_det["save_state_split_frame"], 60)
+        self.assertEqual(c64_det["rewind_frames"], 30)
+
+        expected_c64_required_names = {
+            "c64-smoke-pal-6581-vic2-sprites-120f",
+            "c64-smoke-ntsc-8580-digiboost-120f",
+            "c64-smoke-pal-border-open-fli-120f",
+            "c64-smoke-crt-easyflash-prg-120f",
+            "c64-smoke-d64-iec-cia-timers-120f",
+        }
+        seen_c64_cases: set[str] = set()
+        required_c64_names: set[str] = set()
+        required_c64_regions: set[str] = set()
+        required_c64_sid_models: set[str] = set()
+        required_c64_digi_boost: set[bool] = set()
+        required_c64_show_borders: set[bool] = set()
+        required_c64_joy_swap: set[bool] = set()
+        required_c64_mouse_1351: set[bool] = set()
+        required_c64_true_drive_1541: set[bool] = set()
+        optional_c64_cases = 0
+        for case in c64_suite["cases"]:
+            self.assertNotIn(case["name"], seen_c64_cases)
+            seen_c64_cases.add(case["name"])
+            self.assertIn(case.get("region", "pal"), valid_c64_regions)
+            self.assertIn(case.get("c64_sid_model", "6581"), valid_c64_sid_models)
+            for bool_key in (
+                "c64_digi_boost",
+                "c64_show_borders",
+                "c64_joy_swap",
+                "c64_mouse_1351",
+                "c64_true_drive_1541",
+            ):
+                self.assertIsInstance(case.get(bool_key, False), bool)
+            if case.get("required", True):
+                required_c64_names.add(case["name"])
+                required_c64_regions.add(case["region"])
+                required_c64_sid_models.add(case["c64_sid_model"])
+                required_c64_digi_boost.add(bool(case["c64_digi_boost"]))
+                required_c64_show_borders.add(bool(case["c64_show_borders"]))
+                required_c64_joy_swap.add(bool(case["c64_joy_swap"]))
+                required_c64_mouse_1351.add(bool(case["c64_mouse_1351"]))
+                required_c64_true_drive_1541.add(bool(case["c64_true_drive_1541"]))
+                self.assertNotIn("rom", case)
+            else:
+                optional_c64_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("c64/open-tests/")
+                    and rom_rel.endswith((".prg", ".crt", ".d64", ".g64", ".t64", ".tap")),
+                    f"Optional C64 case {case['name']} must target c64/open-tests/*.prg|crt|d64|g64|t64|tap, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(required_c64_names, expected_c64_required_names)
+        self.assertEqual(required_c64_regions, valid_c64_regions)
+        self.assertEqual(required_c64_sid_models, valid_c64_sid_models)
+        self.assertEqual(required_c64_digi_boost, {False, True})
+        self.assertEqual(required_c64_show_borders, {False, True})
+        self.assertEqual(required_c64_joy_swap, {False, True})
+        self.assertEqual(required_c64_mouse_1351, {False, True})
+        self.assertEqual(required_c64_true_drive_1541, {False, True})
+        self.assertGreaterEqual(optional_c64_cases, 6)
+
+        c64_movie_path = repo_root / c64_det["smoke_movie"]
+        self.assertTrue(c64_movie_path.is_file())
+        c64_movie_lines = [
+            json.loads(line)
+            for line in c64_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        c64_hdr = c64_movie_lines[0]
+        self.assertEqual(c64_hdr["type"], "header")
+        self.assertEqual(c64_hdr["version"], 2)
+        self.assertEqual(c64_hdr["system"], "c64")
+        self.assertEqual(c64_hdr["total_frames"], c64_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(c64_hdr[fp_key]))
+
+        c64_cursor = 0
+        c64_pad_unions = [0, 0]
+        c64_lx: list[list[int]] = [[], []]
+        c64_ly: list[list[int]] = [[], []]
+        c64_kbd_rows_hit = [0] * 9
+        c64_mouse_dx: list[int] = []
+        c64_mouse_dy: list[int] = []
+        c64_mouse_btns = 0
+        for entry in c64_movie_lines[1:]:
+            self.assertEqual(entry["frame"], c64_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            c64_cursor += rep
+            for port_idx in range(2):
+                c64_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+                axes_key = f"pad{port_idx}_axes"
+                if axes_key in entry:
+                    axes = entry[axes_key]
+                    self.assertEqual(len(axes), 6)
+                    for val in axes:
+                        self.assertIsInstance(val, int)
+                        self.assertGreaterEqual(val, -32768)
+                        self.assertLessEqual(val, 32767)
+                    c64_lx[port_idx].append(axes[0])
+                    c64_ly[port_idx].append(axes[1])
+            if "keyboard_matrix" in entry:
+                mat = entry["keyboard_matrix"]
+                self.assertEqual(len(mat), 16)
+                for row_idx in range(9):
+                    c64_kbd_rows_hit[row_idx] |= int(mat[row_idx])
+            if entry.get("pointer_flags", 0) & 0x03:
+                c64_mouse_dx.append(int(entry.get("pointer_x", 0)))
+                c64_mouse_dy.append(int(entry.get("pointer_y", 0)))
+                c64_mouse_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(c64_cursor, c64_hdr["total_frames"])
+        for row_idx, bits in enumerate(c64_kbd_rows_hit):
+            self.assertNotEqual(
+                bits,
+                0,
+                f"C64 smoke movie must exercise keyboard row {row_idx} (0..7 CIA1 + 8 RESTORE)",
+            )
+        for port_idx in range(2):
+            self.assertEqual(
+                c64_pad_unions[port_idx] & 0x3F,
+                0x3F,
+                f"C64 smoke movie joystick P{port_idx + 1} must exercise D-Pad + Fire1/Fire2 (0x3F), got 0x{c64_pad_unions[port_idx]:02X}",
+            )
+            self.assertTrue(
+                any(v > 0 for v in c64_lx[port_idx]) and any(v < 0 for v in c64_lx[port_idx]),
+                f"C64 smoke movie paddle P{port_idx + 1} must exercise +/- LX axis",
+            )
+            self.assertTrue(
+                any(v > 0 for v in c64_ly[port_idx]) and any(v < 0 for v in c64_ly[port_idx]),
+                f"C64 smoke movie paddle P{port_idx + 1} must exercise +/- LY axis",
+            )
+        self.assertTrue(any(v > 0 for v in c64_mouse_dx) and any(v < 0 for v in c64_mouse_dx))
+        self.assertTrue(any(v > 0 for v in c64_mouse_dy) and any(v < 0 for v in c64_mouse_dy))
+        self.assertEqual(c64_mouse_btns & 0x03, 0x03)
+
+        # Cross-validate Phase 20 tests/suites/amiga.toml and WMOV v2 keyboard/CD32/Bus-Mouse smoke movie.
+        amiga_suite_path = repo_root / "tests" / "suites" / "amiga.toml"
+        self.assertTrue(amiga_suite_path.is_file())
+        amiga_suite_text = amiga_suite_path.read_text(encoding="utf-8")
+        amiga_suite = fetch_suites.loads_toml(amiga_suite_text)
+        self.assertEqual(fetch_suites._loads_toml_fallback(amiga_suite_text), amiga_suite)
+        self.assertEqual(amiga_suite["schema_version"], 1)
+        self.assertEqual(amiga_suite["system"], "amiga")
+        self.assertEqual(amiga_suite["asset_root"], "local/test-suites")
+        self.assertEqual(amiga_suite["fetch_manifest"], "tests/fetch-suites.toml")
+
+        valid_amiga_profiles = {"a500", "a1200"}
+        valid_amiga_regions = {"pal", "ntsc"}
+        valid_amiga_chip_ram_kb = {512, 1024, 2048}
+        valid_amiga_slow_ram_kb = {0, 512}
+        valid_amiga_fast_ram_mb = {0, 2, 4, 8}
+        valid_amiga_deinterlace = {"weave", "bob"}
+        valid_amiga_audio_filter = {"auto", "on", "off"}
+        amiga_det = amiga_suite["determinism"]
+        self.assertEqual(amiga_det["smoke_rom"], "")
+        self.assertEqual(amiga_det["smoke_movie"], "tests/movies/amiga-smoke.wmov.jsonl")
+        self.assertEqual(amiga_det["profile"], "a500")
+        self.assertEqual(amiga_det["region"], "pal")
+        self.assertEqual(amiga_det["amiga_chip_ram_kb"], 512)
+        self.assertEqual(amiga_det["amiga_slow_ram_kb"], 512)
+        self.assertEqual(amiga_det["amiga_fast_ram_mb"], 0)
+        self.assertEqual(amiga_det["amiga_deinterlace"], "weave")
+        self.assertEqual(amiga_det["amiga_audio_filter"], "auto")
+        self.assertEqual(amiga_det["amiga_stereo_sep"], 70)
+        self.assertIs(amiga_det["amiga_floppy_turbo"], False)
+        self.assertIs(amiga_det["amiga_cd32_pad"], False)
+        self.assertEqual(amiga_det["total_frames"], 120)
+        self.assertEqual(amiga_det["save_state_split_frame"], 60)
+        self.assertEqual(amiga_det["rewind_frames"], 30)
+
+        expected_amiga_required_names = {
+            "amiga-smoke-a500-pal-copper-blitter-120f",
+            "amiga-smoke-a500-ntsc-dpf-ehb-ham6-120f",
+            "amiga-smoke-a1200-pal-aga-ham8-68020-120f",
+            "amiga-smoke-paula-modulation-cia-180f",
+            "amiga-smoke-adf-multidrive-cow-hdf-120f",
+        }
+        seen_amiga_cases: set[str] = set()
+        required_amiga_names: set[str] = set()
+        required_amiga_profiles: set[str] = set()
+        required_amiga_regions: set[str] = set()
+        required_amiga_chip_ram: set[int] = set()
+        required_amiga_slow_ram: set[int] = set()
+        required_amiga_fast_ram: set[int] = set()
+        required_amiga_deinterlace: set[str] = set()
+        required_amiga_audio_filter: set[str] = set()
+        required_amiga_floppy_turbo: set[bool] = set()
+        required_amiga_cd32_pad: set[bool] = set()
+        required_amiga_categories: set[str] = set()
+        optional_amiga_cases = 0
+        for case in amiga_suite["cases"]:
+            self.assertNotIn(case["name"], seen_amiga_cases)
+            seen_amiga_cases.add(case["name"])
+            self.assertIn(case.get("profile", "a500"), valid_amiga_profiles)
+            self.assertIn(case.get("region", "pal"), valid_amiga_regions)
+            self.assertIn(case.get("amiga_chip_ram_kb", 512), valid_amiga_chip_ram_kb)
+            self.assertIn(case.get("amiga_slow_ram_kb", 512), valid_amiga_slow_ram_kb)
+            self.assertIn(case.get("amiga_fast_ram_mb", 0), valid_amiga_fast_ram_mb)
+            self.assertIn(case.get("amiga_deinterlace", "weave"), valid_amiga_deinterlace)
+            self.assertIn(case.get("amiga_audio_filter", "auto"), valid_amiga_audio_filter)
+            stereo_sep = case.get("amiga_stereo_sep", 70)
+            self.assertIsInstance(stereo_sep, int)
+            self.assertNotIsInstance(stereo_sep, bool)
+            self.assertGreaterEqual(stereo_sep, 0)
+            self.assertLessEqual(stereo_sep, 100)
+            self.assertIsInstance(case.get("amiga_floppy_turbo", False), bool)
+            self.assertIsInstance(case.get("amiga_cd32_pad", False), bool)
+            if case.get("required", True):
+                required_amiga_names.add(case["name"])
+                required_amiga_profiles.add(case["profile"])
+                required_amiga_regions.add(case["region"])
+                required_amiga_chip_ram.add(case["amiga_chip_ram_kb"])
+                required_amiga_slow_ram.add(case["amiga_slow_ram_kb"])
+                required_amiga_fast_ram.add(case["amiga_fast_ram_mb"])
+                required_amiga_deinterlace.add(case["amiga_deinterlace"])
+                required_amiga_audio_filter.add(case["amiga_audio_filter"])
+                required_amiga_floppy_turbo.add(bool(case["amiga_floppy_turbo"]))
+                required_amiga_cd32_pad.add(bool(case["amiga_cd32_pad"]))
+                required_amiga_categories.add(case["category"])
+                self.assertNotIn("rom", case)
+            else:
+                optional_amiga_cases += 1
+                rom_rel = case.get("rom", "")
+                self.assertTrue(
+                    rom_rel.startswith("amiga/open-tests/")
+                    and rom_rel.endswith((".adf", ".hdf")),
+                    f"Optional Amiga case {case['name']} must target amiga/open-tests/*.adf|hdf, got {rom_rel!r}",
+                )
+                self.assertIn(f"local/test-suites/{rom_rel}", fetch_manifest_text)
+            self.assertEqual(case["pass"]["kind"], "framebuffer_hash")
+            self.assertEqual(case["pass"]["hash_algo"], "xxhash64")
+        self.assertEqual(required_amiga_names, expected_amiga_required_names)
+        self.assertEqual(required_amiga_profiles, valid_amiga_profiles)
+        self.assertEqual(required_amiga_regions, valid_amiga_regions)
+        self.assertEqual(required_amiga_chip_ram, valid_amiga_chip_ram_kb)
+        self.assertEqual(required_amiga_slow_ram, valid_amiga_slow_ram_kb)
+        self.assertEqual(required_amiga_fast_ram, valid_amiga_fast_ram_mb)
+        self.assertEqual(required_amiga_deinterlace, valid_amiga_deinterlace)
+        self.assertEqual(required_amiga_audio_filter, valid_amiga_audio_filter)
+        self.assertEqual(required_amiga_floppy_turbo, {False, True})
+        self.assertEqual(required_amiga_cd32_pad, {False, True})
+        self.assertIn("storage-cow", required_amiga_categories)
+        self.assertGreaterEqual(optional_amiga_cases, 6)
+
+        amiga_movie_path = repo_root / amiga_det["smoke_movie"]
+        self.assertTrue(amiga_movie_path.is_file())
+        amiga_movie_lines = [
+            json.loads(line)
+            for line in amiga_movie_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        amiga_hdr = amiga_movie_lines[0]
+        self.assertEqual(amiga_hdr["type"], "header")
+        self.assertEqual(amiga_hdr["version"], 2)
+        self.assertEqual(amiga_hdr["system"], "amiga")
+        self.assertEqual(amiga_hdr["total_frames"], amiga_det["total_frames"])
+        for fp_key in ("media_fingerprint", "firmware_fingerprint", "cheat_table_hash"):
+            self.assertTrue(fetch_suites.is_valid_sha256(amiga_hdr[fp_key]))
+
+        amiga_cursor = 0
+        amiga_pad_unions = [0, 0]
+        amiga_kbd_rows_hit = [0] * 16
+        amiga_mouse_dx: list[int] = []
+        amiga_mouse_dy: list[int] = []
+        amiga_mouse_btns = 0
+        for entry in amiga_movie_lines[1:]:
+            self.assertEqual(entry["frame"], amiga_cursor)
+            rep = int(entry.get("repeat", 1))
+            self.assertGreater(rep, 0)
+            amiga_cursor += rep
+            for port_idx in range(2):
+                amiga_pad_unions[port_idx] |= int(entry.get(f"pad{port_idx}", 0))
+            if "keyboard_matrix" in entry:
+                mat = entry["keyboard_matrix"]
+                self.assertEqual(len(mat), 16)
+                for row_idx in range(16):
+                    amiga_kbd_rows_hit[row_idx] |= int(mat[row_idx])
+            if entry.get("pointer_flags", 0) & 0x03:
+                amiga_mouse_dx.append(int(entry.get("pointer_x", 0)))
+                amiga_mouse_dy.append(int(entry.get("pointer_y", 0)))
+                amiga_mouse_btns |= int(entry.get("pointer_buttons", 0))
+        self.assertEqual(amiga_cursor, amiga_hdr["total_frames"])
+        # All 13 valid Amiga CIAA rawkey rows (0x00..=0x67) exercised; rows 13..15 remain 0.
+        for row_idx in range(13):
+            self.assertNotEqual(
+                amiga_kbd_rows_hit[row_idx],
+                0,
+                f"Amiga smoke movie must exercise CIAA keyboard row {row_idx}",
+            )
+        for row_idx in range(13, 16):
+            self.assertEqual(
+                amiga_kbd_rows_hit[row_idx],
+                0,
+                f"Amiga smoke movie must not set invalid rawkey row {row_idx}",
+            )
+        # Specific special Amiga keys: Del (0x46), Help (0x5F), Left/Right Amiga (0x66/0x67)
+        self.assertNotEqual(amiga_kbd_rows_hit[8] & (1 << 6), 0, "Amiga movie must exercise Del (0x46)")
+        self.assertNotEqual(amiga_kbd_rows_hit[11] & (1 << 7), 0, "Amiga movie must exercise Help (0x5F)")
+        self.assertEqual(
+            amiga_kbd_rows_hit[12] & 0xC0,
+            0xC0,
+            "Amiga movie must exercise Left/Right Amiga (0x66/0x67)",
+        )
+        # 2P Atari/Amiga joysticks + CD32 7-button pad (D-Pad + A/B/X/Y/L/R/START = 0x0BFF)
+        expected_amiga_cd32 = 0x0BFF
+        for port_idx in range(2):
+            self.assertEqual(
+                amiga_pad_unions[port_idx] & expected_amiga_cd32,
+                expected_amiga_cd32,
+                f"Amiga smoke movie P{port_idx + 1} must exercise joystick + CD32 7-button pad "
+                f"(0x{expected_amiga_cd32:04X}), got 0x{amiga_pad_unions[port_idx]:04X}",
+            )
+        self.assertTrue(any(v > 0 for v in amiga_mouse_dx) and any(v < 0 for v in amiga_mouse_dx))
+        self.assertTrue(any(v > 0 for v in amiga_mouse_dy) and any(v < 0 for v in amiga_mouse_dy))
+        self.assertEqual(amiga_mouse_btns & 0x03, 0x03)
+
     def test_fetch_file_and_tar_archive_end_to_end_with_verify_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

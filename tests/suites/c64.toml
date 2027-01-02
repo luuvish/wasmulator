@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: MIT
+# Declarative clean-room & open-source Commodore 64 (`SystemId = 25`)
+# verification suite manifest for:
+#   wasmulator test-suite --manifest tests/suites/c64.toml [--filter <name>]
+#
+# Policy (docs/systems/c64.md, docs/architecture/04-verification-and-oracle.md):
+# - Clean-Room HLE Kernal / BASIC + Embedded Permissive PETSCII Character Font
+#   default (runs `.prg`, `.crt`, `.t64`, and standard `.d64` software out of
+#   the box with zero proprietary ROMs) + optional local BYO ROM slots
+#   (`c64-kernal`, `c64-basic`, `c64-chargen`, `c64-1541`). Zero proprietary
+#   ROM bytes, commercial game titles, or commercial media hashes are committed
+#   to Git.
+# - Section 1 (`c64-clean-room`, `required = true`) and `[determinism]` run
+#   against wasmulator-c64's built-in clean-room HLE Kernal/BASIC + synthetic
+#   MOS 6510 (`$00`/`$01` I/O port + PLA banking + RDY stalls) / VIC-II (6569
+#   PAL 50.1245 Hz & 6567R8 NTSC 59.8261 Hz, badlines, 8 sprites, collision &
+#   raster IRQs, multicolor bitmap, border opening, FLP/FLI raster splits) /
+#   MOS 6581 & 8580 SID (`sound-sid`, multimode filter + digi-boost) / dual
+#   MOS 6526 CIA timers/TOD/SDR/NMI / `.prg` / EasyFlash `.crt` / writable
+#   `.d64` IEC & cycle-synced 1541 smoke workload with ZERO external assets
+#   required offline.
+# - Section 2 (`required = false`) declares strictly permissive (Zlib / MIT /
+#   Public-Domain) source-built open C64 hardware verification programs
+#   targeting git-ignored `local/test-suites/c64/` (documented in
+#   `tests/fetch-suites.toml`).
+#
+# New `apps/cli/src/test_suite.rs` TOML fields for Wave 2B (`DeterminismSpec` &
+# `TestCaseSpec`, matching `apps/web` `c64-control.ts` & LocalServer camelCase):
+#   - `region`: `"pal" | "ntsc"` (default `"pal"`; maps to `c64Region`)
+#   - `c64_sid_model`: `"6581" | "8580"` (default `"6581"`; maps to `c64SidModel`)
+#   - `c64_digi_boost`: `bool` (default `false`; maps to `c64DigiBoost`)
+#   - `c64_show_borders`: `bool` (default `true`; maps to `c64ShowBorders`)
+#   - `c64_joy_swap`: `bool` (default `false`; maps to `c64JoySwap`)
+#   - `c64_mouse_1351`: `bool` (default `false`; maps to `c64Mouse1351`)
+#   - `c64_true_drive_1541`: `bool` (default `false`; maps to `c64TrueDrive1541`)
+#
+# Full Tier 1 shared silicon & subsystem suites (reused `cpu-6502` MOS 6510
+# with `$00`/`$01` I/O port + `RDY` badline stalls, new Phase 20 `sound-sid`
+# MOS 6581 & 8580 synthesizer, dual CIA 6526, VIC-II 6569/6567R8, IEC 1541,
+# EasyFlash `.crt`, Dirty-Page XOR+LZ4 Rewind & WMLT SaveState) run via:
+#   cargo test -p wasmulator-cpu-6502 --release
+#   cargo test -p wasmulator-sound-sid --release
+#   cargo test -p wasmulator-c64 --release
+
+schema_version = 1
+system = "c64"
+asset_root = "local/test-suites"
+fetch_manifest = "tests/fetch-suites.toml"
+
+# Automated 2D bit-exact determinism invariants (docs/architecture/04-verification-and-oracle.md):
+# - SaveState split-run determinism: hash(run(N)) == hash(load(save(N/2)) + run(N/2))
+#   verifying MOS 6510 + VIC-II 6569/6567R8 RGBA8888 framebuffer (`384x272` PAL
+#   / `384x242` NTSC with borders or `320x200` active viewport), MOS 6581/8580
+#   SID 48 kHz DRC audio, and guest-only WMLT SaveState.
+# - Rewind round-trip determinism (1-frame stride 4 KiB Dirty-Page XOR+LZ4 over
+#   64 KiB RAM + Color RAM + VIC-II/SID/CIA/IEC/1541 state): run(N), rewind(K),
+#   replay(K) == bit-exact state/frame/audio.
+# - Smoke movie (`tests/movies/c64-smoke.wmov.jsonl`, WMOV v2, 128B InputFrame)
+#   exercises all 8 rows of the C64 CIA1 8x8 keyboard matrix + RESTORE NMI key
+#   (row 8 bit 0), 2P Atari/C64 digital joysticks (D-Pad + Fire1/Fire2 = 0x3F on
+#   ports 0 & 1) + analog paddles (+/- LX/LY), and Commodore 1351 proportional
+#   mouse (+/- dx/dy, L/R buttons).
+[determinism]
+smoke_rom = ""
+smoke_movie = "tests/movies/c64-smoke.wmov.jsonl"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+total_frames = 120
+save_state_split_frame = 60
+rewind_frames = 30
+
+# =============================================================================
+# 1. Clean-Room HLE Kernal & Synthetic 6510 / VIC-II / SID / CIA / IEC Smoke
+# =============================================================================
+
+[[cases]]
+name = "c64-smoke-pal-6581-vic2-sprites-120f"
+suite = "c64-clean-room"
+category = "vic2-sprites"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 120
+required = true
+description = "Clean-room HLE Kernal + PETSCII on PAL 6569 VIC-II (50.1245 Hz, 384x272 borders), MOS 6581 SID multimode LP/BP/HP filter & 6581 digi-click, 8 hardware sprites with collision/multiplexing, badlines & raster IRQ 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-smoke-ntsc-8580-digiboost-120f"
+suite = "c64-clean-room"
+category = "sid-8580-ntsc"
+region = "ntsc"
+c64_sid_model = "8580"
+c64_digi_boost = true
+c64_show_borders = false
+c64_joy_swap = true
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 120
+required = true
+description = "Clean-room NTSC 6567R8 VIC-II (59.8261 Hz, 320x200 cropped active viewport), MOS 8580 SID + digi-boost sample playback, multicolor bitmap (160x200), combined waveforms & Port 1/2 joystick swap 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-smoke-pal-border-open-fli-120f"
+suite = "c64-clean-room"
+category = "border-fli"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = true
+c64_true_drive_1541 = false
+frames = 120
+required = true
+description = "Clean-room PAL 6569 VIC-II top/bottom/left/right border opening (sprites & ghostbyte rendered in opened borders), FLI/AFLI & FLP/FLD raster splits, and Commodore 1351 proportional mouse (SID POTX/POTY) 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-smoke-crt-easyflash-prg-120f"
+suite = "c64-clean-room"
+category = "crt-easyflash"
+region = "pal"
+c64_sid_model = "8580"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 120
+required = true
+description = "Clean-room instant .prg auto-execution & EasyFlash .crt (EXROM/GAME PLA banking, writable flash sector persistence) with zero-ROM HLE Kernal/BASIC and embedded permissive PETSCII font 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-smoke-d64-iec-cia-timers-120f"
+suite = "c64-clean-room"
+category = "iec-cia"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = true
+frames = 120
+required = true
+description = "Clean-room writable .d64 IEC serial bus & cycle-synced 1541 drive persistence alongside dual MOS 6526 CIA (CIA1 $DC00 / CIA2 $DD00) 16-bit Timers A/B, 50/60 Hz BCD TOD clocks, SDR, IRQ & RESTORE NMI 120-frame smoke"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+# =============================================================================
+# 2. Open-Source Permissive Commodore 64 Hardware Tests (Zlib / MIT / PD)
+# Populated on demand in git-ignored `local/test-suites/c64/open-tests/` via
+# local/CI permissive upstream source builds (`cc65/cc65` Zlib,
+# `bitbarista/dramscope` MIT & standalone Public-Domain Wolfgang Lorenz origin;
+# see `tests/fetch-suites.toml`). ZERO GPL/VICE wrappers, ZERO commercial ROMs.
+# =============================================================================
+
+[[cases]]
+name = "c64-open-cpu6510-cia-lorenz"
+suite = "c64-open-tests"
+category = "cpu-cia"
+rom = "c64/open-tests/cpu6510_cia_lorenz.prg"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 180
+required = false
+description = "Open Zlib/Public-Domain C64 hardware test: MOS 6510 $00/$01 banking, BCD decimal mode, illegal opcodes, dual CIA 6526 timers/TOD & IRQ/NMI timing"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-open-vic2-badline-sprites-raster"
+suite = "c64-open-tests"
+category = "video-vic2"
+rom = "c64/open-tests/vic2_badline_sprites_raster.prg"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 180
+required = false
+description = "Open Zlib/MIT C64 hardware test: VIC-II 6569 badline AEC/BA cycle stealing, 8 hardware sprites, collision IRQs, multiplexing & exact raster splits"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-open-vic2-border-open-fli"
+suite = "c64-open-tests"
+category = "video-border-fli"
+rom = "c64/open-tests/vic2_border_open_fli.prg"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 180
+required = false
+description = "Open Zlib/MIT C64 hardware test: top/bottom/left/right border opening, ghostbyte display, FLP/FLD line-crunch & FLI/AFLI raster modes"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-open-sid-6581-8580-filter"
+suite = "c64-open-tests"
+category = "audio-sid"
+rom = "c64/open-tests/sid_6581_8580_filter.prg"
+region = "ntsc"
+c64_sid_model = "8580"
+c64_digi_boost = true
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 180
+required = false
+description = "Open Zlib/MIT C64 hardware test: MOS 6581 & 8580 3-voice oscillators, ADSR exponential curves, combined waveforms, multimode LP/BP/HP filter & OSC3/ENV3"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-open-dramscope-ultimax-crt"
+suite = "c64-open-tests"
+category = "cart-ultimax"
+rom = "c64/open-tests/dramscope_ultimax.crt"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = false
+frames = 180
+required = false
+description = "Open MIT (`bitbarista/dramscope`) Ultimax .crt diagnostic cartridge verifying PLA Ultimax banking and full 64 KiB RAM without Kernal"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""
+
+[[cases]]
+name = "c64-open-d64-iec-1541-tape"
+suite = "c64-open-tests"
+category = "storage-iec"
+rom = "c64/open-tests/d64_iec_1541_tape.d64"
+region = "pal"
+c64_sid_model = "6581"
+c64_digi_boost = false
+c64_show_borders = true
+c64_joy_swap = false
+c64_mouse_1351 = false
+c64_true_drive_1541 = true
+frames = 180
+required = false
+description = "Open Zlib/MIT C64 storage test: writable .d64 IEC serial bus, cycle-synced 1541 track/sector I/O, .t64/.tap cassette loader & EasyFlash persistence"
+
+[cases.pass]
+kind = "framebuffer_hash"
+hash_algo = "xxhash64"
+expected_hash = ""

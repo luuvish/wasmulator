@@ -6111,3 +6111,92 @@ sha256 = "cf54022640e7e006c3a7ab175d7aad9d33d71cb32909f6b121865f655ab7f212"
 #   - `local/test-suites/mcd/open-tests/rf5c68_pcm_cdda_fader.cue`
 #   - `local/test-suites/mcd/open-tests/cdc_sector_dma.cue`
 #   - `local/test-suites/mcd/open-tests/bram_internal_cart.cue`
+#
+# =============================================================================
+# Phase 20 — Commodore 64 (`c64`, SystemId = 25) & Commodore Amiga 500/1200
+# (`amiga`, SystemId = 26) Open-Source Hardware Test Metadata (Source-Built
+# Permissive Policy)
+# =============================================================================
+# Clean-room & license audit (docs/systems/c64.md, docs/systems/amiga.md,
+# docs/compliance/trademark-and-assets.md):
+# - Tier 1 CPU & silicon verification coverage across both Phase 20 systems:
+#   - MOS 6502 / MOS 6510 (`sys-c64` @ 0.985248 MHz PAL / 1.022727 MHz NTSC):
+#     `single-step-65x02-nes` (`SingleStepTests/65x02`, MIT) is already pinned
+#     above alongside `wasmulator-cpu-6502` unit suites covering BCD decimal
+#     mode, 6510 `$00`/`$01` I/O port banking, `RDY` badline stalls, and
+#     undocumented opcodes (optional upstream reference: `SingleStepTests/65x02`
+#     `6502/v1` full NMOS 6502 with BCD enabled, MIT,
+#     https://github.com/SingleStepTests/65x02 — not pinned until verified online).
+#   - MOS 6581 / 8580 SID (`sys-c64`): verified by new Tier 1 crate
+#     `wasmulator-sound-sid` (3-voice oscillators, ADSR exponential curves,
+#     combined waveforms, multimode LP/BP/HP filter, 6581 digi-click & 8580
+#     digi-boost, `OSC3`/`ENV3`/`POTX`/`POTY`) and dual CIA 6526 suites.
+#   - Motorola 68000 (`sys-amiga` A500 OCS/ECS @ 7.09379 / 7.15909 MHz):
+#     already pinned above in `x68k-single-step-m68000`
+#     (`SingleStepTests/m68000`, MIT).
+#   - Motorola 68020 (`sys-amiga` A1200 AGA @ 14.18758 / 14.31818 MHz):
+#     verified by `wasmulator-cpu-m68k` Tier 1 32-bit MC68020 ISA suites (`BF*`,
+#     32-bit `MUL*/DIV*`, `EXTB.L`, `CAS`, scaled/memory-indirect EA, `VBR`,
+#     256B I-cache, Line-F trap) alongside `CowBlockStorage` (`WCOV`), Copper,
+#     4-ch Blitter (minterms/fill/line draw), Paula DMA/ADKCON modulation, and
+#     dual CIA 8520 unit suites.
+# - ZERO proprietary Commodore C64 ROMs (`c64-kernal`, `c64-basic`,
+#   `c64-chargen`, `c64-1541`), ZERO proprietary Commodore/Cloanto Amiga
+#   Kickstart ROMs (`amiga-kickstart`) or Workbench disks, ZERO commercial game
+#   titles, commercial media hashes, or cryptographic keys are committed to Git
+#   or fetched by this manifest.
+# - ZERO unverified or placeholder SHA-256 checksums (`UNVERIFIED_PIN_REQUIRED`)
+#   and ZERO mutable rolling release tags (`/releases/download/continuous/`,
+#   `/releases/download/latest/`) are permitted here. Prebuilt release binaries
+#   may only be added once their upstream permissive license and immutable commit
+#   SHA / tagged artifact SHA-256 are verified online.
+# - Strictly excluded (audited — never fetched or referenced as active assets):
+#   - Copyleft (`GPL-2.0` / `GPL-3.0` / `LGPL`) & non-allowlisted licenses:
+#     - C64: `VICE` and VICE GPL `testprogs`, `drmortalwombat/oscar64`
+#       (GPL-3.0), `meonwax/acme` (GPL-2.0), `64tass` (GPL-2.0),
+#       `Klaus2m5/6502_65C02_functional_tests` (GPL-3.0), Frodo / Hoxs64 /
+#       Denise, and any GPL/LGPL C64 test suites.
+#     - Amiga: `dirkwhoffmann/vAmigaTS` (GPL-3.0),
+#       `bartmanabyss/vscode-amiga-debug` (GPL-3.0), `alpine9000/engine9000`
+#       (GPL-2.0), WinUAE / FS-UAE / Amiberry / vAmiga, EmuTOS (GPL-2.0), AROS
+#       (AROS Public License — outside allowlist), and any GPL/LGPL Amiga test
+#       suites.
+#   - Unlicensed or proprietary SDKs: proprietary Commodore/Amiga NDKs,
+#     commercial ROM/disk dumps, or commercial-IP fan ports.
+#
+# Verified permissive upstream source-built Commodore 64 toolchain & diagnostic
+# cartridge (build locally/in CI into git-ignored `local/test-suites/c64/open-tests/`
+# for optional Tier 2 cases declared in `tests/suites/c64.toml`):
+# - cc65/cc65 (Zlib, Ullrich von Bassewitz & cc65 contributors):
+#   https://github.com/cc65/cc65
+# - bitbarista/dramscope (MIT, bitbarista — C64 Ultimax RAM diagnostic `.crt`):
+#   https://github.com/bitbarista/dramscope
+# - Standalone Public-Domain Wolfgang Lorenz C64 6510/CIA/IRQ/NMI test origin
+#   (Public-Domain; strictly excluding GPL-2.0 VICE harness wrappers)
+#   Clean-room C64 hardware test targets:
+#   - `local/test-suites/c64/open-tests/cpu6510_cia_lorenz.prg`
+#   - `local/test-suites/c64/open-tests/vic2_badline_sprites_raster.prg`
+#   - `local/test-suites/c64/open-tests/vic2_border_open_fli.prg`
+#   - `local/test-suites/c64/open-tests/sid_6581_8580_filter.prg`
+#   - `local/test-suites/c64/open-tests/dramscope_ultimax.crt`
+#   - `local/test-suites/c64/open-tests/d64_iec_1541_tape.d64`
+#
+# Verified permissive upstream source-built Commodore Amiga diagnostic suite &
+# permissive asset/M68k toolchains (build locally/in CI into git-ignored
+# `local/test-suites/amiga/open-tests/` for optional Tier 2 cases declared in
+# `tests/suites/amiga.toml`):
+# - keirf/Amiga-Stuff (Unlicense / Public-Domain, Keir Fraser — Amiga Test Kit
+#   `testkit/` hardware diagnostics):
+#   https://github.com/keirf/Amiga-Stuff
+# - png2amiga/png2amiga (MIT, png2amiga contributors — OCS/ECS/AGA EHB/HAM6/
+#   HAM8 & Copper palette `.adf` builder):
+#   https://github.com/png2amiga/png2amiga
+# - reasm/reasm-m68k (MIT, reasm contributors — permissive M68k family assembler):
+#   https://github.com/reasm/reasm-m68k
+#   Clean-room Amiga OCS/ECS/AGA hardware test targets:
+#   - `local/test-suites/amiga/open-tests/amiga_test_kit.adf`
+#   - `local/test-suites/amiga/open-tests/ocs_copper_blitter_line.adf`
+#   - `local/test-suites/amiga/open-tests/ecs_dpf_ehb_ham6_sprites.adf`
+#   - `local/test-suites/amiga/open-tests/aga_ham8_256color_68020.adf`
+#   - `local/test-suites/amiga/open-tests/paula_adkcon_cia8520.adf`
+#   - `local/test-suites/amiga/open-tests/adf_gayle_cow_hdf.hdf`
