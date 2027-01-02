@@ -25,9 +25,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
-    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
-    MachineLaunchConfig,
+    flush_amiga_persistent_media, flush_c64_persistent_media, flush_dos_persistent_media,
+    flush_fmtowns_persistent_media, flush_pc98_persistent_media, flush_x68k_persistent_save,
+    mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig,
 };
 use crate::tui::graphics::{
     detect_protocol, encode_kitty_rgba, encode_sixel_rgba, kitty_clear_sequence,
@@ -108,9 +108,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             | wasmulator_core_api::SystemId::Pc98
             | wasmulator_core_api::SystemId::Dos => 2,
             wasmulator_core_api::SystemId::FmTowns => 3,
+            wasmulator_core_api::SystemId::Amiga => 4,
             _ => {
                 return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
                     hdd.display()
                 )));
             }
@@ -321,6 +322,31 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
             args.no_mcd_composite_blend,
         ),
         mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        c64_sid_model: args.c64_sid_model.clone(),
+        c64_digi_boost: resolve_bool_override(args.c64_digi_boost, args.no_c64_digi_boost),
+        c64_show_borders: resolve_bool_override(args.c64_show_borders, args.no_c64_show_borders),
+        c64_joy_swap: resolve_bool_override(args.c64_joy_swap, args.no_c64_joy_swap),
+        c64_mouse_1351: resolve_bool_override(args.c64_mouse_1351, args.no_c64_mouse_1351),
+        c64_true_drive_1541: resolve_bool_override(
+            args.c64_true_drive_1541,
+            args.no_c64_true_drive_1541,
+        ),
+        amiga_chip_ram_kb: args.amiga_chip_ram_kb,
+        amiga_slow_ram_kb: args.amiga_slow_ram_kb,
+        amiga_fast_ram_mb: args.amiga_fast_ram_mb,
+        amiga_deinterlace: args.amiga_deinterlace.clone(),
+        amiga_audio_filter: args.amiga_audio_filter.clone(),
+        amiga_stereo_sep: args.amiga_stereo_sep,
+        amiga_floppy_turbo: resolve_bool_override(
+            args.amiga_floppy_turbo,
+            args.no_amiga_floppy_turbo,
+        ),
+        amiga_cd32_pad: resolve_bool_override(args.amiga_cd32_pad, args.no_amiga_cd32_pad),
+        amiga_save_path: if system == wasmulator_core_api::SystemId::Amiga {
+            args.save.clone()
+        } else {
+            None
+        },
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -376,6 +402,10 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
                 String::from("fmtowns-synthetic-smoke.iso")
             } else if system == wasmulator_core_api::SystemId::Mcd {
                 String::from("mcd-synthetic-smoke.cue")
+            } else if system == wasmulator_core_api::SystemId::C64 {
+                String::from("c64-synthetic-smoke.prg")
+            } else if system == wasmulator_core_api::SystemId::Amiga {
+                String::from("amiga-synthetic-smoke.adf")
             } else {
                 system.as_str().to_string()
             }
@@ -387,6 +417,8 @@ pub fn execute_tui(args: &TuiArgs, factory: &dyn MachineFactory) -> Result<(), C
     flush_pc98_persistent_media(&mut *app.machine, &config)?;
     flush_dos_persistent_media(&mut *app.machine, &config)?;
     flush_fmtowns_persistent_media(&mut *app.machine, &config)?;
+    flush_c64_persistent_media(&mut *app.machine, &config)?;
+    flush_amiga_persistent_media(&mut *app.machine, &config)?;
     app.machine.flush_persistent_storage()?;
     Ok(())
 }

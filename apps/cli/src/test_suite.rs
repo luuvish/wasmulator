@@ -264,6 +264,34 @@ pub struct DeterminismSpec {
     #[serde(default)]
     pub mcd_bram_cart: Option<bool>,
     #[serde(default)]
+    pub c64_sid_model: Option<String>,
+    #[serde(default)]
+    pub c64_digi_boost: Option<bool>,
+    #[serde(default)]
+    pub c64_show_borders: Option<bool>,
+    #[serde(default)]
+    pub c64_joy_swap: Option<bool>,
+    #[serde(default)]
+    pub c64_mouse_1351: Option<bool>,
+    #[serde(default)]
+    pub c64_true_drive_1541: Option<bool>,
+    #[serde(default)]
+    pub amiga_chip_ram_kb: Option<u16>,
+    #[serde(default)]
+    pub amiga_slow_ram_kb: Option<u16>,
+    #[serde(default)]
+    pub amiga_fast_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub amiga_deinterlace: Option<String>,
+    #[serde(default)]
+    pub amiga_audio_filter: Option<String>,
+    #[serde(default)]
+    pub amiga_stereo_sep: Option<u8>,
+    #[serde(default)]
+    pub amiga_floppy_turbo: Option<bool>,
+    #[serde(default)]
+    pub amiga_cd32_pad: Option<bool>,
+    #[serde(default)]
     pub smoke_rom: String,
     #[serde(default)]
     pub smoke_movie: String,
@@ -512,6 +540,34 @@ pub struct TestCaseSpec {
     pub mcd_composite_blend: Option<bool>,
     #[serde(default)]
     pub mcd_bram_cart: Option<bool>,
+    #[serde(default)]
+    pub c64_sid_model: Option<String>,
+    #[serde(default)]
+    pub c64_digi_boost: Option<bool>,
+    #[serde(default)]
+    pub c64_show_borders: Option<bool>,
+    #[serde(default)]
+    pub c64_joy_swap: Option<bool>,
+    #[serde(default)]
+    pub c64_mouse_1351: Option<bool>,
+    #[serde(default)]
+    pub c64_true_drive_1541: Option<bool>,
+    #[serde(default)]
+    pub amiga_chip_ram_kb: Option<u16>,
+    #[serde(default)]
+    pub amiga_slow_ram_kb: Option<u16>,
+    #[serde(default)]
+    pub amiga_fast_ram_mb: Option<u8>,
+    #[serde(default)]
+    pub amiga_deinterlace: Option<String>,
+    #[serde(default)]
+    pub amiga_audio_filter: Option<String>,
+    #[serde(default)]
+    pub amiga_stereo_sep: Option<u8>,
+    #[serde(default)]
+    pub amiga_floppy_turbo: Option<bool>,
+    #[serde(default)]
+    pub amiga_cd32_pad: Option<bool>,
     #[serde(default)]
     pub bios: BTreeMap<String, String>,
     #[serde(default)]
@@ -1977,6 +2033,30 @@ fn resolve_extra_media_map(
         }
         return out;
     }
+    if system == SystemId::C64 {
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = cassette.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((2, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = cart_b.or(save).map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((4, resolve_asset_entry(asset_root, rel)));
+        }
+        return out;
+    }
+    if system == SystemId::Amiga {
+        if let Some(rel) = floppy_a.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((0, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = floppy_b.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((1, resolve_asset_entry(asset_root, rel)));
+        }
+        if let Some(rel) = hdd.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((4, resolve_asset_entry(asset_root, rel)));
+        }
+        return out;
+    }
     if let Some(rel) = save.map(str::trim).filter(|s| !s.is_empty()) {
         let resolved = resolve_asset_entry(asset_root, rel);
         let save_slot = if system == SystemId::Pce
@@ -2080,7 +2160,13 @@ pub fn execute_test_suite(
                     } else {
                         det.profile.clone()
                     },
-                    region: det.region.clone().or_else(|| Some(String::from("ntsc"))),
+                    region: det.region.clone().or_else(|| {
+                        if matches!(system_id, SystemId::C64 | SystemId::Amiga) {
+                            Some(String::from("pal"))
+                        } else {
+                            Some(String::from("ntsc"))
+                        }
+                    }),
                     mapper: det.mapper.clone(),
                     msx_audio: det.msx_audio,
                     moonsound: det.moonsound,
@@ -2214,6 +2300,29 @@ pub fn execute_test_suite(
                     mcd_deinterlace: det.mcd_deinterlace.clone(),
                     mcd_composite_blend: det.mcd_composite_blend,
                     mcd_bram_cart: det.mcd_bram_cart,
+                    c64_sid_model: det.c64_sid_model.clone(),
+                    c64_digi_boost: det.c64_digi_boost,
+                    c64_show_borders: det.c64_show_borders,
+                    c64_joy_swap: det.c64_joy_swap,
+                    c64_mouse_1351: det.c64_mouse_1351,
+                    c64_true_drive_1541: det.c64_true_drive_1541,
+                    amiga_chip_ram_kb: det.amiga_chip_ram_kb,
+                    amiga_slow_ram_kb: det.amiga_slow_ram_kb,
+                    amiga_fast_ram_mb: det.amiga_fast_ram_mb,
+                    amiga_deinterlace: det.amiga_deinterlace.clone(),
+                    amiga_audio_filter: det.amiga_audio_filter.clone(),
+                    amiga_stereo_sep: det.amiga_stereo_sep,
+                    amiga_floppy_turbo: det.amiga_floppy_turbo,
+                    amiga_cd32_pad: det.amiga_cd32_pad,
+                    amiga_save_path: if system_id == SystemId::Amiga {
+                        det.save
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| resolve_asset_entry(&asset_root, rel))
+                    } else {
+                        None
+                    },
                     smoke_case: None,
                     writable_file_backing: false,
                 };
@@ -2451,6 +2560,29 @@ pub fn execute_test_suite(
             mcd_deinterlace: case.mcd_deinterlace.clone(),
             mcd_composite_blend: case.mcd_composite_blend,
             mcd_bram_cart: case.mcd_bram_cart,
+            c64_sid_model: case.c64_sid_model.clone(),
+            c64_digi_boost: case.c64_digi_boost,
+            c64_show_borders: case.c64_show_borders,
+            c64_joy_swap: case.c64_joy_swap,
+            c64_mouse_1351: case.c64_mouse_1351,
+            c64_true_drive_1541: case.c64_true_drive_1541,
+            amiga_chip_ram_kb: case.amiga_chip_ram_kb,
+            amiga_slow_ram_kb: case.amiga_slow_ram_kb,
+            amiga_fast_ram_mb: case.amiga_fast_ram_mb,
+            amiga_deinterlace: case.amiga_deinterlace.clone(),
+            amiga_audio_filter: case.amiga_audio_filter.clone(),
+            amiga_stereo_sep: case.amiga_stereo_sep,
+            amiga_floppy_turbo: case.amiga_floppy_turbo,
+            amiga_cd32_pad: case.amiga_cd32_pad,
+            amiga_save_path: if system_id == SystemId::Amiga {
+                case.save
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| resolve_asset_entry(&asset_root, rel))
+            } else {
+                None
+            },
             smoke_case: if is_synthetic_smoke {
                 Some(case.name.clone())
             } else {

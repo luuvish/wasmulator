@@ -118,6 +118,8 @@ const EXPECTED_SYSTEMS_SUBSET = [
   "dos",
   "fmtowns",
   "mcd",
+  "c64",
+  "amiga",
 ];
 
 function encodeEnvelope(msgType, flags, channel, payloadBuf) {
@@ -2351,6 +2353,233 @@ async function runFullServerConformance({
       .update(mcdM3uFb.rgba)
       .digest("hex");
 
+    // =======================================================================
+    // 16. Commodore 64 Live Emulation (PAL 6581 Borders -> NTSC 8580 Cropped,
+    //     BYO Firmware Mount/Clear, Writable Inline .d64 Drag Mount & Eject)
+    // =======================================================================
+    const loadC64 = await callControl("load_system", {
+      system: "c64",
+      syntheticSmoke: true,
+      c64Region: "pal",
+      c64SidModel: "6581",
+      c64DigiBoost: false,
+      c64ShowBorders: true,
+      c64JoySwap: false,
+      c64Mouse1351: false,
+      c64TrueDrive1541: false,
+    });
+    assert.equal(loadC64.ok, true, `C64 load_system failed: ${loadC64.error}`);
+    assert.equal(loadC64.result.system, "c64");
+
+    let c64PalFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(47 + i, (47 + i) * 19950));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "C64 initial frame must be keyframe");
+      }
+      c64PalFb = tierA.apply(vMsg.payload);
+      assert.equal(c64PalFb.width, 384);
+      assert.equal(c64PalFb.height, 272);
+      assert.equal(c64PalFb.rgba.length, 384 * 272 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.c64PalBordersDimensions = `${c64PalFb.width}x${c64PalFb.height}`;
+    summary.c64PalBordersRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(c64PalFb.rgba)
+      .digest("hex");
+
+    const c64Dbg = await callControl("debug_rpc", { method: "status" });
+    assert.equal(c64Dbg.ok, true, `C64 debug_rpc failed: ${c64Dbg.error}`);
+    assert.equal(c64Dbg.result.cpuCount, 1);
+
+    const c64NtscResp = await callControl("set_config", {
+      c64Region: "ntsc",
+      c64SidModel: "8580",
+      c64DigiBoost: true,
+      c64ShowBorders: false,
+      c64JoySwap: true,
+      c64Mouse1351: true,
+      c64TrueDrive1541: true,
+    });
+    assert.equal(c64NtscResp.ok, true, `C64 set_config failed: ${c64NtscResp.error}`);
+    assert.equal(c64NtscResp.result.c64Config.region, "ntsc");
+    assert.equal(c64NtscResp.result.c64Config.sidModel, "8580");
+    assert.equal(c64NtscResp.result.c64Config.digiBoost, true);
+    assert.equal(c64NtscResp.result.c64Config.showBorders, false);
+    assert.equal(c64NtscResp.result.c64Config.joySwap, true);
+    assert.equal(c64NtscResp.result.c64Config.mouse1351, true);
+    assert.equal(c64NtscResp.result.c64Config.trueDrive1541, true);
+
+    const c64Dbg2 = await callControl("debug_rpc", { method: "status" });
+    assert.equal(c64Dbg2.ok, true, `C64 true-drive debug_rpc failed: ${c64Dbg2.error}`);
+    assert.equal(c64Dbg2.result.cpuCount, 2);
+
+    let c64NtscFb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(49 + i, (49 + i) * 16715));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "C64 region/border switch must emit keyframe");
+      }
+      c64NtscFb = tierA.apply(vMsg.payload);
+      assert.equal(c64NtscFb.width, 320);
+      assert.equal(c64NtscFb.height, 200);
+      assert.equal(c64NtscFb.rgba.length, 320 * 200 * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.c64NtscCroppedDimensions = `${c64NtscFb.width}x${c64NtscFb.height}`;
+    summary.c64NtscCroppedRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(c64NtscFb.rgba)
+      .digest("hex");
+
+    // Inline writable .d64 mount (slot 1 = DISK8) + eject + BYO firmware clear round-trip.
+    const c64DragD64 = await callControl("mount_drag_media", {
+      mode: "inline",
+      slotId: 1,
+      fileName: "work.d64",
+      dataBase64: Buffer.alloc(174_848, 0).toString("base64"),
+    });
+    assert.equal(c64DragD64.ok, true, `C64 inline .d64 mount failed: ${c64DragD64.error}`);
+    const c64EjectD64 = await callControl("eject_media", { slotId: 1 });
+    assert.equal(c64EjectD64.ok, true, `C64 DISK8 eject failed: ${c64EjectD64.error}`);
+    const c64FwClear = await callControl("mount_firmware", {
+      slotId: "c64-kernal",
+      clear: true,
+    });
+    assert.equal(c64FwClear.ok, true, `C64 firmware clear failed: ${c64FwClear.error}`);
+
+    // =======================================================================
+    // 17. Commodore Amiga 500/1200 Live Emulation (A500 PAL -> A1200 NTSC AGA,
+    //     BYO Kickstart Clear, Writable Inline .adf Drag Mount & Eject)
+    // =======================================================================
+    const loadAmiga = await callControl("load_system", {
+      system: "amiga",
+      syntheticSmoke: true,
+      amigaModel: "a500",
+      amigaRegion: "pal",
+      amigaChipRamKb: 512,
+      amigaSlowRamKb: 512,
+      amigaFastRamMb: 0,
+      amigaDeinterlace: "weave",
+      amigaAudioFilter: "auto",
+      amigaStereoSep: 70,
+      amigaFloppyTurbo: false,
+      amigaCd32Pad: false,
+    });
+    assert.equal(loadAmiga.ok, true, `Amiga load_system failed: ${loadAmiga.error}`);
+    assert.equal(loadAmiga.result.system, "amiga");
+
+    let amigaA500Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(51 + i, (51 + i) * 20000));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      assert.equal(vMsg.payload.displayId, 0);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Amiga initial frame must be keyframe");
+      }
+      amigaA500Fb = tierA.apply(vMsg.payload);
+      assert.ok(amigaA500Fb.width >= 320 && amigaA500Fb.height >= 200);
+      assert.equal(amigaA500Fb.rgba.length, amigaA500Fb.width * amigaA500Fb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(aMsg.payload.sampleRate, 48000);
+      assert.equal(aMsg.payload.channels, 2);
+      assert.ok(aMsg.payload.sampleFrames > 0);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.amigaA500PalDimensions = `${amigaA500Fb.width}x${amigaA500Fb.height}`;
+    summary.amigaA500PalRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(amigaA500Fb.rgba)
+      .digest("hex");
+
+    const amigaDbg = await callControl("debug_rpc", { method: "status" });
+    assert.equal(amigaDbg.ok, true, `Amiga debug_rpc failed: ${amigaDbg.error}`);
+    assert.equal(amigaDbg.result.cpuCount, 1);
+
+    const amigaA1200Resp = await callControl("set_config", {
+      amigaModel: "a1200",
+      amigaRegion: "ntsc",
+      amigaChipRamKb: 2048,
+      amigaSlowRamKb: 0,
+      amigaFastRamMb: 4,
+      amigaDeinterlace: "bob",
+      amigaAudioFilter: "off",
+      amigaStereoSep: 90,
+      amigaFloppyTurbo: true,
+      amigaCd32Pad: true,
+    });
+    assert.equal(amigaA1200Resp.ok, true, `Amiga set_config failed: ${amigaA1200Resp.error}`);
+    assert.equal(amigaA1200Resp.result.amigaConfig.model, "a1200");
+    assert.equal(amigaA1200Resp.result.amigaConfig.region, "ntsc");
+    assert.equal(amigaA1200Resp.result.amigaConfig.chipRamKb, 2048);
+    assert.equal(amigaA1200Resp.result.amigaConfig.slowRamKb, 0);
+    assert.equal(amigaA1200Resp.result.amigaConfig.fastRamMb, 4);
+    assert.equal(amigaA1200Resp.result.amigaConfig.deinterlace, "bob");
+    assert.equal(amigaA1200Resp.result.amigaConfig.audioFilter, "off");
+    assert.equal(amigaA1200Resp.result.amigaConfig.stereoSeparation, 90);
+    assert.equal(amigaA1200Resp.result.amigaConfig.floppyTurbo, true);
+    assert.equal(amigaA1200Resp.result.amigaConfig.cd32Pad, true);
+
+    let amigaA1200Fb = null;
+    for (let i = 0; i < 2; i++) {
+      ws.sendBinary(encodeInputPacket(53 + i, (53 + i) * 16683));
+      const vMsg = await ws.nextServerMsg();
+      const aMsg = await ws.nextServerMsg();
+      const mMsg = await ws.nextServerMsg();
+      assert.equal(vMsg.msgType, MsgType.VideoPacket);
+      if (i === 0) {
+        assert.equal(vMsg.payload.isKeyframe, true, "Amiga model/region switch must emit keyframe");
+      }
+      amigaA1200Fb = tierA.apply(vMsg.payload);
+      assert.ok(amigaA1200Fb.width >= 320 && amigaA1200Fb.height >= 200);
+      assert.equal(amigaA1200Fb.rgba.length, amigaA1200Fb.width * amigaA1200Fb.height * 4);
+      assert.equal(aMsg.msgType, MsgType.AudioPacket);
+      assert.equal(mMsg.msgType, MsgType.FrameMeta);
+      assert.ok(mMsg.payload.cyclesExecuted > 0n);
+    }
+    summary.amigaA1200NtscDimensions = `${amigaA1200Fb.width}x${amigaA1200Fb.height}`;
+    summary.amigaA1200NtscRgbaSha256 = crypto
+      .createHash("sha256")
+      .update(amigaA1200Fb.rgba)
+      .digest("hex");
+
+    // Inline writable .adf mount (slot 0 = DF0) + eject + BYO Kickstart clear round-trip.
+    const amigaDragAdf = await callControl("mount_drag_media", {
+      mode: "inline",
+      slotId: 0,
+      fileName: "work.adf",
+      dataBase64: Buffer.alloc(901_120, 0).toString("base64"),
+    });
+    assert.equal(amigaDragAdf.ok, true, `Amiga inline .adf mount failed: ${amigaDragAdf.error}`);
+    const amigaEjectAdf = await callControl("eject_media", { slotId: 0 });
+    assert.equal(amigaEjectAdf.ok, true, `Amiga DF0 eject failed: ${amigaEjectAdf.error}`);
+    const amigaFwClear = await callControl("mount_firmware", {
+      slotId: "amiga-kickstart",
+      clear: true,
+    });
+    assert.equal(amigaFwClear.ok, true, `Amiga firmware clear failed: ${amigaFwClear.error}`);
+
     // RFC 6455 Ping -> Pong liveness check.
     ws.sendPing(Buffer.from("wasmulator-ping"));
     const pong = await ws.nextFrame();
@@ -2374,7 +2603,7 @@ describe("@wasmulator/server native API & CLI flag parser", () => {
     assert.equal(protocolVersion(), PROTOCOL_VERSION);
 
     const systems = availableSystems();
-    assert.equal(systems.length, 26);
+    assert.equal(systems.length, 28);
     for (const s of EXPECTED_SYSTEMS_SUBSET) {
       assert.ok(systems.includes(s), `missing system ${s}`);
     }
@@ -2771,6 +3000,34 @@ describe("Dual-Host LocalServerProtocol v1 Conformance Suite", () => {
           rustSummary.mcdM3uRgbaSha256,
           napiSummary.mcdM3uRgbaSha256,
           "Mega-CD jailed .m3u RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.c64PalBordersDimensions, "384x272");
+        assert.equal(rustSummary.c64PalBordersDimensions, napiSummary.c64PalBordersDimensions);
+        assert.equal(
+          rustSummary.c64PalBordersRgbaSha256,
+          napiSummary.c64PalBordersRgbaSha256,
+          "C64 PAL 6581 384x272 borders RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.equal(rustSummary.c64NtscCroppedDimensions, "320x200");
+        assert.equal(rustSummary.c64NtscCroppedDimensions, napiSummary.c64NtscCroppedDimensions);
+        assert.equal(
+          rustSummary.c64NtscCroppedRgbaSha256,
+          napiSummary.c64NtscCroppedRgbaSha256,
+          "C64 NTSC 8580 320x200 cropped RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.amigaA500PalDimensions);
+        assert.equal(rustSummary.amigaA500PalDimensions, napiSummary.amigaA500PalDimensions);
+        assert.equal(
+          rustSummary.amigaA500PalRgbaSha256,
+          napiSummary.amigaA500PalRgbaSha256,
+          "Amiga A500 PAL RGBA must be bit-identical between napi-node and rust-cli",
+        );
+        assert.ok(rustSummary.amigaA1200NtscDimensions);
+        assert.equal(rustSummary.amigaA1200NtscDimensions, napiSummary.amigaA1200NtscDimensions);
+        assert.equal(
+          rustSummary.amigaA1200NtscRgbaSha256,
+          napiSummary.amigaA1200NtscRgbaSha256,
+          "Amiga A1200 NTSC AGA RGBA must be bit-identical between napi-node and rust-cli",
         );
       } finally {
         await proc.stop();

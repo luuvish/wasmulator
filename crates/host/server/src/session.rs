@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Stateful per-connection `LocalServerProtocol v1` execution session combining
-//! [`wasmulator_native_engine`] (26-system native execution + Cranelift JIT),
+//! [`wasmulator_native_engine`] (28-system native execution + Cranelift JIT),
 //! [`wasmulator_renderer_wgpu`] (headless host `wgpu` 2D/3D renderer),
 //! [`crate::video_encoder::AdaptiveVideoEncoder`], 48 kHz PCM audio, high-RAM Rewind
 //! (`64..=512 MiB`), and Dual Media Source support.
@@ -17,23 +17,26 @@ use wasmulator_core_api::{
     CANONICAL_SAMPLE_RATE_HZ,
 };
 use wasmulator_native_engine::{
-    allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
-    apply_dos_runtime_config, apply_fmtowns_runtime_config, apply_mcd_runtime_config,
-    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
-    apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
-    apply_ws_runtime_config, clear_dos_firmware, clear_fmtowns_firmware, clear_mcd_firmware,
-    clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware, create_native_machine_with_jit,
-    export_dos_cow_overlay, export_fmtowns_cow_overlay, export_fmtowns_media_bytes,
-    fmtowns_media_slot_dirty, import_dos_cow_overlay, import_fmtowns_cow_overlay,
-    inspect_cps_runtime_config, inspect_dc_runtime_config, inspect_dos_runtime_config,
-    inspect_fmtowns_runtime_config, inspect_mcd_runtime_config, inspect_n64_runtime_config,
-    inspect_neogeo_runtime_config, inspect_ngp_runtime_config, inspect_saturn_runtime_config,
-    inspect_sega32x_runtime_config, inspect_vb_runtime_config, inspect_ws_runtime_config,
-    load_staged_cue_manifest, machine_inspector, mount_cue_disc, mount_gdi_disc,
-    mount_m3u_playlist, mount_synthetic_smoke, native_jit_supported, resolve_jit_backend,
-    resolve_media_slot_for_path, stage_cue_track, CpsRuntimeConfigUpdate, DcRuntimeConfigUpdate,
-    DosRuntimeConfigUpdate, FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams,
-    M3uDiscSource, McdRuntimeConfigUpdate, N64RuntimeConfigUpdate, NativeMachine,
+    allocate_framebuffer_for_descriptor, apply_amiga_runtime_config, apply_c64_runtime_config,
+    apply_cps_runtime_config, apply_dc_runtime_config, apply_dos_runtime_config,
+    apply_fmtowns_runtime_config, apply_mcd_runtime_config, apply_n64_runtime_config,
+    apply_neogeo_runtime_config, apply_ngp_runtime_config, apply_saturn_runtime_config,
+    apply_sega32x_runtime_config, apply_vb_runtime_config, apply_ws_runtime_config,
+    clear_amiga_firmware, clear_c64_firmware, clear_dos_firmware, clear_fmtowns_firmware,
+    clear_mcd_firmware, clear_neogeo_firmware, clear_ngp_firmware, clear_ws_firmware,
+    create_native_machine_with_jit, export_amiga_cow_overlay, export_dos_cow_overlay,
+    export_fmtowns_cow_overlay, export_fmtowns_media_bytes, fmtowns_media_slot_dirty,
+    import_amiga_cow_overlay, import_dos_cow_overlay, import_fmtowns_cow_overlay,
+    inspect_amiga_runtime_config, inspect_c64_runtime_config, inspect_cps_runtime_config,
+    inspect_dc_runtime_config, inspect_dos_runtime_config, inspect_fmtowns_runtime_config,
+    inspect_mcd_runtime_config, inspect_n64_runtime_config, inspect_neogeo_runtime_config,
+    inspect_ngp_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
+    inspect_vb_runtime_config, inspect_ws_runtime_config, load_staged_cue_manifest,
+    machine_inspector, mount_cue_disc, mount_gdi_disc, mount_m3u_playlist, mount_synthetic_smoke,
+    native_jit_supported, resolve_jit_backend, resolve_media_slot_for_path, stage_cue_track,
+    AmigaRuntimeConfigUpdate, C64RuntimeConfigUpdate, CpsRuntimeConfigUpdate,
+    DcRuntimeConfigUpdate, DosRuntimeConfigUpdate, FmTownsRuntimeConfigUpdate, JitBackendKind,
+    LoadSystemParams, M3uDiscSource, McdRuntimeConfigUpdate, N64RuntimeConfigUpdate, NativeMachine,
     NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigUpdate, SaturnRuntimeConfigUpdate,
     Sega32xRuntimeConfigUpdate, VbRuntimeConfigUpdate, WsRuntimeConfigUpdate,
     DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
@@ -259,6 +262,7 @@ pub struct ServerSession {
     dos_cow_save_path: Option<PathBuf>,
     fmtowns_cow_save_path: Option<PathBuf>,
     fmtowns_cmos_save_path: Option<PathBuf>,
+    amiga_cow_save_path: Option<PathBuf>,
 }
 
 impl ServerSession {
@@ -297,6 +301,7 @@ impl ServerSession {
             dos_cow_save_path: None,
             fmtowns_cow_save_path: None,
             fmtowns_cmos_save_path: None,
+            amiga_cow_save_path: None,
         }
     }
 
@@ -634,6 +639,17 @@ impl ServerSession {
                         }
                     }
                 }
+            } else if self.active_system == Some(SystemId::Amiga) {
+                if let Some(ref cow_path) = self.amiga_cow_save_path {
+                    if let Some(bytes) = export_amiga_cow_overlay(machine.as_ref(), 4) {
+                        if !bytes.is_empty() {
+                            if let Some(parent) = cow_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(cow_path, &bytes);
+                        }
+                    }
+                }
             }
             let _ = machine.flush_persistent_storage();
         }
@@ -659,6 +675,7 @@ impl ServerSession {
         self.dos_cow_save_path = None;
         self.fmtowns_cow_save_path = None;
         self.fmtowns_cmos_save_path = None;
+        self.amiga_cow_save_path = None;
 
         let use_native_jit = self.jit_backend == JitBackendKind::Cranelift;
         let mut machine = create_native_machine_with_jit(system, &load, use_native_jit)?;
@@ -685,7 +702,18 @@ impl ServerSession {
             if looks_like_ascii_cue_sheet(&bytes) {
                 return Err(ServerError::Session(String::from(RAW_CUE_DRAG_ERROR)));
             }
-            machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(bytes)))?;
+            let slot0_writable = machine
+                .descriptor()
+                .media_slots
+                .iter()
+                .find(|s| s.slot_id == 0)
+                .is_some_and(|s| s.writable);
+            let storage = if slot0_writable {
+                MemoryBlockStorage::new_writable(bytes)
+            } else {
+                MemoryBlockStorage::new_read_only(bytes)
+            };
+            machine.mount_media(0, Box::new(storage))?;
         } else if load.synthetic_smoke {
             mount_synthetic_smoke(machine.as_mut(), system)?;
         }
@@ -749,6 +777,26 @@ impl ServerSession {
                     }
                 }
                 self.fmtowns_cmos_save_path = Some(target);
+            } else if system == SystemId::Amiga && save_slot == 4 {
+                let jail = self.media_manager.saves_dir.as_ref().ok_or_else(|| {
+                    ServerError::Security(String::from(
+                        "--saves-dir is not configured on this server",
+                    ))
+                })?;
+                let target = jail.resolve_for_write(save_rel)?;
+                if target.is_file() {
+                    let bytes = std::fs::read(&target)?;
+                    if !bytes.is_empty() {
+                        if let Err(err) = import_amiga_cow_overlay(machine.as_mut(), 4, &bytes) {
+                            eprintln!(
+                                "warning: ignoring corrupt/mismatched Amiga WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                                target.display()
+                            );
+                            let _ = import_amiga_cow_overlay(machine.as_mut(), 4, &[]);
+                        }
+                    }
+                }
+                self.amiga_cow_save_path = Some(target);
             } else {
                 let save_storage = self
                     .media_manager
@@ -1005,6 +1053,20 @@ impl ServerSession {
         let mcd_video_obj = params
             .get("mcdVideoOptions")
             .or_else(|| params.get("mcd_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let c64_video_obj = params
+            .get("c64VideoOptions")
+            .or_else(|| params.get("c64_video_options"))
+            .or_else(|| params.get("videoOptions"))
+            .or_else(|| params.get("video_options"))
+            .and_then(|v| v.as_object());
+
+        let amiga_video_obj = params
+            .get("amigaVideoOptions")
+            .or_else(|| params.get("amiga_video_options"))
             .or_else(|| params.get("videoOptions"))
             .or_else(|| params.get("video_options"))
             .and_then(|v| v.as_object());
@@ -2064,6 +2126,257 @@ impl ServerSession {
                 .and_then(|v| v.as_bool()),
         };
 
+        // Parse Commodore 64 runtime config RPC fields (locked #87 keys:
+        // `{ c64Region, c64SidModel, c64DigiBoost, c64ShowBorders, c64JoySwap, c64Mouse1351, c64TrueDrive1541 }`).
+        let c64_update = C64RuntimeConfigUpdate {
+            region: params
+                .get("c64Region")
+                .or_else(|| params.get("c64_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            sid_model: params
+                .get("c64SidModel")
+                .or_else(|| params.get("c64_sid_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params.get("sidModel").or_else(|| params.get("sid_model"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            digi_boost: params
+                .get("c64DigiBoost")
+                .or_else(|| params.get("c64_digi_boost"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params.get("digiBoost").or_else(|| params.get("digi_boost"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            show_borders: params
+                .get("c64ShowBorders")
+                .or_else(|| params.get("c64_show_borders"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params
+                            .get("showBorders")
+                            .or_else(|| params.get("show_borders"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    c64_video_obj
+                        .and_then(|obj| obj.get("showBorders").or_else(|| obj.get("show_borders")))
+                })
+                .and_then(|v| v.as_bool()),
+            joy_swap: params
+                .get("c64JoySwap")
+                .or_else(|| params.get("c64_joy_swap"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params.get("joySwap").or_else(|| params.get("joy_swap"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            mouse_1351: params
+                .get("c64Mouse1351")
+                .or_else(|| params.get("c64_mouse_1351"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params.get("mouse1351").or_else(|| params.get("mouse_1351"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            true_drive_1541: params
+                .get("c64TrueDrive1541")
+                .or_else(|| params.get("c64_true_drive_1541"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::C64) {
+                        params
+                            .get("trueDrive1541")
+                            .or_else(|| params.get("true_drive_1541"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
+        // Parse Commodore Amiga runtime config RPC fields (locked #87 keys:
+        // `{ amigaModel, amigaRegion, amigaChipRamKb, amigaSlowRamKb, amigaFastRamMb,
+        //    amigaDeinterlace, amigaAudioFilter, amigaStereoSep, amigaFloppyTurbo, amigaCd32Pad }`).
+        let amiga_update = AmigaRuntimeConfigUpdate {
+            model: params
+                .get("amigaModel")
+                .or_else(|| params.get("amiga_model"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params.get("model").or_else(|| params.get("profile"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            region: params
+                .get("amigaRegion")
+                .or_else(|| params.get("amiga_region"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params.get("region")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            chip_ram_kb: params
+                .get("amigaChipRamKb")
+                .or_else(|| params.get("amiga_chip_ram_kb"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("chipRamKb")
+                            .or_else(|| params.get("chip_ram_kb"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u16::MAX)) as u16),
+            slow_ram_kb: params
+                .get("amigaSlowRamKb")
+                .or_else(|| params.get("amiga_slow_ram_kb"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("slowRamKb")
+                            .or_else(|| params.get("slow_ram_kb"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u16::MAX)) as u16),
+            fast_ram_mb: params
+                .get("amigaFastRamMb")
+                .or_else(|| params.get("amiga_fast_ram_mb"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("fastRamMb")
+                            .or_else(|| params.get("fast_ram_mb"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8),
+            deinterlace: params
+                .get("amigaDeinterlace")
+                .or_else(|| params.get("amiga_deinterlace"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params.get("deinterlace")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| amiga_video_obj.and_then(|obj| obj.get("deinterlace")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            deinterlace_bob: params
+                .get("amigaDeinterlaceBob")
+                .or_else(|| params.get("amiga_deinterlace_bob"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("deinterlaceBob")
+                            .or_else(|| params.get("deinterlace_bob"))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    amiga_video_obj.and_then(|obj| {
+                        obj.get("deinterlaceBob")
+                            .or_else(|| obj.get("deinterlace_bob"))
+                    })
+                })
+                .and_then(|v| v.as_bool()),
+            audio_filter: params
+                .get("amigaAudioFilter")
+                .or_else(|| params.get("amiga_audio_filter"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("audioFilter")
+                            .or_else(|| params.get("audio_filter"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            stereo_separation: params
+                .get("amigaStereoSep")
+                .or_else(|| params.get("amiga_stereo_sep"))
+                .or_else(|| params.get("amigaStereoSeparation"))
+                .or_else(|| params.get("amiga_stereo_separation"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("stereoSep")
+                            .or_else(|| params.get("stereoSeparation"))
+                            .or_else(|| params.get("stereo_sep"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(100) as u8),
+            floppy_turbo: params
+                .get("amigaFloppyTurbo")
+                .or_else(|| params.get("amiga_floppy_turbo"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params
+                            .get("floppyTurbo")
+                            .or_else(|| params.get("floppy_turbo"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+            cd32_pad: params
+                .get("amigaCd32Pad")
+                .or_else(|| params.get("amiga_cd32_pad"))
+                .or_else(|| {
+                    if self.active_system == Some(SystemId::Amiga) {
+                        params.get("cd32Pad").or_else(|| params.get("cd32_pad"))
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_bool()),
+        };
+
         if let Some(audio_fmt) = params
             .get("audioFormat")
             .or_else(|| params.get("audio_format"))
@@ -2384,6 +2697,48 @@ impl ServerSession {
             }
         }
 
+        let mut c64_snapshot = None;
+        if self.active_system == Some(SystemId::C64) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !c64_update.is_empty() {
+                    if let Some(snap) = apply_c64_runtime_config(machine.as_mut(), &c64_update)? {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                        }
+                        if snap.clear_rewind || snap.dimensions_changed {
+                            self.encoder.reset_all_displays();
+                        }
+                        c64_snapshot = Some(snap);
+                    }
+                } else {
+                    c64_snapshot = inspect_c64_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
+        let mut amiga_snapshot = None;
+        if self.active_system == Some(SystemId::Amiga) {
+            if let Some(machine) = self.machine.as_mut() {
+                if !amiga_update.is_empty() {
+                    if let Some(snap) = apply_amiga_runtime_config(machine.as_mut(), &amiga_update)?
+                    {
+                        if snap.clear_rewind {
+                            self.rewind.clear();
+                            if !explicit_rw_stride {
+                                let mut updated_rw = self.rewind.config();
+                                updated_rw.stride = snap.recommended_rewind_stride.clamp(1, 10);
+                                self.rewind.set_config(updated_rw);
+                            }
+                            self.encoder.reset_all_displays();
+                        }
+                        amiga_snapshot = Some(snap);
+                    }
+                } else {
+                    amiga_snapshot = inspect_amiga_runtime_config(machine.as_ref());
+                }
+            }
+        }
+
         if invalidate_cached_3d {
             self.cached_3d_frame = None;
         }
@@ -2430,6 +2785,12 @@ impl ServerSession {
         }
         if let Some(snap) = mcd_snapshot {
             out["mcdConfig"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = c64_snapshot {
+            out["c64Config"] = serde_json::to_value(snap)?;
+        }
+        if let Some(snap) = amiga_snapshot {
+            out["amigaConfig"] = serde_json::to_value(snap)?;
         }
         Ok(out)
     }
@@ -2924,6 +3285,8 @@ impl ServerSession {
                 Some(SystemId::Dos) => clear_dos_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::FmTowns) => clear_fmtowns_firmware(machine.as_mut(), slot_id)?,
                 Some(SystemId::Mcd) => clear_mcd_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::C64) => clear_c64_firmware(machine.as_mut(), slot_id)?,
+                Some(SystemId::Amiga) => clear_amiga_firmware(machine.as_mut(), slot_id)?,
                 _ => false,
             };
             if cleared {
@@ -3038,6 +3401,7 @@ impl ServerSession {
                 self.dos_cow_save_path = None;
                 self.fmtowns_cow_save_path = None;
                 self.fmtowns_cmos_save_path = None;
+                self.amiga_cow_save_path = None;
                 let load = LoadSystemParams {
                     system: sys.as_str().to_string(),
                     ..Default::default()
@@ -3326,7 +3690,10 @@ fn is_primary_drag_slot(system: Option<SystemId>, slot_id: u8) -> bool {
     }
     matches!(
         (system, slot_id),
-        (Some(SystemId::Dos), 2 | 4) | (Some(SystemId::FmTowns), 3)
+        (Some(SystemId::Dos), 2 | 4)
+            | (Some(SystemId::FmTowns), 3)
+            | (Some(SystemId::C64), 1..=4)
+            | (Some(SystemId::Amiga), 1..=4)
     )
 }
 
@@ -3382,12 +3749,12 @@ mod tests {
     };
 
     #[test]
-    fn native_factory_instantiates_all_26_systems() {
+    fn native_factory_instantiates_all_28_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            26,
-            "all-systems default feature must compile all 26 systems"
+            28,
+            "all-systems default feature must compile all 28 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -6872,5 +7239,274 @@ mod tests {
             dos_no_jit_cfg.result.unwrap()["dosConfig"]["nativeJitEnabled"],
             false
         );
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn session_runs_c64_with_set_config_writable_drag_media_firmware_clear_and_eject() {
+        let mut session = ServerSession::new(ServerSessionConfig::default());
+
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "c64",
+                "syntheticSmoke": true,
+                "c64Region": "pal",
+                "c64SidModel": "6581",
+                "c64ShowBorders": true,
+            }),
+        ));
+        assert!(load_resp.ok, "C64 load failed: {:?}", load_resp.error);
+
+        // Step frames so Rewind captures history, then toggle live/resetting set_config keys.
+        for seq in 1..=4u32 {
+            let msgs = session
+                .step_input_packet(InputPacket {
+                    input_seq: seq,
+                    client_ts_us: u64::from(seq) * 19_950,
+                    frame: InputFrame::neutral(),
+                })
+                .unwrap();
+            assert!(msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::VideoPacket(_))));
+        }
+
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "c64Region": "ntsc",
+                "c64SidModel": "8580",
+                "c64DigiBoost": true,
+                "c64ShowBorders": false,
+                "c64JoySwap": true,
+                "c64Mouse1351": true,
+                "c64TrueDrive1541": true,
+            }),
+        ));
+        assert!(cfg_resp.ok, "C64 set_config failed: {:?}", cfg_resp.error);
+        let c64_cfg = &cfg_resp.result.unwrap()["c64Config"];
+        assert_eq!(c64_cfg["region"], "ntsc");
+        assert_eq!(c64_cfg["sidModel"], "8580");
+        assert_eq!(c64_cfg["digiBoost"], true);
+        assert_eq!(c64_cfg["showBorders"], false);
+        assert_eq!(c64_cfg["joySwap"], true);
+        assert_eq!(c64_cfg["mouse1351"], true);
+        assert_eq!(c64_cfg["trueDrive1541"], true);
+        assert_eq!(c64_cfg["dimensionsChanged"], true);
+        assert_eq!(c64_cfg["clearRewind"], true);
+
+        // Mount inline writable .d64 onto slot 1 (DISK8) and verify writable (not write-protected) + eject.
+        let d64_blank = vec![0u8; 174_848];
+        let (drag_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "slotId": 1,
+                "fileName": "work.d64",
+                "dataBase64": BASE64_STD.encode(&d64_blank),
+            }),
+        ));
+        assert!(drag_resp.ok, "C64 drag .d64 failed: {:?}", drag_resp.error);
+        assert_eq!(
+            wasmulator_native_engine::fdd_is_write_protected(
+                session.machine.as_ref().unwrap().as_ref(),
+                0
+            ),
+            Some(false),
+            "C64 inline .d64 on writable slot 1 must open writable"
+        );
+
+        let (eject_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 1 }),
+        ));
+        assert!(eject_resp.ok);
+
+        // Mount & clear optional BYO C64 Kernal ROM
+        let fake_kernal = vec![0xEAu8; 8 * 1024];
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "c64-kernal",
+                "dataBase64": BASE64_STD.encode(&fake_kernal),
+            }),
+        ));
+        assert!(fw_resp.ok, "C64 mount_firmware failed: {:?}", fw_resp.error);
+
+        let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "c64-kernal",
+                "clear": true,
+            }),
+        ));
+        assert!(
+            clear_resp.ok,
+            "C64 clear_firmware failed: {:?}",
+            clear_resp.error
+        );
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn session_runs_amiga_with_set_config_corrupt_wcov_recovery_writable_adf_and_firmware_clear() {
+        let root = std::env::temp_dir().join(format!(
+            "wasmulator_session_amiga_cow_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let roms_dir = root.join("roms");
+        let saves_dir = root.join("saves");
+        std::fs::create_dir_all(&roms_dir).unwrap();
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        // Seed minimal Amiga `.hdf` (256 sectors = 128 KiB) + deliberately corrupt `.wcov` overlay.
+        let mut hdf = vec![0u8; 256 * 512];
+        hdf[0..4].copy_from_slice(b"RDSK");
+        std::fs::write(roms_dir.join("wb.hdf"), &hdf).unwrap();
+        std::fs::write(
+            saves_dir.join("amiga_corrupt.wcov"),
+            b"WCOV\xFF\xFFcorrupt-amiga-overlay",
+        )
+        .unwrap();
+
+        let media_manager =
+            ServerMediaManager::from_paths(Some(&roms_dir), Some(&saves_dir), None).unwrap();
+        let mut session = ServerSession::new(ServerSessionConfig {
+            prefer_cranelift: false,
+            media_manager,
+            ..Default::default()
+        });
+
+        // 1. Load Amiga with jailed `.hdf` + corrupt `.wcov`: must recover cleanly without failing!
+        let (load_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            1,
+            ControlOp::LoadSystem,
+            serde_json::json!({
+                "system": "amiga",
+                "path": "wb.hdf",
+                "savePath": "amiga_corrupt.wcov",
+                "amigaModel": "a500",
+                "amigaRegion": "pal",
+            }),
+        ));
+        assert!(
+            load_resp.ok,
+            "Amiga load_system must recover gracefully from corrupt .wcov: {:?}",
+            load_resp.error
+        );
+        let cow_stats = wasmulator_native_engine::amiga_cow_stats_json(
+            session.machine.as_ref().unwrap().as_ref(),
+        )
+        .unwrap();
+        assert!(cow_stats.contains("\"mounted\":true"));
+        assert!(cow_stats.contains("\"dirty_blocks\":0"));
+
+        // 2. Apply all 10 locked Amiga set_config keys (switching a500 -> a1200 + NTSC + Bob + CD32).
+        let (cfg_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            2,
+            ControlOp::SetConfig,
+            serde_json::json!({
+                "amigaModel": "a1200",
+                "amigaRegion": "ntsc",
+                "amigaChipRamKb": 2048,
+                "amigaSlowRamKb": 0,
+                "amigaFastRamMb": 4,
+                "amigaDeinterlace": "bob",
+                "amigaAudioFilter": "off",
+                "amigaStereoSep": 90,
+                "amigaFloppyTurbo": true,
+                "amigaCd32Pad": true,
+            }),
+        ));
+        assert!(cfg_resp.ok, "Amiga set_config failed: {:?}", cfg_resp.error);
+        let amiga_cfg = &cfg_resp.result.unwrap()["amigaConfig"];
+        assert_eq!(amiga_cfg["model"], "a1200");
+        assert_eq!(amiga_cfg["region"], "ntsc");
+        assert_eq!(amiga_cfg["chipRamKb"], 2048);
+        assert_eq!(amiga_cfg["slowRamKb"], 0);
+        assert_eq!(amiga_cfg["fastRamMb"], 4);
+        assert_eq!(amiga_cfg["deinterlace"], "bob");
+        assert_eq!(amiga_cfg["audioFilter"], "off");
+        assert_eq!(amiga_cfg["stereoSeparation"], 90);
+        assert_eq!(amiga_cfg["floppyTurbo"], true);
+        assert_eq!(amiga_cfg["cd32Pad"], true);
+        assert_eq!(amiga_cfg["clearRewind"], true);
+
+        // 3. Inline writable `.adf` on DF0 (slot 0) must open writable (`write_protected == false`).
+        let adf_blank = vec![0u8; 901_120];
+        let (drag_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            3,
+            ControlOp::MountDragMedia,
+            serde_json::json!({
+                "mode": "inline",
+                "slotId": 0,
+                "fileName": "work.adf",
+                "dataBase64": BASE64_STD.encode(&adf_blank),
+            }),
+        ));
+        assert!(
+            drag_resp.ok,
+            "Amiga drag .adf failed: {:?}",
+            drag_resp.error
+        );
+        assert_eq!(
+            wasmulator_native_engine::fdd_is_write_protected(
+                session.machine.as_ref().unwrap().as_ref(),
+                0
+            ),
+            Some(false),
+            "Amiga inline .adf on writable DF0 must open writable"
+        );
+
+        let (eject_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            4,
+            ControlOp::EjectMedia,
+            serde_json::json!({ "slotId": 0 }),
+        ));
+        assert!(eject_resp.ok);
+
+        // 4. Mount & clear optional BYO Kickstart ROM (`amiga-kickstart`).
+        let mut fake_ks = vec![0u8; 512 * 1024];
+        fake_ks[0..4].copy_from_slice(&0x0000_8000u32.to_be_bytes());
+        fake_ks[4..8].copy_from_slice(&0x00F8_0010u32.to_be_bytes());
+        fake_ks[0x10..0x12].copy_from_slice(&0x4E71u16.to_be_bytes());
+        fake_ks[0x12..0x14].copy_from_slice(&0x60FEu16.to_be_bytes());
+        let (fw_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            5,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "amiga-kickstart",
+                "dataBase64": BASE64_STD.encode(&fake_ks),
+            }),
+        ));
+        assert!(
+            fw_resp.ok,
+            "Amiga mount_firmware failed: {:?}",
+            fw_resp.error
+        );
+
+        let (clear_resp, _) = session.handle_control_req(&ControlReqPayload::new(
+            6,
+            ControlOp::MountFirmware,
+            serde_json::json!({
+                "slotId": "amiga-kickstart",
+                "clear": true,
+            }),
+        ));
+        assert!(
+            clear_resp.ok,
+            "Amiga clear_firmware failed: {:?}",
+            clear_resp.error
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

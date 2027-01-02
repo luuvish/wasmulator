@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Shared OS native execution engine (26-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
+description = "Shared OS native execution engine (28-system native factory, Cranelift JIT wiring, 0-copy OS file/save storage, and rewind limits) for wasmulator."
 
 [features]
 default = ["all-systems"]
@@ -45,6 +45,8 @@ sys-vb = ["dep:wasmulator-vb"]
 sys-dos = ["dep:wasmulator-dos", "dep:wasmulator-cdrom-drive"]
 sys-fmtowns = ["dep:wasmulator-fmtowns", "dep:wasmulator-cdrom-drive"]
 sys-mcd = ["dep:wasmulator-mcd", "dep:wasmulator-cdrom-drive"]
+sys-c64 = ["dep:wasmulator-c64"]
+sys-amiga = ["dep:wasmulator-amiga"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -72,6 +74,8 @@ all-systems = [
     "sys-dos",
     "sys-fmtowns",
     "sys-mcd",
+    "sys-c64",
+    "sys-amiga",
 ]
 
 [dependencies]
@@ -105,4 +109,6 @@ wasmulator-vb = { workspace = true, default-features = false, optional = true }
 wasmulator-dos = { workspace = true, default-features = false, optional = true }
 wasmulator-fmtowns = { workspace = true, default-features = false, optional = true }
 wasmulator-mcd = { workspace = true, default-features = false, optional = true }
+wasmulator-c64 = { workspace = true, default-features = false, optional = true }
+wasmulator-amiga = { workspace = true, default-features = false, optional = true }
 serde = { workspace = true, features = ["std"] }

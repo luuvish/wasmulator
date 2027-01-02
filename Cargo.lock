@@ -2509,6 +2509,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmulator-amiga"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-m68k",
+ "wasmulator-runtime",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
+name = "wasmulator-c64"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "postcard",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasmulator-core-api",
+ "wasmulator-cpu-6502",
+ "wasmulator-runtime",
+ "wasmulator-sound-sid",
+ "wasmulator-wasm-abi",
+]
+
+[[package]]
 name = "wasmulator-cdrom-drive"
 version = "0.1.0"
 dependencies = [
@@ -2533,6 +2564,8 @@ dependencies = [
  "signal-hook",
  "toml",
  "wasmulator-32x",
+ "wasmulator-amiga",
+ "wasmulator-c64",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-cps",
@@ -2955,6 +2988,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "wasmulator-32x",
+ "wasmulator-amiga",
+ "wasmulator-c64",
  "wasmulator-cdrom-drive",
  "wasmulator-core-api",
  "wasmulator-cps",
@@ -3341,6 +3376,15 @@ dependencies = [
 
 [[package]]
 name = "wasmulator-sound-scsp"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wasmulator-sound-sid"
 version = "0.1.0"
 dependencies = [
  "postcard",

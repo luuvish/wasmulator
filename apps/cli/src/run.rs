@@ -22,9 +22,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
-    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
-    MachineLaunchConfig,
+    flush_amiga_persistent_media, flush_c64_persistent_media, flush_dos_persistent_media,
+    flush_fmtowns_persistent_media, flush_pc98_persistent_media, flush_x68k_persistent_save,
+    mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig,
 };
 use crate::media_io::{
     framebuffer_to_rgba, hash_framebuffer, write_rgba_png, write_wav_stereo_pcm16,
@@ -292,6 +292,42 @@ pub fn format_trace_jsonl_line(system: SystemId, rec: &CpuTraceRecord) -> String
             rec.regs[15],
             rec.flags & 0xFFFF,
         ),
+        SystemId::C64 => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:04X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"a\":\"0x{:02X}\",\"x\":\"0x{:02X}\",\"y\":\"0x{:02X}\",\"sp\":\"0x{:02X}\"}},\"flags\":\"0x{:02X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc & 0xFFFF,
+            rec.opcode & 0xFF,
+            rec.regs[0] & 0xFF,
+            rec.regs[1] & 0xFF,
+            rec.regs[2] & 0xFF,
+            rec.regs[3] & 0xFF,
+            rec.flags & 0xFF,
+        ),
+        SystemId::Amiga => format!(
+            "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:04X}\",\"regs\":{{\"d0\":\"0x{:08X}\",\"d1\":\"0x{:08X}\",\"d2\":\"0x{:08X}\",\"d3\":\"0x{:08X}\",\"d4\":\"0x{:08X}\",\"d5\":\"0x{:08X}\",\"d6\":\"0x{:08X}\",\"d7\":\"0x{:08X}\",\"a0\":\"0x{:08X}\",\"a1\":\"0x{:08X}\",\"a2\":\"0x{:08X}\",\"a3\":\"0x{:08X}\",\"a4\":\"0x{:08X}\",\"a5\":\"0x{:08X}\",\"a6\":\"0x{:08X}\",\"a7\":\"0x{:08X}\"}},\"flags\":\"0x{:04X}\"}}",
+            rec.cpu_id,
+            rec.cycle,
+            rec.pc,
+            rec.opcode & 0xFFFF,
+            rec.regs[0],
+            rec.regs[1],
+            rec.regs[2],
+            rec.regs[3],
+            rec.regs[4],
+            rec.regs[5],
+            rec.regs[6],
+            rec.regs[7],
+            rec.regs[8],
+            rec.regs[9],
+            rec.regs[10],
+            rec.regs[11],
+            rec.regs[12],
+            rec.regs[13],
+            rec.regs[14],
+            rec.regs[15],
+            rec.flags & 0xFFFF,
+        ),
         SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns => format!(
             "{{\"cpu\":{},\"cycle\":{},\"pc\":\"0x{:08X}\",\"op\":\"0x{:02X}\",\"regs\":{{\"eax\":\"0x{:08X}\",\"ecx\":\"0x{:08X}\",\"edx\":\"0x{:08X}\",\"ebx\":\"0x{:08X}\",\"esp\":\"0x{:08X}\",\"ebp\":\"0x{:08X}\",\"esi\":\"0x{:08X}\",\"edi\":\"0x{:08X}\",\"cs\":\"0x{:04X}\",\"ds\":\"0x{:04X}\",\"es\":\"0x{:04X}\",\"ss\":\"0x{:04X}\",\"cr0\":\"0x{:08X}\",\"cr3\":\"0x{:08X}\"}},\"flags\":\"0x{:08X}\"}}",
             rec.cpu_id,
@@ -515,9 +551,10 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
         let hdd_slot = match system {
             SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
             SystemId::FmTowns => 3,
+            SystemId::Amiga => 4,
             _ => {
                 return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
                     hdd.display()
                 )));
             }
@@ -704,6 +741,31 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
             args.no_mcd_composite_blend,
         ),
         mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        c64_sid_model: args.c64_sid_model.clone(),
+        c64_digi_boost: resolve_bool_override(args.c64_digi_boost, args.no_c64_digi_boost),
+        c64_show_borders: resolve_bool_override(args.c64_show_borders, args.no_c64_show_borders),
+        c64_joy_swap: resolve_bool_override(args.c64_joy_swap, args.no_c64_joy_swap),
+        c64_mouse_1351: resolve_bool_override(args.c64_mouse_1351, args.no_c64_mouse_1351),
+        c64_true_drive_1541: resolve_bool_override(
+            args.c64_true_drive_1541,
+            args.no_c64_true_drive_1541,
+        ),
+        amiga_chip_ram_kb: args.amiga_chip_ram_kb,
+        amiga_slow_ram_kb: args.amiga_slow_ram_kb,
+        amiga_fast_ram_mb: args.amiga_fast_ram_mb,
+        amiga_deinterlace: args.amiga_deinterlace.clone(),
+        amiga_audio_filter: args.amiga_audio_filter.clone(),
+        amiga_stereo_sep: args.amiga_stereo_sep,
+        amiga_floppy_turbo: resolve_bool_override(
+            args.amiga_floppy_turbo,
+            args.no_amiga_floppy_turbo,
+        ),
+        amiga_cd32_pad: resolve_bool_override(args.amiga_cd32_pad, args.no_amiga_cd32_pad),
+        amiga_save_path: if system == SystemId::Amiga {
+            args.save.clone()
+        } else {
+            None
+        },
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -715,6 +777,8 @@ pub fn execute_run(args: &RunArgs, factory: &dyn MachineFactory) -> Result<RunRe
     flush_pc98_persistent_media(&mut *machine, &config)?;
     flush_dos_persistent_media(&mut *machine, &config)?;
     flush_fmtowns_persistent_media(&mut *machine, &config)?;
+    flush_c64_persistent_media(&mut *machine, &config)?;
+    flush_amiga_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     Ok(report)
 }
@@ -876,6 +940,8 @@ fn run_machine_inner(
             const MAX_DOS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_FMTOWNS_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             const MAX_MCD_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_C64_TRACE_STEPS_PER_FRAME: u32 = 4_096;
+            const MAX_AMIGA_TRACE_STEPS_PER_FRAME: u32 = 4_096;
             let max_steps = match system {
                 SystemId::Psp => MAX_PSP_TRACE_STEPS_PER_FRAME,
                 SystemId::Psx => MAX_PSX_TRACE_STEPS_PER_FRAME,
@@ -895,6 +961,8 @@ fn run_machine_inner(
                 SystemId::Dos => MAX_DOS_TRACE_STEPS_PER_FRAME,
                 SystemId::FmTowns => MAX_FMTOWNS_TRACE_STEPS_PER_FRAME,
                 SystemId::Mcd => MAX_MCD_TRACE_STEPS_PER_FRAME,
+                SystemId::C64 => MAX_C64_TRACE_STEPS_PER_FRAME,
+                SystemId::Amiga => MAX_AMIGA_TRACE_STEPS_PER_FRAME,
                 _ => MAX_INSTR_PER_FRAME,
             };
             let mut steps = 0u32;
@@ -967,6 +1035,8 @@ fn run_machine_inner(
                     | SystemId::Dos
                     | SystemId::FmTowns
                     | SystemId::Mcd
+                    | SystemId::C64
+                    | SystemId::Amiga
             ) && !completed
             {
                 let stats = if capture_audio {

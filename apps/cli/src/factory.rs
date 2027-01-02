@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use wasmulator_32x::{
     Sega32xConfig, Sega32xMachine, Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
 };
+#[cfg(feature = "sys-amiga")]
+use wasmulator_amiga::{
+    AmigaAudioFilterMode, AmigaConfig, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
+    AmigaSmokeScenario,
+};
+#[cfg(feature = "sys-c64")]
+use wasmulator_c64::{C64Config, C64Machine, C64Region, C64SmokeScenario, SidModel};
 #[cfg(any(
     feature = "sys-psx",
     feature = "sys-pce",
@@ -417,6 +424,37 @@ pub(crate) mod mcd_firmware_ids {
     pub const BIOS_EU: &str = "mcd-bios-eu";
 }
 
+#[allow(dead_code)]
+pub(crate) mod c64_media_slots {
+    pub const CARTRIDGE: u8 = 0;
+    pub const DISK8: u8 = 1;
+    pub const TAPE: u8 = 2;
+    pub const PRG: u8 = 3;
+    pub const EASYFLASH: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod c64_firmware_ids {
+    pub const KERNAL: &str = "c64-kernal";
+    pub const BASIC: &str = "c64-basic";
+    pub const CHARGEN: &str = "c64-chargen";
+    pub const DRIVE_1541: &str = "c64-1541";
+}
+
+#[allow(dead_code)]
+pub(crate) mod amiga_media_slots {
+    pub const DF0: u8 = 0;
+    pub const DF1: u8 = 1;
+    pub const DF2: u8 = 2;
+    pub const DF3: u8 = 3;
+    pub const HDF0: u8 = 4;
+}
+
+#[allow(dead_code)]
+pub(crate) mod amiga_firmware_ids {
+    pub const KICKSTART: &str = "amiga-kickstart";
+}
+
 #[cfg(any(
     feature = "sys-snes",
     feature = "sys-nds",
@@ -437,7 +475,9 @@ pub(crate) mod mcd_firmware_ids {
     feature = "sys-ngp",
     feature = "sys-dos",
     feature = "sys-fmtowns",
-    feature = "sys-mcd"
+    feature = "sys-mcd",
+    feature = "sys-c64",
+    feature = "sys-amiga"
 ))]
 const fn const_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -707,6 +747,31 @@ const _: () = {
     assert!(const_str_eq(mcd_firmware_ids::BIOS_EU, fw::BIOS_EU));
 };
 
+#[cfg(feature = "sys-c64")]
+const _: () = {
+    use wasmulator_c64::{firmware_ids as fw, media_slots as slots};
+    assert!(c64_media_slots::CARTRIDGE == slots::CARTRIDGE);
+    assert!(c64_media_slots::DISK8 == slots::DISK8);
+    assert!(c64_media_slots::TAPE == slots::TAPE);
+    assert!(c64_media_slots::PRG == slots::PRG);
+    assert!(c64_media_slots::EASYFLASH == slots::EASYFLASH);
+    assert!(const_str_eq(c64_firmware_ids::KERNAL, fw::KERNAL));
+    assert!(const_str_eq(c64_firmware_ids::BASIC, fw::BASIC));
+    assert!(const_str_eq(c64_firmware_ids::CHARGEN, fw::CHARGEN));
+    assert!(const_str_eq(c64_firmware_ids::DRIVE_1541, fw::DRIVE_1541));
+};
+
+#[cfg(feature = "sys-amiga")]
+const _: () = {
+    use wasmulator_amiga::{firmware_ids as fw, media_slots as slots};
+    assert!(amiga_media_slots::DF0 == slots::DF0);
+    assert!(amiga_media_slots::DF1 == slots::DF1);
+    assert!(amiga_media_slots::DF2 == slots::DF2);
+    assert!(amiga_media_slots::DF3 == slots::DF3);
+    assert!(amiga_media_slots::HDF0 == slots::HDF0);
+    assert!(const_str_eq(amiga_firmware_ids::KICKSTART, fw::KICKSTART));
+};
+
 /// Thin CLI wrapper around [`DosMachine`] exposing [`Machine::inspector`] for GDB/TUI/REPL
 /// without modifying `crates/systems/sys-dos`.
 #[cfg(feature = "sys-dos")]
@@ -967,7 +1032,9 @@ pub fn downcast_fmtowns_mut(machine: &mut dyn CliMachine) -> Option<&mut FmTowns
     feature = "sys-vb",
     feature = "sys-dos",
     feature = "sys-fmtowns",
-    feature = "sys-mcd"
+    feature = "sys-mcd",
+    feature = "sys-c64",
+    feature = "sys-amiga"
 )))]
 fn disabled_system_error(system: SystemId, feature: &str) -> CliError {
     CliError::UnsupportedSystem(format!(
@@ -1838,6 +1905,48 @@ pub fn normalize_firmware_slot_id(system: SystemId, raw_slot: &str, path: &Path)
             }
             _ => lowered,
         },
+        SystemId::C64 => match lowered.as_str() {
+            "c64-kernal" | "c64_kernal" | "kernal" => String::from(c64_firmware_ids::KERNAL),
+            "c64-basic" | "c64_basic" | "basic" => String::from(c64_firmware_ids::BASIC),
+            "c64-chargen" | "c64_chargen" | "chargen" | "char" | "font" => {
+                String::from(c64_firmware_ids::CHARGEN)
+            }
+            "c64-1541" | "c64_1541" | "1541" | "dos1541" | "drive" => {
+                String::from(c64_firmware_ids::DRIVE_1541)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                let fname = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.contains("basic") {
+                    String::from(c64_firmware_ids::BASIC)
+                } else if fname.contains("chargen") || fname.contains("char") {
+                    String::from(c64_firmware_ids::CHARGEN)
+                } else if fname.contains("1541") {
+                    String::from(c64_firmware_ids::DRIVE_1541)
+                } else if let Ok(meta) = fs::metadata(path) {
+                    match meta.len() {
+                        4_096 => String::from(c64_firmware_ids::CHARGEN),
+                        16_384 => String::from(c64_firmware_ids::DRIVE_1541),
+                        _ => String::from(c64_firmware_ids::KERNAL),
+                    }
+                } else {
+                    String::from(c64_firmware_ids::KERNAL)
+                }
+            }
+            _ => lowered,
+        },
+        SystemId::Amiga => match lowered.as_str() {
+            "amiga-kickstart" | "amiga_kickstart" | "kickstart" | "kick" | "ks" => {
+                String::from(amiga_firmware_ids::KICKSTART)
+            }
+            s if s.starts_with("bios") || s.starts_with("firmware") => {
+                String::from(amiga_firmware_ids::KICKSTART)
+            }
+            _ => lowered,
+        },
         _ => raw_slot.to_string(),
     }
 }
@@ -2100,6 +2209,36 @@ pub struct MachineLaunchConfig {
     pub mcd_composite_blend: Option<bool>,
     /// Optional Sega Mega-CD 128 KiB Backup RAM Cartridge override (`None` -> `true`).
     pub mcd_bram_cart: Option<bool>,
+    /// Optional Commodore 64 SID model (`6581` [default] or `8580`).
+    pub c64_sid_model: Option<String>,
+    /// Optional Commodore 64 MOS 8580 SID digi-boost override (`None` -> `false`).
+    pub c64_digi_boost: Option<bool>,
+    /// Optional Commodore 64 VIC-II borders override (`None` -> `true`).
+    pub c64_show_borders: Option<bool>,
+    /// Optional Commodore 64 Joystick Port 1/2 swap override (`None` -> `false`).
+    pub c64_joy_swap: Option<bool>,
+    /// Optional Commodore 1351 proportional mouse mode override (`None` -> `false`).
+    pub c64_mouse_1351: Option<bool>,
+    /// Optional Commodore 64 cycle-synced 1541 drive override (`None` -> `false`).
+    pub c64_true_drive_1541: Option<bool>,
+    /// Optional Commodore Amiga Chip RAM KiB (`512 | 1024 | 2048`).
+    pub amiga_chip_ram_kb: Option<u16>,
+    /// Optional Commodore Amiga Slow RAM KiB (`0 | 512`).
+    pub amiga_slow_ram_kb: Option<u16>,
+    /// Optional Commodore Amiga Zorro II Fast RAM MiB (`0 | 2 | 4 | 8`).
+    pub amiga_fast_ram_mb: Option<u8>,
+    /// Optional Commodore Amiga deinterlacing strategy (`weave` [default] or `bob`).
+    pub amiga_deinterlace: Option<String>,
+    /// Optional Commodore Amiga A500 audio low-pass filter (`auto` [default], `on`, `off`).
+    pub amiga_audio_filter: Option<String>,
+    /// Optional Commodore Amiga Paula stereo separation (`0..=100`, default `70`).
+    pub amiga_stereo_sep: Option<u8>,
+    /// Optional Commodore Amiga floppy turbo-seek override (`None` -> `false`).
+    pub amiga_floppy_turbo: Option<bool>,
+    /// Optional Commodore Amiga CD32 7-button pad mode override (`None` -> `false`).
+    pub amiga_cd32_pad: Option<bool>,
+    /// Optional Commodore Amiga persistent `--save` file (sparse `WCOV` `HDF0` overlay).
+    pub amiga_save_path: Option<PathBuf>,
     /// Optional built-in synthetic smoke case identifier (used by `test-suite` manifests).
     pub smoke_case: Option<String>,
     /// When `true` (default for CLI `run`/`bench`/`debug`/`tui`), writable media slots like
@@ -2229,6 +2368,21 @@ impl MachineLaunchConfig {
             mcd_deinterlace: None,
             mcd_composite_blend: None,
             mcd_bram_cart: None,
+            c64_sid_model: None,
+            c64_digi_boost: None,
+            c64_show_borders: None,
+            c64_joy_swap: None,
+            c64_mouse_1351: None,
+            c64_true_drive_1541: None,
+            amiga_chip_ram_kb: None,
+            amiga_slow_ram_kb: None,
+            amiga_fast_ram_mb: None,
+            amiga_deinterlace: None,
+            amiga_audio_filter: None,
+            amiga_stereo_sep: None,
+            amiga_floppy_turbo: None,
+            amiga_cd32_pad: None,
+            amiga_save_path: None,
             smoke_case: None,
             writable_file_backing: true,
         }
@@ -3658,6 +3812,171 @@ impl MachineFactory for DefaultMachineFactory {
                     Err(disabled_system_error(SystemId::Mcd, "sys-mcd"))
                 }
             }
+            SystemId::C64 => {
+                #[cfg(feature = "sys-c64")]
+                {
+                    let region = match config.region.as_deref() {
+                        None => C64Region::Pal,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "pal" | "6569" | "eu" | "50hz" => C64Region::Pal,
+                            "ntsc" | "6567" | "6567r8" | "us" | "60hz" => C64Region::Ntsc,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown C64 region '{raw}' (expected one of: pal, ntsc)"
+                                )));
+                            }
+                        },
+                    };
+                    let sid_model = match config.c64_sid_model.as_deref() {
+                        None => SidModel::Mos6581,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "6581" | "mos6581" => SidModel::Mos6581,
+                            "8580" | "mos8580" | "8580r5" => SidModel::Mos8580,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown C64 SID model '{raw}' (expected one of: 6581, 8580)"
+                                )));
+                            }
+                        },
+                    };
+                    let c64_cfg = C64Config {
+                        region,
+                        sid_model,
+                        digi_boost: config.c64_digi_boost.unwrap_or(false),
+                        show_borders: config.c64_show_borders.unwrap_or(true),
+                        joy_swap: config.c64_joy_swap.unwrap_or(false),
+                        mouse_1351: config.c64_mouse_1351.unwrap_or(false),
+                        true_drive_1541: config.c64_true_drive_1541.unwrap_or(false),
+                    };
+                    let machine = if let Some(scenario) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(C64SmokeScenario::from_case_name)
+                    {
+                        C64Machine::with_smoke_scenario(c64_cfg, scenario)
+                    } else {
+                        C64Machine::with_config(c64_cfg)
+                    };
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-c64"))]
+                {
+                    Err(disabled_system_error(SystemId::C64, "sys-c64"))
+                }
+            }
+            SystemId::Amiga => {
+                #[cfg(feature = "sys-amiga")]
+                {
+                    let model = match config.profile.as_deref() {
+                        None => AmigaModel::Amiga500,
+                        Some(raw) => AmigaModel::from_slug(raw).ok_or_else(|| {
+                            CliError::InvalidArgument(format!(
+                                "unknown Amiga profile '{raw}' (expected one of: a500, a1200)"
+                            ))
+                        })?,
+                    };
+                    let region = match config.region.as_deref() {
+                        None => AmigaRegion::Pal,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "pal" | "eu" | "50hz" => AmigaRegion::Pal,
+                            "ntsc" | "us" | "60hz" => AmigaRegion::Ntsc,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Amiga region '{raw}' (expected one of: pal, ntsc)"
+                                )));
+                            }
+                        },
+                    };
+                    let chip_ram_kb = match config.amiga_chip_ram_kb {
+                        None => model.default_chip_ram_kb(),
+                        Some(v @ (512 | 1024 | 2048)) => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Amiga Chip RAM '{other}' KiB (expected 512, 1024, or 2048)"
+                            )));
+                        }
+                    };
+                    let slow_ram_kb = match config.amiga_slow_ram_kb {
+                        None => model.default_slow_ram_kb(),
+                        Some(v @ (0 | 512)) => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Amiga Slow RAM '{other}' KiB (expected 0 or 512)"
+                            )));
+                        }
+                    };
+                    let fast_ram_mb = match config.amiga_fast_ram_mb {
+                        None => model.default_fast_ram_mb(),
+                        Some(v @ (0 | 2 | 4 | 8)) => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Amiga Fast RAM '{other}' MiB (expected 0, 2, 4, or 8)"
+                            )));
+                        }
+                    };
+                    let deinterlace = match config.amiga_deinterlace.as_deref() {
+                        None => AmigaDeinterlaceMode::Weave,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "weave" | "0" => AmigaDeinterlaceMode::Weave,
+                            "bob" | "1" => AmigaDeinterlaceMode::Bob,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Amiga deinterlace mode '{raw}' (expected one of: weave, bob)"
+                                )));
+                            }
+                        },
+                    };
+                    let audio_filter = match config.amiga_audio_filter.as_deref() {
+                        None => AmigaAudioFilterMode::Auto,
+                        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                            "auto" => AmigaAudioFilterMode::Auto,
+                            "on" | "1" | "true" => AmigaAudioFilterMode::On,
+                            "off" | "0" | "false" => AmigaAudioFilterMode::Off,
+                            _ => {
+                                return Err(CliError::InvalidArgument(format!(
+                                    "unknown Amiga audio filter '{raw}' (expected one of: auto, on, off)"
+                                )));
+                            }
+                        },
+                    };
+                    let stereo_separation = match config.amiga_stereo_sep {
+                        None => 70,
+                        Some(v @ 0..=100) => v,
+                        Some(other) => {
+                            return Err(CliError::InvalidArgument(format!(
+                                "invalid Amiga stereo separation '{other}' (expected 0..=100)"
+                            )));
+                        }
+                    };
+                    let amiga_cfg = AmigaConfig {
+                        model,
+                        region,
+                        chip_ram_kb,
+                        slow_ram_kb,
+                        fast_ram_mb,
+                        deinterlace,
+                        audio_filter,
+                        stereo_separation,
+                        floppy_turbo: config.amiga_floppy_turbo.unwrap_or(false),
+                        cd32_pad: config.amiga_cd32_pad.unwrap_or(false),
+                    }
+                    .normalized();
+                    let mut machine = AmigaMachine::with_config(amiga_cfg);
+                    if let Some(scenario) = config
+                        .smoke_case
+                        .as_deref()
+                        .and_then(AmigaSmokeScenario::from_case_name)
+                    {
+                        machine.load_smoke_scenario(scenario)?;
+                        let _ = machine.set_config(amiga_cfg);
+                    }
+                    Ok(Box::new(machine))
+                }
+                #[cfg(not(feature = "sys-amiga"))]
+                {
+                    Err(disabled_system_error(SystemId::Amiga, "sys-amiga"))
+                }
+            }
         }
     }
 }
@@ -3885,6 +4204,148 @@ pub fn flush_fmtowns_persistent_media(
         }
     }
     #[cfg(not(feature = "sys-fmtowns"))]
+    let _ = machine;
+    Ok(())
+}
+
+/// Flushes modified Commodore 64 writable media (`DISK8` `.d64`/`.g64` and `EASYFLASH` `.crt`)
+/// when `config.writable_file_backing` is enabled.
+///
+/// Must be called **before** `machine.flush_persistent_storage()`.
+pub fn flush_c64_persistent_media(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::C64 || !config.writable_file_backing {
+        return Ok(());
+    }
+    #[cfg(feature = "sys-c64")]
+    {
+        let Some(c64) = machine.as_any_mut().downcast_mut::<C64Machine>() else {
+            return Ok(());
+        };
+        let mut bindings: Vec<(u8, &Path)> = Vec::new();
+        if let Some(primary) = config.media_path.as_deref() {
+            let slot = resolve_primary_media_slot(SystemId::C64, primary);
+            bindings.push((slot, primary));
+        }
+        for (slot, path) in &config.extra_media_slots {
+            bindings.push((*slot, path.as_path()));
+        }
+        for (slot_id, path) in bindings {
+            if matches!(
+                slot_id,
+                c64_media_slots::DISK8 | c64_media_slots::EASYFLASH | c64_media_slots::CARTRIDGE
+            ) && c64.media_slot_dirty(slot_id)
+            {
+                let bytes = c64.export_media_bytes(slot_id);
+                if !bytes.is_empty() {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(path)
+                    {
+                        Ok(_) => {
+                            fs::write(path, &bytes)?;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-c64"))]
+    let _ = machine;
+    Ok(())
+}
+
+/// Flushes modified Commodore Amiga `DF0..DF3` `.adf` floppy images and dirty `HDF0` sparse
+/// Copy-on-Write (`WCOV`) overlay blocks when `config.writable_file_backing` is enabled.
+///
+/// Must be called **before** `machine.flush_persistent_storage()`.
+pub fn flush_amiga_persistent_media(
+    machine: &mut dyn CliMachine,
+    config: &MachineLaunchConfig,
+) -> Result<(), CliError> {
+    if config.system != SystemId::Amiga || !config.writable_file_backing {
+        return Ok(());
+    }
+    #[cfg(feature = "sys-amiga")]
+    {
+        let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>() else {
+            return Ok(());
+        };
+        let mut bindings: Vec<(u8, &Path)> = Vec::new();
+        if let Some(primary) = config.media_path.as_deref() {
+            let slot = resolve_primary_media_slot(SystemId::Amiga, primary);
+            bindings.push((slot, primary));
+        }
+        for (slot, path) in &config.extra_media_slots {
+            bindings.push((*slot, path.as_path()));
+        }
+        let mut flushed_hdf_cow = false;
+        for (slot_id, path) in bindings {
+            match slot_id {
+                amiga_media_slots::DF0..=amiga_media_slots::DF3
+                    if amiga.media_slot_dirty(slot_id) =>
+                {
+                    match fs::OpenOptions::new().write(true).open(path) {
+                        Ok(_) => {
+                            let bytes = amiga.export_media_bytes(slot_id);
+                            if !bytes.is_empty() {
+                                fs::write(path, &bytes)?;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                }
+                amiga_media_slots::HDF0 if amiga.media_slot_dirty(amiga_media_slots::HDF0) => {
+                    let overlay = amiga.export_cow_overlay(amiga_media_slots::HDF0);
+                    if !overlay.is_empty() {
+                        let target = config
+                            .amiga_save_path
+                            .clone()
+                            .unwrap_or_else(|| cow_sidecar_path(path));
+                        if let Some(parent) = target.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        match fs::write(&target, &overlay) {
+                            Ok(()) => flushed_hdf_cow = true,
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                            Err(err) => return Err(CliError::Io(err)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !flushed_hdf_cow {
+            if let Some(save_path) = &config.amiga_save_path {
+                if amiga.media_slot_dirty(amiga_media_slots::HDF0) {
+                    let overlay = amiga.export_cow_overlay(amiga_media_slots::HDF0);
+                    if !overlay.is_empty() {
+                        if let Some(parent) = save_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                        }
+                        fs::write(save_path, &overlay)?;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "sys-amiga"))]
     let _ = machine;
     Ok(())
 }
@@ -5026,6 +5487,54 @@ pub fn mount_launch_assets(
                 continue;
             }
         }
+        if config.system == SystemId::C64 {
+            if matches!(slot_id, c64_media_slots::DISK8 | c64_media_slots::EASYFLASH) {
+                let storage =
+                    open_media_storage_for_slot(path, true, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            let storage = open_media_storage(path)?;
+            machine.mount_media(slot_id, storage)?;
+            continue;
+        }
+        if config.system == SystemId::Amiga {
+            if matches!(slot_id, amiga_media_slots::DF0..=amiga_media_slots::DF3) {
+                let storage =
+                    open_media_storage_for_slot(path, true, config.writable_file_backing)?;
+                machine.mount_media(slot_id, storage)?;
+                continue;
+            }
+            if slot_id == amiga_media_slots::HDF0 {
+                let storage = open_x68k_hdd_storage(path)?;
+                machine.mount_media(slot_id, storage)?;
+                #[cfg(feature = "sys-amiga")]
+                if config.writable_file_backing {
+                    let overlay_path = config
+                        .amiga_save_path
+                        .clone()
+                        .unwrap_or_else(|| cow_sidecar_path(path));
+                    if overlay_path.is_file() {
+                        let overlay = fs::read(&overlay_path)?;
+                        if !overlay.is_empty() {
+                            if let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>()
+                            {
+                                if let Err(err) =
+                                    amiga.import_cow_overlay(amiga_media_slots::HDF0, &overlay)
+                                {
+                                    eprintln!(
+                                        "warning: ignoring corrupt/mismatched Amiga WCOV overlay '{}': {err}; resetting to clean empty overlay",
+                                        overlay_path.display()
+                                    );
+                                    let _ = amiga.import_cow_overlay(amiga_media_slots::HDF0, &[]);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let slot_writable = desc
             .media_slots
             .iter()
@@ -5146,14 +5655,18 @@ pub fn mount_launch_assets(
         }
     }
 
-    // 5. On MSX, PC-8801, Sharp X68000/X68030, PC-98, DOS, and FM Towns, perform a clean hard
-    //    reset after all firmware, multi-slot media, and CoW/SRAM/CMOS overlays are mounted so
-    //    sessions boot cleanly from the mounted assets. Skip a redundant reset only when DOS
-    //    direct EXEC (slot 4, sorted last) already triggered a post-mount hard reset.
+    // 5. On MSX, PC-8801, Sharp X68000/X68030, PC-98, DOS, FM Towns, C64, and Amiga, perform a
+    //    clean hard reset after all firmware, multi-slot media, and CoW/SRAM/CMOS overlays are
+    //    mounted so sessions boot cleanly from the mounted assets. Skip a redundant reset when
+    //    DOS direct EXEC (slot 4) or C64 direct PRG (slot 3) already triggered its post-mount boot.
     let dos_mounted_exec = config.system == SystemId::Dos
         && media_bindings
             .iter()
             .any(|&(s, _)| s == dos_media_slots::EXEC);
+    let c64_mounted_prg = config.system == SystemId::C64
+        && media_bindings
+            .iter()
+            .any(|&(s, _)| s == c64_media_slots::PRG);
     if matches!(
         config.system,
         SystemId::Msx
@@ -5162,7 +5675,10 @@ pub fn mount_launch_assets(
             | SystemId::Pc98
             | SystemId::Dos
             | SystemId::FmTowns
+            | SystemId::C64
+            | SystemId::Amiga
     ) && !dos_mounted_exec
+        && !c64_mounted_prg
     {
         machine.reset(ResetKind::Hard);
     }
@@ -8492,6 +9008,138 @@ mod tests {
                 "FM Towns post-mount reset must load WCOV-overlaid IPL4 sector into 0xB0000"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn c64_cli_factory_mounts_writable_d64_easyflash_prg_and_firmware() {
+        use wasmulator_c64::{
+            build_smoke_prg, build_synthetic_d64, build_synthetic_easyflash_crt, C64SmokeScenario,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("wasmulator_cli_c64_factory_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let factory = DefaultMachineFactory;
+        let d64_path = dir.join("work.d64");
+        fs::write(&d64_path, build_synthetic_d64()).unwrap();
+
+        let mut cfg = MachineLaunchConfig::new(SystemId::C64, Some(d64_path.clone()));
+        cfg.region = Some(String::from("ntsc"));
+        cfg.c64_sid_model = Some(String::from("8580"));
+        cfg.c64_digi_boost = Some(true);
+        cfg.c64_show_borders = Some(false);
+        let mut m = factory.create(&cfg).unwrap();
+        mount_launch_assets(&mut *m, &cfg).unwrap();
+        {
+            let c64 = m.as_any().downcast_ref::<C64Machine>().unwrap();
+            assert_eq!(c64.config().region, C64Region::Ntsc);
+            assert_eq!(c64.config().sid_model, SidModel::Mos8580);
+            assert!(c64.config().digi_boost);
+            assert!(!c64.config().show_borders);
+            assert!(c64.bus().disk.is_mounted());
+            assert!(
+                !c64.bus().disk.write_protected,
+                "CLI C64 .d64 must mount writable"
+            );
+        }
+
+        // Direct .prg boot must NOT be wiped by post-mount Step 5 reset
+        let prg_path = dir.join("smoke.prg");
+        fs::write(
+            &prg_path,
+            build_smoke_prg(C64SmokeScenario::Pal6581Vic2Sprites),
+        )
+        .unwrap();
+        let prg_cfg = MachineLaunchConfig::new(SystemId::C64, Some(prg_path));
+        let mut prg_m = factory.create(&prg_cfg).unwrap();
+        mount_launch_assets(&mut *prg_m, &prg_cfg).unwrap();
+        assert!(prg_m
+            .as_any()
+            .downcast_ref::<C64Machine>()
+            .unwrap()
+            .bus()
+            .prg
+            .is_some());
+
+        // EasyFlash .crt resolves to slot 4 and opens writable
+        let ef_path = dir.join("easyflash.crt");
+        fs::write(&ef_path, build_synthetic_easyflash_crt()).unwrap();
+        assert_eq!(resolve_primary_media_slot(SystemId::C64, &ef_path), 4);
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::C64, "kernal", Path::new("kernal.rom")),
+            "c64-kernal"
+        );
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::C64, "1541", Path::new("dos1541.rom")),
+            "c64-1541"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn amiga_cli_factory_mounts_writable_adf_and_cow_hdf_with_persistence() {
+        use wasmulator_amiga::{build_smoke_adf, build_smoke_hdf};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_cli_amiga_factory_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let factory = DefaultMachineFactory;
+        let adf_path = dir.join("df0.adf");
+        fs::write(
+            &adf_path,
+            build_smoke_adf(AmigaSmokeScenario::A500PalCopperBlitter),
+        )
+        .unwrap();
+        let hdf_path = dir.join("wb.hdf");
+        fs::write(&hdf_path, build_smoke_hdf(128)).unwrap();
+
+        let mut cfg = MachineLaunchConfig::new(SystemId::Amiga, Some(adf_path));
+        cfg.profile = Some(String::from("a1200"));
+        cfg.region = Some(String::from("ntsc"));
+        cfg.amiga_fast_ram_mb = Some(4);
+        cfg.amiga_deinterlace = Some(String::from("bob"));
+        cfg.amiga_audio_filter = Some(String::from("off"));
+        cfg.amiga_stereo_sep = Some(85);
+        cfg.amiga_floppy_turbo = Some(true);
+        cfg.amiga_cd32_pad = Some(true);
+        cfg.extra_media_slots
+            .push((amiga_media_slots::HDF0, hdf_path));
+
+        let mut m = factory.create(&cfg).unwrap();
+        mount_launch_assets(&mut *m, &cfg).unwrap();
+        {
+            let amiga = m.as_any().downcast_ref::<AmigaMachine>().unwrap();
+            assert_eq!(amiga.config().model, AmigaModel::Amiga1200);
+            assert_eq!(amiga.config().region, AmigaRegion::Ntsc);
+            assert_eq!(amiga.config().chip_ram_kb, 2048);
+            assert_eq!(amiga.config().fast_ram_mb, 4);
+            assert_eq!(amiga.config().deinterlace, AmigaDeinterlaceMode::Bob);
+            assert_eq!(amiga.config().audio_filter, AmigaAudioFilterMode::Off);
+            assert_eq!(amiga.config().stereo_separation, 85);
+            assert!(amiga.config().floppy_turbo);
+            assert!(amiga.config().cd32_pad);
+            assert!(amiga.bus().floppy.drives[0].is_mounted());
+            assert!(
+                !amiga.bus().floppy.drives[0].write_protected,
+                "CLI Amiga DF0 .adf must mount writable"
+            );
+            assert!(amiga.cow_stats_json().contains("\"mounted\":true"));
+        }
+        assert_eq!(
+            normalize_firmware_slot_id(SystemId::Amiga, "kickstart", Path::new("kick31.rom")),
+            "amiga-kickstart"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Shared OS native execution engine for wasmulator (`crates/host/engine`).
 //!
-//! Provides the canonical 26-system native machine factory, Stage 2B Cranelift native
+//! Provides the canonical 28-system native machine factory, Stage 2B Cranelift native
 //! JIT wiring, 0-copy OS file-backed [`HostFileBlockStorage`] + 64 KiB LRU caching,
 //! lazy-create [`GrowableHostSaveStorage`], and native Rewind ring capacity bounds.
 //!
@@ -36,27 +36,32 @@ pub use factory::build_synthetic_nds_rom;
 ))]
 pub use factory::open_cue_track_files;
 pub use factory::{
-    allocate_framebuffer_for_descriptor, apply_cps_runtime_config, apply_dc_runtime_config,
-    apply_dos_runtime_config, apply_fmtowns_runtime_config, apply_mcd_runtime_config,
-    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
-    apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
-    apply_ws_runtime_config, available_system_slugs, available_systems, build_synthetic_nes_rom,
+    allocate_framebuffer_for_descriptor, amiga_cow_stats_json, amiga_media_slot_dirty,
+    apply_amiga_runtime_config, apply_c64_runtime_config, apply_cps_runtime_config,
+    apply_dc_runtime_config, apply_dos_runtime_config, apply_fmtowns_runtime_config,
+    apply_mcd_runtime_config, apply_n64_runtime_config, apply_neogeo_runtime_config,
+    apply_ngp_runtime_config, apply_saturn_runtime_config, apply_sega32x_runtime_config,
+    apply_vb_runtime_config, apply_ws_runtime_config, available_system_slugs, available_systems,
+    build_synthetic_nes_rom, c64_media_slot_dirty, clear_amiga_firmware, clear_c64_firmware,
     clear_dos_firmware, clear_fmtowns_firmware, clear_mcd_firmware, clear_neogeo_firmware,
     clear_ngp_firmware, clear_ws_firmware, create_native_machine, create_native_machine_with_jit,
-    dos_cow_stats_json, dos_media_slot_dirty, export_dos_cow_overlay, export_dos_media_bytes,
+    dos_cow_stats_json, dos_media_slot_dirty, export_amiga_cow_overlay, export_amiga_media_bytes,
+    export_c64_media_bytes, export_dos_cow_overlay, export_dos_media_bytes,
     export_fmtowns_cow_overlay, export_fmtowns_media_bytes, fdd_is_write_protected,
-    fmtowns_cow_stats_json, fmtowns_media_slot_dirty, import_dos_cow_overlay,
-    import_fmtowns_cow_overlay, inspect_cps_runtime_config, inspect_dc_runtime_config,
+    fmtowns_cow_stats_json, fmtowns_media_slot_dirty, import_amiga_cow_overlay,
+    import_dos_cow_overlay, import_fmtowns_cow_overlay, inspect_amiga_runtime_config,
+    inspect_c64_runtime_config, inspect_cps_runtime_config, inspect_dc_runtime_config,
     inspect_dos_runtime_config, inspect_fmtowns_runtime_config, inspect_mcd_runtime_config,
     inspect_n64_runtime_config, inspect_native_jit_stats, inspect_neogeo_runtime_config,
     inspect_ngp_runtime_config, inspect_saturn_runtime_config, inspect_sega32x_runtime_config,
     inspect_vb_runtime_config, inspect_ws_runtime_config, load_staged_cue_manifest,
     machine_inspector, mount_cue_disc, mount_gdi_disc, mount_m3u_playlist, mount_synthetic_smoke,
-    native_jit_supported, resolve_jit_backend, stage_cue_track, CpsRuntimeConfigSnapshot,
-    CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate,
-    DosRuntimeConfigSnapshot, DosRuntimeConfigUpdate, FmTownsRuntimeConfigSnapshot,
-    FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams, M3uDiscSource,
-    McdRuntimeConfigSnapshot, McdRuntimeConfigUpdate, N64RuntimeConfigSnapshot,
+    native_jit_supported, resolve_jit_backend, stage_cue_track, AmigaRuntimeConfigSnapshot,
+    AmigaRuntimeConfigUpdate, C64RuntimeConfigSnapshot, C64RuntimeConfigUpdate,
+    CpsRuntimeConfigSnapshot, CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot,
+    DcRuntimeConfigUpdate, DosRuntimeConfigSnapshot, DosRuntimeConfigUpdate,
+    FmTownsRuntimeConfigSnapshot, FmTownsRuntimeConfigUpdate, JitBackendKind, LoadSystemParams,
+    M3uDiscSource, McdRuntimeConfigSnapshot, McdRuntimeConfigUpdate, N64RuntimeConfigSnapshot,
     N64RuntimeConfigUpdate, NativeJitRuntimeStats, NativeMachine, NeoGeoRuntimeConfigSnapshot,
     NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate,
     SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot,

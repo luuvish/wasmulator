@@ -566,6 +566,46 @@ fn render_header_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
             Style::default().fg(Color::LightCyan),
         )
+    } else if desc.id == SystemId::C64 {
+        let digi = if app.c64_digi_boost { "+Digi" } else { "" };
+        let bord = if app.c64_show_borders {
+            "|Bord"
+        } else {
+            "|320"
+        };
+        let d1541 = if app.c64_true_drive_1541 { "|1541" } else { "" };
+        let swap = if app.c64_joy_swap { "|JSwap" } else { "" };
+        let m1351 = if app.c64_mouse_1351 { "|1351" } else { "" };
+        Span::styled(
+            format!(
+                " CPU:{} [{}|{}{digi}{bord}{d1541}{swap}{m1351}] ",
+                app.inspector_cache.cpu_label, app.c64_region_label, app.c64_sid_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
+    } else if desc.id == SystemId::Amiga {
+        let deint = if app.amiga_deinterlace_bob {
+            "Bob"
+        } else {
+            "Wve"
+        };
+        let trb = if app.amiga_floppy_turbo { "|Trb" } else { "" };
+        let pad = if app.amiga_cd32_pad { "|CD32" } else { "" };
+        let rom = if app.amiga_byo_kickstart {
+            "BYO"
+        } else {
+            "HLE"
+        };
+        Span::styled(
+            format!(
+                " CPU:{} [{} {}|{}|{deint}{trb}{pad}|{rom}] ",
+                app.inspector_cache.cpu_label,
+                app.amiga_model_label,
+                app.amiga_region_label,
+                app.amiga_ram_label
+            ),
+            Style::default().fg(Color::LightCyan),
+        )
     } else {
         Span::raw("")
     };
@@ -748,6 +788,40 @@ fn render_viewport_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) -> Opt
             .map(|m| (m.width, m.height))
             .unwrap_or((320, 224));
         format!(" {w}x{h} 4:3 {}", app.mcd_region_label)
+    } else if sys == SystemId::C64 {
+        let (def_w, def_h) = if !app.c64_show_borders {
+            (320, 200)
+        } else if app.c64_region_label == "NTSC" {
+            (384, 242)
+        } else {
+            (384, 272)
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((def_w, def_h));
+        format!(
+            " {w}x{h} 4:3 {} {}",
+            app.c64_region_label, app.c64_sid_label
+        )
+    } else if sys == SystemId::Amiga {
+        let def_h = if app.amiga_region_label == "NTSC" {
+            200
+        } else {
+            256
+        };
+        let (w, h) = app
+            .framebuffer
+            .meta(0)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((320, def_h));
+        format!(
+            " {w}x{h} 4:3 {} {}",
+            app.amiga_model_label, app.amiga_region_label
+        )
     } else {
         app.framebuffer
             .meta(0)
@@ -817,6 +891,8 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dos = sys == SystemId::Dos;
     let is_fmtowns = sys == SystemId::FmTowns;
     let is_mcd = sys == SystemId::Mcd;
+    let is_c64 = sys == SystemId::C64;
+    let is_amiga = sys == SystemId::Amiga;
     let title = if is_psp {
         format!(
             " [2] CPU: {} [{}] [F3=GPR/FPU/VFPU] & Breakpoints ",
@@ -875,6 +951,25 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             cache.cpu_label,
             cache.selected_cpu_id + 1,
             cache.cpu_count
+        )
+    } else if is_c64 {
+        if cache.cpu_count > 1 {
+            format!(
+                " [2] CPU: {} ({}/{}) [F3=6510/1541] & Breakpoints ",
+                cache.cpu_label,
+                cache.selected_cpu_id + 1,
+                cache.cpu_count
+            )
+        } else {
+            format!(
+                " [2] CPU: {} ({}) Registers, Disassembly & Breakpoints ",
+                cache.cpu_label, app.c64_region_label
+            )
+        }
+    } else if is_amiga {
+        format!(
+            " [2] CPU: {} ({} {}) Registers, Disassembly & Breakpoints ",
+            cache.cpu_label, app.amiga_model_label, app.amiga_region_label
         )
     } else if is_x68k {
         if app.x68k_is_030 {
@@ -1795,6 +1890,66 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if is_c64 {
+        if let Some(cpu_sum) = &cache.c64_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if cache.selected_cpu_id == 0 && !cache.c64_1541_registers.is_empty() {
+            let find_r = |regs: &[wasmulator_core_api::RegisterEntry], name: &str| {
+                regs.iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .map(|r| r.value)
+                    .unwrap_or(0)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "1541 6502: PC:{:04X} A:{:02X} X:{:02X} Y:{:02X} SP:{:02X} P:{:02X}",
+                    find_r(&cache.c64_1541_registers, "PC") & 0xFFFF,
+                    find_r(&cache.c64_1541_registers, "A") & 0xFF,
+                    find_r(&cache.c64_1541_registers, "X") & 0xFF,
+                    find_r(&cache.c64_1541_registers, "Y") & 0xFF,
+                    find_r(&cache.c64_1541_registers, "SP") & 0xFF,
+                    find_r(&cache.c64_1541_registers, "P") & 0xFF,
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    if is_amiga {
+        if let Some(cpu_sum) = &cache.amiga_cpu_summary {
+            lines.push(Line::from(Span::styled(
+                cpu_sum.clone(),
+                Style::default().fg(Color::LightCyan),
+            )));
+        }
+        if !cache.registers.is_empty() {
+            let sr = cache
+                .registers
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("SR"))
+                .map(|r| r.value)
+                .unwrap_or(0);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "68k SR: T:{} S:{} IPL:{} X:{} N:{} Z:{} V:{} C:{}",
+                    usize::from((sr & 0x8000) != 0),
+                    usize::from((sr & 0x2000) != 0),
+                    (sr >> 8) & 7,
+                    usize::from((sr & 0x0010) != 0),
+                    usize::from((sr & 0x0008) != 0),
+                    usize::from((sr & 0x0004) != 0),
+                    usize::from((sr & 0x0002) != 0),
+                    usize::from((sr & 0x0001) != 0),
+                ),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     let addr_w = if is_nds
         || is_psp
         || is_gba
@@ -1808,12 +1963,14 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         || (is_sega32x && matches!(cache.selected_cpu_id, 2 | 3))
         || (is_n64 && cache.selected_cpu_id == 0)
         || (is_x68k && app.x68k_is_030)
+        || (is_amiga && app.amiga_is_a1200)
     {
         8
     } else if ((is_snes || is_md || is_sega32x || is_neogeo || is_cps || is_ngp)
         && cache.selected_cpu_id != 1)
         || (is_mcd && matches!(cache.selected_cpu_id, 0 | 1))
         || is_x68k
+        || is_amiga
     {
         6
     } else {
@@ -2006,6 +2163,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dos = sys == SystemId::Dos;
     let is_fmtowns = sys == SystemId::FmTowns;
     let is_mcd = sys == SystemId::Mcd;
+    let is_c64 = sys == SystemId::C64;
+    let is_amiga = sys == SystemId::Amiga;
     let title = if is_msx {
         format!(
             " [4] VDP / VRAM / Slots / Palette (SL:{:03} DOT:{:03}) ",
@@ -2086,6 +2245,16 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(
             " [4] Mega-CD GateArray / ASIC / RF5C164 / BRAM (SL:{:03}) ",
             v.scanline
+        )
+    } else if is_c64 {
+        format!(
+            " [4] C64 VIC-II / SID {} / CIA1-2 / 1541 (SL:{:03}) ",
+            app.c64_sid_label, v.scanline
+        )
+    } else if is_amiga {
+        format!(
+            " [4] {} Copper / Blitter / Denise-Lisa / Paula / CoW (SL:{:03}) ",
+            app.amiga_model_label, v.scanline
         )
     } else if is_snes {
         format!(
@@ -2599,6 +2768,54 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    // Commodore 64 VIC-II, MOS 6581/8580 SID, CIA 6526 & 1541/EasyFlash/Tape telemetry
+    if is_c64 {
+        if let Some(vic) = &app.inspector_cache.c64_vic_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VIC : {vic}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(sid) = &app.inspector_cache.c64_sid_summary {
+            lines.push(Line::from(Span::styled(
+                format!("SID : {sid}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.c64_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
+    // Commodore Amiga 500/1200 Agnus/Alice Copper+Blitter, Denise/Lisa, Paula & DF0-DF3/CoW HDD telemetry
+    if is_amiga {
+        if let Some(chip) = &app.inspector_cache.amiga_chipset_summary {
+            lines.push(Line::from(Span::styled(
+                format!("VID : {chip}"),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(paula) = &app.inspector_cache.amiga_paula_summary {
+            lines.push(Line::from(Span::styled(
+                format!("AUD : {paula}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(sto) = &app.inspector_cache.amiga_storage_summary {
+            lines.push(Line::from(Span::styled(
+                format!("STO : {sto}"),
+                Style::default().fg(Color::LightGreen),
+            )));
+        }
+    }
+
     // PSP GE 3D, Display, and HLE Kernel telemetry
     if is_psp {
         let find_u32 = |name: &str| {
@@ -2902,6 +3119,8 @@ fn render_video_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             || is_dos
             || is_fmtowns
             || is_mcd
+            || is_c64
+            || is_amiga
         {
             4
         } else {
@@ -3038,6 +3257,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let is_dos = app.machine.descriptor().id == SystemId::Dos;
     let is_fmtowns = app.machine.descriptor().id == SystemId::FmTowns;
     let is_mcd = app.machine.descriptor().id == SystemId::Mcd;
+    let is_c64 = app.machine.descriptor().id == SystemId::C64;
+    let is_amiga = app.machine.descriptor().id == SystemId::Amiga;
     let hints = if is_x68k && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Alt]OPT.1 [Pause]BREAK [End]UNDO [PgUp/Dn]ROLL [F12]COPY [Ctrl+C]Quit"
     } else if is_x68k {
@@ -3054,6 +3275,14 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Intl/JIS [Ctrl]CTRL [Alt]ALT [Ctrl+C]Quit"
     } else if is_fmtowns {
         " [Space]Towns-Space [p/F2]Pause [F6]KB-Cap [F11]Layout [F8/S+F8]FDD0/1 [F12]Scan [F5/F9]State [?]Help [q]Quit"
+    } else if is_c64 && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [Esc]RUN/STOP [PgUp/Pause]RESTORE-NMI [Alt]CBM [Ctrl]CTRL [Ctrl+C]Quit"
+    } else if is_c64 {
+        " [Space]C64-Space [p/F2]Pause [F6]KB-Cap [F3]6510/1541 [F8]DISK8 [F12]Bord [J]JoySwap [M]1351 [?]Help [q]Quit"
+    } else if is_amiga && app.keyboard_capture {
+        " [F6/Ctrl+K]Exit KB-Cap [Home/End]L/R-Amiga [Ins/PgDn]HELP [Del]DEL [Ctrl]CTRL [Alt]ALT [Ctrl+C]Quit"
+    } else if is_amiga {
+        " [Space]Amiga-Space [p/F2]Pause [F6]KB-Cap [F8/S+F8]DF0/1 [F12]Deint [T]Turbo [M]CD32 [F5/F9]State [?]Help [q]Quit"
     } else if is_pc88 && app.keyboard_capture {
         " [F6/Ctrl+K]Exit KB-Cap [F11]Layout [Alt+H]Kana [Alt+C]Caps [Pause/Alt+X]Stop [F12]Copy [Ctrl+C]Quit"
     } else if is_pc88 {
@@ -3190,6 +3419,10 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
               F6/Ctrl+K=Towns KB Capture  F11=Intl/JIS  F12=Scan(Off/15k/31k)  F8/S+F8=FDD0/1\n\
   Mega-CD   : Z=A  X=B  E=C  D=X  A=Y  W=Z  S=Mode  Enter=Start\n\
               F3/C=Main68k/Sub68k/Z80  F6=3B/6B Pad  F11=Bob/Weave  F12=Composite\n\
+  C64       : Space/Arrows/Enter -> 8x8 CIA1 Matrix+Joy  p/F2=Pause  F3/C=6510/1541\n\
+              F6/Ctrl+K=C64 KB Capture (PgUp/Pause=RESTORE NMI)  F8=DISK8  F12=Borders  J=JoySwap  M=1351\n\
+  Amiga     : Space/Arrows/Enter -> CIAA RawKey+Joy/CD32  p/F2=Pause\n\
+              F6/Ctrl+K=Amiga KB Capture (Ins/PgDn=HELP)  F8/S+F8=DF0/DF1  F12=Bob/Weave  T=Turbo  M=CD32\n\
   Execution : Space/p/F2=Play/Pause  F7/n=Step Instr  F8/.=Step Frame\n\
               Tab=Fast-Forward 4x  F4=Soft Reset\n\
   States    : F5=Save Slot  F9=Load Slot  [/]=Select Slot (0..9)\n\
@@ -3685,6 +3918,57 @@ mod tests {
             assert!(
                 !capture.contains("[F12]Scan"),
                 "FM Towns keyboard capture footer hint must omit [F12]Scan"
+            );
+        }
+
+        #[cfg(feature = "sys-c64")]
+        {
+            let mut c64_app = TuiApp::new(
+                Box::new(wasmulator_c64::C64Machine::new()),
+                String::from("c64-synthetic-smoke.prg"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            c64_app.step_frame().unwrap();
+            let normal = render_screen(&c64_app);
+            assert!(normal.contains("CPU: MOS 6510"));
+            assert!(normal.contains("384x272 4:3 PAL 6581"));
+            assert!(normal.contains("C64 VIC-II / SID 6581 / CIA1-2 / 1541"));
+            assert!(normal.contains("[Space]C64-Space"));
+            assert!(normal.contains("[F12]Bord"));
+            c64_app.keyboard_capture = true;
+            let capture = render_screen(&c64_app);
+            assert!(capture.contains("RESTORE-NMI"));
+            assert!(
+                !capture.contains("[F12]Bord"),
+                "C64 keyboard capture footer hint must omit normal-mode [F12]Bord"
+            );
+        }
+
+        #[cfg(feature = "sys-amiga")]
+        {
+            let mut am_app = TuiApp::new(
+                Box::new(wasmulator_amiga::AmigaMachine::new()),
+                String::from("amiga-synthetic-smoke.adf"),
+                GraphicsProtocol::HalfBlock,
+                false,
+                CheatEngine::new(),
+            )
+            .unwrap();
+            am_app.step_frame().unwrap();
+            let normal = render_screen(&am_app);
+            assert!(normal.contains("CPU: MC68000 (OCS)"));
+            assert!(normal.contains("A500 Copper / Blitter / Denise-Lisa / Paula / CoW"));
+            assert!(normal.contains("[Space]Amiga-Space"));
+            assert!(normal.contains("[F12]Deint"));
+            am_app.keyboard_capture = true;
+            let capture = render_screen(&am_app);
+            assert!(capture.contains("[Ins/PgDn]HELP"));
+            assert!(
+                !capture.contains("[F12]Deint"),
+                "Amiga keyboard capture footer hint must omit normal-mode [F12]Deint"
             );
         }
     }

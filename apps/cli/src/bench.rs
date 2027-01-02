@@ -41,6 +41,14 @@ use crate::factory::normalize_firmware_slot_id;
     feature = "sys-pce"
 ))]
 use crate::factory::open_growable_save_storage;
+use crate::factory::{
+    amiga_media_slots, c64_media_slots, cps_media_slots, dc_media_slots, dos_media_slots,
+    flush_amiga_persistent_media, flush_c64_persistent_media, flush_dos_persistent_media,
+    flush_fmtowns_persistent_media, flush_x68k_persistent_save, fmtowns_media_slots,
+    mcd_media_slots, md_media_slots, mount_launch_assets, n64_media_slots, neogeo_media_slots,
+    ngp_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
+    sms_media_slots, vb_media_slots, ws_media_slots, MachineFactory, MachineLaunchConfig,
+};
 #[cfg(feature = "sys-gb")]
 use crate::factory::{build_gb_bench_smoke_rom, gb_media_slots};
 #[cfg(feature = "sys-gba")]
@@ -53,13 +61,6 @@ use crate::factory::{build_pc98_bench_smoke_fdi, pc98_media_slots};
 use crate::factory::{build_pce_bench_smoke_rom, pce_media_slots};
 #[cfg(feature = "sys-snes")]
 use crate::factory::{build_snes_bench_smoke_rom, snes_media_slots};
-use crate::factory::{
-    cps_media_slots, dc_media_slots, dos_media_slots, flush_dos_persistent_media,
-    flush_fmtowns_persistent_media, flush_x68k_persistent_save, fmtowns_media_slots,
-    mcd_media_slots, md_media_slots, mount_launch_assets, n64_media_slots, neogeo_media_slots,
-    ngp_media_slots, psp_media_slots, psx_media_slots, saturn_media_slots, sega32x_media_slots,
-    sms_media_slots, vb_media_slots, ws_media_slots, MachineFactory, MachineLaunchConfig,
-};
 use crate::media_io::hash_framebuffer;
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 
@@ -177,9 +178,10 @@ pub fn execute_bench(
         let hdd_slot = match system {
             SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
             SystemId::FmTowns => 3,
+            SystemId::Amiga => 4,
             _ => {
                 return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
                     hdd.display()
                 )));
             }
@@ -366,10 +368,35 @@ pub fn execute_bench(
             args.no_mcd_composite_blend,
         ),
         mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        c64_sid_model: args.c64_sid_model.clone(),
+        c64_digi_boost: resolve_bool_override(args.c64_digi_boost, args.no_c64_digi_boost),
+        c64_show_borders: resolve_bool_override(args.c64_show_borders, args.no_c64_show_borders),
+        c64_joy_swap: resolve_bool_override(args.c64_joy_swap, args.no_c64_joy_swap),
+        c64_mouse_1351: resolve_bool_override(args.c64_mouse_1351, args.no_c64_mouse_1351),
+        c64_true_drive_1541: resolve_bool_override(
+            args.c64_true_drive_1541,
+            args.no_c64_true_drive_1541,
+        ),
+        amiga_chip_ram_kb: args.amiga_chip_ram_kb,
+        amiga_slow_ram_kb: args.amiga_slow_ram_kb,
+        amiga_fast_ram_mb: args.amiga_fast_ram_mb,
+        amiga_deinterlace: args.amiga_deinterlace.clone(),
+        amiga_audio_filter: args.amiga_audio_filter.clone(),
+        amiga_stereo_sep: args.amiga_stereo_sep,
+        amiga_floppy_turbo: resolve_bool_override(
+            args.amiga_floppy_turbo,
+            args.no_amiga_floppy_turbo,
+        ),
+        amiga_cd32_pad: resolve_bool_override(args.amiga_cd32_pad, args.no_amiga_cd32_pad),
+        amiga_save_path: if system == SystemId::Amiga {
+            args.save.clone()
+        } else {
+            None
+        },
         smoke_case: None,
         writable_file_backing: !matches!(
             system,
-            SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns
+            SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns | SystemId::C64 | SystemId::Amiga
         ),
     };
     let mut machine = factory.create(&config)?;
@@ -766,6 +793,30 @@ pub fn execute_bench(
                 .any(|&(slot, _)| slot == mcd_media_slots::DISC)
         {
             String::from("mcd-synthetic-smoke.cue")
+        } else if system == SystemId::C64
+            && config.media_path.is_none()
+            && !config.extra_media_slots.iter().any(|&(slot, _)| {
+                matches!(
+                    slot,
+                    c64_media_slots::CARTRIDGE
+                        | c64_media_slots::DISK8
+                        | c64_media_slots::TAPE
+                        | c64_media_slots::PRG
+                        | c64_media_slots::EASYFLASH
+                )
+            })
+        {
+            String::from("c64-synthetic-smoke.prg")
+        } else if system == SystemId::Amiga
+            && config.media_path.is_none()
+            && !config.extra_media_slots.iter().any(|&(slot, _)| {
+                matches!(
+                    slot,
+                    amiga_media_slots::DF0..=amiga_media_slots::DF3 | amiga_media_slots::HDF0
+                )
+            })
+        {
+            String::from("amiga-synthetic-smoke.adf")
         } else {
             config.media_display_label()
         }
@@ -775,6 +826,8 @@ pub fn execute_bench(
     flush_x68k_persistent_save(&mut *machine, &config)?;
     flush_dos_persistent_media(&mut *machine, &config)?;
     flush_fmtowns_persistent_media(&mut *machine, &config)?;
+    flush_c64_persistent_media(&mut *machine, &config)?;
+    flush_amiga_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
 
     if let Some(json_path) = &args.json_out {
@@ -892,7 +945,9 @@ mod tests {
         feature = "sys-vb",
         feature = "sys-dos",
         feature = "sys-fmtowns",
-        feature = "sys-mcd"
+        feature = "sys-mcd",
+        feature = "sys-c64",
+        feature = "sys-amiga"
     ))]
     use crate::factory::DefaultMachineFactory;
     use crate::mock::MockMachine;
@@ -1528,6 +1583,50 @@ mod tests {
         .unwrap();
         assert_eq!(report.system, "mcd");
         assert_eq!(report.media, "mcd-synthetic-smoke.cue");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn execute_bench_c64_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("c64")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "c64");
+        assert_eq!(report.media, "c64-synthetic-smoke.prg");
+        assert_eq!(report.frames, 15);
+        assert!(report.fps > 0.0);
+        assert!(report.realtime_multiplier > 0.0);
+        assert_ne!(report.final_frame_hash, "0000000000000000");
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn execute_bench_amiga_synthetic_smoke_fallback() {
+        let factory = DefaultMachineFactory;
+        let report = execute_bench(
+            &BenchArgs {
+                system: Some(String::from("amiga")),
+                frames: 15,
+                warmup: 2,
+                ..Default::default()
+            },
+            &factory,
+        )
+        .unwrap();
+        assert_eq!(report.system, "amiga");
+        assert_eq!(report.media, "amiga-synthetic-smoke.adf");
         assert_eq!(report.frames, 15);
         assert!(report.fps > 0.0);
         assert!(report.realtime_multiplier > 0.0);

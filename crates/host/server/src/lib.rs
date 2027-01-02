@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Local Native Server transport & session orchestration for wasmulator.
 //!
-//! Composes [`wasmulator_native_engine`] (26-system native execution + 0-copy OS file storage)
+//! Composes [`wasmulator_native_engine`] (28-system native execution + 0-copy OS file storage)
 //! and [`wasmulator_renderer_wgpu`] (standalone pure-`wgpu` 2D/3D renderer) with clean-room
 //! `LocalServerProtocol v1` wire framing, loopback WebSocket/HTTP serving (`--serve-web`),
 //! defense-in-depth pairing/Origin/Host/jail security, and adaptive Raw/LZ4 + WebCodecs encoding.
@@ -57,29 +57,34 @@ pub use video_encoder::{
     VideoModePreference, TIER_A_MAX_HEIGHT, TIER_A_MAX_WIDTH,
 };
 pub use wasmulator_native_engine::{
-    apply_cps_runtime_config, apply_dc_runtime_config, apply_dos_runtime_config,
-    apply_fmtowns_runtime_config, apply_mcd_runtime_config, apply_n64_runtime_config,
-    apply_neogeo_runtime_config, apply_ngp_runtime_config, apply_saturn_runtime_config,
-    apply_sega32x_runtime_config, apply_vb_runtime_config, apply_ws_runtime_config,
-    available_system_slugs, available_systems, build_synthetic_nes_rom, clear_dos_firmware,
+    amiga_cow_stats_json, amiga_media_slot_dirty, apply_amiga_runtime_config,
+    apply_c64_runtime_config, apply_cps_runtime_config, apply_dc_runtime_config,
+    apply_dos_runtime_config, apply_fmtowns_runtime_config, apply_mcd_runtime_config,
+    apply_n64_runtime_config, apply_neogeo_runtime_config, apply_ngp_runtime_config,
+    apply_saturn_runtime_config, apply_sega32x_runtime_config, apply_vb_runtime_config,
+    apply_ws_runtime_config, available_system_slugs, available_systems, build_synthetic_nes_rom,
+    c64_media_slot_dirty, clear_amiga_firmware, clear_c64_firmware, clear_dos_firmware,
     clear_fmtowns_firmware, clear_mcd_firmware, clear_neogeo_firmware, clear_ngp_firmware,
     clear_ws_firmware, create_native_machine, create_native_machine_with_jit,
-    infer_system_from_extension, inspect_cps_runtime_config, inspect_dc_runtime_config,
+    export_amiga_cow_overlay, export_amiga_media_bytes, export_c64_media_bytes,
+    import_amiga_cow_overlay, infer_system_from_extension, inspect_amiga_runtime_config,
+    inspect_c64_runtime_config, inspect_cps_runtime_config, inspect_dc_runtime_config,
     inspect_dos_runtime_config, inspect_fmtowns_runtime_config, inspect_mcd_runtime_config,
     inspect_n64_runtime_config, inspect_neogeo_runtime_config, inspect_ngp_runtime_config,
     inspect_saturn_runtime_config, inspect_sega32x_runtime_config, inspect_vb_runtime_config,
     inspect_ws_runtime_config, mount_gdi_disc, native_jit_supported, open_host_file_lru,
-    resolve_jit_backend, resolve_media_slot_for_path, CpsRuntimeConfigSnapshot,
-    CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot, DcRuntimeConfigUpdate,
-    DosRuntimeConfigSnapshot, DosRuntimeConfigUpdate, FmTownsRuntimeConfigSnapshot,
-    FmTownsRuntimeConfigUpdate, GrowableHostSaveStorage, HostFileBlockStorage, JitBackendKind,
-    LoadSystemParams, McdRuntimeConfigSnapshot, McdRuntimeConfigUpdate, N64RuntimeConfigSnapshot,
-    N64RuntimeConfigUpdate, NativeEngineError, NativeMachine, NeoGeoRuntimeConfigSnapshot,
-    NeoGeoRuntimeConfigUpdate, NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate,
-    SaturnRuntimeConfigSnapshot, SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot,
-    Sega32xRuntimeConfigUpdate, VbRuntimeConfigSnapshot, VbRuntimeConfigUpdate,
-    WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate, DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB,
-    MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
+    resolve_jit_backend, resolve_media_slot_for_path, AmigaRuntimeConfigSnapshot,
+    AmigaRuntimeConfigUpdate, C64RuntimeConfigSnapshot, C64RuntimeConfigUpdate,
+    CpsRuntimeConfigSnapshot, CpsRuntimeConfigUpdate, DcRuntimeConfigSnapshot,
+    DcRuntimeConfigUpdate, DosRuntimeConfigSnapshot, DosRuntimeConfigUpdate,
+    FmTownsRuntimeConfigSnapshot, FmTownsRuntimeConfigUpdate, GrowableHostSaveStorage,
+    HostFileBlockStorage, JitBackendKind, LoadSystemParams, McdRuntimeConfigSnapshot,
+    McdRuntimeConfigUpdate, N64RuntimeConfigSnapshot, N64RuntimeConfigUpdate, NativeEngineError,
+    NativeMachine, NeoGeoRuntimeConfigSnapshot, NeoGeoRuntimeConfigUpdate,
+    NgpRuntimeConfigSnapshot, NgpRuntimeConfigUpdate, SaturnRuntimeConfigSnapshot,
+    SaturnRuntimeConfigUpdate, Sega32xRuntimeConfigSnapshot, Sega32xRuntimeConfigUpdate,
+    VbRuntimeConfigSnapshot, VbRuntimeConfigUpdate, WsRuntimeConfigSnapshot, WsRuntimeConfigUpdate,
+    DEFAULT_HOST_LRU_BLOCKS, DEFAULT_REWIND_CAP_MB, MAX_REWIND_CAP_MB, MIN_REWIND_CAP_MB,
 };
 pub use wasmulator_renderer_wgpu::{
     build_custom_wgsl_source, parse_custom_shader_json, BuiltInPostShader, CustomShaderPreset,

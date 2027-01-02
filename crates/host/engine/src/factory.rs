@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared 26-system native machine factory, Stage 2B Cranelift native JIT wiring,
+//! Shared 28-system native machine factory, Stage 2B Cranelift native JIT wiring,
 //! `.cue`/`.gdi` multi-track mounting, and clean-room synthetic smoke ROM builders.
 
 use std::any::Any;
@@ -14,6 +14,14 @@ use wasmulator_core_api::{
 use wasmulator_32x::{
     parse_32x_region, region_slug as sega32x_region_slug, Sega32xConfig, Sega32xMachine,
     Sega32xPadMode, Sega32xRegion, Sega32xVideoOptions,
+};
+#[cfg(feature = "sys-amiga")]
+use wasmulator_amiga::{
+    AmigaAudioFilterMode, AmigaConfig, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
+};
+#[cfg(feature = "sys-c64")]
+use wasmulator_c64::{
+    sid_model_from_slug, sid_model_slug, C64Config, C64Machine, C64Region, SidModel,
 };
 #[cfg(feature = "sys-cps")]
 use wasmulator_cps::{CpsBoardProfile, CpsConfig, CpsMachine, CpsRegion, CpsRotation};
@@ -1864,8 +1872,9 @@ pub fn dos_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
     None
 }
 
-/// Returns whether floppy drive `drive` (`0` or `1`) is currently write-protected on a live
-/// [`DosMachine`] or [`FmTownsMachine`], or `None` for other systems / unmounted drives.
+/// Returns whether floppy drive `drive` is currently write-protected on a live
+/// [`DosMachine`], [`FmTownsMachine`], [`C64Machine`], or [`AmigaMachine`], or `None` for
+/// other systems / unmounted drives.
 #[must_use]
 pub fn fdd_is_write_protected(machine: &dyn NativeMachine, drive: usize) -> Option<bool> {
     #[cfg(feature = "sys-dos")]
@@ -1879,6 +1888,20 @@ pub fn fdd_is_write_protected(machine: &dyn NativeMachine, drive: usize) -> Opti
     if let Some(ft) = machine.as_any().downcast_ref::<FmTownsMachine>() {
         if drive < 2 && ft.bus().storage.fdc.is_disk_mounted(drive) {
             return Some(ft.bus().storage.fdc.is_write_protected(drive));
+        }
+        return None;
+    }
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any().downcast_ref::<C64Machine>() {
+        if drive == 0 && c64.bus().disk.is_mounted() {
+            return Some(c64.bus().disk.write_protected);
+        }
+        return None;
+    }
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any().downcast_ref::<AmigaMachine>() {
+        if drive < 4 && amiga.bus().floppy.drives[drive].is_mounted() {
+            return Some(amiga.bus().floppy.drives[drive].write_protected);
         }
         return None;
     }
@@ -2267,6 +2290,440 @@ pub fn clear_mcd_firmware(
     Ok(false)
 }
 
+/// Runtime configuration patch applied to a live `SystemId::C64` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct C64RuntimeConfigUpdate {
+    pub region: Option<String>,
+    pub sid_model: Option<String>,
+    pub digi_boost: Option<bool>,
+    pub show_borders: Option<bool>,
+    pub joy_swap: Option<bool>,
+    pub mouse_1351: Option<bool>,
+    pub true_drive_1541: Option<bool>,
+}
+
+impl C64RuntimeConfigUpdate {
+    /// Returns `true` when no Commodore 64 runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && self.sid_model.is_none()
+            && self.digi_boost.is_none()
+            && self.show_borders.is_none()
+            && self.joy_swap.is_none()
+            && self.mouse_1351.is_none()
+            && self.true_drive_1541.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::C64` runtime configuration returned by
+/// [`apply_c64_runtime_config`] and [`inspect_c64_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct C64RuntimeConfigSnapshot {
+    pub region: String,
+    pub sid_model: String,
+    pub digi_boost: bool,
+    pub show_borders: bool,
+    pub joy_swap: bool,
+    pub mouse_1351: bool,
+    pub true_drive_1541: bool,
+    pub dimensions_changed: bool,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-c64")]
+fn parse_c64_region_strict(raw: &str) -> Result<C64Region, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pal" | "6569" | "eu" | "50hz" => Ok(C64Region::Pal),
+        "ntsc" | "6567" | "6567r8" | "us" | "60hz" => Ok(C64Region::Ntsc),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown C64 region '{raw}' (expected 'pal' or 'ntsc')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-c64")]
+fn parse_c64_sid_model_strict(raw: &str) -> Result<SidModel, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "6581" | "mos6581" => Ok(SidModel::Mos6581),
+        "8580" | "mos8580" | "8580r5" => Ok(SidModel::Mos8580),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown C64 SID model '{raw}' (expected '6581' or '8580')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-c64")]
+fn snapshot_c64_machine(
+    c64: &C64Machine,
+    dimensions_changed: bool,
+    clear_rewind: bool,
+) -> C64RuntimeConfigSnapshot {
+    let cfg = c64.config();
+    C64RuntimeConfigSnapshot {
+        region: String::from(cfg.region.slug()),
+        sid_model: String::from(sid_model_slug(cfg.sid_model)),
+        digi_boost: cfg.digi_boost,
+        show_borders: cfg.show_borders,
+        joy_swap: cfg.joy_swap,
+        mouse_1351: cfg.mouse_1351,
+        true_drive_1541: cfg.true_drive_1541,
+        dimensions_changed,
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Commodore 64 runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_c64_runtime_config(machine: &dyn NativeMachine) -> Option<C64RuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any().downcast_ref::<C64Machine>() {
+        return Some(snapshot_c64_machine(c64, false, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies a [`C64RuntimeConfigUpdate`] to a live [`C64Machine`].
+pub fn apply_c64_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &C64RuntimeConfigUpdate,
+) -> Result<Option<C64RuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any_mut().downcast_mut::<C64Machine>() {
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_c64_region_strict(raw)?),
+        };
+        let parsed_sid = match update.sid_model.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_c64_sid_model_strict(raw)?),
+        };
+        let prev = c64.config();
+        let prev_dims = prev.region.display_dimensions(prev.show_borders);
+        let next = C64Config {
+            region: parsed_region.unwrap_or(prev.region),
+            sid_model: parsed_sid.unwrap_or(prev.sid_model),
+            digi_boost: update.digi_boost.unwrap_or(prev.digi_boost),
+            show_borders: update.show_borders.unwrap_or(prev.show_borders),
+            joy_swap: update.joy_swap.unwrap_or(prev.joy_swap),
+            mouse_1351: update.mouse_1351.unwrap_or(prev.mouse_1351),
+            true_drive_1541: update.true_drive_1541.unwrap_or(prev.true_drive_1541),
+        };
+        let next_dims = next.region.display_dimensions(next.show_borders);
+        let clear_rewind = c64.set_config(next);
+        return Ok(Some(snapshot_c64_machine(
+            c64,
+            prev_dims != next_dims,
+            clear_rewind,
+        )));
+    }
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO C64 firmware (`c64-{kernal,basic,chargen,1541}`) on a live [`C64Machine`].
+pub fn clear_c64_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any_mut().downcast_mut::<C64Machine>() {
+        c64.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Exports writable media bytes (`1=DISK8 .d64/.g64`, `4=EASYFLASH .crt`) from a live [`C64Machine`].
+pub fn export_c64_media_bytes(machine: &mut dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any_mut().downcast_mut::<C64Machine>() {
+        return Some(c64.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether C64 media slot `slot_id` (`1=DISK8`, `4=EASYFLASH`) has unsaved writes.
+#[must_use]
+pub fn c64_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-c64")]
+    if let Some(c64) = machine.as_any().downcast_ref::<C64Machine>() {
+        return c64.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Runtime configuration patch applied to a live `SystemId::Amiga` [`NativeMachine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmigaRuntimeConfigUpdate {
+    pub model: Option<String>,
+    pub region: Option<String>,
+    pub chip_ram_kb: Option<u16>,
+    pub slow_ram_kb: Option<u16>,
+    pub fast_ram_mb: Option<u8>,
+    pub deinterlace: Option<String>,
+    pub deinterlace_bob: Option<bool>,
+    pub audio_filter: Option<String>,
+    pub stereo_separation: Option<u8>,
+    pub floppy_turbo: Option<bool>,
+    pub cd32_pad: Option<bool>,
+}
+
+impl AmigaRuntimeConfigUpdate {
+    /// Returns `true` when no Commodore Amiga runtime fields are set in this update.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.region.is_none()
+            && self.chip_ram_kb.is_none()
+            && self.slow_ram_kb.is_none()
+            && self.fast_ram_mb.is_none()
+            && self.deinterlace.is_none()
+            && self.deinterlace_bob.is_none()
+            && self.audio_filter.is_none()
+            && self.stereo_separation.is_none()
+            && self.floppy_turbo.is_none()
+            && self.cd32_pad.is_none()
+    }
+}
+
+/// Snapshot of live `SystemId::Amiga` runtime configuration returned by
+/// [`apply_amiga_runtime_config`] and [`inspect_amiga_runtime_config`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmigaRuntimeConfigSnapshot {
+    pub model: String,
+    pub region: String,
+    pub chip_ram_kb: u16,
+    pub slow_ram_kb: u16,
+    pub fast_ram_mb: u8,
+    pub deinterlace: String,
+    pub deinterlace_bob: bool,
+    pub audio_filter: String,
+    pub stereo_separation: u8,
+    pub floppy_turbo: bool,
+    pub cd32_pad: bool,
+    pub recommended_rewind_stride: u8,
+    pub clear_rewind: bool,
+}
+
+#[cfg(feature = "sys-amiga")]
+fn parse_amiga_region_strict(raw: &str) -> Result<AmigaRegion, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pal" | "eu" | "50hz" => Ok(AmigaRegion::Pal),
+        "ntsc" | "us" | "60hz" => Ok(AmigaRegion::Ntsc),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Amiga region '{raw}' (expected 'pal' or 'ntsc')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-amiga")]
+fn parse_amiga_deinterlace_strict(raw: &str) -> Result<AmigaDeinterlaceMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "weave" | "0" => Ok(AmigaDeinterlaceMode::Weave),
+        "bob" | "1" => Ok(AmigaDeinterlaceMode::Bob),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Amiga deinterlace mode '{raw}' (expected 'weave' or 'bob')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-amiga")]
+fn parse_amiga_audio_filter_strict(raw: &str) -> Result<AmigaAudioFilterMode, NativeEngineError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AmigaAudioFilterMode::Auto),
+        "on" | "1" | "true" => Ok(AmigaAudioFilterMode::On),
+        "off" | "0" | "false" => Ok(AmigaAudioFilterMode::Off),
+        _ => Err(NativeEngineError::Config(format!(
+            "unknown Amiga audio filter '{raw}' (expected 'auto', 'on', or 'off')"
+        ))),
+    }
+}
+
+#[cfg(feature = "sys-amiga")]
+fn snapshot_amiga_machine(amiga: &AmigaMachine, clear_rewind: bool) -> AmigaRuntimeConfigSnapshot {
+    let cfg = amiga.config();
+    AmigaRuntimeConfigSnapshot {
+        model: String::from(cfg.model.slug()),
+        region: String::from(cfg.region.slug()),
+        chip_ram_kb: cfg.chip_ram_kb,
+        slow_ram_kb: cfg.slow_ram_kb,
+        fast_ram_mb: cfg.fast_ram_mb,
+        deinterlace: String::from(cfg.deinterlace.slug()),
+        deinterlace_bob: cfg.deinterlace.is_bob(),
+        audio_filter: String::from(cfg.audio_filter.slug()),
+        stereo_separation: cfg.stereo_separation,
+        floppy_turbo: cfg.floppy_turbo,
+        cd32_pad: cfg.cd32_pad,
+        recommended_rewind_stride: cfg.recommended_rewind_stride(),
+        clear_rewind,
+    }
+}
+
+/// Inspects the active Commodore Amiga runtime configuration of a concrete [`NativeMachine`].
+#[must_use]
+pub fn inspect_amiga_runtime_config(
+    machine: &dyn NativeMachine,
+) -> Option<AmigaRuntimeConfigSnapshot> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any().downcast_ref::<AmigaMachine>() {
+        return Some(snapshot_amiga_machine(amiga, false));
+    }
+    let _ = machine;
+    None
+}
+
+/// Atomically validates and applies an [`AmigaRuntimeConfigUpdate`] to a live [`AmigaMachine`].
+pub fn apply_amiga_runtime_config(
+    machine: &mut dyn NativeMachine,
+    update: &AmigaRuntimeConfigUpdate,
+) -> Result<Option<AmigaRuntimeConfigSnapshot>, NativeEngineError> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>() {
+        let parsed_model = match update.model.as_deref() {
+            None => None,
+            Some(raw) => Some(AmigaModel::from_slug(raw).ok_or_else(|| {
+                NativeEngineError::Config(format!(
+                    "unknown Amiga model '{raw}' (expected 'a500' or 'a1200')"
+                ))
+            })?),
+        };
+        let parsed_region = match update.region.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_amiga_region_strict(raw)?),
+        };
+        let parsed_deinterlace = match update.deinterlace.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_amiga_deinterlace_strict(raw)?),
+        };
+        let parsed_filter = match update.audio_filter.as_deref() {
+            None => None,
+            Some(raw) => Some(parse_amiga_audio_filter_strict(raw)?),
+        };
+
+        let prev = amiga.config();
+        let next_model = parsed_model.unwrap_or(prev.model);
+        let model_changed = next_model != prev.model;
+        let next_chip_ram_kb = update.chip_ram_kb.unwrap_or(if model_changed {
+            next_model.default_chip_ram_kb()
+        } else {
+            prev.chip_ram_kb
+        });
+        let next_slow_ram_kb = update.slow_ram_kb.unwrap_or(if model_changed {
+            next_model.default_slow_ram_kb()
+        } else {
+            prev.slow_ram_kb
+        });
+        let next_fast_ram_mb = update.fast_ram_mb.unwrap_or(if model_changed {
+            next_model.default_fast_ram_mb()
+        } else {
+            prev.fast_ram_mb
+        });
+        let next_deinterlace = parsed_deinterlace
+            .or_else(|| update.deinterlace_bob.map(AmigaDeinterlaceMode::from_bob))
+            .unwrap_or(prev.deinterlace);
+
+        let next = AmigaConfig {
+            model: next_model,
+            region: parsed_region.unwrap_or(prev.region),
+            chip_ram_kb: next_chip_ram_kb,
+            slow_ram_kb: next_slow_ram_kb,
+            fast_ram_mb: next_fast_ram_mb,
+            deinterlace: next_deinterlace,
+            audio_filter: parsed_filter.unwrap_or(prev.audio_filter),
+            stereo_separation: update
+                .stereo_separation
+                .unwrap_or(prev.stereo_separation)
+                .min(100),
+            floppy_turbo: update.floppy_turbo.unwrap_or(prev.floppy_turbo),
+            cd32_pad: update.cd32_pad.unwrap_or(prev.cd32_pad),
+        }
+        .normalized();
+        let clear_rewind = amiga.set_config(next);
+        return Ok(Some(snapshot_amiga_machine(amiga, clear_rewind)));
+    }
+    let _ = (machine, update);
+    Ok(None)
+}
+
+/// Clears optional local BYO Amiga Kickstart ROM (`amiga-kickstart`) on a live [`AmigaMachine`].
+pub fn clear_amiga_firmware(
+    machine: &mut dyn NativeMachine,
+    slot_id: &str,
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>() {
+        amiga.clear_firmware(slot_id)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id);
+    Ok(false)
+}
+
+/// Imports sparse `WCOV` Copy-on-Write HDD overlay bytes into a live [`AmigaMachine`] (`HDF0`).
+pub fn import_amiga_cow_overlay(
+    machine: &mut dyn NativeMachine,
+    slot_id: u8,
+    bytes: &[u8],
+) -> Result<bool, NativeEngineError> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>() {
+        amiga.import_cow_overlay(slot_id, bytes)?;
+        return Ok(true);
+    }
+    let _ = (machine, slot_id, bytes);
+    Ok(false)
+}
+
+/// Exports sparse `WCOV` Copy-on-Write HDD overlay bytes from a live [`AmigaMachine`] (`HDF0`).
+#[must_use]
+pub fn export_amiga_cow_overlay(machine: &dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any().downcast_ref::<AmigaMachine>() {
+        return Some(amiga.export_cow_overlay(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Exports writable media bytes (`DF0..DF3` `.adf` or `HDF0` `WCOV`) from a live [`AmigaMachine`].
+pub fn export_amiga_media_bytes(machine: &mut dyn NativeMachine, slot_id: u8) -> Option<Vec<u8>> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any_mut().downcast_mut::<AmigaMachine>() {
+        return Some(amiga.export_media_bytes(slot_id));
+    }
+    let _ = (machine, slot_id);
+    None
+}
+
+/// Returns whether Amiga media slot `slot_id` (`0..=3 = DF0..DF3`, `4 = HDF0`) has unsaved writes.
+#[must_use]
+pub fn amiga_media_slot_dirty(machine: &dyn NativeMachine, slot_id: u8) -> bool {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any().downcast_ref::<AmigaMachine>() {
+        return amiga.media_slot_dirty(slot_id);
+    }
+    let _ = (machine, slot_id);
+    false
+}
+
+/// Returns locked JSON CoW telemetry (`#87`) from a live [`AmigaMachine`].
+#[must_use]
+pub fn amiga_cow_stats_json(machine: &dyn NativeMachine) -> Option<String> {
+    #[cfg(feature = "sys-amiga")]
+    if let Some(amiga) = machine.as_any().downcast_ref::<AmigaMachine>() {
+        return Some(amiga.cow_stats_json());
+    }
+    let _ = machine;
+    None
+}
+
 /// Stages a companion `.cue` track file (`name`, `bytes`) on a live DOS, FM Towns, or Mega-CD machine.
 pub fn stage_cue_track(machine: &mut dyn NativeMachine, name: &str, bytes: Vec<u8>) -> bool {
     #[cfg(feature = "sys-dos")]
@@ -2431,7 +2888,7 @@ pub fn inspect_native_jit_stats(machine: &dyn NativeMachine) -> Option<NativeJit
 #[must_use]
 #[allow(clippy::vec_init_then_push)]
 pub fn available_systems() -> Vec<SystemId> {
-    let mut out = Vec::with_capacity(26);
+    let mut out = Vec::with_capacity(28);
     #[cfg(feature = "sys-nes")]
     out.push(SystemId::Nes);
     #[cfg(feature = "sys-msx")]
@@ -2484,6 +2941,10 @@ pub fn available_systems() -> Vec<SystemId> {
     out.push(SystemId::FmTowns);
     #[cfg(feature = "sys-mcd")]
     out.push(SystemId::Mcd);
+    #[cfg(feature = "sys-c64")]
+    out.push(SystemId::C64);
+    #[cfg(feature = "sys-amiga")]
+    out.push(SystemId::Amiga);
     out
 }
 
@@ -2525,6 +2986,10 @@ pub struct LoadSystemParams {
         alias = "cps_region",
         alias = "mcdRegion",
         alias = "mcd_region",
+        alias = "c64Region",
+        alias = "c64_region",
+        alias = "amigaRegion",
+        alias = "amiga_region",
         default
     )]
     pub region: Option<String>,
@@ -2803,6 +3268,48 @@ pub struct LoadSystemParams {
         default
     )]
     pub mcd_bram_cart_enabled: Option<bool>,
+    #[serde(rename = "c64SidModel", alias = "c64_sid_model", default)]
+    pub c64_sid_model: Option<String>,
+    #[serde(rename = "c64DigiBoost", alias = "c64_digi_boost", default)]
+    pub c64_digi_boost: Option<bool>,
+    #[serde(rename = "c64ShowBorders", alias = "c64_show_borders", default)]
+    pub c64_show_borders: Option<bool>,
+    #[serde(rename = "c64JoySwap", alias = "c64_joy_swap", default)]
+    pub c64_joy_swap: Option<bool>,
+    #[serde(rename = "c64Mouse1351", alias = "c64_mouse_1351", default)]
+    pub c64_mouse_1351: Option<bool>,
+    #[serde(rename = "c64TrueDrive1541", alias = "c64_true_drive_1541", default)]
+    pub c64_true_drive_1541: Option<bool>,
+    #[serde(rename = "amigaModel", alias = "amiga_model", default)]
+    pub amiga_model: Option<String>,
+    #[serde(rename = "amigaChipRamKb", alias = "amiga_chip_ram_kb", default)]
+    pub amiga_chip_ram_kb: Option<u16>,
+    #[serde(rename = "amigaSlowRamKb", alias = "amiga_slow_ram_kb", default)]
+    pub amiga_slow_ram_kb: Option<u16>,
+    #[serde(rename = "amigaFastRamMb", alias = "amiga_fast_ram_mb", default)]
+    pub amiga_fast_ram_mb: Option<u8>,
+    #[serde(rename = "amigaDeinterlace", alias = "amiga_deinterlace", default)]
+    pub amiga_deinterlace: Option<String>,
+    #[serde(
+        rename = "amigaDeinterlaceBob",
+        alias = "amiga_deinterlace_bob",
+        default
+    )]
+    pub amiga_deinterlace_bob: Option<bool>,
+    #[serde(rename = "amigaAudioFilter", alias = "amiga_audio_filter", default)]
+    pub amiga_audio_filter: Option<String>,
+    #[serde(
+        rename = "amigaStereoSep",
+        alias = "amiga_stereo_sep",
+        alias = "amigaStereoSeparation",
+        alias = "amiga_stereo_separation",
+        default
+    )]
+    pub amiga_stereo_sep: Option<u8>,
+    #[serde(rename = "amigaFloppyTurbo", alias = "amiga_floppy_turbo", default)]
+    pub amiga_floppy_turbo: Option<bool>,
+    #[serde(rename = "amigaCd32Pad", alias = "amiga_cd32_pad", default)]
+    pub amiga_cd32_pad: Option<bool>,
 }
 
 /// Instantiates any enabled native system engine behind `Box<dyn NativeMachine>`.
@@ -3564,6 +4071,86 @@ pub fn create_native_machine_with_jit(
                 "sys-mcd feature disabled",
             )))
         }
+        SystemId::C64 => {
+            #[cfg(feature = "sys-c64")]
+            {
+                let cfg = C64Config {
+                    region: params
+                        .region
+                        .as_deref()
+                        .map(C64Region::from_slug)
+                        .unwrap_or(C64Region::Pal),
+                    sid_model: params
+                        .c64_sid_model
+                        .as_deref()
+                        .map(sid_model_from_slug)
+                        .unwrap_or(SidModel::Mos6581),
+                    digi_boost: params.c64_digi_boost.unwrap_or(false),
+                    show_borders: params.c64_show_borders.unwrap_or(true),
+                    joy_swap: params.c64_joy_swap.unwrap_or(false),
+                    mouse_1351: params.c64_mouse_1351.unwrap_or(false),
+                    true_drive_1541: params.c64_true_drive_1541.unwrap_or(false),
+                };
+                Ok(Box::new(C64Machine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-c64"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-c64 feature disabled",
+            )))
+        }
+        SystemId::Amiga => {
+            #[cfg(feature = "sys-amiga")]
+            {
+                let model = params
+                    .amiga_model
+                    .as_deref()
+                    .or(params.profile.as_deref())
+                    .and_then(AmigaModel::from_slug)
+                    .unwrap_or(AmigaModel::Amiga500);
+                let deinterlace = params
+                    .amiga_deinterlace
+                    .as_deref()
+                    .map(AmigaDeinterlaceMode::from_slug)
+                    .or_else(|| {
+                        params
+                            .amiga_deinterlace_bob
+                            .map(AmigaDeinterlaceMode::from_bob)
+                    })
+                    .unwrap_or(AmigaDeinterlaceMode::Weave);
+                let cfg = AmigaConfig {
+                    model,
+                    region: params
+                        .region
+                        .as_deref()
+                        .map(AmigaRegion::from_slug)
+                        .unwrap_or(AmigaRegion::Pal),
+                    chip_ram_kb: params
+                        .amiga_chip_ram_kb
+                        .unwrap_or_else(|| model.default_chip_ram_kb()),
+                    slow_ram_kb: params
+                        .amiga_slow_ram_kb
+                        .unwrap_or_else(|| model.default_slow_ram_kb()),
+                    fast_ram_mb: params
+                        .amiga_fast_ram_mb
+                        .unwrap_or_else(|| model.default_fast_ram_mb()),
+                    deinterlace,
+                    audio_filter: params
+                        .amiga_audio_filter
+                        .as_deref()
+                        .map(AmigaAudioFilterMode::from_slug)
+                        .unwrap_or(AmigaAudioFilterMode::Auto),
+                    stereo_separation: params.amiga_stereo_sep.unwrap_or(70).min(100),
+                    floppy_turbo: params.amiga_floppy_turbo.unwrap_or(false),
+                    cd32_pad: params.amiga_cd32_pad.unwrap_or(false),
+                }
+                .normalized();
+                Ok(Box::new(AmigaMachine::with_config(cfg)))
+            }
+            #[cfg(not(feature = "sys-amiga"))]
+            Err(NativeEngineError::UnsupportedSystem(String::from(
+                "sys-amiga feature disabled",
+            )))
+        }
     }
 }
 
@@ -3982,8 +4569,8 @@ pub fn mount_synthetic_smoke(
             machine.mount_media(0, Box::new(MemoryBlockStorage::new_read_only(rom)))?;
         }
         // `DcMachine`, `SaturnMachine`, `Sega32xMachine`, `NeoGeoMachine`, `CpsMachine`, `WsMachine`,
-        // `NgpMachine`, `VbMachine`, `DosMachine`, `FmTownsMachine`, and `McdMachine` preload their
-        // clean-room built-in smoke workloads.
+        // `NgpMachine`, `VbMachine`, `DosMachine`, `FmTownsMachine`, `McdMachine`, `C64Machine`,
+        // and `AmigaMachine` preload their clean-room built-in smoke/HLE workloads.
         SystemId::Dc
         | SystemId::Saturn
         | SystemId::Sega32x
@@ -3994,7 +4581,9 @@ pub fn mount_synthetic_smoke(
         | SystemId::Vb
         | SystemId::Dos
         | SystemId::FmTowns
-        | SystemId::Mcd => {}
+        | SystemId::Mcd
+        | SystemId::C64
+        | SystemId::Amiga => {}
         _ => {}
     }
     Ok(())
@@ -4108,12 +4697,12 @@ mod tests {
     use wasmulator_core_api::{FrameContext, InputFrame, VecAudioSink};
 
     #[test]
-    fn native_factory_instantiates_all_26_systems() {
+    fn native_factory_instantiates_all_28_systems() {
         let systems = available_systems();
         assert_eq!(
             systems.len(),
-            26,
-            "all-systems default feature must compile all 26 systems"
+            28,
+            "all-systems default feature must compile all 28 systems"
         );
         for sys in systems {
             let params = LoadSystemParams {
@@ -5716,5 +6305,263 @@ mod tests {
             .mount_firmware(firmware_ids::BIOS_EU, fake_bios)
             .unwrap();
         assert!(clear_mcd_firmware(machine.as_mut(), firmware_ids::BIOS_EU).unwrap());
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn c64_factory_runs_smoke_config_writable_media_firmware_and_inspector() {
+        use wasmulator_c64::{
+            build_clean_room_chargen, build_hle_basic_rom, build_hle_kernal_rom,
+            build_synthetic_d64, build_synthetic_easyflash_crt, firmware_ids, media_slots,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("c64"),
+            region: Some(String::from("pal")),
+            c64_sid_model: Some(String::from("6581")),
+            c64_digi_boost: Some(false),
+            c64_show_borders: Some(true),
+            c64_joy_swap: Some(false),
+            c64_mouse_1351: Some(false),
+            c64_true_drive_1541: Some(false),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::C64, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::C64);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::C64).unwrap();
+
+        let snap0 = inspect_c64_runtime_config(machine.as_ref()).expect("C64 config");
+        assert_eq!(snap0.region, "pal");
+        assert_eq!(snap0.sid_model, "6581");
+        assert!(!snap0.digi_boost);
+        assert!(snap0.show_borders);
+        assert!(!snap0.joy_swap);
+        assert!(!snap0.mouse_1351);
+        assert!(!snap0.true_drive_1541);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        let meta = fb.meta(0).expect("C64 display 0");
+        assert!(meta.presented);
+        assert_eq!((meta.width, meta.height), (384, 272));
+
+        // DebugInspector (MOS 6510)
+        let insp = machine_inspector(machine.as_mut()).expect("C64 DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "PC"));
+
+        // Runtime config update -> NTSC + 8580 + digi_boost + cropped 320x200 + 1541 true drive
+        let snap1 = apply_c64_runtime_config(
+            machine.as_mut(),
+            &C64RuntimeConfigUpdate {
+                region: Some(String::from("ntsc")),
+                sid_model: Some(String::from("8580")),
+                digi_boost: Some(true),
+                show_borders: Some(false),
+                joy_swap: Some(true),
+                mouse_1351: Some(true),
+                true_drive_1541: Some(true),
+            },
+        )
+        .unwrap()
+        .expect("C64 updated");
+        assert_eq!(snap1.region, "ntsc");
+        assert_eq!(snap1.sid_model, "8580");
+        assert!(snap1.digi_boost);
+        assert!(!snap1.show_borders);
+        assert!(snap1.joy_swap);
+        assert!(snap1.mouse_1351);
+        assert!(snap1.true_drive_1541);
+        assert!(snap1.dimensions_changed);
+        assert!(snap1.clear_rewind);
+
+        let insp2 = machine_inspector(machine.as_mut()).expect("C64 DebugInspector w/ 1541");
+        assert_eq!(insp2.cpu_count(), 2);
+
+        // Strict invalid value rejection
+        assert!(apply_c64_runtime_config(
+            machine.as_mut(),
+            &C64RuntimeConfigUpdate {
+                sid_model: Some(String::from("9999")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Writable .d64 & EasyFlash .crt mounts + export
+        let d64 = build_synthetic_d64();
+        machine
+            .mount_media(
+                media_slots::DISK8,
+                Box::new(MemoryBlockStorage::new_writable(d64)),
+            )
+            .unwrap();
+        assert_eq!(fdd_is_write_protected(machine.as_ref(), 0), Some(false));
+        assert!(
+            !export_c64_media_bytes(machine.as_mut(), media_slots::DISK8)
+                .unwrap()
+                .is_empty()
+        );
+
+        let ef = build_synthetic_easyflash_crt();
+        machine
+            .mount_media(
+                media_slots::EASYFLASH,
+                Box::new(MemoryBlockStorage::new_writable(ef)),
+            )
+            .unwrap();
+        assert!(
+            !export_c64_media_bytes(machine.as_mut(), media_slots::EASYFLASH)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Mount & clear optional BYO ROMs
+        machine
+            .mount_firmware(firmware_ids::KERNAL, build_hle_kernal_rom().to_vec())
+            .unwrap();
+        machine
+            .mount_firmware(firmware_ids::BASIC, build_hle_basic_rom().to_vec())
+            .unwrap();
+        machine
+            .mount_firmware(firmware_ids::CHARGEN, build_clean_room_chargen().to_vec())
+            .unwrap();
+        assert!(clear_c64_firmware(machine.as_mut(), firmware_ids::KERNAL).unwrap());
+        assert!(clear_c64_firmware(machine.as_mut(), firmware_ids::BASIC).unwrap());
+        assert!(clear_c64_firmware(machine.as_mut(), firmware_ids::CHARGEN).unwrap());
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn amiga_factory_runs_smoke_config_cow_writable_adf_firmware_and_inspector() {
+        use wasmulator_amiga::{
+            build_smoke_adf, build_smoke_hdf, firmware_ids, media_slots, AmigaSmokeScenario,
+            AMIGA_KICKSTART_512K,
+        };
+
+        let params = LoadSystemParams {
+            system: String::from("amiga"),
+            amiga_model: Some(String::from("a500")),
+            region: Some(String::from("pal")),
+            amiga_chip_ram_kb: Some(512),
+            amiga_slow_ram_kb: Some(512),
+            amiga_fast_ram_mb: Some(0),
+            amiga_deinterlace: Some(String::from("weave")),
+            amiga_audio_filter: Some(String::from("auto")),
+            amiga_stereo_sep: Some(70),
+            amiga_floppy_turbo: Some(false),
+            amiga_cd32_pad: Some(false),
+            ..Default::default()
+        };
+        let mut machine = create_native_machine(SystemId::Amiga, &params).unwrap();
+        assert_eq!(machine.descriptor().id, SystemId::Amiga);
+        mount_synthetic_smoke(machine.as_mut(), SystemId::Amiga).unwrap();
+
+        let snap0 = inspect_amiga_runtime_config(machine.as_ref()).expect("Amiga config");
+        assert_eq!(snap0.model, "a500");
+        assert_eq!(snap0.region, "pal");
+        assert_eq!(snap0.chip_ram_kb, 512);
+        assert_eq!(snap0.slow_ram_kb, 512);
+        assert_eq!(snap0.fast_ram_mb, 0);
+        assert_eq!(snap0.deinterlace, "weave");
+        assert_eq!(snap0.audio_filter, "auto");
+        assert_eq!(snap0.stereo_separation, 70);
+
+        let mut fb = allocate_framebuffer_for_descriptor(machine.descriptor());
+        let mut audio = VecAudioSink::with_capacity_frames(4096);
+        let input = InputFrame::neutral();
+        for _ in 0..4 {
+            fb.begin_frame();
+            let mut ctx = FrameContext::new(&input, &mut fb, &mut audio);
+            assert!(machine.run_frame(&mut ctx).unwrap().cycles_executed > 0);
+        }
+        assert!(fb.meta(0).expect("Amiga display 0").presented);
+
+        let insp = machine_inspector(machine.as_mut()).expect("Amiga DebugInspector");
+        assert_eq!(insp.cpu_count(), 1);
+        assert!(insp.read_registers(0).iter().any(|r| r.name == "D0"));
+
+        // Switch model a500 -> a1200 (defaults RAM to 2048K Chip / 0K Slow / 4M Fast) + NTSC + Bob
+        let snap1 = apply_amiga_runtime_config(
+            machine.as_mut(),
+            &AmigaRuntimeConfigUpdate {
+                model: Some(String::from("a1200")),
+                region: Some(String::from("ntsc")),
+                deinterlace: Some(String::from("bob")),
+                audio_filter: Some(String::from("off")),
+                stereo_separation: Some(100),
+                floppy_turbo: Some(true),
+                cd32_pad: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("Amiga updated");
+        assert_eq!(snap1.model, "a1200");
+        assert_eq!(snap1.region, "ntsc");
+        assert_eq!(snap1.chip_ram_kb, 2048);
+        assert_eq!(snap1.slow_ram_kb, 0);
+        assert_eq!(snap1.fast_ram_mb, 4);
+        assert_eq!(snap1.deinterlace, "bob");
+        assert!(snap1.deinterlace_bob);
+        assert_eq!(snap1.audio_filter, "off");
+        assert_eq!(snap1.stereo_separation, 100);
+        assert!(snap1.floppy_turbo);
+        assert!(snap1.cd32_pad);
+        assert!(snap1.clear_rewind);
+
+        // Strict invalid model rejection
+        assert!(apply_amiga_runtime_config(
+            machine.as_mut(),
+            &AmigaRuntimeConfigUpdate {
+                model: Some(String::from("a4000")),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Writable DF0 .adf + CoW HDF0 .hdf persistence & telemetry
+        let df0 = build_smoke_adf(AmigaSmokeScenario::A1200PalAgaHam868020);
+        machine
+            .mount_media(
+                media_slots::DF0,
+                Box::new(MemoryBlockStorage::new_writable(df0)),
+            )
+            .unwrap();
+        assert_eq!(fdd_is_write_protected(machine.as_ref(), 0), Some(false));
+        assert!(
+            !export_amiga_media_bytes(machine.as_mut(), media_slots::DF0)
+                .unwrap()
+                .is_empty()
+        );
+
+        let hdf = build_smoke_hdf(128);
+        machine
+            .mount_media(
+                media_slots::HDF0,
+                Box::new(MemoryBlockStorage::new_read_only(hdf)),
+            )
+            .unwrap();
+        let cow_json = amiga_cow_stats_json(machine.as_ref()).expect("Amiga CoW stats");
+        assert!(cow_json.contains("\"mounted\":true"));
+        assert!(import_amiga_cow_overlay(machine.as_mut(), media_slots::HDF0, &[]).unwrap());
+        let _ = export_amiga_cow_overlay(machine.as_ref(), media_slots::HDF0).unwrap();
+
+        // Mount & clear optional BYO Kickstart ROM
+        let mut fake_ks = vec![0u8; AMIGA_KICKSTART_512K];
+        fake_ks[0..4].copy_from_slice(&0x0000_8000u32.to_be_bytes());
+        fake_ks[4..8].copy_from_slice(&0x00F8_0010u32.to_be_bytes());
+        fake_ks[0x10..0x12].copy_from_slice(&0x4E71u16.to_be_bytes());
+        fake_ks[0x12..0x14].copy_from_slice(&0x60FEu16.to_be_bytes());
+        machine
+            .mount_firmware(firmware_ids::KICKSTART, fake_ks)
+            .unwrap();
+        assert!(clear_amiga_firmware(machine.as_mut(), firmware_ids::KICKSTART).unwrap());
     }
 }

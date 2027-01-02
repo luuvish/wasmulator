@@ -10,6 +10,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 #[cfg(feature = "sys-32x")]
 use wasmulator_32x::{Sega32xEffectiveRegion, Sega32xMachine};
+#[cfg(feature = "sys-amiga")]
+use wasmulator_amiga::{
+    AmigaAudioFilterMode, AmigaDeinterlaceMode, AmigaMachine, AmigaModel, AmigaRegion,
+};
+#[cfg(feature = "sys-c64")]
+use wasmulator_c64::{
+    sid_model_slug, C64Machine, C64Region, C64_RESTORE_MATRIX_COL, C64_RESTORE_MATRIX_ROW,
+    C64_SYSTEM_FLAG_RESTORE_NMI,
+};
 use wasmulator_core_api::{
     button_bits, mic_flags, pointer_flags, Breakpoint, BreakpointKind, DisasmLine, FrameContext,
     GpuCommandBuffer, InputDeviceKind, InputFrame, KeyboardLayout, MemoryRegionDesc,
@@ -80,9 +89,9 @@ use crate::factory::downcast_fmtowns;
 #[cfg(feature = "sys-fmtowns")]
 use crate::factory::downcast_fmtowns_mut;
 use crate::factory::{
-    add_cli_cheat, dos_media_slots, fmtowns_media_slots, msx_media_slots, open_media_storage,
-    open_media_storage_for_slot, open_pc88_disk_storage, open_x68k_disk_storage, pc88_media_slots,
-    pc98_media_slots, x68k_media_slots, CliMachine,
+    add_cli_cheat, amiga_media_slots, c64_media_slots, dos_media_slots, fmtowns_media_slots,
+    msx_media_slots, open_media_storage, open_media_storage_for_slot, open_pc88_disk_storage,
+    open_x68k_disk_storage, pc88_media_slots, pc98_media_slots, x68k_media_slots, CliMachine,
 };
 use crate::media_io::{framebuffer_to_rgba, surface_to_rgba, RgbaImage};
 use crate::run::{allocate_framebuffer, save_movie_file};
@@ -198,6 +207,7 @@ pub struct InspectorCache {
     pub ngp_z80_registers: Vec<RegisterEntry>,
     pub mcd_sub68k_registers: Vec<RegisterEntry>,
     pub mcd_z80_registers: Vec<RegisterEntry>,
+    pub c64_1541_registers: Vec<RegisterEntry>,
     pub coproc_name: Option<String>,
     pub coproc_registers: Vec<RegisterEntry>,
     pub pc: u32,
@@ -271,6 +281,14 @@ pub struct InspectorCache {
     pub mcd_asic_summary: Option<String>,
     pub mcd_audio_summary: Option<String>,
     pub mcd_storage_summary: Option<String>,
+    pub c64_cpu_summary: Option<String>,
+    pub c64_vic_summary: Option<String>,
+    pub c64_sid_summary: Option<String>,
+    pub c64_storage_summary: Option<String>,
+    pub amiga_cpu_summary: Option<String>,
+    pub amiga_chipset_summary: Option<String>,
+    pub amiga_paula_summary: Option<String>,
+    pub amiga_storage_summary: Option<String>,
 }
 
 /// Complete state of an interactive `wasmulator tui` session.
@@ -562,6 +580,29 @@ pub struct TuiApp {
     pub mcd_bram_cart: bool,
     pub mcd_byo_bios: bool,
 
+    /// Commodore 64 live hardware configuration badges & toggles (`F3`/`F6`/`F8`/`F12`/`J`/`M`).
+    pub c64_region_label: String,
+    pub c64_sid_label: String,
+    pub c64_digi_boost: bool,
+    pub c64_show_borders: bool,
+    pub c64_joy_swap: bool,
+    pub c64_mouse_1351: bool,
+    pub c64_true_drive_1541: bool,
+    pub c64_byo_rom: bool,
+    c64_restore_hold_frames: u8,
+
+    /// Commodore Amiga 500/1200 live hardware configuration badges & toggles (`F6`/`F8`/`F12`/`T`/`M`).
+    pub amiga_model_label: String,
+    pub amiga_is_a1200: bool,
+    pub amiga_region_label: String,
+    pub amiga_ram_label: String,
+    pub amiga_deinterlace_bob: bool,
+    pub amiga_audio_filter_label: String,
+    pub amiga_stereo_sep: u8,
+    pub amiga_floppy_turbo: bool,
+    pub amiga_cd32_pad: bool,
+    pub amiga_byo_kickstart: bool,
+
     pub inspector_cache: InspectorCache,
     pub status_message: String,
 }
@@ -611,9 +652,24 @@ impl TuiApp {
             .map(|s| s.bus().backup_cart.active_cart.recommended_rewind_stride());
         #[cfg(not(feature = "sys-saturn"))]
         let saturn_stride: Option<u8> = None;
+        #[cfg(feature = "sys-amiga")]
+        let amiga_stride = machine.as_any().downcast_ref::<AmigaMachine>().map(|a| {
+            let c = a.config();
+            let total_kb = usize::from(c.chip_ram_kb)
+                + usize::from(c.slow_ram_kb)
+                + usize::from(c.fast_ram_mb) * 1024;
+            if c.model == AmigaModel::Amiga1200 || total_kb > 2048 {
+                4u8
+            } else {
+                1u8
+            }
+        });
+        #[cfg(not(feature = "sys-amiga"))]
+        let amiga_stride: Option<u8> = None;
         let stride = pce_stride
             .or(x68k_stride)
             .or(saturn_stride)
+            .or(amiga_stride)
             .unwrap_or(desc.default_rewind_stride)
             .max(1);
         let mut rewind = RewindBuffer::new(RewindConfig {
@@ -1293,6 +1349,153 @@ impl TuiApp {
             mcd_bram_cart,
             mcd_byo_bios,
         ) = (String::from("US"), true, false, false, true, false);
+
+        #[cfg(feature = "sys-c64")]
+        let (
+            c64_region_label,
+            c64_sid_label,
+            c64_digi_boost,
+            c64_show_borders,
+            c64_joy_swap,
+            c64_mouse_1351,
+            c64_true_drive_1541,
+            c64_byo_rom,
+        ) = machine
+            .as_any()
+            .downcast_ref::<C64Machine>()
+            .map(|c64| {
+                let c = c64.config();
+                let reg = match c.region {
+                    C64Region::Pal => "PAL",
+                    C64Region::Ntsc => "NTSC",
+                };
+                let byo = c64.bus().has_byo_kernal
+                    || c64.bus().has_byo_basic
+                    || c64.bus().has_byo_chargen;
+                (
+                    reg.to_string(),
+                    sid_model_slug(c.sid_model).to_string(),
+                    c.digi_boost,
+                    c.show_borders,
+                    c.joy_swap,
+                    c.mouse_1351,
+                    c.true_drive_1541,
+                    byo,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("PAL"),
+                    String::from("6581"),
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            });
+        #[cfg(not(feature = "sys-c64"))]
+        let (
+            c64_region_label,
+            c64_sid_label,
+            c64_digi_boost,
+            c64_show_borders,
+            c64_joy_swap,
+            c64_mouse_1351,
+            c64_true_drive_1541,
+            c64_byo_rom,
+        ) = (
+            String::from("PAL"),
+            String::from("6581"),
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        #[cfg(feature = "sys-amiga")]
+        let (
+            amiga_model_label,
+            amiga_is_a1200,
+            amiga_region_label,
+            amiga_ram_label,
+            amiga_deinterlace_bob,
+            amiga_audio_filter_label,
+            amiga_stereo_sep,
+            amiga_floppy_turbo,
+            amiga_cd32_pad,
+            amiga_byo_kickstart,
+        ) = machine
+            .as_any()
+            .downcast_ref::<AmigaMachine>()
+            .map(|am| {
+                let c = am.config();
+                let is_a1200 = c.model == AmigaModel::Amiga1200;
+                let mdl = if is_a1200 { "A1200" } else { "A500" };
+                let reg = match c.region {
+                    AmigaRegion::Pal => "PAL",
+                    AmigaRegion::Ntsc => "NTSC",
+                };
+                let ram = format!("{}K/{}K/{}M", c.chip_ram_kb, c.slow_ram_kb, c.fast_ram_mb);
+                let flt = match c.audio_filter {
+                    AmigaAudioFilterMode::Auto => "auto",
+                    AmigaAudioFilterMode::On => "on",
+                    AmigaAudioFilterMode::Off => "off",
+                };
+                (
+                    mdl.to_string(),
+                    is_a1200,
+                    reg.to_string(),
+                    ram,
+                    c.deinterlace == AmigaDeinterlaceMode::Bob,
+                    flt.to_string(),
+                    c.stereo_separation,
+                    c.floppy_turbo,
+                    c.cd32_pad,
+                    am.bus().using_byo_kickstart,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::from("A500"),
+                    false,
+                    String::from("PAL"),
+                    String::from("512K/512K/0M"),
+                    false,
+                    String::from("auto"),
+                    70,
+                    false,
+                    false,
+                    false,
+                )
+            });
+        #[cfg(not(feature = "sys-amiga"))]
+        let (
+            amiga_model_label,
+            amiga_is_a1200,
+            amiga_region_label,
+            amiga_ram_label,
+            amiga_deinterlace_bob,
+            amiga_audio_filter_label,
+            amiga_stereo_sep,
+            amiga_floppy_turbo,
+            amiga_cd32_pad,
+            amiga_byo_kickstart,
+        ) = (
+            String::from("A500"),
+            false,
+            String::from("PAL"),
+            String::from("512K/512K/0M"),
+            false,
+            String::from("auto"),
+            70,
+            false,
+            false,
+            false,
+        );
         let mut current_input = InputFrame::neutral();
         current_input.keyboard_layout = keyboard_layout as u8;
 
@@ -1485,6 +1688,25 @@ impl TuiApp {
             mcd_composite_blend,
             mcd_bram_cart,
             mcd_byo_bios,
+            c64_region_label,
+            c64_sid_label,
+            c64_digi_boost,
+            c64_show_borders,
+            c64_joy_swap,
+            c64_mouse_1351,
+            c64_true_drive_1541,
+            c64_byo_rom,
+            c64_restore_hold_frames: 0,
+            amiga_model_label,
+            amiga_is_a1200,
+            amiga_region_label,
+            amiga_ram_label,
+            amiga_deinterlace_bob,
+            amiga_audio_filter_label,
+            amiga_stereo_sep,
+            amiga_floppy_turbo,
+            amiga_cd32_pad,
+            amiga_byo_kickstart,
             inspector_cache: InspectorCache::default(),
             status_message: format!("Ready | graphics={} | audio={audio_msg}", protocol.label()),
         };
@@ -4510,6 +4732,181 @@ impl TuiApp {
             Option<String>,
         ) = (None, None, None, None);
 
+        #[cfg(feature = "sys-c64")]
+        let (c64_cpu_summary, c64_vic_summary, c64_sid_summary, c64_storage_summary) = self
+            .machine
+            .as_any()
+            .downcast_ref::<C64Machine>()
+            .map(|c64| {
+                let c = c64.config();
+                self.c64_region_label = match c.region {
+                    C64Region::Pal => String::from("PAL"),
+                    C64Region::Ntsc => String::from("NTSC"),
+                };
+                self.c64_sid_label = sid_model_slug(c.sid_model).to_string();
+                self.c64_digi_boost = c.digi_boost;
+                self.c64_show_borders = c.show_borders;
+                self.c64_joy_swap = c.joy_swap;
+                self.c64_mouse_1351 = c.mouse_1351;
+                self.c64_true_drive_1541 = c.true_drive_1541;
+                self.c64_byo_rom = c64.bus().has_byo_kernal
+                    || c64.bus().has_byo_basic
+                    || c64.bus().has_byo_chargen;
+
+                let b = c64.bus();
+                let v = &b.vic;
+                let cpu_sum = format!(
+                    "6510:${:04X} Port:${:02X} | {} ROM:{} | 1541:{}",
+                    c64.cpu().pc,
+                    b.effective_cpu_port(),
+                    self.c64_region_label,
+                    if self.c64_byo_rom { "BYO" } else { "HLE" },
+                    if c.true_drive_1541 { "TRUE" } else { "FAST" },
+                );
+                let vic_sum = format!(
+                    "VIC-II SL:{:03} D011:${:02X} D016:${:02X} Spr:${:02X} Bord:{}",
+                    v.raster,
+                    v.regs[0x11],
+                    v.regs[0x16],
+                    v.regs[0x15],
+                    if c.show_borders { "ON" } else { "OFF" },
+                );
+                let sid_sum = format!(
+                    "SID {} {} | OSC3:${:02X} ENV3:${:02X} | JoySwap:{} 1351:{}",
+                    self.c64_sid_label,
+                    if c.digi_boost { "+Digi" } else { "Std" },
+                    b.audio.sid.osc3(),
+                    b.audio.sid.env3(),
+                    if c.joy_swap { "ON" } else { "OFF" },
+                    if c.mouse_1351 { "ON" } else { "OFF" },
+                );
+                let crt_lbl = if b.cart.mounted {
+                    if b.cart.is_easyflash() {
+                        if b.cart.dirty {
+                            "EF(DIRTY)"
+                        } else {
+                            "EF"
+                        }
+                    } else {
+                        "CRT"
+                    }
+                } else {
+                    "NONE"
+                };
+                let sto_sum = format!(
+                    "DISK8:{}({}) | CRT:{crt_lbl} | TAPE:{}",
+                    if b.disk.is_mounted() { "MNT" } else { "NONE" },
+                    if b.disk.dirty { "DIRTY" } else { "CLN" },
+                    if b.tape.is_mounted() { "MNT" } else { "NONE" },
+                );
+                (Some(cpu_sum), Some(vic_sum), Some(sid_sum), Some(sto_sum))
+            })
+            .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-c64"))]
+        let (c64_cpu_summary, c64_vic_summary, c64_sid_summary, c64_storage_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
+        #[cfg(feature = "sys-amiga")]
+        let (amiga_cpu_summary, amiga_chipset_summary, amiga_paula_summary, amiga_storage_summary) =
+            self.machine
+                .as_any()
+                .downcast_ref::<AmigaMachine>()
+                .map(|am| {
+                    let c = am.config();
+                    self.amiga_is_a1200 = c.model == AmigaModel::Amiga1200;
+                    self.amiga_model_label = if self.amiga_is_a1200 {
+                        String::from("A1200")
+                    } else {
+                        String::from("A500")
+                    };
+                    self.amiga_region_label = match c.region {
+                        AmigaRegion::Pal => String::from("PAL"),
+                        AmigaRegion::Ntsc => String::from("NTSC"),
+                    };
+                    self.amiga_ram_label =
+                        format!("{}K/{}K/{}M", c.chip_ram_kb, c.slow_ram_kb, c.fast_ram_mb);
+                    self.amiga_deinterlace_bob = c.deinterlace == AmigaDeinterlaceMode::Bob;
+                    self.amiga_audio_filter_label = match c.audio_filter {
+                        AmigaAudioFilterMode::Auto => String::from("auto"),
+                        AmigaAudioFilterMode::On => String::from("on"),
+                        AmigaAudioFilterMode::Off => String::from("off"),
+                    };
+                    self.amiga_stereo_sep = c.stereo_separation;
+                    self.amiga_floppy_turbo = c.floppy_turbo;
+                    self.amiga_cd32_pad = c.cd32_pad;
+                    self.amiga_byo_kickstart = am.bus().using_byo_kickstart;
+
+                    let b = am.bus();
+                    let v = &b.video;
+                    let cow = b.ide.cow_stats();
+                    let cpu_sum = format!(
+                        "{} {} {} | PC:${:06X} SR:${:04X} | Kick:{}",
+                        self.amiga_model_label,
+                        self.amiga_region_label,
+                        self.amiga_ram_label,
+                        am.cpu().pc() & 0x00FF_FFFF,
+                        am.cpu().sr(),
+                        if b.using_byo_kickstart { "BYO" } else { "HLE" },
+                    );
+                    let chip_sum = format!(
+                        "{}x{} BPLCON0:${:04X} DMA:${:04X} Deint:{}",
+                        v.active_width,
+                        v.active_height,
+                        v.bplcon0,
+                        b.dmacon,
+                        if self.amiga_deinterlace_bob {
+                            "Bob"
+                        } else {
+                            "Weave"
+                        },
+                    );
+                    let paula_sum = format!(
+                        "Paula 4Ch | Flt:{}(LED:{}) Sep:{}% Pad:{}",
+                        self.amiga_audio_filter_label,
+                        if b.audio.led_filter_hw_on {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                        c.stereo_separation,
+                        if c.cd32_pad { "CD32" } else { "2B" },
+                    );
+                    let sto_sum = format!(
+                        "DF0:{} DF1:{} Trb:{} | CoW:{}blk({}B)",
+                        if b.floppy.drives[0].is_mounted() {
+                            "MNT"
+                        } else {
+                            "-"
+                        },
+                        if b.floppy.drives[1].is_mounted() {
+                            "MNT"
+                        } else {
+                            "-"
+                        },
+                        if c.floppy_turbo { "ON" } else { "OFF" },
+                        cow.dirty_blocks,
+                        cow.total_overlay_bytes,
+                    );
+                    (
+                        Some(cpu_sum),
+                        Some(chip_sum),
+                        Some(paula_sum),
+                        Some(sto_sum),
+                    )
+                })
+                .unwrap_or((None, None, None, None));
+        #[cfg(not(feature = "sys-amiga"))]
+        let (amiga_cpu_summary, amiga_chipset_summary, amiga_paula_summary, amiga_storage_summary): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (None, None, None, None);
+
         let Some(insp) = self.machine.inspector() else {
             return;
         };
@@ -4622,6 +5019,11 @@ impl TuiApp {
         } else {
             Vec::new()
         };
+        let c64_1541_registers = if system == SystemId::C64 && cpu_count >= 2 {
+            insp.read_registers(1)
+        } else {
+            Vec::new()
+        };
         let coproc_registers = if system == SystemId::Snes && cpu_count >= 3 {
             insp.read_registers(2)
         } else {
@@ -4694,6 +5096,15 @@ impl TuiApp {
             (SystemId::Mcd, 0) => String::from("Main M68000"),
             (SystemId::Mcd, 1) => String::from("Sub M68000"),
             (SystemId::Mcd, 2) => String::from("Z80 (Sound)"),
+            (SystemId::C64, 0) => String::from("MOS 6510"),
+            (SystemId::C64, 1) => String::from("1541 6502"),
+            (SystemId::Amiga, _) => {
+                if self.amiga_is_a1200 {
+                    String::from("MC68020 (AGA)")
+                } else {
+                    String::from("MC68000 (OCS)")
+                }
+            }
             _ => format!("CPU{}", self.selected_cpu_id),
         };
 
@@ -4736,6 +5147,7 @@ impl TuiApp {
             ngp_z80_registers,
             mcd_sub68k_registers,
             mcd_z80_registers,
+            c64_1541_registers,
             coproc_name,
             coproc_registers,
             pc,
@@ -4809,6 +5221,14 @@ impl TuiApp {
             mcd_asic_summary,
             mcd_audio_summary,
             mcd_storage_summary,
+            c64_cpu_summary,
+            c64_vic_summary,
+            c64_sid_summary,
+            c64_storage_summary,
+            amiga_cpu_summary,
+            amiga_chipset_summary,
+            amiga_paula_summary,
+            amiga_storage_summary,
         };
     }
 
@@ -4910,6 +5330,7 @@ impl TuiApp {
                 | SystemId::FmTowns
         ) || (sys == SystemId::Sega32x && matches!(self.selected_cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
+            || (sys == SystemId::Amiga && self.amiga_is_a1200)
         {
             8
         } else if (matches!(
@@ -4923,6 +5344,7 @@ impl TuiApp {
         ) && self.selected_cpu_id != 1)
             || (sys == SystemId::Mcd && matches!(self.selected_cpu_id, 0 | 1))
             || sys == SystemId::X68k
+            || sys == SystemId::Amiga
         {
             6
         } else {
@@ -5047,6 +5469,7 @@ impl TuiApp {
                 | SystemId::FmTowns
         ) || (sys == SystemId::Sega32x && matches!(cpu_id, 2 | 3))
             || (sys == SystemId::X68k && self.x68k_is_030)
+            || (sys == SystemId::Amiga && self.amiga_is_a1200)
         {
             8
         } else if (matches!(
@@ -5060,6 +5483,7 @@ impl TuiApp {
         ) && cpu_id != 1)
             || (sys == SystemId::Mcd && matches!(cpu_id, 0 | 1))
             || sys == SystemId::X68k
+            || sys == SystemId::Amiga
         {
             6
         } else {
@@ -5575,6 +5999,154 @@ impl TuiApp {
         }
     }
 
+    /// Pulses a Commodore 64 CIA1 8x8 matrix key `(row, col)` for 6 frames.
+    #[cfg(feature = "sys-c64")]
+    pub fn press_c64_matrix(&mut self, row: usize, col: usize) {
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
+    /// Pulses the Commodore 64 dedicated RESTORE NMI line (`row=8, col=0` + `system_flags` bit 0).
+    #[cfg(feature = "sys-c64")]
+    pub fn press_c64_restore(&mut self) {
+        self.key_hold_frames[usize::from(C64_RESTORE_MATRIX_ROW)]
+            [usize::from(C64_RESTORE_MATRIX_COL)] = 6;
+        self.c64_restore_hold_frames = 6;
+    }
+
+    /// Pulses a Commodore Amiga CIAA rawkey scan code (`0x00..=0x67`) for 6 frames.
+    #[cfg(feature = "sys-amiga")]
+    pub fn press_amiga_scancode(&mut self, scancode: u8) {
+        let sc = scancode & 0x7F;
+        if sc > 0x67 {
+            return;
+        }
+        let row = usize::from(sc >> 3);
+        let col = usize::from(sc & 7);
+        if row < KB_MATRIX_ROWS && col < KB_MATRIX_COLS {
+            self.key_hold_frames[row][col] = 6;
+        }
+    }
+
+    /// Toggles Commodore 64 VIC-II visible borders (`384x272`/`384x242` vs `320x200`) live (`F12`).
+    pub fn toggle_c64_borders(&mut self) {
+        #[cfg(feature = "sys-c64")]
+        {
+            let Some(c64) = self.machine.as_any_mut().downcast_mut::<C64Machine>() else {
+                return;
+            };
+            let next = !c64.config().show_borders;
+            c64.set_video_options(next);
+            self.c64_show_borders = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("C64 VIC-II Borders ON (384x272/242)")
+            } else {
+                String::from("C64 VIC-II Borders OFF (320x200 cropped)")
+            };
+        }
+    }
+
+    /// Toggles Commodore 64 Port 1 / Port 2 joystick swap live (`J`).
+    pub fn toggle_c64_joy_swap(&mut self) {
+        #[cfg(feature = "sys-c64")]
+        {
+            let Some(c64) = self.machine.as_any_mut().downcast_mut::<C64Machine>() else {
+                return;
+            };
+            let next = !c64.config().joy_swap;
+            c64.set_joy_swap(next);
+            self.c64_joy_swap = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("C64 Joystick Port Swap ON (Port 1 <-> Port 2)")
+            } else {
+                String::from("C64 Joystick Port Swap OFF (Port 2 default)")
+            };
+        }
+    }
+
+    /// Toggles Commodore 1351 proportional mouse mode live (`M`).
+    pub fn toggle_c64_mouse_1351(&mut self) {
+        #[cfg(feature = "sys-c64")]
+        {
+            let Some(c64) = self.machine.as_any_mut().downcast_mut::<C64Machine>() else {
+                return;
+            };
+            let next = !c64.config().mouse_1351;
+            c64.set_mouse_1351(next);
+            self.c64_mouse_1351 = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("C64 1351 Mouse Mode ON")
+            } else {
+                String::from("C64 1351 Mouse Mode OFF")
+            };
+        }
+    }
+
+    /// Toggles Amiga Bob / Weave deinterlacing live (`F12`).
+    pub fn toggle_amiga_deinterlace(&mut self) {
+        #[cfg(feature = "sys-amiga")]
+        {
+            let Some(am) = self.machine.as_any_mut().downcast_mut::<AmigaMachine>() else {
+                return;
+            };
+            let next_bob = am.config().deinterlace != AmigaDeinterlaceMode::Bob;
+            am.set_deinterlace(if next_bob {
+                AmigaDeinterlaceMode::Bob
+            } else {
+                AmigaDeinterlaceMode::Weave
+            });
+            self.amiga_deinterlace_bob = next_bob;
+            self.refresh_inspector_cache();
+            self.status_message = if next_bob {
+                String::from("Amiga Deinterlace: Bob")
+            } else {
+                String::from("Amiga Deinterlace: Weave")
+            };
+        }
+    }
+
+    /// Toggles Amiga floppy turbo-seek live (`T`).
+    pub fn toggle_amiga_floppy_turbo(&mut self) {
+        #[cfg(feature = "sys-amiga")]
+        {
+            let Some(am) = self.machine.as_any_mut().downcast_mut::<AmigaMachine>() else {
+                return;
+            };
+            let next = !am.config().floppy_turbo;
+            am.set_floppy_turbo(next);
+            self.amiga_floppy_turbo = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("Amiga Floppy Turbo ON")
+            } else {
+                String::from("Amiga Floppy Turbo OFF (1x)")
+            };
+        }
+    }
+
+    /// Toggles Amiga CD32 7-button pad mode on Port 1 live (`M`).
+    pub fn toggle_amiga_cd32_pad(&mut self) {
+        #[cfg(feature = "sys-amiga")]
+        {
+            let Some(am) = self.machine.as_any_mut().downcast_mut::<AmigaMachine>() else {
+                return;
+            };
+            let next = !am.config().cd32_pad;
+            am.set_cd32_pad(next);
+            self.amiga_cd32_pad = next;
+            self.refresh_inspector_cache();
+            self.status_message = if next {
+                String::from("Amiga Pad: CD32 7-Button")
+            } else {
+                String::from("Amiga Pad: 2-Button Joystick")
+            };
+        }
+    }
+
     /// Toggles DOS CGA NTSC composite artifact-color decoding live without resetting (`F12`).
     pub fn toggle_dos_cga_composite(&mut self) {
         #[cfg(feature = "sys-dos")]
@@ -5721,7 +6293,13 @@ impl TuiApp {
     pub fn cycle_keyboard_layout(&mut self) {
         if matches!(
             self.machine.descriptor().id,
-            SystemId::Pc88 | SystemId::X68k | SystemId::Pc98 | SystemId::Dos | SystemId::FmTowns
+            SystemId::Pc88
+                | SystemId::X68k
+                | SystemId::Pc98
+                | SystemId::Dos
+                | SystemId::FmTowns
+                | SystemId::C64
+                | SystemId::Amiga
         ) {
             self.keyboard_layout = match self.keyboard_layout {
                 KeyboardLayout::Intl => KeyboardLayout::Jis,
@@ -5753,6 +6331,8 @@ impl TuiApp {
         let is_pc98 = sys == SystemId::Pc98;
         let is_dos = sys == SystemId::Dos;
         let is_fmtowns = sys == SystemId::FmTowns;
+        let is_c64 = sys == SystemId::C64;
+        let is_amiga = sys == SystemId::Amiga;
         let drive_label = if is_x68k {
             match slot_id {
                 x68k_media_slots::FDD0 => "FDD0",
@@ -5782,6 +6362,19 @@ impl TuiApp {
                 fmtowns_media_slots::FDD0 => "FDD0",
                 fmtowns_media_slots::FDD1 => "FDD1",
                 _ => "FDD?",
+            }
+        } else if is_c64 {
+            match slot_id {
+                c64_media_slots::DISK8 => "DISK8",
+                _ => "DISK?",
+            }
+        } else if is_amiga {
+            match slot_id {
+                amiga_media_slots::DF0 => "DF0",
+                amiga_media_slots::DF1 => "DF1",
+                amiga_media_slots::DF2 => "DF2",
+                amiga_media_slots::DF3 => "DF3",
+                _ => "DF?",
             }
         } else {
             match slot_id {
@@ -5957,6 +6550,8 @@ impl TuiApp {
                 | SystemId::Pc98
                 | SystemId::Dos
                 | SystemId::FmTowns
+                | SystemId::C64
+                | SystemId::Amiga
         ) {
             String::from("Paused (F7=step instr, .=step frame)")
         } else {
@@ -6027,6 +6622,22 @@ impl TuiApp {
             }
             self.current_input.keyboard_matrix[row] = bits;
         }
+        #[cfg(feature = "sys-c64")]
+        if self.machine.descriptor().id == SystemId::C64 {
+            if self.c64_restore_hold_frames > 0 {
+                self.current_input.keyboard_matrix[usize::from(C64_RESTORE_MATRIX_ROW)] |=
+                    1u8 << C64_RESTORE_MATRIX_COL;
+                self.current_input.system_flags = C64_SYSTEM_FLAG_RESTORE_NMI;
+            } else {
+                self.current_input.system_flags = 0;
+            }
+        } else {
+            self.current_input.system_flags = 0;
+        }
+        #[cfg(not(feature = "sys-c64"))]
+        {
+            self.current_input.system_flags = 0;
+        }
         if self.has_snes_mouse && self.snes_mouse_mode {
             self.current_input.pointer_flags = pointer_flags::ACTIVE | pointer_flags::RELATIVE;
             self.current_input.pointer_x = self.mouse_delta_x;
@@ -6095,6 +6706,7 @@ impl TuiApp {
                 *rem = rem.saturating_sub(1);
             }
         }
+        self.c64_restore_hold_frames = self.c64_restore_hold_frames.saturating_sub(1);
     }
 
     #[cfg(feature = "sys-msx")]
@@ -6217,6 +6829,46 @@ impl TuiApp {
         }
     }
 
+    #[cfg(feature = "sys-c64")]
+    fn handle_c64_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_c64_matrix(7, 2); // C64 CTRL
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_c64_matrix(7, 5); // C64 CBM
+        }
+        if let Some((row, col, shift, restore_nmi)) = map_crossterm_to_c64_key(key.code) {
+            if restore_nmi {
+                self.press_c64_restore();
+            } else {
+                self.press_c64_matrix(row, col);
+                let inherit_host_shift =
+                    !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+                if shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                    self.press_c64_matrix(6, 4); // C64 RSHIFT
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    fn handle_amiga_captured_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.press_amiga_scancode(0x63); // Amiga CTRL
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            self.press_amiga_scancode(0x64); // Amiga LALT
+        }
+        if let Some((sc, shift)) = map_crossterm_to_amiga_scancode(key.code) {
+            self.press_amiga_scancode(sc);
+            let inherit_host_shift =
+                !matches!(key.code, KeyCode::Char(_)) || key.code == KeyCode::Char(' ');
+            if shift || (inherit_host_shift && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                self.press_amiga_scancode(0x60); // Amiga LSHIFT
+            }
+        }
+    }
+
     /// Handles a single keyboard event and updates TUI / emulator state.
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<(), CliError> {
         // Ctrl+C always exits cleanly.
@@ -6237,6 +6889,8 @@ impl TuiApp {
                 SystemId::Pc98 => "PC-98",
                 SystemId::Dos => "DOS",
                 SystemId::FmTowns => "FM Towns",
+                SystemId::C64 => "C64",
+                SystemId::Amiga => "Amiga",
                 _ => "MSX",
             };
             self.keyboard_capture = !self.keyboard_capture;
@@ -6302,6 +6956,14 @@ impl TuiApp {
                     #[cfg(feature = "sys-fmtowns")]
                     self.handle_fmtowns_captured_key(key);
                 }
+                SystemId::C64 => {
+                    #[cfg(feature = "sys-c64")]
+                    self.handle_c64_captured_key(key);
+                }
+                SystemId::Amiga => {
+                    #[cfg(feature = "sys-amiga")]
+                    self.handle_amiga_captured_key(key);
+                }
                 _ => {
                     #[cfg(feature = "sys-msx")]
                     self.handle_msx_captured_key(key);
@@ -6335,6 +6997,42 @@ impl TuiApp {
         let is_dos = self.machine.descriptor().id == SystemId::Dos;
         let is_fmtowns = self.machine.descriptor().id == SystemId::FmTowns;
         let is_mcd = self.machine.descriptor().id == SystemId::Mcd;
+        let is_c64 = self.machine.descriptor().id == SystemId::C64;
+        let is_amiga = self.machine.descriptor().id == SystemId::Amiga;
+
+        if is_c64 {
+            if key.code == KeyCode::F(3) || key.code == KeyCode::Char('C') {
+                self.cycle_cpu_view();
+                return Ok(());
+            }
+            if key.code == KeyCode::F(12) {
+                self.toggle_c64_borders();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('J') {
+                self.toggle_c64_joy_swap();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.toggle_c64_mouse_1351();
+                return Ok(());
+            }
+        }
+
+        if is_amiga {
+            if key.code == KeyCode::F(12) {
+                self.toggle_amiga_deinterlace();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('T') {
+                self.toggle_amiga_floppy_turbo();
+                return Ok(());
+            }
+            if key.code == KeyCode::Char('M') {
+                self.toggle_amiga_cd32_pad();
+                return Ok(());
+            }
+        }
 
         if is_dos && key.code == KeyCode::F(12) {
             self.toggle_dos_cga_composite();
@@ -7103,7 +7801,7 @@ impl TuiApp {
                 _ => {}
             }
         }
-        if (is_msx || is_pc88 || is_x68k || is_pc98 || is_dos || is_fmtowns)
+        if (is_msx || is_pc88 || is_x68k || is_pc98 || is_dos || is_fmtowns || is_amiga)
             && ((key.code == KeyCode::F(8) && key.modifiers.contains(KeyModifiers::SHIFT))
                 || (key.code == KeyCode::Char('8') && key.modifiers.contains(KeyModifiers::ALT)))
         {
@@ -7117,6 +7815,8 @@ impl TuiApp {
                 String::from("Swap FDD1 path (empty = eject): ")
             } else if is_dos {
                 String::from("Swap FDD B path (empty = eject): ")
+            } else if is_amiga {
+                String::from("Swap DF1 (.adf) path (empty = eject): ")
             } else {
                 String::from("Swap Floppy B path (empty = eject): ")
             };
@@ -7219,6 +7919,12 @@ impl TuiApp {
                 } else if is_fmtowns {
                     #[cfg(feature = "sys-fmtowns")]
                     self.press_fmtowns_scancode(0x35);
+                } else if is_c64 {
+                    #[cfg(feature = "sys-c64")]
+                    self.press_c64_matrix(7, 4);
+                } else if is_amiga {
+                    #[cfg(feature = "sys-amiga")]
+                    self.press_amiga_scancode(0x40);
                 } else {
                     self.toggle_pause();
                 }
@@ -7230,7 +7936,15 @@ impl TuiApp {
                 self.step_instruction()?;
             }
             KeyCode::F(8) => {
-                if is_msx || is_pc88 || is_x68k || is_pc98 || is_dos || is_fmtowns {
+                if is_msx
+                    || is_pc88
+                    || is_x68k
+                    || is_pc98
+                    || is_dos
+                    || is_fmtowns
+                    || is_c64
+                    || is_amiga
+                {
                     self.prompt_mode = Some(PromptKind::SwapFloppyA);
                     self.prompt_input.clear();
                     self.status_message = if is_x68k {
@@ -7241,6 +7955,10 @@ impl TuiApp {
                         String::from("Swap FDD0 path (empty = eject): ")
                     } else if is_dos {
                         String::from("Swap FDD A path (empty = eject): ")
+                    } else if is_c64 {
+                        String::from("Swap DISK8 (.d64/.g64) path (empty = eject): ")
+                    } else if is_amiga {
+                        String::from("Swap DF0 (.adf) path (empty = eject): ")
                     } else {
                         String::from("Swap Floppy A path (empty = eject): ")
                     };
@@ -7383,6 +8101,15 @@ impl TuiApp {
                     if is_fmtowns {
                         self.press_fmtowns_scancode(0x4D);
                     }
+                    #[cfg(feature = "sys-c64")]
+                    if is_c64 {
+                        self.press_c64_matrix(0, 7);
+                        self.press_c64_matrix(6, 4);
+                    }
+                    #[cfg(feature = "sys-amiga")]
+                    if is_amiga {
+                        self.press_amiga_scancode(0x4C);
+                    }
                 }
             }
             KeyCode::Down => {
@@ -7418,6 +8145,14 @@ impl TuiApp {
                     #[cfg(feature = "sys-fmtowns")]
                     if is_fmtowns {
                         self.press_fmtowns_scancode(0x50);
+                    }
+                    #[cfg(feature = "sys-c64")]
+                    if is_c64 {
+                        self.press_c64_matrix(0, 7);
+                    }
+                    #[cfg(feature = "sys-amiga")]
+                    if is_amiga {
+                        self.press_amiga_scancode(0x4D);
                     }
                 }
             }
@@ -7455,6 +8190,15 @@ impl TuiApp {
                     if is_fmtowns {
                         self.press_fmtowns_scancode(0x4F);
                     }
+                    #[cfg(feature = "sys-c64")]
+                    if is_c64 {
+                        self.press_c64_matrix(0, 2);
+                        self.press_c64_matrix(6, 4);
+                    }
+                    #[cfg(feature = "sys-amiga")]
+                    if is_amiga {
+                        self.press_amiga_scancode(0x4F);
+                    }
                 }
             }
             KeyCode::Right => {
@@ -7491,6 +8235,14 @@ impl TuiApp {
                     if is_fmtowns {
                         self.press_fmtowns_scancode(0x51);
                     }
+                    #[cfg(feature = "sys-c64")]
+                    if is_c64 {
+                        self.press_c64_matrix(0, 2);
+                    }
+                    #[cfg(feature = "sys-amiga")]
+                    if is_amiga {
+                        self.press_amiga_scancode(0x4E);
+                    }
                 }
             }
             KeyCode::Char('z') => {
@@ -7519,7 +8271,8 @@ impl TuiApp {
                     || is_saturn
                     || is_sega32x
                     || is_fmtowns
-                    || is_mcd =>
+                    || is_mcd
+                    || is_amiga =>
             {
                 self.press_gamepad_bit(button_bits::Y.trailing_zeros() as usize);
             }
@@ -7535,7 +8288,8 @@ impl TuiApp {
                     || is_saturn
                     || is_sega32x
                     || is_fmtowns
-                    || is_mcd =>
+                    || is_mcd
+                    || is_amiga =>
             {
                 self.press_gamepad_bit(button_bits::X.trailing_zeros() as usize);
             }
@@ -7554,7 +8308,8 @@ impl TuiApp {
                     || is_pce
                     || is_n64
                     || is_dc
-                    || is_saturn =>
+                    || is_saturn
+                    || is_amiga =>
             {
                 self.press_gamepad_bit(button_bits::L.trailing_zeros() as usize);
             }
@@ -7572,7 +8327,8 @@ impl TuiApp {
                     || is_saturn
                     || is_sega32x
                     || is_fmtowns
-                    || is_mcd =>
+                    || is_mcd
+                    || is_amiga =>
             {
                 self.press_gamepad_bit(button_bits::R.trailing_zeros() as usize);
             }
@@ -7635,6 +8391,14 @@ impl TuiApp {
                 #[cfg(feature = "sys-fmtowns")]
                 if is_fmtowns {
                     self.press_fmtowns_scancode(0x1D);
+                }
+                #[cfg(feature = "sys-c64")]
+                if is_c64 {
+                    self.press_c64_matrix(0, 1);
+                }
+                #[cfg(feature = "sys-amiga")]
+                if is_amiga {
+                    self.press_amiga_scancode(0x44);
                 }
             }
             KeyCode::Char('s') => {
@@ -7733,6 +8497,8 @@ impl TuiApp {
                     SystemId::Pc98 => pc98_media_slots::FDD0,
                     SystemId::Dos => dos_media_slots::FDD_A,
                     SystemId::FmTowns => fmtowns_media_slots::FDD0,
+                    SystemId::C64 => c64_media_slots::DISK8,
+                    SystemId::Amiga => amiga_media_slots::DF0,
                     _ => msx_media_slots::FLOPPY_A,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -7744,6 +8510,7 @@ impl TuiApp {
                     SystemId::Pc98 => pc98_media_slots::FDD1,
                     SystemId::Dos => dos_media_slots::FDD_B,
                     SystemId::FmTowns => fmtowns_media_slots::FDD1,
+                    SystemId::Amiga => amiga_media_slots::DF1,
                     _ => msx_media_slots::FLOPPY_B,
                 };
                 self.swap_or_eject_floppy(slot, input);
@@ -8503,6 +9270,222 @@ pub fn map_crossterm_to_fmtowns_scancode(code: KeyCode) -> Option<(u8, bool)> {
     Some(pair)
 }
 
+/// Maps a terminal [`KeyCode`] to a Commodore 64 CIA1 8x8 matrix `(row, col, shift, restore_nmi)`
+/// matching `apps/web/src/input/c64-keyboard.ts` 1:1.
+#[cfg(feature = "sys-c64")]
+pub fn map_crossterm_to_c64_key(code: KeyCode) -> Option<(usize, usize, bool, bool)> {
+    let entry = match code {
+        KeyCode::Esc => (7, 7, false, false),       // RUN/STOP
+        KeyCode::Backspace => (0, 0, false, false), // INST/DEL
+        KeyCode::Enter => (0, 1, false, false),     // RETURN
+        KeyCode::Home => (6, 3, false, false),      // CLR/HOME
+        KeyCode::Tab => (7, 2, false, false),       // CTRL
+        KeyCode::Insert => (6, 0, false, false),    // POUND
+        KeyCode::Delete | KeyCode::End => (6, 6, false, false), // UP_ARROW
+        KeyCode::Down => (0, 7, false, false),      // CRSR_UD
+        KeyCode::Up => (0, 7, true, false),         // RSHIFT + CRSR_UD
+        KeyCode::Right => (0, 2, false, false),     // CRSR_LR
+        KeyCode::Left => (0, 2, true, false),       // RSHIFT + CRSR_LR
+        KeyCode::F(1) => (0, 4, false, false),
+        KeyCode::F(2) => (0, 4, true, false),
+        KeyCode::F(3) => (0, 5, false, false),
+        KeyCode::F(4) => (0, 5, true, false),
+        KeyCode::F(5) => (0, 6, false, false),
+        KeyCode::F(7) => (0, 3, false, false),
+        KeyCode::F(8) => (0, 3, true, false),
+        KeyCode::PageUp | KeyCode::Pause | KeyCode::F(12) => (
+            usize::from(C64_RESTORE_MATRIX_ROW),
+            usize::from(C64_RESTORE_MATRIX_COL),
+            false,
+            true,
+        ),
+        KeyCode::Char(c) => match c {
+            '1' => (7, 0, false, false),
+            '!' => (7, 0, true, false),
+            '2' => (7, 3, false, false),
+            '"' => (7, 3, true, false),
+            '3' => (1, 0, false, false),
+            '#' => (1, 0, true, false),
+            '4' => (1, 3, false, false),
+            '$' => (1, 3, true, false),
+            '5' => (2, 0, false, false),
+            '%' => (2, 0, true, false),
+            '6' => (2, 3, false, false),
+            '&' => (2, 3, true, false),
+            '7' => (3, 0, false, false),
+            '\'' => (3, 0, true, false),
+            '8' => (3, 3, false, false),
+            '(' => (3, 3, true, false),
+            '9' => (4, 0, false, false),
+            ')' => (4, 0, true, false),
+            '0' => (4, 3, false, false),
+            '+' => (5, 0, false, false),
+            '-' => (5, 3, false, false),
+            '=' => (6, 5, false, false),
+            '@' => (5, 6, false, false),
+            '*' => (6, 1, false, false),
+            ':' => (5, 5, false, false),
+            '[' => (5, 5, true, false),
+            ';' => (6, 2, false, false),
+            ']' => (6, 2, true, false),
+            ',' => (5, 7, false, false),
+            '<' => (5, 7, true, false),
+            '.' => (5, 4, false, false),
+            '>' => (5, 4, true, false),
+            '/' => (6, 7, false, false),
+            '?' => (6, 7, true, false),
+            '`' => (7, 1, false, false), // LEFT_ARROW
+            '^' => (6, 6, false, false), // UP_ARROW
+            ' ' => (7, 4, false, false),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let (r, col) = match c.to_ascii_lowercase() {
+                    'w' => (1, 1),
+                    'a' => (1, 2),
+                    'z' => (1, 4),
+                    's' => (1, 5),
+                    'e' => (1, 6),
+                    'r' => (2, 1),
+                    'd' => (2, 2),
+                    'c' => (2, 4),
+                    'f' => (2, 5),
+                    't' => (2, 6),
+                    'x' => (2, 7),
+                    'y' => (3, 1),
+                    'g' => (3, 2),
+                    'b' => (3, 4),
+                    'h' => (3, 5),
+                    'u' => (3, 6),
+                    'v' => (3, 7),
+                    'i' => (4, 1),
+                    'j' => (4, 2),
+                    'm' => (4, 4),
+                    'k' => (4, 5),
+                    'o' => (4, 6),
+                    'n' => (4, 7),
+                    'p' => (5, 1),
+                    'l' => (5, 2),
+                    _ => (7, 6), // 'q'
+                };
+                (r, col, shift, false)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(entry)
+}
+
+/// Maps a terminal [`KeyCode`] to a Commodore Amiga CIAA rawkey scan code (`0x00..=0x67`)
+/// and whether Amiga Left Shift (`0x60`) must be held, matching `apps/web/src/input/amiga-keyboard.ts`.
+#[cfg(feature = "sys-amiga")]
+pub fn map_crossterm_to_amiga_scancode(code: KeyCode) -> Option<(u8, bool)> {
+    let pair = match code {
+        KeyCode::Esc => (0x45, false),
+        KeyCode::Backspace => (0x41, false),
+        KeyCode::Tab => (0x42, false),
+        KeyCode::Enter => (0x44, false),
+        KeyCode::Delete => (0x46, false),
+        KeyCode::Up => (0x4C, false),
+        KeyCode::Down => (0x4D, false),
+        KeyCode::Right => (0x4E, false),
+        KeyCode::Left => (0x4F, false),
+        KeyCode::F(1) => (0x50, false),
+        KeyCode::F(2) => (0x51, false),
+        KeyCode::F(3) => (0x52, false),
+        KeyCode::F(4) => (0x53, false),
+        KeyCode::F(5) => (0x54, false),
+        KeyCode::F(7) => (0x56, false),
+        KeyCode::F(8) => (0x57, false),
+        KeyCode::F(9) => (0x58, false),
+        KeyCode::F(10) => (0x59, false),
+        KeyCode::Insert | KeyCode::PageDown => (0x5F, false), // HELP
+        KeyCode::CapsLock => (0x62, false),
+        KeyCode::Home => (0x66, false), // L-AMIGA
+        KeyCode::End => (0x67, false),  // R-AMIGA
+        KeyCode::Char(c) => match c {
+            '`' => (0x00, false),
+            '~' => (0x00, true),
+            '1' => (0x01, false),
+            '!' => (0x01, true),
+            '2' => (0x02, false),
+            '@' => (0x02, true),
+            '3' => (0x03, false),
+            '#' => (0x03, true),
+            '4' => (0x04, false),
+            '$' => (0x04, true),
+            '5' => (0x05, false),
+            '%' => (0x05, true),
+            '6' => (0x06, false),
+            '^' => (0x06, true),
+            '7' => (0x07, false),
+            '&' => (0x07, true),
+            '8' => (0x08, false),
+            '*' => (0x08, true),
+            '9' => (0x09, false),
+            '(' => (0x09, true),
+            '0' => (0x0A, false),
+            ')' => (0x0A, true),
+            '-' => (0x0B, false),
+            '_' => (0x0B, true),
+            '=' => (0x0C, false),
+            '+' => (0x0C, true),
+            '\\' => (0x0D, false),
+            '|' => (0x0D, true),
+            '[' => (0x1A, false),
+            '{' => (0x1A, true),
+            ']' => (0x1B, false),
+            '}' => (0x1B, true),
+            ';' => (0x29, false),
+            ':' => (0x29, true),
+            '\'' => (0x2A, false),
+            '"' => (0x2A, true),
+            ',' => (0x38, false),
+            '<' => (0x38, true),
+            '.' => (0x39, false),
+            '>' => (0x39, true),
+            '/' => (0x3A, false),
+            '?' => (0x3A, true),
+            ' ' => (0x40, false),
+            'a'..='z' | 'A'..='Z' => {
+                let shift = c.is_ascii_uppercase();
+                let sc = match c.to_ascii_lowercase() {
+                    'q' => 0x10,
+                    'w' => 0x11,
+                    'e' => 0x12,
+                    'r' => 0x13,
+                    't' => 0x14,
+                    'y' => 0x15,
+                    'u' => 0x16,
+                    'i' => 0x17,
+                    'o' => 0x18,
+                    'p' => 0x19,
+                    'a' => 0x20,
+                    's' => 0x21,
+                    'd' => 0x22,
+                    'f' => 0x23,
+                    'g' => 0x24,
+                    'h' => 0x25,
+                    'j' => 0x26,
+                    'k' => 0x27,
+                    'l' => 0x28,
+                    'z' => 0x31,
+                    'x' => 0x32,
+                    'c' => 0x33,
+                    'v' => 0x34,
+                    'b' => 0x35,
+                    'n' => 0x36,
+                    _ => 0x37, // 'm'
+                };
+                (sc, shift)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(pair)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9123,6 +10106,145 @@ mod tests {
             !ft.bus().storage.fdc.is_write_protected(0),
             "TUI FM Towns FDD0 swap must mount writable (not write-protected)"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn c64_tui_keyboard_capture_restore_nmi_hotkeys_and_writable_d64_swap() {
+        use wasmulator_c64::{build_synthetic_d64, C64Config, C64Machine};
+
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-tui-c64-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let d64_path = tmp.join("work.d64");
+        std::fs::write(&d64_path, build_synthetic_d64()).unwrap();
+
+        let cfg = C64Config {
+            true_drive_1541: true,
+            ..Default::default()
+        };
+        let mut app = TuiApp::new(
+            Box::new(C64Machine::with_config(cfg)),
+            String::from("c64-synthetic-smoke.prg"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert!(app.has_keyboard);
+        assert_eq!(app.inspector_cache.cpu_count, 2);
+        assert_eq!(app.inspector_cache.cpu_label, "MOS 6510");
+
+        // F3 cycles 6510 <-> 1541 6502 when True Drive is enabled
+        app.handle_key(KeyEvent::from(KeyCode::F(3))).unwrap();
+        assert_eq!(app.inspector_cache.cpu_label, "1541 6502");
+        app.handle_key(KeyEvent::from(KeyCode::F(3))).unwrap();
+        assert_eq!(app.inspector_cache.cpu_label, "MOS 6510");
+
+        // Normal-mode toggles: F12 borders, J joy swap, M 1351 mouse
+        assert!(app.c64_show_borders);
+        app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        assert!(!app.c64_show_borders);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J'))).unwrap();
+        assert!(app.c64_joy_swap);
+        app.handle_key(KeyEvent::from(KeyCode::Char('M'))).unwrap();
+        assert!(app.c64_mouse_1351);
+
+        // Space passes through to C64 Space (row 7, col 4) without pausing
+        app.handle_key(KeyEvent::from(KeyCode::Char(' '))).unwrap();
+        assert!(app.running);
+        app.step_frame().unwrap();
+        assert!(app.current_input.matrix_key_pressed(7, 4));
+
+        // F6 enters capture mode; PageUp pulses RESTORE NMI (row 8 col 0 + system_flags bit 0)
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(app.keyboard_capture);
+        app.handle_key(KeyEvent::from(KeyCode::PageUp)).unwrap();
+        app.step_frame().unwrap();
+        assert!(app
+            .current_input
+            .matrix_key_pressed(C64_RESTORE_MATRIX_ROW, C64_RESTORE_MATRIX_COL));
+        assert_ne!(
+            app.current_input.system_flags & C64_SYSTEM_FLAG_RESTORE_NMI,
+            0
+        );
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(!app.keyboard_capture);
+
+        // F8 writable DISK8 swap + eject
+        app.swap_or_eject_floppy(c64_media_slots::DISK8, d64_path.to_str().unwrap());
+        assert!(app.status_message.contains("Swapped DISK8 (RW)"));
+        let c64 = app.machine.as_any().downcast_ref::<C64Machine>().unwrap();
+        assert!(c64.bus().disk.is_mounted());
+        assert!(!c64.bus().disk.write_protected);
+
+        app.swap_or_eject_floppy(c64_media_slots::DISK8, "");
+        assert!(app.status_message.contains("Ejected DISK8"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn amiga_tui_keyboard_capture_hotkeys_and_writable_adf_swap() {
+        use wasmulator_amiga::{build_data_adf, AmigaMachine};
+
+        let tmp =
+            std::env::temp_dir().join(format!("wasmulator-tui-amiga-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let adf_path = tmp.join("work.adf");
+        std::fs::write(&adf_path, build_data_adf("WORK")).unwrap();
+
+        let mut app = TuiApp::new(
+            Box::new(AmigaMachine::new()),
+            String::from("amiga-synthetic-smoke.adf"),
+            GraphicsProtocol::HalfBlock,
+            false,
+            CheatEngine::new(),
+        )
+        .unwrap();
+        assert!(app.has_keyboard);
+        assert_eq!(app.inspector_cache.cpu_label, "MC68000 (OCS)");
+
+        // Normal-mode toggles: F12 deinterlace, T floppy turbo, M CD32 pad
+        assert!(!app.amiga_deinterlace_bob);
+        app.handle_key(KeyEvent::from(KeyCode::F(12))).unwrap();
+        assert!(app.amiga_deinterlace_bob);
+        app.handle_key(KeyEvent::from(KeyCode::Char('T'))).unwrap();
+        assert!(app.amiga_floppy_turbo);
+        app.handle_key(KeyEvent::from(KeyCode::Char('M'))).unwrap();
+        assert!(app.amiga_cd32_pad);
+
+        // Space passes through to Amiga rawkey 0x40 (row 8, col 0) without pausing
+        app.handle_key(KeyEvent::from(KeyCode::Char(' '))).unwrap();
+        assert!(app.running);
+        app.step_frame().unwrap();
+        assert!(app.current_input.matrix_key_pressed(8, 0));
+
+        // F6 capture mode maps Insert -> HELP (0x5F: row 11, col 7) and Delete -> DEL (0x46: row 8, col 6)
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(app.keyboard_capture);
+        app.handle_key(KeyEvent::from(KeyCode::Insert)).unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Delete)).unwrap();
+        app.step_frame().unwrap();
+        assert!(app.current_input.matrix_key_pressed(0x5F >> 3, 0x5F & 7));
+        assert!(app.current_input.matrix_key_pressed(0x46 >> 3, 0x46 & 7));
+        app.handle_key(KeyEvent::from(KeyCode::F(6))).unwrap();
+        assert!(!app.keyboard_capture);
+
+        // F8 writable DF0 swap + eject
+        app.swap_or_eject_floppy(amiga_media_slots::DF0, adf_path.to_str().unwrap());
+        assert!(app.status_message.contains("Swapped DF0 (RW)"));
+        let am = app.machine.as_any().downcast_ref::<AmigaMachine>().unwrap();
+        assert!(am.bus().floppy.drives[0].is_mounted());
+        assert!(!am.bus().floppy.drives[0].write_protected);
+
+        app.swap_or_eject_floppy(amiga_media_slots::DF0, "");
+        assert!(app.status_message.contains("Ejected DF0"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -37,6 +37,8 @@ sys-vb = ["wasmulator-native-engine/sys-vb"]
 sys-dos = ["wasmulator-native-engine/sys-dos"]
 sys-fmtowns = ["wasmulator-native-engine/sys-fmtowns"]
 sys-mcd = ["wasmulator-native-engine/sys-mcd"]
+sys-c64 = ["wasmulator-native-engine/sys-c64"]
+sys-amiga = ["wasmulator-native-engine/sys-amiga"]
 all-systems = [
     "sys-nes",
     "sys-msx",
@@ -64,6 +66,8 @@ all-systems = [
     "sys-dos",
     "sys-fmtowns",
     "sys-mcd",
+    "sys-c64",
+    "sys-amiga",
     "wasmulator-native-engine/all-systems",
 ]
 

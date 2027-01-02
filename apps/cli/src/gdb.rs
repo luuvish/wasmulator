@@ -19,9 +19,9 @@ use crate::cli::{
 };
 use crate::error::CliError;
 use crate::factory::{
-    flush_dos_persistent_media, flush_fmtowns_persistent_media, flush_pc98_persistent_media,
-    flush_x68k_persistent_save, mount_launch_assets, parse_cheat_specs, MachineFactory,
-    MachineLaunchConfig,
+    flush_amiga_persistent_media, flush_c64_persistent_media, flush_dos_persistent_media,
+    flush_fmtowns_persistent_media, flush_pc98_persistent_media, flush_x68k_persistent_save,
+    mount_launch_assets, parse_cheat_specs, MachineFactory, MachineLaunchConfig,
 };
 use crate::run::{allocate_framebuffer, allocate_gpu_command_buffer};
 use crate::test_suite::read_cpu_memory;
@@ -133,6 +133,37 @@ fn read_cpu_memory_for_cpu(
     out: &mut [u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    // Commodore 64 Dual-CPU (MOS 6510 = cpu 0, 1541 6502 = cpu 1) address routing.
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
+    {
+        if cpu_id == 1 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
+            {
+                if addr < r.size {
+                    return inspector.read_memory(r.id, addr, out);
+                }
+            }
+        }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("cpu_bus"))
+        {
+            return inspector.read_memory(r.id, addr & 0xFFFF, out);
+        }
+    }
+    // Commodore Amiga full 24-bit bus routing (`BUS` region 5 alongside Chip/Fast/Slow RAM).
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("chip_ram"))
+    {
+        if let Some(r) = regions.iter().find(|r| r.name.eq_ignore_ascii_case("bus")) {
+            return inspector.read_memory(r.id, addr & 0x00FF_FFFF, out);
+        }
+    }
     // Sega Mega-CD Triple-CPU address routing (Main M68k = cpu 0, Sub M68k = cpu 1, Z80 = cpu 2).
     if regions
         .iter()
@@ -346,6 +377,40 @@ fn write_cpu_memory_for_cpu(
     data: &[u8],
 ) -> usize {
     let regions = inspector.memory_regions();
+    // Commodore 64 Dual-CPU (MOS 6510 = cpu 0, 1541 6502 = cpu 1) write routing.
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
+    {
+        if cpu_id == 1 {
+            if let Some(r) = regions
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case("drive1541_ram"))
+            {
+                if addr < r.size {
+                    return inspector.write_memory(r.id, addr, data);
+                }
+            }
+            return 0;
+        }
+        if let Some(r) = regions
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("cpu_bus"))
+        {
+            return inspector.write_memory(r.id, addr & 0xFFFF, data);
+        }
+        return 0;
+    }
+    // Commodore Amiga full 24-bit bus write routing.
+    if regions
+        .iter()
+        .any(|r| r.name.eq_ignore_ascii_case("chip_ram"))
+    {
+        if let Some(r) = regions.iter().find(|r| r.name.eq_ignore_ascii_case("bus")) {
+            return inspector.write_memory(r.id, addr & 0x00FF_FFFF, data);
+        }
+        return 0;
+    }
     // Sega Mega-CD Triple-CPU write routing (Main M68k = cpu 0, Sub M68k = cpu 1, Z80 = cpu 2).
     if regions
         .iter()
@@ -1274,12 +1339,23 @@ pub const V810_GDB_REGS: &[(&str, &str, u8)] = &[
     ("adtre", "ADTRE", 32),
 ];
 
+/// Canonical GDB Remote Serial Protocol Commodore 64 MOS 6510 / 1541 6502 (`SystemId::C64`)
+/// little-endian register mapping: 5 × 8-bit + 1 × 16-bit = 7 bytes (14 hex chars).
+pub const M6510_GDB_REGS: &[(&str, &str, u8)] = &[
+    ("a", "A", 8),
+    ("x", "X", 8),
+    ("y", "Y", 8),
+    ("sp", "SP", 8),
+    ("p", "P", 8),
+    ("pc", "PC", 16),
+];
+
 /// Returns `true` when the active GDB target CPU encodes register packets in big-endian byte order.
 #[inline]
 const fn gdb_is_big_endian(system: SystemId, selected_cpu: u8) -> bool {
     (matches!(
         system,
-        SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps
+        SystemId::Md | SystemId::X68k | SystemId::NeoGeo | SystemId::Cps | SystemId::Amiga
     ) && selected_cpu == 0)
         || (matches!(system, SystemId::Mcd) && matches!(selected_cpu, 0 | 1))
         || matches!(system, SystemId::N64 | SystemId::Saturn)
@@ -1332,7 +1408,12 @@ fn gdb_register_entries(
             })
             .collect(),
         (
-            SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
+            SystemId::Md
+            | SystemId::X68k
+            | SystemId::Sega32x
+            | SystemId::NeoGeo
+            | SystemId::Cps
+            | SystemId::Amiga,
             0,
         )
         | (SystemId::Mcd, 0 | 1)
@@ -1506,6 +1587,17 @@ fn gdb_register_entries(
                 (gdb_name.to_string(), insp_name.to_string(), bits, value)
             })
             .collect(),
+        (SystemId::C64, _) => M6510_GDB_REGS
+            .iter()
+            .map(|&(gdb_name, insp_name, bits)| {
+                let value = regs
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(insp_name))
+                    .map(|r| u64::from(r.value))
+                    .unwrap_or(0);
+                (gdb_name.to_string(), insp_name.to_string(), bits, value)
+            })
+            .collect(),
         _ => regs
             .iter()
             .map(|r| {
@@ -1666,7 +1758,12 @@ fn build_target_xml(
     }
     match (system, selected_cpu) {
         (
-            SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps,
+            SystemId::Md
+            | SystemId::X68k
+            | SystemId::Sega32x
+            | SystemId::NeoGeo
+            | SystemId::Cps
+            | SystemId::Amiga,
             0,
         )
         | (SystemId::Mcd, 0 | 1)
@@ -1692,6 +1789,7 @@ fn build_target_xml(
         (SystemId::Ws, _) => xml.push_str("<architecture>i8086</architecture>"),
         (SystemId::Ngp, 0) => xml.push_str("<architecture>tlcs900h</architecture>"),
         (SystemId::Vb, _) => xml.push_str("<architecture>v810</architecture>"),
+        (SystemId::C64, _) => xml.push_str("<architecture>m6502</architecture>"),
         _ => {}
     }
     let feature_name = if matches!(system, SystemId::Nds | SystemId::Gba)
@@ -1700,7 +1798,12 @@ fn build_target_xml(
         "org.gnu.gdb.arm.core"
     } else if (matches!(
         system,
-        SystemId::Md | SystemId::X68k | SystemId::Sega32x | SystemId::NeoGeo | SystemId::Cps
+        SystemId::Md
+            | SystemId::X68k
+            | SystemId::Sega32x
+            | SystemId::NeoGeo
+            | SystemId::Cps
+            | SystemId::Amiga
     ) && selected_cpu == 0)
         || (system == SystemId::Mcd && matches!(selected_cpu, 0 | 1))
         || (system == SystemId::Saturn && selected_cpu == 3)
@@ -1783,6 +1886,9 @@ const fn gdb_thread_extra_info_name(system: SystemId, cpu_id: u8) -> Option<&'st
         (SystemId::Mcd, 0) => Some("Main M68000"),
         (SystemId::Mcd, 1) => Some("Sub M68000"),
         (SystemId::Mcd, 2) => Some("Z80"),
+        (SystemId::C64, 0) => Some("MOS 6510"),
+        (SystemId::C64, 1) => Some("1541 6502"),
+        (SystemId::Amiga, 0) => Some("MC68000/MC68020"),
         _ => None,
     }
 }
@@ -2143,6 +2249,7 @@ impl GdbSession {
                                 | SystemId::NeoGeo
                                 | SystemId::Cps
                                 | SystemId::Ngp
+                                | SystemId::Amiga
                         ) && self.selected_cpu == 0)
                             || (system == SystemId::Mcd && matches!(self.selected_cpu, 0 | 1))
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
@@ -2198,6 +2305,7 @@ impl GdbSession {
                                 | SystemId::NeoGeo
                                 | SystemId::Cps
                                 | SystemId::Ngp
+                                | SystemId::Amiga
                         ) && self.selected_cpu == 0)
                             || (system == SystemId::Mcd && matches!(self.selected_cpu, 0 | 1))
                             || (system == SystemId::Sega32x && self.selected_cpu != 1)
@@ -2486,6 +2594,7 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         | SystemId::NeoGeo
                         | SystemId::Cps
                         | SystemId::Ngp
+                        | SystemId::Amiga
                 ) && selected_cpu == 0)
                 || (sys_id == SystemId::Mcd && matches!(selected_cpu, 0 | 1))
                 || addr > 0xFFFF
@@ -2546,6 +2655,9 @@ pub fn run_interactive_repl<R: BufRead, W: Write>(
                         (SystemId::Mcd, 0) => "Main M68000 (7.67 MHz)",
                         (SystemId::Mcd, 1) => "Sub M68000 (12.5 MHz)",
                         (SystemId::Mcd, 2) => "Z80 (Sound)",
+                        (SystemId::C64, 0) => "MOS 6510 (C64)",
+                        (SystemId::C64, 1) => "MOS 6502 (1541 Drive)",
+                        (SystemId::Amiga, _) => "MC68000/MC68020 (Amiga)",
                         _ => "CPU",
                     }
                 };
@@ -2975,9 +3087,10 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
         let hdd_slot = match system {
             SystemId::X68k | SystemId::Pc98 | SystemId::Dos => 2,
             SystemId::FmTowns => 3,
+            SystemId::Amiga => 4,
             _ => {
                 return Err(CliError::InvalidArgument(format!(
-                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', or '--system fmtowns'",
+                    "--hdd '{}' is only supported for '--system x68k', '--system pc98', '--system dos', '--system fmtowns', or '--system amiga'",
                     hdd.display()
                 )));
             }
@@ -3164,6 +3277,31 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
             args.no_mcd_composite_blend,
         ),
         mcd_bram_cart: resolve_bool_override(args.mcd_bram_cart, args.no_mcd_bram_cart),
+        c64_sid_model: args.c64_sid_model.clone(),
+        c64_digi_boost: resolve_bool_override(args.c64_digi_boost, args.no_c64_digi_boost),
+        c64_show_borders: resolve_bool_override(args.c64_show_borders, args.no_c64_show_borders),
+        c64_joy_swap: resolve_bool_override(args.c64_joy_swap, args.no_c64_joy_swap),
+        c64_mouse_1351: resolve_bool_override(args.c64_mouse_1351, args.no_c64_mouse_1351),
+        c64_true_drive_1541: resolve_bool_override(
+            args.c64_true_drive_1541,
+            args.no_c64_true_drive_1541,
+        ),
+        amiga_chip_ram_kb: args.amiga_chip_ram_kb,
+        amiga_slow_ram_kb: args.amiga_slow_ram_kb,
+        amiga_fast_ram_mb: args.amiga_fast_ram_mb,
+        amiga_deinterlace: args.amiga_deinterlace.clone(),
+        amiga_audio_filter: args.amiga_audio_filter.clone(),
+        amiga_stereo_sep: args.amiga_stereo_sep,
+        amiga_floppy_turbo: resolve_bool_override(
+            args.amiga_floppy_turbo,
+            args.no_amiga_floppy_turbo,
+        ),
+        amiga_cd32_pad: resolve_bool_override(args.amiga_cd32_pad, args.no_amiga_cd32_pad),
+        amiga_save_path: if system == SystemId::Amiga {
+            args.save.clone()
+        } else {
+            None
+        },
         smoke_case: None,
         writable_file_backing: true,
     };
@@ -3190,6 +3328,8 @@ pub fn execute_debug(args: &DebugArgs, factory: &dyn MachineFactory) -> Result<(
     flush_pc98_persistent_media(&mut *machine, &config)?;
     flush_dos_persistent_media(&mut *machine, &config)?;
     flush_fmtowns_persistent_media(&mut *machine, &config)?;
+    flush_c64_persistent_media(&mut *machine, &config)?;
+    flush_amiga_persistent_media(&mut *machine, &config)?;
     machine.flush_persistent_storage()?;
     res
 }
@@ -5091,5 +5231,101 @@ mod tests {
         assert!(text.contains("[CPU #0]"));
         assert!(text.contains("[CPU #1]"));
         assert!(text.contains("[CPU #2]"));
+    }
+
+    #[cfg(feature = "sys-c64")]
+    #[test]
+    fn gdb_session_c64_6510_and_1541_regs_memory_and_repl() {
+        let cfg = wasmulator_c64::C64Config {
+            true_drive_1541: true,
+            ..Default::default()
+        };
+        let mut machine = wasmulator_c64::C64Machine::with_config(cfg);
+        let mut session = GdbSession::new();
+
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "qfThreadInfo")
+                .unwrap(),
+            RspAction::Reply(String::from("m1,2"))
+        );
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected C64 target.xml");
+        };
+        assert!(xml.contains("<architecture>m6502</architecture>"));
+        // Write & read MOS 6510 A register (reg 0 = 8-bit) and C64 RAM at $0400
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=5a").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("5a"))
+        );
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M0400,4:deadbeef")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m0400,4").unwrap(),
+            RspAction::Reply(String::from("deadbeef"))
+        );
+
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("MOS 6510 (C64)"));
+    }
+
+    #[cfg(feature = "sys-amiga")]
+    #[test]
+    fn gdb_session_amiga_m68k_68000_and_68020_regs_memory_and_repl() {
+        let mut machine =
+            wasmulator_amiga::AmigaMachine::for_model(wasmulator_amiga::AmigaModel::Amiga1200);
+        let mut session = GdbSession::new();
+
+        let RspAction::Reply(xml) = session
+            .handle_command(&mut machine, "qXfer:features:read:target.xml:0,4000")
+            .unwrap()
+        else {
+            panic!("expected Amiga m68k target.xml");
+        };
+        assert!(xml.contains("<architecture>m68k</architecture>"));
+        // Step 1 instruction so HLE Kickstart COLD_BOOT clears CIAA OVL, unmasking Chip RAM at $000000.
+        assert_eq!(
+            session.handle_command(&mut machine, "s").unwrap(),
+            RspAction::Reply(String::from("S05"))
+        );
+        // Big-endian M68k D0 register write & read
+        assert_eq!(
+            session.handle_command(&mut machine, "P0=cafebabe").unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "p0").unwrap(),
+            RspAction::Reply(String::from("cafebabe"))
+        );
+        // Write & read Chip RAM via 24-bit Amiga bus at $001000
+        assert_eq!(
+            session
+                .handle_command(&mut machine, "M001000,4:12345678")
+                .unwrap(),
+            RspAction::Reply(String::from("OK"))
+        );
+        assert_eq!(
+            session.handle_command(&mut machine, "m001000,4").unwrap(),
+            RspAction::Reply(String::from("12345678"))
+        );
+
+        let mut out = Vec::new();
+        run_interactive_repl(&mut machine, Cursor::new("cpu\nregs\ns 1\nq\n"), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("MC68000/MC68020 (Amiga)"));
+        assert!(text.contains("D0=0xCAFEBABE"));
     }
 }

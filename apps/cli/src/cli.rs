@@ -49,8 +49,8 @@ pub enum Command {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct RunArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -98,7 +98,7 @@ pub struct RunArgs {
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; Amiga `.hdf` slot 4; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -750,6 +750,90 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
     pub no_mcd_bram_cart: bool,
 
+    /// Commodore 64 SID chip model (`6581` [default] or `8580`).
+    #[arg(long)]
+    pub c64_sid_model: Option<String>,
+
+    /// Enable or disable Commodore 64 MOS 8580 SID digi-boost (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_digi_boost: Option<bool>,
+
+    /// Disable Commodore 64 MOS 8580 SID digi-boost.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_digi_boost")]
+    pub no_c64_digi_boost: bool,
+
+    /// Enable or disable Commodore 64 VIC-II overscan borders (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_show_borders: Option<bool>,
+
+    /// Crop Commodore 64 VIC-II borders to active `320x200` viewport.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_show_borders")]
+    pub no_c64_show_borders: bool,
+
+    /// Swap Commodore 64 Joystick Ports 1 and 2 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_joy_swap: Option<bool>,
+
+    /// Disable Commodore 64 Joystick Port 1/2 swap.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_joy_swap")]
+    pub no_c64_joy_swap: bool,
+
+    /// Enable or disable Commodore 1351 proportional mouse mode (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_mouse_1351: Option<bool>,
+
+    /// Disable Commodore 1351 proportional mouse mode.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_mouse_1351")]
+    pub no_c64_mouse_1351: bool,
+
+    /// Enable or disable cycle-synced Commodore 1541 floppy drive emulation (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_true_drive_1541: Option<bool>,
+
+    /// Disable cycle-synced Commodore 1541 floppy drive emulation (use fast HLE IEC).
+    #[arg(long, default_value_t = false, conflicts_with = "c64_true_drive_1541")]
+    pub no_c64_true_drive_1541: bool,
+
+    /// Commodore Amiga Chip RAM capacity in KiB (`512`, `1024`, or `2048`; fixed `2048` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(512..=2048))]
+    pub amiga_chip_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Slow (Ranger) RAM capacity in KiB (`0` or `512`; fixed `0` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+    pub amiga_slow_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Zorro II Fast RAM capacity in MiB (`0`, `2`, `4`, or `8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=8))]
+    pub amiga_fast_ram_mb: Option<u8>,
+
+    /// Commodore Amiga interlaced display deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub amiga_deinterlace: Option<String>,
+
+    /// Commodore Amiga A500 RC/LED audio low-pass filter mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub amiga_audio_filter: Option<String>,
+
+    /// Commodore Amiga Paula stereo separation percentage (`0..=100`, default `70`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub amiga_stereo_sep: Option<u8>,
+
+    /// Enable or disable Commodore Amiga Paula floppy turbo-seek (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_floppy_turbo: Option<bool>,
+
+    /// Disable Commodore Amiga Paula floppy turbo-seek.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_floppy_turbo")]
+    pub no_amiga_floppy_turbo: bool,
+
+    /// Enable or disable Commodore Amiga CD32 7-button pad mode on Port 1 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_cd32_pad: Option<bool>,
+
+    /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
+    pub no_amiga_cd32_pad: bool,
+
     /// Number of video frames to execute (defaults to movie length when `--movie` is set, else 60).
     #[arg(long)]
     pub frames: Option<u64>,
@@ -808,8 +892,8 @@ pub struct TestSuiteArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -842,7 +926,7 @@ pub struct BenchArgs {
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; Amiga `.hdf` slot 4; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -1482,6 +1566,90 @@ pub struct BenchArgs {
     /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
     #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
     pub no_mcd_bram_cart: bool,
+
+    /// Commodore 64 SID chip model (`6581` [default] or `8580`).
+    #[arg(long)]
+    pub c64_sid_model: Option<String>,
+
+    /// Enable or disable Commodore 64 MOS 8580 SID digi-boost (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_digi_boost: Option<bool>,
+
+    /// Disable Commodore 64 MOS 8580 SID digi-boost.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_digi_boost")]
+    pub no_c64_digi_boost: bool,
+
+    /// Enable or disable Commodore 64 VIC-II overscan borders (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_show_borders: Option<bool>,
+
+    /// Crop Commodore 64 VIC-II borders to active `320x200` viewport.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_show_borders")]
+    pub no_c64_show_borders: bool,
+
+    /// Swap Commodore 64 Joystick Ports 1 and 2 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_joy_swap: Option<bool>,
+
+    /// Disable Commodore 64 Joystick Port 1/2 swap.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_joy_swap")]
+    pub no_c64_joy_swap: bool,
+
+    /// Enable or disable Commodore 1351 proportional mouse mode (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_mouse_1351: Option<bool>,
+
+    /// Disable Commodore 1351 proportional mouse mode.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_mouse_1351")]
+    pub no_c64_mouse_1351: bool,
+
+    /// Enable or disable cycle-synced Commodore 1541 floppy drive emulation (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_true_drive_1541: Option<bool>,
+
+    /// Disable cycle-synced Commodore 1541 floppy drive emulation (use fast HLE IEC).
+    #[arg(long, default_value_t = false, conflicts_with = "c64_true_drive_1541")]
+    pub no_c64_true_drive_1541: bool,
+
+    /// Commodore Amiga Chip RAM capacity in KiB (`512`, `1024`, or `2048`; fixed `2048` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(512..=2048))]
+    pub amiga_chip_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Slow (Ranger) RAM capacity in KiB (`0` or `512`; fixed `0` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+    pub amiga_slow_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Zorro II Fast RAM capacity in MiB (`0`, `2`, `4`, or `8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=8))]
+    pub amiga_fast_ram_mb: Option<u8>,
+
+    /// Commodore Amiga interlaced display deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub amiga_deinterlace: Option<String>,
+
+    /// Commodore Amiga A500 RC/LED audio low-pass filter mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub amiga_audio_filter: Option<String>,
+
+    /// Commodore Amiga Paula stereo separation percentage (`0..=100`, default `70`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub amiga_stereo_sep: Option<u8>,
+
+    /// Enable or disable Commodore Amiga Paula floppy turbo-seek (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_floppy_turbo: Option<bool>,
+
+    /// Disable Commodore Amiga Paula floppy turbo-seek.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_floppy_turbo")]
+    pub no_amiga_floppy_turbo: bool,
+
+    /// Enable or disable Commodore Amiga CD32 7-button pad mode on Port 1 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_cd32_pad: Option<bool>,
+
+    /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
+    pub no_amiga_cd32_pad: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -1662,6 +1830,27 @@ impl Default for BenchArgs {
             no_mcd_composite_blend: false,
             mcd_bram_cart: None,
             no_mcd_bram_cart: false,
+            c64_sid_model: None,
+            c64_digi_boost: None,
+            no_c64_digi_boost: false,
+            c64_show_borders: None,
+            no_c64_show_borders: false,
+            c64_joy_swap: None,
+            no_c64_joy_swap: false,
+            c64_mouse_1351: None,
+            no_c64_mouse_1351: false,
+            c64_true_drive_1541: None,
+            no_c64_true_drive_1541: false,
+            amiga_chip_ram_kb: None,
+            amiga_slow_ram_kb: None,
+            amiga_fast_ram_mb: None,
+            amiga_deinterlace: None,
+            amiga_audio_filter: None,
+            amiga_stereo_sep: None,
+            amiga_floppy_turbo: None,
+            no_amiga_floppy_turbo: false,
+            amiga_cd32_pad: None,
+            no_amiga_cd32_pad: false,
             region: None,
             frames: 1200,
             warmup: 120,
@@ -1728,8 +1917,8 @@ pub struct MovieArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DebugArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -1761,7 +1950,7 @@ pub struct DebugArgs {
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; Amiga `.hdf` slot 4; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -2401,6 +2590,90 @@ pub struct DebugArgs {
     /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
     #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
     pub no_mcd_bram_cart: bool,
+
+    /// Commodore 64 SID chip model (`6581` [default] or `8580`).
+    #[arg(long)]
+    pub c64_sid_model: Option<String>,
+
+    /// Enable or disable Commodore 64 MOS 8580 SID digi-boost (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_digi_boost: Option<bool>,
+
+    /// Disable Commodore 64 MOS 8580 SID digi-boost.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_digi_boost")]
+    pub no_c64_digi_boost: bool,
+
+    /// Enable or disable Commodore 64 VIC-II overscan borders (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_show_borders: Option<bool>,
+
+    /// Crop Commodore 64 VIC-II borders to active `320x200` viewport.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_show_borders")]
+    pub no_c64_show_borders: bool,
+
+    /// Swap Commodore 64 Joystick Ports 1 and 2 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_joy_swap: Option<bool>,
+
+    /// Disable Commodore 64 Joystick Port 1/2 swap.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_joy_swap")]
+    pub no_c64_joy_swap: bool,
+
+    /// Enable or disable Commodore 1351 proportional mouse mode (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_mouse_1351: Option<bool>,
+
+    /// Disable Commodore 1351 proportional mouse mode.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_mouse_1351")]
+    pub no_c64_mouse_1351: bool,
+
+    /// Enable or disable cycle-synced Commodore 1541 floppy drive emulation (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_true_drive_1541: Option<bool>,
+
+    /// Disable cycle-synced Commodore 1541 floppy drive emulation (use fast HLE IEC).
+    #[arg(long, default_value_t = false, conflicts_with = "c64_true_drive_1541")]
+    pub no_c64_true_drive_1541: bool,
+
+    /// Commodore Amiga Chip RAM capacity in KiB (`512`, `1024`, or `2048`; fixed `2048` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(512..=2048))]
+    pub amiga_chip_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Slow (Ranger) RAM capacity in KiB (`0` or `512`; fixed `0` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+    pub amiga_slow_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Zorro II Fast RAM capacity in MiB (`0`, `2`, `4`, or `8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=8))]
+    pub amiga_fast_ram_mb: Option<u8>,
+
+    /// Commodore Amiga interlaced display deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub amiga_deinterlace: Option<String>,
+
+    /// Commodore Amiga A500 RC/LED audio low-pass filter mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub amiga_audio_filter: Option<String>,
+
+    /// Commodore Amiga Paula stereo separation percentage (`0..=100`, default `70`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub amiga_stereo_sep: Option<u8>,
+
+    /// Enable or disable Commodore Amiga Paula floppy turbo-seek (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_floppy_turbo: Option<bool>,
+
+    /// Disable Commodore Amiga Paula floppy turbo-seek.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_floppy_turbo")]
+    pub no_amiga_floppy_turbo: bool,
+
+    /// Enable or disable Commodore Amiga CD32 7-button pad mode on Port 1 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_cd32_pad: Option<bool>,
+
+    /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
+    pub no_amiga_cd32_pad: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -2426,8 +2699,8 @@ pub enum GraphicsModeArg {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`).
-    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`).
+    /// Target system identifier (`nes`, `msx`, `snes`, `nds`, `psp`, `gba`, `gb`, `psx`, `pce`, `pc88`, `md`, `32x`, `sms`, `x68k`, `pc98`, `n64`, `dc`, `saturn`, `neogeo`, `cps`, `ws`, `ngp`, `vb`, `dos`, `fmtowns`, `mcd`, `c64`, `amiga`).
+    /// May be omitted when `--media` uses a recognizable extension (e.g. `.sfc`/`.smc`/`.fig`/`.swc` -> `snes`, `.nds`/`.srl`/`.ids` -> `nds`, `.iso`/`.cso`/`.pbp`/`.elf`/`.prx` -> `psp`, `.gba` -> `gba`, `.gb`/`.gbc` -> `gb`, `.cue`/`.chd`/`.psexe`/`.psx`/`.m3u` -> `psx`, `.pce`/`.sgx` -> `pce`, `.d88`/`.d77`/`.t88`/`.cmt` -> `pc88`, `.md`/`.gen`/`.smd` -> `md`, `.32x` -> `32x`, `.sms`/`.gg`/`.sg` -> `sms`, `.xdf`/`.dim`/`.hdf`/`.hds` -> `x68k`, `.fdi`/`.d98`/`.hdm`/`.nfd`/`.hdi`/`.nhd`/`.thd` -> `pc98`, `.z64`/`.v64`/`.n64` -> `n64`, `.gdi`/`.cdi`/`.vmu` -> `dc`, `.bup`/Saturn `.cue`/`.iso`/SH-2 BE `.elf` -> `saturn`, `.neo` -> `neogeo`, `.cps`/`.cps1`/`.cps2` -> `cps`, `.ws`/`.wsc` -> `ws`, `.ngp`/`.ngc`/`.npc` -> `ngp`, `.vb`/`.vboy` -> `vb`, `.com`/`.exe`/`.img`/`.ima`/`.vhd` -> `dos`, `.hd0`/`.cmos`/FM Towns `.cue`/`.iso`/`.fdi`/`.hdi` -> `fmtowns`, Mega-CD `.cue`/`.iso`/`.bin` -> `mcd`, `.prg`/`.crt`/`.d64`/`.g64`/`.t64`/`.tap` -> `c64`, `.adf`/Amiga `.hdf` -> `amiga`).
     #[arg(long)]
     pub system: Option<String>,
 
@@ -2459,7 +2732,7 @@ pub struct TuiArgs {
     #[arg(long, visible_alias = "disk2")]
     pub floppy_b: Option<PathBuf>,
 
-    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; behind sparse CoW `WCOV` overlay).
+    /// Optional Hard Disk Drive image (X68k `.hdf`/`.hds`, PC-98 `.hdi`/`.nhd`/`.thd`, or DOS `.vhd`/`.img` slot 2; FM Towns `.hdi`/`.hd0` slot 3; Amiga `.hdf` slot 4; behind sparse CoW `WCOV` overlay).
     #[arg(long)]
     pub hdd: Option<PathBuf>,
 
@@ -3099,6 +3372,90 @@ pub struct TuiArgs {
     /// Disable Sega Mega-CD 128 KiB Backup RAM Cartridge (use Internal 8 KiB BRAM standalone).
     #[arg(long, default_value_t = false, conflicts_with = "mcd_bram_cart")]
     pub no_mcd_bram_cart: bool,
+
+    /// Commodore 64 SID chip model (`6581` [default] or `8580`).
+    #[arg(long)]
+    pub c64_sid_model: Option<String>,
+
+    /// Enable or disable Commodore 64 MOS 8580 SID digi-boost (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_digi_boost: Option<bool>,
+
+    /// Disable Commodore 64 MOS 8580 SID digi-boost.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_digi_boost")]
+    pub no_c64_digi_boost: bool,
+
+    /// Enable or disable Commodore 64 VIC-II overscan borders (`true` [default] or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_show_borders: Option<bool>,
+
+    /// Crop Commodore 64 VIC-II borders to active `320x200` viewport.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_show_borders")]
+    pub no_c64_show_borders: bool,
+
+    /// Swap Commodore 64 Joystick Ports 1 and 2 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_joy_swap: Option<bool>,
+
+    /// Disable Commodore 64 Joystick Port 1/2 swap.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_joy_swap")]
+    pub no_c64_joy_swap: bool,
+
+    /// Enable or disable Commodore 1351 proportional mouse mode (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_mouse_1351: Option<bool>,
+
+    /// Disable Commodore 1351 proportional mouse mode.
+    #[arg(long, default_value_t = false, conflicts_with = "c64_mouse_1351")]
+    pub no_c64_mouse_1351: bool,
+
+    /// Enable or disable cycle-synced Commodore 1541 floppy drive emulation (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub c64_true_drive_1541: Option<bool>,
+
+    /// Disable cycle-synced Commodore 1541 floppy drive emulation (use fast HLE IEC).
+    #[arg(long, default_value_t = false, conflicts_with = "c64_true_drive_1541")]
+    pub no_c64_true_drive_1541: bool,
+
+    /// Commodore Amiga Chip RAM capacity in KiB (`512`, `1024`, or `2048`; fixed `2048` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(512..=2048))]
+    pub amiga_chip_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Slow (Ranger) RAM capacity in KiB (`0` or `512`; fixed `0` on `a1200`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+    pub amiga_slow_ram_kb: Option<u16>,
+
+    /// Commodore Amiga Zorro II Fast RAM capacity in MiB (`0`, `2`, `4`, or `8`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=8))]
+    pub amiga_fast_ram_mb: Option<u8>,
+
+    /// Commodore Amiga interlaced display deinterlacing strategy (`weave` [default] or `bob`).
+    #[arg(long)]
+    pub amiga_deinterlace: Option<String>,
+
+    /// Commodore Amiga A500 RC/LED audio low-pass filter mode (`auto` [default], `on`, `off`).
+    #[arg(long)]
+    pub amiga_audio_filter: Option<String>,
+
+    /// Commodore Amiga Paula stereo separation percentage (`0..=100`, default `70`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub amiga_stereo_sep: Option<u8>,
+
+    /// Enable or disable Commodore Amiga Paula floppy turbo-seek (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_floppy_turbo: Option<bool>,
+
+    /// Disable Commodore Amiga Paula floppy turbo-seek.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_floppy_turbo")]
+    pub no_amiga_floppy_turbo: bool,
+
+    /// Enable or disable Commodore Amiga CD32 7-button pad mode on Port 1 (`true`/`false`; defaults to `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub amiga_cd32_pad: Option<bool>,
+
+    /// Disable Commodore Amiga CD32 7-button pad mode on Port 1.
+    #[arg(long, default_value_t = false, conflicts_with = "amiga_cd32_pad")]
+    pub no_amiga_cd32_pad: bool,
 
     /// Optional region hint (`ntsc` or `pal`).
     #[arg(long)]
@@ -3265,7 +3622,7 @@ pub fn parse_u8_radix(raw: &str) -> Result<u8, String> {
 pub fn parse_system_id(raw: &str) -> Result<SystemId, CliError> {
     SystemId::from_slug(raw).ok_or_else(|| {
         CliError::UnsupportedSystem(format!(
-            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd)"
+            "unknown system '{raw}' (expected one of: nes, msx, snes, nds, psp, gba, gb, psx, pce, pc88, md, 32x, sms, x68k, pc98, n64, dc, saturn, neogeo, cps, ws, ngp, vb, dos, fmtowns, mcd, c64, amiga)"
         ))
     })
 }
@@ -3623,6 +3980,41 @@ fn filename_hints_fmtowns(path: &Path) -> bool {
         })
 }
 
+/// Probes an existing `.hdf` file's header (blocks `0..16`, up to 8 KiB) to disambiguate
+/// Commodore Amiga HDD images (`RDSK`, `DOS\0..7`, `SFS\0`, `PFS\1`, `PFS\3`, `PDS\3`) from
+/// Sharp X68000 SASI/SCSI images (`X68SCSI1` & headerless `.hdf` -> `X68k` non-regression).
+fn probe_hdf_is_amiga(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 16 * 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n >= 8 && &buf[0..8] == b"X68SCSI1" {
+        return false;
+    }
+    if n >= 4
+        && ((&buf[0..3] == b"DOS" && buf[3] <= 7)
+            || &buf[0..4] == b"SFS\0"
+            || (&buf[0..3] == b"PFS" && (buf[3] == 1 || buf[3] == 3))
+            || &buf[0..4] == b"PDS\x03")
+    {
+        return true;
+    }
+    for blk in 0..16usize {
+        let off = blk * 512;
+        if off + 4 > n {
+            break;
+        }
+        if &buf[off..off + 4] == b"RDSK" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Infers a [`SystemId`] from a media file's extension and optional disc/ELF header probe.
 pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
     let ext = path.extension()?.to_str()?;
@@ -3729,9 +4121,14 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         || ext.eq_ignore_ascii_case("sg")
     {
         Some(SystemId::Sms)
+    } else if ext.eq_ignore_ascii_case("hdf") {
+        if probe_hdf_is_amiga(path) {
+            Some(SystemId::Amiga)
+        } else {
+            Some(SystemId::X68k)
+        }
     } else if ext.eq_ignore_ascii_case("xdf")
         || ext.eq_ignore_ascii_case("dim")
-        || ext.eq_ignore_ascii_case("hdf")
         || ext.eq_ignore_ascii_case("hds")
     {
         Some(SystemId::X68k)
@@ -3797,6 +4194,17 @@ pub fn infer_system_from_path(path: &Path) -> Option<SystemId> {
         Some(SystemId::FmTowns)
     } else if ext.eq_ignore_ascii_case("bin") && probe_sector0_is_mcd(path) {
         Some(SystemId::Mcd)
+    } else if ext.eq_ignore_ascii_case("prg")
+        || ext.eq_ignore_ascii_case("crt")
+        || ext.eq_ignore_ascii_case("d64")
+        || ext.eq_ignore_ascii_case("g64")
+        || ext.eq_ignore_ascii_case("t64")
+        || ext.eq_ignore_ascii_case("tap")
+        || ext.eq_ignore_ascii_case("ef")
+    {
+        Some(SystemId::C64)
+    } else if ext.eq_ignore_ascii_case("adf") {
+        Some(SystemId::Amiga)
     } else {
         None
     }
@@ -3835,7 +4243,7 @@ pub fn resolve_system_id(
         }
     }
     Err(CliError::InvalidArgument(String::from(
-        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb|dos|fmtowns|mcd> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy/.com/.exe/.img/.ima/.vhd/.hd0/.cmos)",
+        "missing --system (pass --system <nes|msx|snes|nds|psp|gba|gb|psx|pce|pc88|md|32x|sms|x68k|pc98|n64|dc|saturn|neogeo|cps|ws|ngp|vb|dos|fmtowns|mcd|c64|amiga> or a media file with a recognized extension like .sfc/.smc/.fig/.swc/.nes/.nds/.srl/.ids/.iso/.cso/.pbp/.elf/.prx/.gba/.gb/.gbc/.cue/.chd/.psexe/.psx/.m3u/.pce/.sgx/.d88/.d77/.t88/.cmt/.md/.gen/.smd/.32x/.sms/.gg/.sg/.xdf/.dim/.hdf/.hds/.fdi/.d98/.hdm/.nfd/.hdi/.nhd/.thd/.z64/.v64/.n64/.gdi/.cdi/.vmu/.bup/.neo/.cps/.cps1/.cps2/.ws/.wsc/.ngp/.ngc/.npc/.vb/.vboy/.com/.exe/.img/.ima/.vhd/.hd0/.cmos/.prg/.crt/.d64/.g64/.t64/.tap/.adf)",
     )))
 }
 
@@ -4021,6 +4429,47 @@ pub fn collect_extra_media_slots_for_system(
         }
         if let Some(p) = floppy_b {
             slots.push((2, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::C64 {
+        if let Some(p) = floppy_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--floppy-b '{}' is not supported on Commodore 64 (single 1541 Drive #8 on --floppy-a / slot 1)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = cart_b {
+            slots.push((4, p.clone()));
+        }
+        if let Some(p) = floppy_a {
+            slots.push((1, p.clone()));
+        }
+        if let Some(p) = cassette {
+            slots.push((2, p.clone()));
+        }
+        return Ok(slots);
+    }
+    if system == SystemId::Amiga {
+        if let Some(p) = cart_b {
+            return Err(CliError::InvalidArgument(format!(
+                "--cart-b '{}' is not supported on Commodore Amiga (use --floppy-a / --floppy-b / --hdd / --media <0..4>=<path>)",
+                p.display()
+            )));
+        }
+        if let Some(p) = cassette {
+            return Err(CliError::InvalidArgument(format!(
+                "--cassette '{}' is not supported on Commodore Amiga (use --floppy-a / --floppy-b / --hdd)",
+                p.display()
+            )));
+        }
+        let mut slots = Vec::new();
+        if let Some(p) = floppy_a {
+            slots.push((0, p.clone()));
+        }
+        if let Some(p) = floppy_b {
+            slots.push((1, p.clone()));
         }
         return Ok(slots);
     }
@@ -4574,6 +5023,50 @@ pub fn collect_all_media_slots(
                 )));
             }
             extra.push((slot_id, path));
+        } else if system == SystemId::C64 {
+            let slot_id =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::C64, &path);
+            let primary_slot = primary
+                .as_ref()
+                .map(|p| wasmulator_native_engine::resolve_media_slot_for_path(SystemId::C64, p));
+            if primary_slot == Some(slot_id) || extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
+        } else if system == SystemId::Amiga {
+            let resolved =
+                wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Amiga, &path);
+            let slot_id = if resolved == 0 {
+                let primary_is_df0 = primary.as_ref().is_some_and(|p| {
+                    wasmulator_native_engine::resolve_media_slot_for_path(SystemId::Amiga, p) == 0
+                });
+                let mut candidate = None;
+                for s in 0..4u8 {
+                    if (s == 0 && primary_is_df0) || extra.iter().any(|&(used, _)| used == s) {
+                        continue;
+                    }
+                    candidate = Some(s);
+                    break;
+                }
+                candidate.ok_or_else(|| {
+                    CliError::InvalidArgument(format!(
+                        "all 4 Amiga floppy drives (DF0..DF3) already assigned (conflict with '{}')",
+                        path.display()
+                    ))
+                })?
+            } else {
+                resolved
+            };
+            if extra.iter().any(|&(s, _)| s == slot_id) {
+                return Err(CliError::InvalidArgument(format!(
+                    "media slot {slot_id} specified multiple times (conflict with '{}')",
+                    path.display()
+                )));
+            }
+            extra.push((slot_id, path));
         } else {
             return Err(CliError::InvalidArgument(format!(
                 "multiple primary --media paths provided ('{}'); use '<slot>=<path>' or '--save <path>'",
@@ -4583,10 +5076,16 @@ pub fn collect_all_media_slots(
     }
 
     if let Some(save_path) = save {
-        // On Sharp X68000 / X68030, IBM PC / MS-DOS, and Fujitsu FM Towns, `--save` carries the
-        // CoW HDD `WCOV` overlay / SRAM / CMOS path via `MachineLaunchConfig.*_save_path`.
-        if !matches!(system, SystemId::X68k | SystemId::Dos | SystemId::FmTowns) {
-            let save_slot = if system == SystemId::Pce
+        // On Sharp X68000 / X68030, IBM PC / MS-DOS, Fujitsu FM Towns, and Commodore Amiga,
+        // `--save` carries the CoW HDD `WCOV` overlay / SRAM / CMOS path via
+        // `MachineLaunchConfig.*_save_path`.
+        if !matches!(
+            system,
+            SystemId::X68k | SystemId::Dos | SystemId::FmTowns | SystemId::Amiga
+        ) {
+            let save_slot = if system == SystemId::C64 {
+                4
+            } else if system == SystemId::Pce
                 || (system == SystemId::NeoGeo
                     && wasmulator_native_engine::resolve_media_slot_for_path(
                         SystemId::NeoGeo,
@@ -5260,7 +5759,11 @@ mod tests {
         assert_eq!(parse_system_id("FMTOWNS").unwrap(), SystemId::FmTowns);
         assert_eq!(parse_system_id("mcd").unwrap(), SystemId::Mcd);
         assert_eq!(parse_system_id("MCD").unwrap(), SystemId::Mcd);
-        let err = parse_system_id("amiga").unwrap_err().to_string();
+        assert_eq!(parse_system_id("c64").unwrap(), SystemId::C64);
+        assert_eq!(parse_system_id("C64").unwrap(), SystemId::C64);
+        assert_eq!(parse_system_id("amiga").unwrap(), SystemId::Amiga);
+        assert_eq!(parse_system_id("AMIGA").unwrap(), SystemId::Amiga);
+        let err = parse_system_id("coleco").unwrap_err().to_string();
         assert!(err.contains("gba"), "error should list gba: {err}");
         assert!(err.contains("gb"), "error should list gb: {err}");
         assert!(err.contains("psx"), "error should list psx: {err}");
@@ -5281,6 +5784,8 @@ mod tests {
         assert!(err.contains("dos"), "error should list dos: {err}");
         assert!(err.contains("fmtowns"), "error should list fmtowns: {err}");
         assert!(err.contains("mcd"), "error should list mcd: {err}");
+        assert!(err.contains("c64"), "error should list c64: {err}");
+        assert!(err.contains("amiga"), "error should list amiga: {err}");
     }
 
     #[test]
@@ -7610,6 +8115,174 @@ mod tests {
         assert_eq!(
             infer_system_from_path(Path::new("fm-towns-boot.hdi")),
             Some(SystemId::FmTowns)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_c64_amiga_extensions_hdf_disambiguation_and_runtime_flags() {
+        assert_eq!(parse_system_id("c64").unwrap(), SystemId::C64);
+        assert_eq!(parse_system_id("C64").unwrap(), SystemId::C64);
+        assert_eq!(parse_system_id("amiga").unwrap(), SystemId::Amiga);
+        assert_eq!(parse_system_id("AMIGA").unwrap(), SystemId::Amiga);
+
+        for (file, expected) in [
+            ("demo.prg", SystemId::C64),
+            ("cart.crt", SystemId::C64),
+            ("disk.d64", SystemId::C64),
+            ("disk.g64", SystemId::C64),
+            ("tape.t64", SystemId::C64),
+            ("tape.tap", SystemId::C64),
+            ("boot.adf", SystemId::Amiga),
+            // Non-existent / headerless .hdf must preserve 100% X68000 non-regression!
+            ("unknown.hdf", SystemId::X68k),
+        ] {
+            assert_eq!(
+                infer_system_from_path(Path::new(file)),
+                Some(expected),
+                "unexpected inference for {file}"
+            );
+        }
+
+        // Real-file .hdf disambiguation: Amiga (RDSK/DOS\0..7/SFS\0/PFS) vs X68000 (X68SCSI1 & headerless)
+        let dir = std::env::temp_dir().join(format!(
+            "wasmulator_cli_hdf_disambig_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rdsk = dir.join("rdb.hdf");
+        let mut rdsk_bytes = vec![0u8; 4096];
+        rdsk_bytes[512..516].copy_from_slice(b"RDSK");
+        std::fs::write(&rdsk, &rdsk_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&rdsk), Some(SystemId::Amiga));
+
+        let dos3 = dir.join("ffs.hdf");
+        let mut dos_bytes = vec![0u8; 1024];
+        dos_bytes[0..4].copy_from_slice(b"DOS\x03");
+        std::fs::write(&dos3, &dos_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&dos3), Some(SystemId::Amiga));
+
+        let sfs0 = dir.join("sfs.hdf");
+        let mut sfs_bytes = vec![0u8; 1024];
+        sfs_bytes[0..4].copy_from_slice(b"SFS\0");
+        std::fs::write(&sfs0, &sfs_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&sfs0), Some(SystemId::Amiga));
+
+        let pfs3 = dir.join("pfs.hdf");
+        let mut pfs_bytes = vec![0u8; 1024];
+        pfs_bytes[0..4].copy_from_slice(b"PFS\x03");
+        std::fs::write(&pfs3, &pfs_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&pfs3), Some(SystemId::Amiga));
+
+        let x68_scsi = dir.join("x68.hdf");
+        let mut x68_bytes = vec![0u8; 1024];
+        x68_bytes[0..8].copy_from_slice(b"X68SCSI1");
+        std::fs::write(&x68_scsi, &x68_bytes).unwrap();
+        assert_eq!(infer_system_from_path(&x68_scsi), Some(SystemId::X68k));
+
+        let headerless = dir.join("blank.hdf");
+        std::fs::write(&headerless, vec![0u8; 4096]).unwrap();
+        assert_eq!(infer_system_from_path(&headerless), Some(SystemId::X68k));
+
+        // Parse C64 & Amiga flags on `run`
+        let cli_c64 = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "c64",
+            "--region",
+            "ntsc",
+            "--c64-sid-model",
+            "8580",
+            "--c64-digi-boost",
+            "--no-c64-show-borders",
+            "--c64-joy-swap",
+            "--c64-mouse-1351",
+            "--c64-true-drive-1541",
+            "--media",
+            "demo.prg",
+            "--media",
+            "disk.d64",
+        ])
+        .unwrap();
+        let Command::Run(run_c64) = cli_c64.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_c64.c64_sid_model.as_deref(), Some("8580"));
+        assert_eq!(
+            resolve_bool_override(run_c64.c64_digi_boost, run_c64.no_c64_digi_boost),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_bool_override(run_c64.c64_show_borders, run_c64.no_c64_show_borders),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_override(run_c64.c64_true_drive_1541, run_c64.no_c64_true_drive_1541),
+            Some(true)
+        );
+        let (c64_primary, c64_extra) =
+            collect_all_media_slots(SystemId::C64, &run_c64.media, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(c64_primary, Some(PathBuf::from("demo.prg")));
+        assert_eq!(c64_extra, vec![(1, PathBuf::from("disk.d64"))]);
+
+        let cli_amiga = Cli::try_parse_from([
+            "wasmulator",
+            "run",
+            "--system",
+            "amiga",
+            "--profile",
+            "a1200",
+            "--region",
+            "ntsc",
+            "--amiga-chip-ram-kb",
+            "2048",
+            "--amiga-slow-ram-kb",
+            "0",
+            "--amiga-fast-ram-mb",
+            "4",
+            "--amiga-deinterlace",
+            "bob",
+            "--amiga-audio-filter",
+            "off",
+            "--amiga-stereo-sep",
+            "90",
+            "--amiga-floppy-turbo",
+            "--amiga-cd32-pad",
+            "--media",
+            "df0.adf",
+            "--media",
+            "df1.adf",
+            "--media",
+            "wb.hdf",
+        ])
+        .unwrap();
+        let Command::Run(run_amiga) = cli_amiga.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_amiga.amiga_chip_ram_kb, Some(2048));
+        assert_eq!(run_amiga.amiga_fast_ram_mb, Some(4));
+        assert_eq!(run_amiga.amiga_deinterlace.as_deref(), Some("bob"));
+        assert_eq!(run_amiga.amiga_audio_filter.as_deref(), Some("off"));
+        assert_eq!(run_amiga.amiga_stereo_sep, Some(90));
+        let (amiga_primary, amiga_extra) = collect_all_media_slots(
+            SystemId::Amiga,
+            &run_amiga.media,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(amiga_primary, Some(PathBuf::from("df0.adf")));
+        assert_eq!(
+            amiga_extra,
+            vec![(1, PathBuf::from("df1.adf")), (4, PathBuf::from("wb.hdf")),]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

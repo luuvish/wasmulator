@@ -337,6 +337,8 @@ pub fn infer_system_from_extension(ext: &str) -> Option<SystemId> {
         "vb" | "vboy" => Some(SystemId::Vb),
         "com" | "exe" | "ima" | "vhd" | "img" => Some(SystemId::Dos),
         "hd0" | "cmos" => Some(SystemId::FmTowns),
+        "prg" | "crt" | "d64" | "g64" | "t64" | "tap" | "ef" => Some(SystemId::C64),
+        "adf" => Some(SystemId::Amiga),
         "iso" | "cue" | "chd" | "bin" => Some(SystemId::Psx),
         _ => None,
     }
@@ -436,6 +438,46 @@ pub fn resolve_media_slot_for_path(system: SystemId, path: &Path) -> u8 {
             "crm" | "brm2" | "cart" | "brmcart" => 2,
             "brm" | "sav" | "srm" if stem_has_cart => 2,
             "brm" | "sav" | "srm" | "brm1" | "int" => 1,
+            _ => 0,
+        };
+    }
+    if system == SystemId::C64 {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return match ext.as_str() {
+            "d64" | "g64" => 1,
+            "t64" | "tap" => 2,
+            "prg" => 3,
+            "ef" | "sav" => 4,
+            "crt" => {
+                let is_easyflash = stem.contains("easyflash")
+                    || File::open(path)
+                        .ok()
+                        .and_then(|mut f| {
+                            let mut hdr = [0u8; 24];
+                            f.read_exact(&mut hdr).ok()?;
+                            Some(
+                                &hdr[0..16] == b"C64 CARTRIDGE   "
+                                    && u16::from_be_bytes([hdr[22], hdr[23]]) == 32,
+                            )
+                        })
+                        .unwrap_or(false);
+                if is_easyflash {
+                    4
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+    }
+    if system == SystemId::Amiga {
+        return match ext.as_str() {
+            "hdf" | "wcov" => 4,
+            "adf" => 0,
             _ => 0,
         };
     }
@@ -1052,6 +1094,69 @@ mod tests {
         assert_eq!(
             resolve_media_slot_for_path(SystemId::Mcd, Path::new("cart_save.sav")),
             2
+        );
+    }
+
+    #[test]
+    fn infers_c64_and_amiga_extensions_and_media_slots() {
+        for ext in ["prg", "crt", "d64", "g64", "t64", "tap", "ef", "PRG", "D64"] {
+            assert_eq!(infer_system_from_extension(ext), Some(SystemId::C64));
+        }
+        assert_eq!(infer_system_from_extension("adf"), Some(SystemId::Amiga));
+        assert_eq!(infer_system_from_extension("ADF"), Some(SystemId::Amiga));
+        // Extension-only `.hdf` must keep X68000 non-regression; header probing lives in CLI auto-detect.
+        assert_eq!(infer_system_from_extension("hdf"), Some(SystemId::X68k));
+
+        // C64 slots: 0=CARTRIDGE, 1=DISK8, 2=TAPE, 3=PRG, 4=EASYFLASH
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("game.crt")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("disk.d64")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("disk.g64")),
+            1
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("tape.t64")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("tape.tap")),
+            2
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("demo.prg")),
+            3
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("easyflash_save.crt")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("flash.ef")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::C64, Path::new("flash.sav")),
+            4
+        );
+
+        // Amiga slots: 0=DF0, 4=HDF0 (.hdf / .wcov)
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Amiga, Path::new("boot.adf")),
+            0
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Amiga, Path::new("wb31.hdf")),
+            4
+        );
+        assert_eq!(
+            resolve_media_slot_for_path(SystemId::Amiga, Path::new("wb31.wcov")),
+            4
         );
     }
 }
